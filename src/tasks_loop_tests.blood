@@ -1,0 +1,443 @@
+namespace typo.tasks_loop
+
+priv fn args(source: str) -> typo.json.Value fails { typo.Error } { typo.json.parse(source)? }
+
+priv fn todo_list() -> typo.tasks_loop.TodoList { TodoList { items: [], next_seq: 0, before_goal: [], cancelled_goal: .None } }
+
+priv fn scheduler() -> typo.tasks_loop.CronScheduler { CronScheduler { jobs: std.BTreeMap.new(), next_seq: 0 } }
+
+/// `list.execute(...).unwrap()`
+priv fn run(mut list: typo.tasks_loop.TodoList, source: str) -> (str, bool) needs { typo.Sys } {
+    let done = try { list.execute(args(source)?)? }
+    assert done is .Ok(_)
+    done.ok() ?? ("", false)
+}
+
+/// The message of a refused call.
+priv fn refused(mut list: typo.tasks_loop.TodoList, source: str) -> str needs { typo.Sys } {
+    let done = try { list.execute(args(source)?)? }
+    assert done is .Err(_)
+    match move done { .Err(e) => e.message.clone(), .Ok(_) => "" }
+}
+
+priv fn continues(decision: typo.tasks_loop.GoalDecision) -> str {
+    assert (decision is .Continue(_))
+    match decision { .Continue(msg) => msg.clone(), _ => "" }
+}
+
+test "interval_units_have_exact_values" {
+    let cases: Vec<(str, Option<u64>)> = [
+        ("1500ms", .Some(1_500)),
+        ("30s", .Some(30_000)),
+        ("5m", .Some(300_000)),
+        ("2h", .Some(7_200_000)),
+        ("1d", .Some(86_400_000)),
+        ("0s", .None),
+        ("5", .None),
+        ("m", .None),
+        ("-1s", .None),
+        ("18446744073709551615d", .None),
+    ]
+    for case in cases {
+        let (raw, expected) = case
+        assert parse_interval_ms(raw) == expected
+    }
+}
+
+test "panel_names_each_todo_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"Reproduce the bug","status":"pending"}]}"#)
+        let rows = list.panel_lines(.None)
+        let text = std.text.join(rows.clone(), "\n")
+        assert text.split("Reproduce the bug").len() - 1 == 1
+        assert rows[0] == " ☑ Todos (0/1)"
+    } }
+}
+
+test "todo_crud_and_session_restore_roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let (summary, mutated) = run(mut list, r#"{"action":"set","items":[{"title":"Inspect bug","status":"in_progress"},{"title":"Write fix","status":"pending"}]}"#)
+        assert mutated
+        assert summary.contains("0/2 done")
+
+        let (_, mutated) = run(mut list, r#"{"action":"update","id":"t1","status":"done","verified":true,"note":"reproduced with unit test"}"#)
+        assert mutated
+
+        let entry = typo.json.object()
+        entry.put("type", "custom")
+        entry.put("customType", TODO_CUSTOM_TYPE.clone())
+        entry.put("data", list.to_json())
+        let restored = todo_list()
+        restored.restore_from_entries([entry])
+        assert restored.items.len() == 2
+        assert restored.items[0].status == TodoStatus.Done
+        assert restored.items[0].verified
+        assert restored.items[0].note == .Some("reproduced with unit test")
+    } }
+}
+
+test "a_cleared_goal_takes_its_tasks_and_is_announced_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let todos = typo.world.CellTasksLoopTodoList.new(todo_list())
+        todos.with { mut list =>
+            let _ = run(mut list, r#"{"action":"add","title":"mine"}"#)
+            list.remember_before_goal()
+        }
+        let goal = typo.world.CellOptionTypoTasksLoopGoalState.new(.Some(GoalState.new("make files", 8)))
+        todos.with { mut list => let _ = run(mut list, r#"{"action":"add","title":"n1.txt"}"#) }
+        assert cancel_goal(todos, goal) && goal.get() is .None
+        todos.with { mut todos_now =>
+            assert todos_now.items.len() == 1
+            assert todos_now.items[0].title == "mine"
+            assert (todos_now.take_cancel_notice() ?? "").contains("make files")
+            assert todos_now.take_cancel_notice() is .None
+        }
+        assert !cancel_goal(todos, goal)
+    } }
+}
+
+test "denied_approval_pauses_goal_follow_ups_until_the_user_speaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"Write hello.txt","status":"pending"}]}"#)
+        let goal = GoalState.new("Hello", 8)
+        goal.user_stopped = true
+        // A Deny stops follow-ups without spending one or ending the goal.
+        assert goal.evaluate_before_settle(list) == GoalDecision.Paused
+        assert goal.evaluate_before_settle(list) == GoalDecision.Paused
+        assert goal.continuations_used == 0
+        // The user's next message lifts the pause.
+        goal.user_stopped = false
+        assert goal.evaluate_before_settle(list) is .Continue(_)
+    } }
+}
+
+test "denied_approval_does_not_block_a_verified_goal_from_completing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"Write hello.txt","status":"done","verified":true,"note":"cat ok"}]}"#)
+        let goal = GoalState.new("Hello", 8)
+        goal.user_stopped = true
+        assert goal.evaluate_before_settle(list) == GoalDecision.Complete
+    } }
+}
+
+test "only_the_users_own_prompt_lifts_a_goal_pause" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert lifts_goal_pause("ok go ahead")
+        assert !lifts_goal_pause(loop_tick_prompt("3", "check the build"))
+    } }
+}
+
+test "goal_finished_on_its_last_turn_is_complete_not_capped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"Write hello.txt","status":"in_progress"}]}"#)
+        let goal = GoalState.new("Hello", 1)
+        // The one follow-up turn is spent on unfinished work...
+        assert goal.evaluate_before_settle(list) is .Continue(_)
+        // ...and the model finishes and verifies everything in it.
+        let _ = run(mut list, r#"{"action":"update","id":"t1","status":"done","verified":true,"note":"cat ok"}"#)
+        assert goal.evaluate_before_settle(list) == GoalDecision.Complete
+        // Work still open when the limit is used up is Capped.
+        let open = todo_list()
+        let _ = run(mut open, r#"{"action":"set","items":[{"title":"Never done","status":"pending"}]}"#)
+        let capped = GoalState.new("Hello", 1)
+        assert capped.evaluate_before_settle(open) is .Continue(_)
+        assert capped.evaluate_before_settle(open) == GoalDecision.Capped
+        // Done but never verified when the limit runs out is Capped, not Complete.
+        let unverified = todo_list()
+        let _ = run(mut unverified, r#"{"action":"set","items":[{"title":"Half done","status":"in_progress"}]}"#)
+        let late = GoalState.new("Hello", 1)
+        assert late.evaluate_before_settle(unverified) is .Continue(_)
+        let _ = run(mut unverified, r#"{"action":"update","id":"t1","status":"done"}"#)
+        assert late.evaluate_before_settle(unverified) == GoalDecision.Capped
+        assert is_goal_clear(" CLEAR ") && is_goal_clear("stop") && !is_goal_clear("clear the cache")
+    } }
+}
+
+test "a_goal_is_not_complete_while_a_finished_task_is_still_unverified" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"Ship","status":"done"}]}"#)
+        let goal = GoalState.new("Ship", 3)
+        for _ in 0..3 {
+            assert goal.evaluate_before_settle(list) is .Continue(_)
+        }
+        assert goal.evaluate_before_settle(list) == GoalDecision.Capped
+    } }
+}
+
+test "a_refused_cron_update_changes_nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let sched = scheduler()
+        let made = try sched.create("30s", "check", .None, .None, 1_000)
+        assert made is .Ok(_)
+        if made is .Ok(job) {
+            assert (try sched.update(job.id, .Some("1h"), .Some("  "), .None, .None, 2_000)) is .Err(_)
+            let again = try sched.update(job.id, .None, .None, .None, .None, 2_000)
+            assert again is .Ok(_)
+            if again is .Ok(after) {
+                assert after.schedule_raw == "30s" && after.next_fire_ms == job.next_fire_ms
+            }
+        }
+    } }
+}
+
+test "restricted_day_of_month_and_weekday_each_fire" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // 2027-01-01T00:00Z is a Friday.
+        let parsed = try CronExpr.parse("0 9 13 * 1")
+        assert parsed is .Ok(_)
+        if parsed is .Ok(expr) {
+            let at: u64 = 1_798_761_600_000
+            let fired: Vec<u64> = []
+            for _ in 0..3 {
+                at = expr.next_fire_ms(at)
+                assert expr.matches_secs(at / 1_000)
+                fired.push(utc_components(at / 1_000).day)
+            }
+            assert fired == [4, 11, 13]
+        }
+        // A starred field still narrows the other, and a date that never occurs is fine when a
+        // weekday can fire instead.
+        let mondays = try CronExpr.parse("0 9 * * 1")
+        assert mondays is .Ok(_)
+        if mondays is .Ok(m) { assert utc_components(m.next_fire_ms(1_798_761_600_000) / 1_000).day == 4 }
+        assert (try CronExpr.parse("0 9 30 2 1")) is .Ok(_)
+        assert (try CronExpr.parse("0 9 30 2 *")) is .Err(_)
+    } }
+}
+
+test "goal_end_notice_says_done_or_out_of_turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let goal = GoalState { objective: "Ship feature", max_continuations: 8, continuations_used: 8, verification_requested: false, user_stopped: false }
+        assert goal_end_notice(goal, false, true) == "Goal complete: Ship feature"
+        assert goal_end_notice(goal, false, false).contains("nothing was checked")
+        let capped = goal_end_notice(goal, true, false)
+        assert capped.starts_with("Goal mode stopped after 8 follow-up turns") && capped.contains("/goal again")
+    } }
+}
+
+test "goal_gate_continues_until_all_tasks_verified_or_capped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"Ship feature","status":"in_progress"}]}"#)
+
+        let goal = GoalState.new("Ship feature safely", 3)
+        // 1) Incomplete task triggers continuation
+        let msg = continues(goal.evaluate_before_settle(list))
+        assert msg.contains("Ship feature")
+
+        // 2) Done but unverified triggers verification pass
+        let _ = run(mut list, r#"{"action":"update","id":"t1","status":"done"}"#)
+        let msg = continues(goal.evaluate_before_settle(list))
+        assert msg.contains("verify")
+
+        // 3) Verified task allows clean settlement
+        let _ = run(mut list, r#"{"action":"update","id":"t1","status":"done","verified":true,"note":"cargo test passed"}"#)
+        assert goal.evaluate_before_settle(list) == GoalDecision.Complete
+    } }
+}
+
+test "cron_scheduler_parses_intervals_and_five_field_cron_and_fires_on_time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let sched = scheduler()
+        let now: u64 = 1_700_000_000_000
+        let made = try sched.create("30s", "check ci", .Some("ci-watch"), .Some(2), now)
+        assert made is .Ok(_)
+        if made is .Ok(job) {
+            assert job.id == "cron-1"
+            assert job.next_fire_ms == now + 30_000
+        }
+
+        // Not due yet
+        assert sched.pop_due(now + 29_999) is .None
+        // First fire
+        let first = sched.pop_due(now + 30_000)
+        assert first == .Some(("cron-1", "check ci"))
+        // Second fire reaches max_runs=2 and auto-removes
+        let second = sched.pop_due(now + 60_000)
+        assert second is .Some(_)
+        if second is .Some(fired) {
+            let (id2, _) = fired
+            assert id2 == "cron-1"
+        }
+        assert sched.is_empty()
+
+        // A time of day is local time, as in `typo cron`.
+        let nine = try sched.create("0 9 * * *", "stand-up", .None, .None, now)
+        assert nine is .Ok(_)
+        let local = try typo.automation.next_fire("0 9 * * *", now)
+        assert local is .Ok(_)
+        if nine is .Ok(n) { if local is .Ok(at) { assert n.next_fire_ms == at } }
+
+        // 5-field cron expression
+        let parsed = try CronExpr.parse("*/15 * * * *")
+        assert parsed is .Ok(_)
+        if parsed is .Ok(expr) {
+            let t0: u64 = 1_700_000_000_000 // 2023-11-14 22:13:20 UTC
+            let next = expr.next_fire_ms(t0)
+            assert (next / 60_000) % 15 == 0
+            assert next > t0
+        }
+
+        // /loop command parsing
+        let one = try parse_loop_command("5m check PRs")
+        assert one is .Ok(_)
+        if one is .Ok(pair) {
+            let (s1, p1) = pair
+            assert s1 == "5m"
+            assert p1 == "check PRs"
+        }
+        let two = try parse_loop_command("*/10 * * * * run health check")
+        assert two is .Ok(_)
+        if two is .Ok(pair) {
+            let (s2, p2) = pair
+            assert s2 == "*/10 * * * *"
+            assert p2 == "run health check"
+        }
+    } }
+}
+
+test "todo_freepi_compat_text_alias_toggle_and_numeric_ids" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        // Freepi `add` sends `text` instead of `title`.
+        let (_, mutated) = run(mut list, r#"{"action":"add","text":"Reproduce the bug"}"#)
+        assert mutated
+        assert list.items[0].id == "t1"
+        assert list.items[0].title == "Reproduce the bug"
+        let (_, _) = run(mut list, r#"{"action":"add","title":"Fix it"}"#)
+        assert list.items[1].id == "t2"
+        // `add` still rejects a missing title/text.
+        let _ = refused(mut list, r#"{"action":"add"}"#)
+
+        // `toggle` completes a pending task; a bare integer id maps to `tN`.
+        let (summary, mutated) = run(mut list, r#"{"action":"toggle","id":1}"#)
+        assert mutated
+        assert list.items[0].status == TodoStatus.Done
+        assert summary.contains("[t1] Reproduce the bug")
+
+        // Verified + noted, then reopened: verification is reset.
+        let _ = run(mut list, r#"{"action":"update","id":"t1","verified":true,"note":"reproduced"}"#)
+        assert list.items[0].verified
+        let (_, mutated) = run(mut list, r#"{"action":"toggle","id":1}"#)
+        assert mutated
+        assert list.items[0].status == TodoStatus.Pending
+        assert !list.items[0].verified
+        assert list.items[0].note == .Some("reproduced")
+
+        // String "N" resolves the same way; re-completing stays unverified.
+        let (_, _) = run(mut list, r#"{"action":"toggle","id":"1"}"#)
+        assert list.items[0].status == TodoStatus.Done
+        assert !list.items[0].verified
+
+        // Unknown and missing ids error without mutating the list.
+        let err = refused(mut list, r#"{"action":"toggle","id":99}"#)
+        assert err.contains("`99` not found")
+        let err = refused(mut list, r#"{"action":"toggle"}"#)
+        assert err.contains("requires `id`")
+        assert list.items.len() == 2
+    } }
+}
+
+test "todo_numeric_id_resolves_exact_then_tn_for_update_and_remove" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"a"},{"title":"b"}]}"#)
+        let _ = run(mut list, r#"{"action":"update","id":2,"status":"done"}"#)
+        assert list.items[1].status == TodoStatus.Done
+        let _ = run(mut list, r#"{"action":"remove","id":2}"#)
+        assert list.items.len() == 1
+
+        // An item whose stable id is literally `1` resolves via exact-N.
+        let exact = todo_list()
+        let _ = run(mut exact, r#"{"action":"set","items":[{"id":"1","title":"kept"}]}"#)
+        let _ = run(mut exact, r#"{"action":"toggle","id":1}"#)
+        assert exact.items[0].status == TodoStatus.Done
+
+        // Preserve pre-existing string IDs even when a generated alias exists.
+        let both = todo_list()
+        let _ = run(mut both, r#"{"action":"set","items":[{"id":"t1","title":"gen"},{"id":"1","title":"exact"}]}"#)
+        let _ = run(mut both, r#"{"action":"toggle","id":1}"#)
+        assert both.items[0].status == TodoStatus.Pending
+        assert both.items[1].status == TodoStatus.Done
+    } }
+}
+
+test "reopening_a_done_task_via_update_resets_verification" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = todo_list()
+        let _ = run(mut list, r#"{"action":"set","items":[{"title":"a","status":"done","verified":true,"note":"tested"}]}"#)
+        let _ = run(mut list, r#"{"action":"update","id":"t1","status":"pending"}"#)
+        assert !list.items[0].verified
+        assert list.items[0].note == .Some("tested")
+        // A reopened task marked done again is unverified for the goal gate.
+        let _ = run(mut list, r#"{"action":"update","id":1,"status":"done"}"#)
+        assert list.items[0].status == TodoStatus.Done
+        assert !list.items[0].verified
+    } }
+}
+
+test "todo_schema_advertises_toggle_text_alias_and_integer_ids" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let defs = tool_definitions()
+        let found = defs.find_index { d => d.at("function").at("name").is("todo") }
+        assert found is .Some(_)
+        if found is .Some(at) {
+            let props = defs[at].at("function").at("parameters").at("properties").value()
+            let actions: Vec<str> = []
+            for a in props.at("action").at("enum").members() { if a.as_str() is .Some(s) { actions.push(s.clone()) } }
+            for expected in ["list", "set", "add", "update", "toggle", "remove", "clear"] {
+                assert actions.contains(expected)
+            }
+            let id_types: Vec<str> = []
+            for a in props.at("id").at("type").members() { if a.as_str() is .Some(s) { id_types.push(s.clone()) } }
+            assert id_types.contains("string") && id_types.contains("integer")
+            assert props.at("text").at("type").is("string")
+        }
+    } }
+}
+
+priv fn cancelled() -> typo.tasks_loop.TodoList needs { typo.Sys } {
+    let todos = typo.world.CellTasksLoopTodoList.new(todo_list())
+    let goal = typo.world.CellOptionTypoTasksLoopGoalState.new(.Some(GoalState.new("ship it", 3)))
+    assert cancel_goal(todos, goal)
+    todos.get()
+}
+
+test "a_new_goal_is_not_followed_by_the_old_goals_cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let list = cancelled()
+        list.remember_before_goal()
+        assert list.take_cancel_notice() is .None
+    } }
+}
+
+test "a_saved_cancellation_is_still_told_after_a_reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let entry = typo.json.object()
+        entry.put("type", "custom")
+        entry.put("customType", TODO_CUSTOM_TYPE.clone())
+        entry.put("data", cancelled().to_json())
+        let list = todo_list()
+        list.restore_from_entries([entry])
+        assert (list.take_cancel_notice() ?? "").contains("ship it")
+    } }
+}
+
+test "the_greeting_request_is_never_shown_as_the_users_words" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for text in [MODE_KICKOFF, MODE_KICKOFF_CARRIED] {
+            let older = text.replace("via /mode", "via /agent")
+            for prompt in [text.clone(), older.clone()] {
+                assert goal_label(prompt) == .Some("◆ Agent mode started")
+                assert goal_label_flat(prompt) == .Some("◆ Agent mode started")
+            }
+        }
+        assert goal_label("You have just been activated via /mode.") is .None
+    } }
+}
