@@ -254,7 +254,7 @@ priv fn tls_exchange(name: str, trust_root: bool, use_proxy: bool, port: u16) ->
     let conn = typo.crates.socket.Conn.connect("127.0.0.1", port, Option.Some(typo.rt.Instant.now().plus(TIMEOUT)), typo.crates.socket.Cancel.Never, false)?
     if use_proxy {
         let tunnelled: Result<(), typo.Error> = try {
-            conn.secure("ws.fixture.test", trust(trust_root))?
+            conn.secure("ws.fixture.test", trust(trust_root), false)?
             let proxy = try std.url.parse("https://u:p%40@ws.fixture.test")
             assert proxy is .Ok(_)
             if proxy is .Ok(via) { typo.codex_responses.socket.proxy.tunnel(mut conn, via, "ws.fixture.test", 443)? }
@@ -265,7 +265,7 @@ priv fn tls_exchange(name: str, trust_root: bool, use_proxy: bool, port: u16) ->
         }
     }
     let tls: Option<(typo.crates.socket.Trust, str)> = .Some((trust(trust_root), name.clone()))
-    match try Socket.upgrade(opening, move conn, move tls, TIMEOUT) {
+    match try Socket.upgrade(opening, move conn, move tls, TIMEOUT, false) {
         .Ok(link) => Upgraded.Ready(link)
         .Err(e) => Upgraded.Refused(e.message.clone())
     }
@@ -341,6 +341,218 @@ test "idle_socket_observes_deadlines_and_abort" {
             }
             client.dispose()
             server.close()
+        }
+    } }
+}
+
+/// What `tls12_server.py` was asked to be, and what the client saw.
+priv struct OldServer {
+    cert: str = "local.pem"
+    version: str = "1.2"
+    proxy: str = "none"
+    mode: str = "talk"
+    connections: u64 = 2
+}
+
+priv struct OldRun { server: typo.codex_responses.socket.Peer, out: typo.rt.Reader }
+
+priv fn set_env(name: str, value: str) needs { typo.Sys } { typo.rt.with_world { mut w => w.env.insert(name.clone(), value.clone()) } }
+
+priv fn old_server(want: typo.codex_responses.socket.OldServer) -> typo.codex_responses.socket.OldRun needs { typo.Sys } fails { typo.Error } {
+    let python = if std.sys.Fs.exists("/opt/homebrew/bin/python3") ?? false { "/opt/homebrew/bin/python3" } else { "python3" }
+    let command = typo.rt.Command.new(python)
+    command.args = ["tests/fixtures/websocket/tls12_server.py", want.cert.clone(), want.version.clone(), want.proxy.clone(), want.mode.clone(), "${want.connections}"]
+    command.stdout = .Piped
+    let child = command.spawn()?
+    let pipe = child.stdout ?? typo.rt.File { fd: -1 }
+    let out = pipe.reader()
+    let line = out.line()? ?? ""
+    let number: Option<u64> = (try std.num.parse_u64(line.trim())).ok()
+    let .Some(port) = number else { fail typo.Error.new("no port: $line") }
+    set_env("SSL_CERT_FILE", "tests/fixtures/websocket/local-root.pem")
+    // Only this server may be reached: a target other than it goes to a proxy nobody runs.
+    set_env("https_proxy", if want.proxy == "none" { "http://127.0.0.1:1" } else { "${want.proxy}://u:p@localhost:${port}" })
+    set_env("no_proxy", if want.proxy == "none" { "localhost:${port},127.0.0.1:${port}" } else { "" })
+    OldRun { server: Peer { child, port: port.to_u16() }, out }
+}
+
+/// Every line the server printed.
+priv fn log(mut run: typo.codex_responses.socket.OldRun) -> str needs { typo.Sys } {
+    let said = typo.rt.lossy(run.out.rest() ?? [])
+    let _ = join(mut run.server)
+    said
+}
+
+priv fn dial_old(host: str, port: u16, cancel: typo.provider.Cancellation) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
+    Socket.connect("wss://$host:$port/stream", [("authorization", "Bearer fixture")], typo.rt.secs(10), cancel)?
+}
+
+/// `BINARY` of the server, as the client sends it.
+priv fn awkward() -> Vec<u8> {
+    let out = std.bytes.of_str("\nQ\nR\nB\n")
+    for _ in 0..200 { for b in 0..256u64 { out.push(b.to_u8()) } }
+    out
+}
+
+priv const TWO_TURNS: str = "authorization Bearer fixture\nturn 0x82 51207 True\n0x8a b'ping'\nturn 0x82 51207 True\n0x8a b'ping'\n0x88\n"
+
+/// Two turns on one connection to a server that is `want`; returns what the server printed.
+priv fn two_turns(host: str, want: typo.codex_responses.socket.OldServer) -> str needs { typo.Sys } {
+    let started = try old_server(want)
+    if move started is .Ok(run) {
+        let dialled = try dial_old(host, run.server.port, no_cancel())
+        match move dialled {
+            .Ok(client) => {
+                for _ in 0..2 {
+                    use_operation(mut client.ws.conn, Operation { deadline: typo.rt.Instant.now().plus(typo.rt.secs(10)), cancel: no_cancel() })
+                    assert (try client.ws.send(typo.crates.socket.Message.Binary(awkward()))) is .Ok(_)
+                    assert (try client.ws.read()) is .Ok(.Ping(_))
+                    assert (try client.ws.read()) is .Ok(.Binary(b)) && b == awkward()
+                    assert client.reusable()
+                }
+                client.dispose()
+            }
+            .Err(e) => { assert e.message == "" }
+        }
+        return log(mut run)
+    }
+    "no server"
+}
+
+test "a_tls_1_2_server_keeps_one_connection_for_two_turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for host in ["localhost", "127.0.0.1"] {
+            assert two_turns(host, OldServer {}) == "refused UNSUPPORTED_PROTOCOL\ntls TLSv1.2 ECDHE\n$TWO_TURNS"
+        }
+        assert two_turns("localhost", OldServer { mode: "no-cipher" }) == "no cipher\ntls TLSv1.2 ECDHE\n$TWO_TURNS"
+    } }
+}
+
+test "a_tls_1_3_server_is_never_asked_for_1_2" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert two_turns("localhost", OldServer { version: "1.3", connections: 1 }) == "tls TLSv1.3 TLS\n$TWO_TURNS"
+        // Somebody on the way who breaks the TLS 1.3 handshake cannot bring the server down to 1.2.
+        let started = try old_server(OldServer { version: "1.3", connections: 1 })
+        assert started is .Ok(_)
+        if move started is .Ok(run) {
+            assert old_failure(run.server.port, .None) == "peer misbehaved: Rule.IllegalParameter"
+            assert log(mut run) == "refused ILLEGAL_PARAMETER\n"
+        }
+    } }
+}
+
+test "a_tls_1_2_server_is_reached_through_proxies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (kind, connections) in [("http", 2u64), ("https", 3u64)] {
+            let said = two_turns("localhost", OldServer { proxy: kind.clone(), connections })
+            // The port differs each run.
+            let lines = [if l.starts_with("['CONNECT localhost:") && l.ends_with("'Proxy-Authorization: Basic dTpw']") { "CONNECT" } else { l.clone() } for l in said.trim().split("\n")]
+            let tunnel = if kind == "https" { "tls TLSv1.2 ECDHE\nCONNECT\n" } else { "CONNECT\n" }
+            let first = if kind == "https" { "refused UNSUPPORTED_PROTOCOL\n" } else { "" }
+            assert "${std.text.join(lines, "\n")}\n" == "$first${tunnel}refused UNSUPPORTED_PROTOCOL\n${tunnel}tls TLSv1.2 ECDHE\n$TWO_TURNS"
+        }
+    } }
+}
+
+test "a_tls_1_2_server_with_a_bad_certificate_gets_no_request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (host, cert, roots, reason, alert) in [
+            ("localhost", "local-other.pem", "local-root.pem", "certificate not valid for name \"localhost\"", "BAD_CERTIFICATE"),
+            ("127.0.0.1", "local-other.pem", "local-root.pem", "certificate not valid for name \"127.0.0.1\"", "BAD_CERTIFICATE"),
+            ("localhost", "local-expired.pem", "local-root.pem", "Expired", "CERTIFICATE_EXPIRED"),
+            ("127.0.0.1", "local-expired.pem", "local-root.pem", "Expired", "CERTIFICATE_EXPIRED"),
+            // The system's roots do not hold the test's.
+            ("localhost", "local.pem", "", "UnknownIssuer", "UNKNOWN_CA"),
+        ] {
+            let started = try old_server(OldServer { cert: cert.clone() })
+            assert started is .Ok(_)
+            if move started is .Ok(run) {
+                if roots.is_empty() { typo.rt.with_world { mut w => { let _ = w.env.remove("SSL_CERT_FILE") } } }
+                match move try dial_old(host, run.server.port, no_cancel()) {
+                    .Ok(client) => {
+                        client.dispose()
+                        assert host == ""
+                    }
+                    .Err(e) => assert e.message == "IO error: invalid peer certificate: $reason" && e.kind == ""
+                }
+                // Refused in the handshake: the server never had a session to read a request from.
+                assert log(mut run) == "refused UNSUPPORTED_PROTOCOL\nrefused $alert\n"
+            }
+        }
+    } }
+}
+
+test "a_tls_1_2_socket_observes_deadlines_aborts_and_a_cut_connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for mode in ["silent", "cut"] {
+            let started = try old_server(OldServer { mode: mode.clone() })
+            assert started is .Ok(_)
+            if move started is .Ok(run) {
+                let dialled = try dial_old("localhost", run.server.port, no_cancel())
+                assert dialled is .Ok(_)
+                if move dialled is .Ok(client) {
+                    if mode == "silent" {
+                        assert client.reusable()
+                        assert failure(mut client, typo.rt.millis(60), no_cancel()) == "IO error: WebSocket operation timed out"
+                        let cancel = no_cancel()
+                        cancel.abort()
+                        assert failure(mut client, TIMEOUT, cancel).contains("aborted")
+                        client.ws.conn.shutdown()
+                    } else {
+                        assert failure(mut client, TIMEOUT, no_cancel()) == "WebSocket error: IO error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+                    }
+                    client.dispose()
+                }
+                assert log(mut run).starts_with("refused UNSUPPORTED_PROTOCOL\ntls TLSv1.2 ECDHE\nauthorization Bearer fixture\n")
+            }
+        }
+    } }
+}
+
+/// The error of a TLS 1.2 connection to `port` that sends a word, has `s_server` renegotiate through
+/// its `keys`, and reads.
+priv fn old_failure(port: u16, keys: Option<typo.rt.File>) -> str needs { typo.Sys } {
+    match move try typo.crates.socket.Conn.connect("127.0.0.1", port, Option.Some(typo.rt.Instant.now().plus(TIMEOUT)), typo.crates.socket.Cancel.Never, false) {
+        .Err(e) => e.kind.clone()
+        .Ok(conn) => {
+            let done: Result<(), typo.Error> = try {
+                conn.secure("localhost", typo.crates.socket.Trust.System, true)?
+                conn.write_all(std.bytes.of_str("secret").view_of())?
+                if keys is .Some(k) { k.write_str("r\n")? }
+                let _ = conn.read_exact(1)?
+            }
+            conn.dispose()
+            match done { .Ok(_) => "answered", .Err(e) => e.message.clone() }
+        }
+    }
+}
+
+test "a_tls_1_2_server_cannot_start_a_second_handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let port: u16 = 0
+        let listening = try std.os.tcp_listen(0x7f000001, 0, 1)
+        if move listening is .Ok(listener) {
+            port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+            typo.rt.File { fd: std.os.into_raw(move listener) }.close()
+        }
+        set_env("SSL_CERT_FILE", "tests/fixtures/websocket/local-root.pem")
+        let command = typo.rt.Command.new(if std.sys.Fs.exists("/opt/homebrew/bin/openssl") ?? false { "/opt/homebrew/bin/openssl" } else { "openssl" })
+        command.args = ["s_server", "-accept", "$port", "-tls1_2", "-cert", "tests/fixtures/websocket/local.pem", "-key", "tests/fixtures/websocket/local.pem"]
+        command.stdin = .Piped
+        command.stdout = .Null
+        command.stderr = .Null
+        let started = try command.spawn()
+        assert started is .Ok(_)
+        if move started is .Ok(child) {
+            let said = "ConnectionRefused"
+            for _ in 0..100 {
+                said = old_failure(port, child.stdin)
+                if said != "ConnectionRefused" { break }
+                typo.rt.sleep(typo.rt.millis(50))
+            }
+            child.kill()
+            let _ = try child.wait()
+            assert said == "peer misbehaved: Rule.IllegalParameter"
         }
     } }
 }

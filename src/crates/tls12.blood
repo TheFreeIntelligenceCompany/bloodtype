@@ -1,0 +1,287 @@
+/// TLS 1.2 for the servers `pkg/tls` cannot reach: it speaks TLS 1.3 only, rustls speaks both.
+///
+/// The protocol is the system's libssl (LibreSSL on macOS, OpenSSL on Linux), loaded when a server
+/// needs it and driven through memory buffers, so `typo.crates.socket.Conn` does the reading and
+/// writing as for TLS 1.3. libssl is not asked to judge the certificate: `tls.verify_server_chain`
+/// does, with the same roots, name and errors as for TLS 1.3, before the client's key exchange
+/// goes out.
+namespace typo.crates.tls12
+
+priv const VERSION: i64 = 0x0303
+/// What rustls offers for TLS 1.2: forward secrecy and authenticated encryption.
+priv const CIPHERS: str = "ECDHE+AESGCM:ECDHE+CHACHA20"
+
+// `SSL_CTX_ctrl` and `SSL_ctrl` commands.
+priv const SET_MIN_VERSION: i32 = 123
+priv const SET_MAX_VERSION: i32 = 124
+priv const SET_SERVER_NAME: i32 = 55
+priv const TOTAL_RENEGOTIATIONS: i32 = 12
+
+// `SSL_get_error` answers.
+priv const WANT_READ: i32 = 2
+priv const ZERO_RETURN: i32 = 6
+
+/// Addresses of the libssl functions used here.
+@derive(Copy) pub struct Library {
+    init: u64
+    method: u64
+    ctx_new: u64
+    ctx_free: u64
+    ctx_ctrl: u64
+    ciphers: u64
+    new: u64
+    free: u64
+    ctrl: u64
+    set_bio: u64
+    connect_state: u64
+    handshake: u64
+    get_error: u64
+    read: u64
+    write: u64
+    version: u64
+    server_random: u64
+    chain: u64
+    chain_len: u64
+    chain_at: u64
+    cert_der: u64
+    bio_mem: u64
+    bio_new: u64
+    bio_free: u64
+    bio_read: u64
+    bio_write: u64
+    clear_errors: u64
+    last_error: u64
+}
+
+priv fn c_text(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0)
+    out
+}
+
+priv fn symbol(lib: u64, name: str) -> u64 needs { typo.rt.Posix } fails { std.NotFound } {
+    let at = typo.rt.Posix.dlsym(lib, c_text(name))
+    if at == 0 { fail std.NotFound {} }
+    at
+}
+
+priv fn find(lib: u64) -> typo.crates.tls12.Library needs { typo.rt.Posix } fails { std.NotFound } {
+    Library {
+        init: symbol(lib, "OPENSSL_init_ssl")?,
+        method: symbol(lib, "TLS_client_method")?,
+        ctx_new: symbol(lib, "SSL_CTX_new")?,
+        ctx_free: symbol(lib, "SSL_CTX_free")?,
+        ctx_ctrl: symbol(lib, "SSL_CTX_ctrl")?,
+        ciphers: symbol(lib, "SSL_CTX_set_cipher_list")?,
+        new: symbol(lib, "SSL_new")?,
+        free: symbol(lib, "SSL_free")?,
+        ctrl: symbol(lib, "SSL_ctrl")?,
+        set_bio: symbol(lib, "SSL_set_bio")?,
+        connect_state: symbol(lib, "SSL_set_connect_state")?,
+        handshake: symbol(lib, "SSL_do_handshake")?,
+        get_error: symbol(lib, "SSL_get_error")?,
+        read: symbol(lib, "SSL_read")?,
+        write: symbol(lib, "SSL_write")?,
+        version: symbol(lib, "SSL_version")?,
+        server_random: symbol(lib, "SSL_get_server_random")?,
+        chain: symbol(lib, "SSL_get_peer_cert_chain")?,
+        // LibreSSL kept the names OpenSSL 1.1 changed.
+        chain_len: symbol(lib, "OPENSSL_sk_num") ?? symbol(lib, "sk_num")?,
+        chain_at: symbol(lib, "OPENSSL_sk_value") ?? symbol(lib, "sk_value")?,
+        cert_der: symbol(lib, "i2d_X509_bio")?,
+        bio_mem: symbol(lib, "BIO_s_mem")?,
+        bio_new: symbol(lib, "BIO_new")?,
+        bio_free: symbol(lib, "BIO_free")?,
+        bio_read: symbol(lib, "BIO_read")?,
+        bio_write: symbol(lib, "BIO_write")?,
+        clear_errors: symbol(lib, "ERR_clear_error")?,
+        last_error: symbol(lib, "ERR_peek_last_error")?,
+    }
+}
+
+/// The system's libssl, or `None` when it has none this module can use.
+pub fn Library.load() -> Option<typo.crates.tls12.Library> needs { typo.rt.Posix } {
+    let names: Vec<str> = if std.os.linux() { ["libssl.so.3", "libssl.so.4", "libssl.so.1.1"] } else { ["/usr/lib/libssl.48.dylib", "/usr/lib/libssl.46.dylib"] }
+    for name in names {
+        // RTLD_NOW
+        let lib = typo.rt.Posix.dlopen(c_text(name), 2)
+        if lib == 0 { continue }
+        if (try find(lib)) is .Ok(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Whether a TLS 1.3 handshake failed because the server speaks only an older version. One that
+/// does not read `supported_versions` finds no cipher suite it knows and says handshake_failure.
+pub fn needed(e: tls.Error) -> bool {
+    match e {
+        .Protocol { rule, .. } => rule == tls.Rule.VersionDowngrade
+        .Alert { code, at } => code == 70 || (code == 40 && at == tls.Phase.ServerHello)
+        _ => false
+    }
+}
+
+/// One client connection, handshake included.
+pub linear struct Session {
+    lib: typo.crates.tls12.Library
+    ctx: u64
+    ssl: u64
+    /// The memory buffers libssl reads from and writes to; `ssl` owns them.
+    incoming: u64
+    outgoing: u64
+    name: tls.ServerName
+    roots: tls.TrustStore
+    verified: bool = false
+    done: bool = false
+}
+
+pub fn Session.client(lib: typo.crates.tls12.Library, move name: tls.ServerName, move roots: tls.TrustStore) -> typo.crates.tls12.Session needs { typo.rt.Posix } fails { typo.Error } {
+    // No exit handler, no configuration file.
+    let _ = typo.rt.Posix.c_init(lib.init, 0x80080)
+    let ctx = typo.rt.Posix.c_ptr1(lib.ctx_new, typo.rt.Posix.c_ptr0(lib.method))
+    if ctx == 0 { fail typo.Error.new("Could not start TLS 1.2") }
+    let limited = typo.rt.Posix.c_ctrl(lib.ctx_ctrl, ctx, SET_MIN_VERSION, VERSION, .None) == 1 && typo.rt.Posix.c_ctrl(lib.ctx_ctrl, ctx, SET_MAX_VERSION, VERSION, .None) == 1 && typo.rt.Posix.c_text(lib.ciphers, ctx, c_text(CIPHERS)) == 1
+    let ssl = if limited { typo.rt.Posix.c_ptr1(lib.new, ctx) } else { 0 }
+    if ssl == 0 {
+        typo.rt.Posix.c_void1(lib.ctx_free, ctx)
+        fail typo.Error.new("Could not start TLS 1.2")
+    }
+    let incoming = typo.rt.Posix.c_ptr1(lib.bio_new, typo.rt.Posix.c_ptr0(lib.bio_mem))
+    let outgoing = typo.rt.Posix.c_ptr1(lib.bio_new, typo.rt.Posix.c_ptr0(lib.bio_mem))
+    typo.rt.Posix.c_void3(lib.set_bio, ssl, incoming, outgoing)
+    typo.rt.Posix.c_void1(lib.connect_state, ssl)
+    // An address is never sent as a server name.
+    let named = match name {
+        .Dns { name: host } => typo.rt.Posix.c_ctrl(lib.ctrl, ssl, SET_SERVER_NAME, 0, .Some(c_text(host).view_of())) == 1
+        _ => true
+    }
+    let session = Session { lib, ctx, ssl, incoming, outgoing, name, roots }
+    if incoming == 0 || outgoing == 0 || !named {
+        session.dispose()
+        fail typo.Error.new("Could not start TLS 1.2")
+    }
+    session
+}
+
+pub fn Session.dispose(move this: typo.crates.tls12.Session) needs { typo.rt.Posix } {
+    let Session { lib, ctx, ssl, .. } = this
+    typo.rt.Posix.c_void1(lib.free, ssl)
+    typo.rt.Posix.c_void1(lib.ctx_free, ctx)
+}
+
+/// Hands libssl everything received.
+priv fn Session.feed(this: typo.crates.tls12.Session, mut rx: std.bytes.Bytes) needs { typo.rt.Posix } {
+    let at: u64 = 0
+    while at < rx.len() {
+        let n = typo.rt.Posix.c_put(this.lib.bio_write, this.incoming, rx.view_of()[at..], std.num.min(rx.len() - at, 1_048_576u64).to_i32())
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    rx.clear()
+}
+
+/// Everything in a memory buffer.
+priv fn drain(lib: typo.crates.tls12.Library, bio: u64, mut out: std.bytes.Bytes) needs { typo.rt.Posix } {
+    let part = Vec.filled<u8>(16384, 0)
+    while true {
+        let n = typo.rt.Posix.c_get(lib.bio_read, bio, mut part, 16384)
+        if n <= 0 { break }
+        out.push_bytes(part[0..n.to_u64()])
+    }
+}
+
+priv fn broken() -> tls.Error { tls.Error.Protocol { rule: tls.Rule.IllegalParameter, at: tls.Phase.Connected } }
+
+/// The failure libssl queued: an alert from the server, or something wrong in what it sent.
+priv fn Session.failure(this: typo.crates.tls12.Session) -> tls.Error needs { typo.rt.Posix } {
+    let e = typo.rt.Posix.c_ptr0(this.lib.last_error)
+    // OpenSSL 3 has 23 bits of reason below the library's number (20), the others 12 below 24.
+    let reason = if e >> 24 == 20 { e & 0xfff } else if e >> 23 == 20 { e & 0x7fffff } else { 0 }
+    if reason >= 1000 && reason < 1256 { return tls.Error.Alert { code: (reason - 1000).to_u8(), at: tls.Phase.Connected } }
+    broken()
+}
+
+/// Judges the server by its certificates and its random, once both have arrived.
+priv fn Session.verify(mut this: typo.crates.tls12.Session, chain: u64) needs { typo.Sys } fails { tls.Error } {
+    let random = Vec.filled<u8>(32, 0)
+    let _ = typo.rt.Posix.c_random(this.lib.server_random, this.ssl, mut random, 32)
+    // RFC 8446 section 4.1.3: a server that speaks TLS 1.3 marks every older handshake, so
+    // whatever made the TLS 1.3 attempt fail was not the server.
+    if random[24..31] == std.bytes.of_str("DOWNGRD").view_of() { fail broken() }
+    let der = std.bytes.Bytes.new()
+    let certs: Vec<std.bytes.Span> = []
+    let bio = typo.rt.Posix.c_ptr1(this.lib.bio_new, typo.rt.Posix.c_ptr0(this.lib.bio_mem))
+    if bio == 0 { fail broken() }
+    for i in 0..typo.rt.Posix.c_int1(this.lib.chain_len, chain) {
+        let from = der.len()
+        let _ = typo.rt.Posix.c_int2(this.lib.cert_der, bio, typo.rt.Posix.c_item(this.lib.chain_at, chain, i))
+        drain(this.lib, bio, mut der)
+        certs.push(std.bytes.Span { off: from.to_u32(), len: (der.len() - from).to_u32() })
+    }
+    let _ = typo.rt.Posix.c_int1(this.lib.bio_free, bio)
+    match try tls.verify_server_chain(this.roots, der.view_of(), certs, this.name, std.sys.Clock.wall()) {
+        .Ok(_) => this.verified = true
+        .Err(e) => fail tls.Error.Cert { fault: e.fault, depth: e.depth }
+    }
+}
+
+/// Goes as far as `rx` allows and appends to `tx` what the server must get. True when finished.
+pub fn Session.step(mut this: typo.crates.tls12.Session, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool needs { typo.Sys } fails { tls.Error } {
+    this.feed(mut rx)
+    typo.rt.Posix.c_void0(this.lib.clear_errors)
+    let code = typo.rt.Posix.c_int1(this.lib.handshake, this.ssl)
+    let why = typo.rt.Posix.c_code(this.lib.get_error, this.ssl, code)
+    let chain = typo.rt.Posix.c_ptr1(this.lib.chain, this.ssl)
+    if !this.verified && chain != 0 {
+        if (try this.verify(chain)) is .Err(e) {
+            // The alert goes out in place of the client's key exchange.
+            let alert: u8 = if e is .Cert { fault, .. } { fault.alert().code() } else { 47 }
+            tx.push_bytes([21, 3, 3, 0, 2, 2, alert])
+            fail e
+        }
+    }
+    drain(this.lib, this.outgoing, mut tx)
+    if code != 1 {
+        if why == WANT_READ { return false }
+        fail this.failure()
+    }
+    if !this.verified || typo.rt.Posix.c_int1(this.lib.version, this.ssl).to_i64() != VERSION { fail broken() }
+    this.done = true
+    true
+}
+
+/// Encrypts `plain` onto `tx`.
+pub fn Session.seal(mut this: typo.crates.tls12.Session, plain: [u8], mut tx: std.bytes.Bytes) needs { typo.rt.Posix } fails { tls.Error } {
+    if !this.done { fail broken() }
+    let at: u64 = 0
+    while at < plain.len {
+        typo.rt.Posix.c_void0(this.lib.clear_errors)
+        let n = typo.rt.Posix.c_put(this.lib.write, this.ssl, plain[at..], std.num.min(plain.len - at, 16384u64).to_i32())
+        if n <= 0 { fail this.failure() }
+        at += n.to_u64()
+    }
+    drain(this.lib, this.outgoing, mut tx)
+}
+
+/// Takes `rx` and decrypts at most one record onto `plain`, as `tls.Session.open` does.
+pub fn Session.open(mut this: typo.crates.tls12.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> tls.Opened needs { typo.rt.Posix } fails { tls.Error } {
+    if !this.done { fail broken() }
+    this.feed(mut rx)
+    let part = Vec.filled<u8>(16384, 0)
+    typo.rt.Posix.c_void0(this.lib.clear_errors)
+    let n = typo.rt.Posix.c_get(this.lib.read, this.ssl, mut part, 16384)
+    let why = typo.rt.Posix.c_code(this.lib.get_error, this.ssl, n)
+    // A second handshake could bring another certificate. rustls has none either.
+    if typo.rt.Posix.c_ctrl(this.lib.ctrl, this.ssl, TOTAL_RENEGOTIATIONS, 0, .None) != 0 {
+        this.done = false
+        fail broken()
+    }
+    drain(this.lib, this.outgoing, mut tx)
+    if n > 0 {
+        plain.push_bytes(part[0..n.to_u64()])
+        return tls.Opened.Data
+    }
+    if why == WANT_READ { return tls.Opened.NeedMore }
+    if why == ZERO_RETURN { return tls.Opened.PeerClosed }
+    fail this.failure()
+}
