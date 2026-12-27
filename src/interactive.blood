@@ -108,22 +108,2605 @@ pub fn tool_display(agent: typo.agent.Agent) -> typo.json.Value { typo.todo() }
 
 pub fn notice_text(markdown: typo.interactive.markdown.Markdown, text: str) -> str needs { typo.Sys } { typo.todo() }
 
+/// Whether `theme` in settings.json names themes that exist: one, or a `light/dark` pair.
+priv fn theme_known(theme: str, custom: (str) -> bool from { custom }) -> bool needs { typo.Sys } {
+    match typo.text.split_once(theme, "/") {
+        .Some((light, dark)) => {
+            for name in [typo.text.trim(light), typo.text.trim(dark)] {
+                if name.is_empty() || name.contains("/") || !(theme_name_built_in(name) || custom(name)) { return false }
+            }
+            true
+        }
+        .None => theme_name_built_in(theme) || custom(theme)
+    }
+}
+
+priv fn theme_name_built_in(name: str) -> bool needs { typo.Sys } {
+    if name == "automatic" || typo.canvas.is_builtin_theme(name) { return true }
+    for (id, _, _) in typo.canvas.CURATED_THEMES {
+        if id == name { return true }
+    }
+    false
+}
+
+/// One warning for each custom theme file that does not load.
+priv fn theme_problems(files: std.BTreeMap<str, str>) -> Vec<str> needs { typo.Sys } {
+    let problems: Vec<str> = []
+    for (name, path) in files.entries_cloned() {
+        if typo.canvas.is_builtin_theme(name) || name.contains("/") { continue }
+        if (try typo.export.theme_vars(.Some(name.clone()), Option.None, files)) is .Err(failed) {
+            let error = failed.message.clone()
+            if !error.contains(path) { error = "Cannot read theme $path: $error" }
+            problems.push("$error; fix or delete it")
+        }
+    }
+    problems
+}
+
+/// `eprintln!`.
+priv fn error_line(text: str) needs { typo.Sys } { std.sys.Stdio.eprintln(text) }
+
+/// `println!`.
+priv fn out_line(text: str) needs { typo.Sys } { out_text("$text\n") }
+
+/// `write!(io::stdout(), ..)` whose failure is ignored.
+priv fn out_text(text: str) needs { typo.Sys } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
+
+/// A warning at startup: queued in full screen, else on standard error.
+priv fn startup_warning(fullscreen: bool, move painted: str, plain: str) needs { typo.Sys } {
+    if fullscreen { emit_notice(true, move painted) } else { error_line(plain) }
+}
+
+/// `Path::exists`: follows links.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// `Path::is_file`: follows links.
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(found) { found.kind == std.sys.FileKind.File } else { false }
+}
+
+priv fn show_model_config_error(fullscreen: bool, asking: Option<str>, providers: typo.catalog.ProviderRegistrations, theme_files: std.BTreeMap<str, str>) needs { typo.Sys } fails { typo.Error } {
+    let dir = typo.resources.agent_dir()?
+    if (try typo.resources.config(dir, "models.json")) is .Ok(models) {
+        for note in providers.unknown_apis(models) {
+            let note = typo.canvas.warning(printable(note))
+            startup_warning(fullscreen, note.clone(), note)
+        }
+    }
+    let settings_path = std.path.join(dir, "settings.json")
+    if asking is .Some(msg) {
+        startup_warning(fullscreen, typo.canvas.warning(msg), msg)
+    } else if path_exists(settings_path) {
+        match try typo.resources.config(dir, "settings.json") {
+            .Err(error) => {
+                let msg = "settings.json error (using defaults): ${error.message}"
+                startup_warning(fullscreen, typo.canvas.warning(msg), msg)
+            }
+            .Ok(doc) => {
+                if !doc.is_object() {
+                    let msg = "settings.json error (expected JSON object; using defaults)"
+                    startup_warning(fullscreen, typo.canvas.warning(msg), msg)
+                } else if doc.at("theme").as_str() is .Some(theme) {
+                    let known = theme_known(theme, { name => theme_files.contains(name.clone()) || path_is_file(std.path.join(std.path.join(dir, "themes"), "$name.json")) })
+                    if !known {
+                        let msg = "settings.json warning: unknown theme \"${printable(theme)}\" (falling back to default)"
+                        startup_warning(fullscreen, typo.canvas.warning(msg), msg)
+                    }
+                }
+            }
+        }
+    }
+    for problem in theme_problems(theme_files) {
+        let problem = typo.canvas.warning(printable(problem))
+        startup_warning(fullscreen, problem.clone(), problem)
+    }
+    if (try typo.keybinding_config.load(dir)) is .Err(error) {
+        let msg = printable("keybindings.json error (using defaults): ${error.message}")
+        startup_warning(fullscreen, typo.canvas.warning(msg), msg)
+    }
+    if (try typo.resources.config(dir, "models.json")) is .Err(error) {
+        let msg = "models.json error: ${error.message}"
+        startup_warning(fullscreen, typo.canvas.error(msg), msg)
+    }
+}
+
+priv fn card_row(inner: u64, content: str) -> str needs { typo.Sys } {
+    let truncated = typo.footer.truncate(content, inner, "…")
+    let pad = inner.saturating_sub(typo.width.visible_width(truncated))
+    let left = typo.canvas.border_accent("│")
+    let spaces = std.text.repeat(" ", pad)
+    let right = typo.canvas.border_accent("│")
+    "$left $truncated$spaces $right"
+}
+
+priv fn workflow_command(agent: typo.agent.Agent, arg: str, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } {
+    let .Ok(agent_dir) = try typo.resources.agent_dir() else { return "Could not resolve Typo agent directory." }
+    let cwd = agent.settings.shell.cwd.clone()
+    let trusted = agent.prompt_resources.trusted
+    let parts = typo.workflows.split_shell_words(arg)
+    let sub = if parts.len() > 0 { parts[0].clone() } else { "list" }
+    match sub {
+        "list" | "ls" => {
+            let items = typo.workflows.list_workflows(agent_dir, cwd, trusted)
+            if items.is_empty() { return "No saved workflows yet. Ask the agent to save one (`workflow_save`) or add JSON under ~/.typo/agent/workflows/." }
+            let rows: Vec<str> = []
+            for w in items {
+                let steps: Vec<str> = [s.id.clone() for s in w.spec.steps]
+                let description = if w.spec.description.is_empty() { "(no description)" } else { w.spec.description.clone() }
+                rows.push("  ${w.spec.name} [${w.r#scope}] — $description (${w.spec.steps.len()} steps: ${std.text.join(steps, " → ")})")
+            }
+            std.text.join(rows, "\n")
+        }
+        "show" => {
+            if parts.len() < 2 { return "Usage: /workflow show <name>" }
+            match try typo.workflows.load_workflow(parts[1], agent_dir, cwd, trusted) {
+                .Ok(wf) => "${wf.spec.format_summary()}\n  File: ${wf.path}"
+                .Err(e) => "Error: ${e.message}"
+            }
+        }
+        "runs" => {
+            let runs = typo.workflows.list_runs(agent_dir, 10)
+            if runs.is_empty() { return "No workflow runs recorded yet." }
+            std.text.join([run.format_report() for run in runs], "\n\n")
+        }
+        "status" => {
+            if parts.len() < 2 { return "Usage: /workflow status <run-id>" }
+            match try typo.workflows.load_run(agent_dir, parts[1]) {
+                .Ok(run) => {
+                    let out = run.format_report()
+                    for s in run.steps {
+                        if !s.output.is_empty() { out.push("\n\n--- ${s.id} ---\n${s.output}") }
+                    }
+                    out
+                }
+                .Err(e) => "Error: ${e.message}"
+            }
+        }
+        "delete" | "rm" => {
+            if parts.len() < 2 { return "Usage: /workflow delete <name> [--project]" }
+            let name = parts[1].clone()
+            let at_project = false
+            for p in parts {
+                if p == "--project" || p == "-p" { at_project = true }
+            }
+            let scope = if at_project { "project" } else { "global" }
+            match try typo.workflows.delete_workflow(name, scope, agent_dir, cwd) {
+                .Ok(p) => "Removed workflow `$name` ($p)"
+                .Err(e) => "Error: ${e.message}"
+            }
+        }
+        "run" | "resume" => {
+            let is_resume = sub == "resume"
+            if parts.len() < 2 {
+                return if is_resume { "Usage: /workflow resume <run-id>" } else { "Usage: /workflow run <name> [key=value ...]" }
+            }
+            let target = parts[1].clone()
+            let wf_name = target.clone()
+            let resume_id: Option<str> = .None
+            if is_resume {
+                match try typo.workflows.load_run(agent_dir, target) {
+                    .Ok(prev) => {
+                        wf_name = prev.workflow_name.clone()
+                        resume_id = .Some(target.clone())
+                    }
+                    .Err(e) => return "Error: ${e.message}"
+                }
+            }
+            let kv_slice = parts.slice(2, parts.len())
+            let loaded = try typo.workflows.load_workflow(wf_name, agent_dir, cwd, trusted)
+            if loaded is .Err(e) { return "Error: ${e.message}" }
+            let .Ok(saved) = move loaded else { return "" }
+            let .Some(inputs) = typo.workflows.parse_inputs(kv_slice) else {
+                return if is_resume { "Usage: /workflow resume <run-id> [key=value ...]" } else { "Usage: /workflow run <name> [key=value ...]" }
+            }
+            let said = ""
+            for s in agent.unasked_in_workflow(saved.spec) { said.push("$s\n") }
+            let run: Result<typo.workflows.WorkflowRun, typo.Error> = run_extension("Running workflow · Esc to stop", cancel, { => try agent.run_workflow_spec(saved.spec, inputs, resume_id.clone(), cancel) })
+            match run {
+                .Ok(run) => "$said${run.format_report()}\n  Tip: run `/workflow status ${run.run_id}` for full step outputs."
+                .Err(e) => "${said}Workflow error: ${e.message}"
+            }
+        }
+        _ => "Usage: /workflow [list|show <name>|run <name> [k=v ...]|runs|status <run-id>|resume <run-id>|delete <name>]"
+    }
+}
+
+/// `switch_model`, then each event it asks to publish.
+priv fn switch_and_publish(mut agent: typo.agent.Agent, model: typo.json.Value, move level: Option<str>, source: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    for event in agent.switch_model(model, move level, source)? {
+        agent.session_event(event.clone(), sink)?
+    }
+}
+
+priv fn fast_command(mut agent: typo.agent.Agent, arg: str, fullscreen: bool, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let raw = std.text.ascii_lower_str(typo.text.trim(arg))
+    let provider = ""
+    let api = ""
+    if agent.connection is .Some(c) {
+        provider = c.provider.clone()
+        api = c.descriptor.at("api").as_str() ?? ""
+    }
+
+    // `/fast spark` quick-switches directly to gpt-5.3-codex-spark (Codex or OpenAI)
+    if raw == "spark" {
+        let available = typo.catalog.available(agent.prompt_resources.providers)?
+        let chosen: Option<u64> = .None
+        for wanted in ["openai-codex", "openai"] {
+            for i in 0..available.len() {
+                if chosen.is_none() && available[i].at("provider").is(wanted) && available[i].at("id").is("gpt-5.3-codex-spark") { chosen = .Some(i) }
+            }
+        }
+        for i in 0..available.len() {
+            if chosen.is_none() && (available[i].at("id").as_str() ?? "").contains("codex-spark") { chosen = .Some(i) }
+        }
+        let .Some(index) = chosen else {
+            emit_notice(fullscreen, typo.canvas.warning("gpt-5.3-codex-spark is not available in your configured providers. Sign in with `/login` (OpenAI Codex) or add an OpenAI API key via `/provider`."))
+            return
+        }
+        let model = available[index].clone()
+        switch_and_publish(mut agent, model, Option.None, "set", sink)?
+        let named_provider = model.at("provider").dump()
+        let named_id = model.at("id").dump()
+        emit_notice(fullscreen, typo.canvas.success("Switched to ultrafast Spark model: $named_provider/$named_id"))
+        return
+    }
+
+    let next_tier: Option<str> = .None
+    if raw.is_empty() {
+        let is_openai = api == "openai-responses" || api == "openai-codex-responses"
+        match agent.settings.service_tier {
+            .None => next_tier = .Some("fast")
+            .Some(tier) => if tier == "fast" && is_openai { next_tier = .Some("ultrafast") }
+        }
+    } else if raw == "off" || raw == "standard" || raw == "auto" || raw == "default" || raw == "none" {
+        next_tier = .None
+    } else if raw == "fast" || raw == "ultrafast" || raw == "priority" || raw == "flex" {
+        next_tier = .Some(raw.clone())
+    } else {
+        emit_notice(fullscreen, typo.canvas.warning("Usage: /fast [off|fast|ultrafast|priority|flex|spark]  (no args toggles/cycles fast mode)"))
+        return
+    }
+
+    let stored_value = next_tier.clone() ?? "off"
+    let saved = typo.resources.update_global_settings({ settings => settings.put("serviceTier", stored_value.clone()) })?
+    agent.settings.service_tier = next_tier.clone()
+    if move std.mem.replace(mut agent.connection, Option.None) is .Some(taken) {
+        let connection = move taken
+        connection.default_service_tier = next_tier.clone()
+        agent.connection = .Some(move connection)
+    }
+    agent.extension_commands().settings_changed(move saved, [["serviceTier"]])?
+
+    let summary = match next_tier {
+        .None => typo.canvas.muted("Speed mode: standard (off)")
+        .Some(tier) => {
+            let icon = if tier == "ultrafast" { "⚡⚡" } else { "⚡" }
+            if api == "openai-responses" || api == "openai-codex-responses" {
+                typo.canvas.success("Speed mode: $icon $tier · OpenAI/Codex service_tier=\"$tier\"")
+            } else if api == "anthropic-messages" && (tier == "fast" || tier == "ultrafast" || tier == "priority") {
+                typo.canvas.success("Speed mode: $icon $tier · Anthropic speed=\"fast\" + fast-mode beta")
+            } else {
+                typo.canvas.warning(speed_not_offered(tier, provider))
+            }
+        }
+    }
+    emit_notice(fullscreen, move summary)
+}
+
+/// The saved speed does nothing with this provider: say so, and how to turn it off.
+priv fn speed_not_offered(tier: str, provider: str) -> str needs { typo.Sys } {
+    let initial = tier[0..1].clone()
+    let tail = tier[1..].clone()
+    let name = "${std.text.ascii_upper_str(initial)}$tail"
+    let who = if provider == "" { "no provider is connected to offer it" } else { "${typo.provider_names.display_name(provider)} does not offer it" }
+    let models = if tier == "flex" { "OpenAI and Codex models" } else { "OpenAI, Codex and Anthropic models" }
+    "$name mode is saved, but $who. It works with $models. /fast off turns it off."
+}
+
+priv fn agent_command(mut agent: typo.agent.Agent, arg: str, args: typo.Args, fullscreen: bool, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    // Hot-reload agents/*.md from disk so newly created agents appear immediately.
+    agent.reload_agents()
+
+    let compact_handoff = false
+    let keep_history = false
+    let non_flag_tokens: Vec<str> = []
+    // Flags are accepted before the agent name (e.g. `/agent --compact planner ...`) and
+    // immediately after it (e.g. `/agent planner --compact ...`).
+    let flags = true
+    for tok in typo.text.words(arg) {
+        if flags && (tok == "--compact" || tok == "--carry") {
+            compact_handoff = true
+        } else if flags && tok == "--keep" {
+            keep_history = true
+        } else {
+            if non_flag_tokens.len() >= 1 { flags = false }
+            non_flag_tokens.push(tok.clone())
+        }
+    }
+
+    let raw = ""
+    let trailing_prompt: Option<str> = .None
+    if non_flag_tokens.len() == 1 {
+        raw = non_flag_tokens[0].clone()
+    } else if non_flag_tokens.len() > 1 {
+        let full = std.text.join(non_flag_tokens.clone(), " ")
+        if agent.prompt_resources.agents.find(full).is_some() {
+            raw = move full
+        } else {
+            raw = non_flag_tokens[0].clone()
+            trailing_prompt = .Some(std.text.join(non_flag_tokens.slice(1, non_flag_tokens.len()), " "))
+        }
+    }
+
+    let selected_name: Option<Option<str>> = .None
+    if raw.is_empty() {
+        let modes = agent.prompt_resources.agents.modes.clone()
+        if modes.is_empty() {
+            let current = ""
+            if agent.active_agent is .Some(m) { current = "Active agent: ${m.name}. " }
+            emit_notice(fullscreen, typo.canvas.muted("${current}No agent modes found in .pi/agents/*.md or ~/.typo/agent/agents/*.md (create one or ask Typo to save_capability)."))
+            return
+        }
+        let active_name: Option<str> = .None
+        if agent.active_agent is .Some(m) { active_name = .Some(m.name.clone()) }
+        // The rows stay short; the descriptions above them wrap and scroll, and are never cut.
+        let names: Vec<Option<str>> = []
+        names.push(Option.None)
+        let labels: Vec<str> = ["default"]
+        let about: Vec<str> = ["default: standard Typo assistant"]
+        for m in modes {
+            let desc = if m.description.is_empty() { "Custom agent mode" } else { m.description.clone() }
+            labels.push("${m.name} [${m.r#scope}]")
+            about.push("${m.name}: $desc")
+            names.push(.Some(m.name.clone()))
+        }
+        let current: u64 = 0
+        for i in 0..names.len() {
+            if names[i] == active_name {
+                current = i
+                break
+            }
+        }
+        for i in 0..labels.len() {
+            let mark = if i == current { "✓ " } else { "  " }
+            labels[i] = "$mark${labels[i]}"
+        }
+        let choice = typo.session_picker.select_dialog_with_message("Agent mode", .Some(std.text.join(about, "\n")), labels.clone(), .Some(current), true)?
+        if choice is .Some(picked) {
+            for pos in 0..labels.len() {
+                if labels[pos] == picked {
+                    selected_name = .Some(names[pos].clone())
+                    break
+                }
+            }
+        }
+    } else {
+        let low = std.text.ascii_lower_str(raw)
+        if low == "off" || low == "default" || low == "none" || low == "clear" {
+            selected_name = .Some(Option.None)
+        } else {
+            selected_name = .Some(.Some(raw.clone()))
+        }
+    }
+
+    let .Some(target) = selected_name else { return }
+
+    // Explicitly validate the target agent exists before resetting the session.
+    if target is .Some(name) && agent.prompt_resources.agents.find(name).is_none() {
+        let available: Vec<str> = [m.name.clone() for m in agent.prompt_resources.agents.modes]
+        let hint = if available.is_empty() { "No agent modes found." } else { "Available agents: ${std.text.join(available, ", ")}" }
+        fail typo.Error.new("Agent mode `$name` not found. $hint")
+    }
+
+    if keep_history {
+        let activated = agent.set_active_agent(target.clone())?
+        let notice = match activated {
+            .None => typo.canvas.muted("Agent mode: default (off, kept history)")
+            .Some(m) => {
+                let about = if m.description.is_empty() { "active" } else { m.description.clone() }
+                typo.canvas.success("Agent mode: ${m.name} (${m.r#scope}, kept history) — $about")
+            }
+        }
+        emit_notice(fullscreen, move notice)
+        if trailing_prompt is .Some(prompt) { agent.pending_goal_prompt = .Some(prompt.clone()) }
+        return
+    }
+
+    let had_chat = false
+    if agent.has_conversation_turns() && agent.session is .Some(s) { had_chat = !s.path.is_empty() }
+    // Default: start a clean fresh session with the new agent's dedicated system prompt & tools.
+    // With `--compact` / `--carry`, carry over a factual-only summary of what was being worked on.
+    let handoff: Option<str> = if compact_handoff { agent.factual_handoff_summary() } else { Option.None }
+
+    let new_args = args.clone()
+    new_args.session = .None
+    new_args.session_id = .None
+    new_args.r#fork = .None
+    new_args.resume = false
+    new_args.continue_session = false
+    new_args.name = .None
+    new_args.agent = target.clone()
+    if agent.session is .Some(active) {
+        new_args.no_session = active.path.is_empty()
+        if (try std.path.parent(active.path)) is .Ok(parent) {
+            new_args.session_dir = .Some(std.path.join(typo.rt.current_dir()?, parent))
+        }
+    }
+    new_args.provider = .None
+    new_args.model = .None
+    new_args.thinking = .None
+    if agent.connection is .Some(c) {
+        new_args.provider = .Some(c.provider.clone())
+        new_args.model = .Some(c.model.clone())
+        new_args.thinking = .Some(c.thinking.clone())
+    }
+    let session = match move typo.session.Session.open(new_args)? {
+        .Some(s) => s
+        .None => typo.session.Session.memory(Option.None)?
+    }
+    let next_agent = typo.agent.Agent.load(new_args, .Some(move session))?
+    if handoff is .Some(brief) { next_agent.hook_context.push(brief.clone()) }
+    let activated = next_agent.active_agent.clone()
+    agent.replace_session(move next_agent, "new", sink)?
+
+    let ctx_note = if handoff.is_some() { " · fresh session + factual context carried over" } else { " · fresh session" }
+    // The chat leaves the screen, so say where it went.
+    let ctx_note = if had_chat && handoff.is_none() { "$ctx_note. Your earlier chat is saved: /resume" } else { ctx_note.clone() }
+    let notice = match activated {
+        .None => typo.canvas.muted("Agent mode: default (off)$ctx_note")
+        .Some(m) => {
+            let about = if m.description.is_empty() { "active" } else { m.description.clone() }
+            typo.canvas.success("Agent mode: ${m.name} (${m.r#scope})$ctx_note — $about")
+        }
+    }
+    emit_notice(fullscreen, move notice)
+    if trailing_prompt is .Some(prompt) {
+        agent.pending_goal_prompt = .Some(prompt.clone())
+    } else if target.is_some() && agent.connection.is_some() {
+        let kickoff = if handoff.is_some() { typo.tasks_loop.MODE_KICKOFF_CARRIED } else { typo.tasks_loop.MODE_KICKOFF }
+        agent.pending_goal_prompt = .Some(kickoff.clone())
+    }
+}
+
+/// `run_now` in `/journal`: summarizes the window and saves it.
+priv fn journal_run_now(agent: typo.agent.Agent, cancel: typo.provider.Cancellation, window_text: str, cfg: typo.journal.JournalConfig) -> (typo.journal.JournalSummary, str) needs { typo.Sys } fails { typo.Error } {
+    let (window_ms, window_label) = typo.journal.parse_window(window_text)?
+    let .Some(session) = agent.session else { fail typo.Error.new("Missing session") }
+    let account: Option<(str, str)> = .None
+    if !session.path.is_empty() && agent.connection is .Some(c) { account = .Some((c.provider.clone(), c.model.clone())) }
+    let stats = if account is .Some((provider, _)) {
+        typo.journal.collect_for_provider(session.path, window_ms, provider)
+    } else {
+        // An in-memory session has no reliable record of provider boundaries.
+        typo.journal.collect_from_messages(agent.messages_snapshot(), agent.settings.shell.cwd)
+    }
+    let config = cfg.clone()
+    if account.is_none() { config.model = .None }
+    let preferred: Option<str> = .None
+    if account is .Some((provider, _)) { preferred = .Some(provider.clone()) }
+    let made: Result<(typo.journal.JournalSummary, str), typo.Error> = cancellable(cancel, { => try typo.journal.generate_and_save(stats.clone(), window_label, Option.None, config, preferred.clone(), account.clone(), agent.prompt_resources.providers, cancel) })
+    made?
+}
+
+priv fn journal_command(agent: typo.agent.Agent, arg: str, fullscreen: bool, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let cfg = typo.journal.JournalConfig.load()
+    let tokens = typo.text.words(arg)
+    let sub = if tokens.len() > 0 { tokens[0].clone() } else { "status" }
+
+    match std.text.ascii_lower_str(sub) {
+        "status" => {
+            let state = if cfg.enabled { "ON (every ${cfg.interval_minutes}m)" } else { "OFF (optional)" }
+            let model = cfg.model.clone() ?? "auto (active provider)"
+            let head = typo.canvas.bold_accent("Journal: $state · model: $model")
+            let commands = typo.canvas.muted("Commands: /journal now [15m|1h|24h] · /journal on [10m|15m] · /journal off · /journal model <p/m|auto> · /journal html")
+            let text = "$head\n$commands"
+            if typo.journal.load_latest() is .Some(latest) {
+                text.push("\n")
+                text.push(typo.journal.render_ansi_card(latest, Option.None))
+            }
+            emit_notice(fullscreen, move text)
+        }
+        "on" => {
+            cfg.enabled = true
+            if tokens.len() > 1 {
+                let (ms, _) = typo.journal.parse_window(tokens[1])?
+                if ms is .Some(ms) { cfg.interval_minutes = std.num.clamp(ms / 60_000, 1, 1440) }
+            }
+            cfg.save()?
+            let model = cfg.model.clone() ?? "auto on active provider"
+            emit_notice(fullscreen, typo.canvas.success("✓ Periodic journal enabled (every ${cfg.interval_minutes}m · model: $model). Run `/journal now` anytime or `/journal off` to disable."))
+        }
+        "off" | "disable" | "stop" => {
+            cfg.enabled = false
+            cfg.save()?
+            emit_notice(fullscreen, typo.canvas.muted("Periodic journal disabled. You can still run `/journal now` on demand."))
+        }
+        "model" => {
+            if tokens.len() < 2 { fail typo.Error.new("Usage: /journal model <provider/model|auto>") }
+            let spec = tokens[1].clone()
+            if std.text.eq_ignore_ascii_case(spec, "auto") || std.text.eq_ignore_ascii_case(spec, "default") {
+                cfg.model = .None
+            } else {
+                if !spec.contains("/") { fail typo.Error.new("Model must be `provider/model` (e.g. openrouter/anthropic/claude-haiku-4.5) or `auto`.") }
+                cfg.model = .Some(spec.clone())
+            }
+            cfg.save()?
+            let model = cfg.model.clone() ?? "auto (active provider)"
+            emit_notice(fullscreen, typo.canvas.success("✓ Journal summary model set to: $model"))
+        }
+        "now" | "run" | "summary" => {
+            let window = if tokens.len() > 1 { tokens[1].clone() } else { "${cfg.interval_minutes}m" }
+            let (summary, md_path) = journal_run_now(agent, cancel, window, cfg)?
+            emit_notice(fullscreen, typo.journal.render_ansi_card(summary, .Some(md_path.clone())))
+        }
+        "html" | "export" => {
+            let target: Option<str> = if tokens.len() > 1 { .Some(tokens[1].clone()) } else { Option.None }
+            let summary = match move typo.journal.load_latest() {
+                .Some(s) => s
+                .None => {
+                    let (made, _) = journal_run_now(agent, cancel, "${cfg.interval_minutes}m", cfg)?
+                    made.clone()
+                }
+            }
+            let html_path = typo.journal.write_html_dashboard(summary, move target)?
+            emit_notice(fullscreen, typo.canvas.success("✓ Journal HTML dashboard exported to $html_path"))
+        }
+        other => {
+            // Shorthand: `/journal 10m` or `/journal 15m` enables periodic summaries with that interval.
+            let interval: Option<u64> = .None
+            if (try typo.journal.parse_window(other)) is .Ok(found) { interval = found.0 }
+            if interval is .Some(ms) {
+                cfg.enabled = true
+                cfg.interval_minutes = std.num.clamp(ms / 60_000, 1, 1440)
+                cfg.save()?
+                emit_notice(fullscreen, typo.canvas.success("✓ Periodic journal enabled (every ${cfg.interval_minutes}m). Run `/journal now` to generate a summary immediately."))
+            } else {
+                fail typo.Error.new("Unknown `/journal` option `$other`. Use: /journal [status|now [15m]|on [15m]|off|model <p/m|auto>|html]")
+            }
+        }
+    }
+}
+
+priv fn sound_command(mut agent: typo.agent.Agent, arg: str, fullscreen: bool) needs { typo.Sys } fails { typo.Error } {
+    let trimmed = typo.text.trim(arg)
+    if std.text.eq_ignore_ascii_case(trimmed, "status") {
+        let cur = typo.sound.level()
+        emit_notice(fullscreen, "Interface sounds: ${cur.as_str()} (use /sound [on|off|max], or set `\"sound\"` in settings.json)")
+        return
+    }
+    let next = if trimmed.is_empty() {
+        // Bare /sound toggles on/off; max is explicit (matching vercel-labs/fx).
+        if typo.sound.level() == typo.sound.SoundLevel.Off { typo.sound.SoundLevel.On } else { typo.sound.SoundLevel.Off }
+    } else {
+        let .Some(parsed) = typo.sound.SoundLevel.parse(trimmed) else { fail typo.Error.new("Usage: /sound [on|off|max|status] (bare /sound toggles on/off)") }
+        parsed
+    }
+
+    let settings = typo.resources.update_global_settings({ s => s.put("sound", next.as_str()) })?
+    agent.settings.sound = next
+    typo.sound.set_level(next)
+    agent.extension_commands().settings_changed(move settings, [["sound"]])?
+    match next {
+        .On => typo.sound.preview(typo.sound.Cue.Toggle)
+        .Max => typo.sound.preview(typo.sound.Cue.Bloom)
+        .Off => {}
+    }
+    let detail = match next {
+        .Off => "off (silent)"
+        .On => "on (startup, turn end, error, cancel, attention)"
+        .Max => "max (adds click & toggle interaction cues)"
+    }
+    emit_notice(fullscreen, "Interface sounds: $detail")
+}
+
+/// `update_global_settings` whose failure is ignored.
+priv fn save_aside_setting(key: str, move value: typo.json.Value) needs { typo.Sys } {
+    let _ = try typo.resources.update_global_settings({ s => s.put(key, value.clone()) })
+}
+
+priv fn aside_command(mut agent: typo.agent.Agent, arg: str, fullscreen: bool) needs { typo.Sys } fails { typo.Error } {
+    let trimmed = typo.text.trim(arg)
+    // `splitn(2, char::is_whitespace)`
+    let head = trimmed.clone()
+    let rest = ""
+    let at: u64 = 0
+    for c in trimmed.chars() {
+        let width = std.text.from_scalar(c).len()
+        if std.text.is_whitespace(c) {
+            head = typo.text.trim(trimmed[0..at])
+            rest = typo.text.trim(trimmed[at + width..])
+            break
+        }
+        at += width
+    }
+    let low = std.text.ascii_lower_str(head)
+
+    match low {
+        "" | "model" => {
+            let models = typo.catalog.available(agent.prompt_resources.providers)?
+            if models.is_empty() { fail typo.Error.new("No models available. Run /setup or /provider first.") }
+            let picker_items = build_model_picker_items(agent, models)?
+            let current: Option<u64> = .None
+            let cur_cfg = agent.aside.config()
+            if cur_cfg.model is .Some((p, m)) {
+                for i in 0..models.len() {
+                    let provider_matches = if models[i].at("provider").as_str() is .Some(ep) { std.text.eq_ignore_ascii_case(ep, p) } else { false }
+                    let id_matches = if models[i].at("id").as_str() is .Some(em) { std.text.eq_ignore_ascii_case(em, m) } else { false }
+                    if provider_matches && id_matches {
+                        current = .Some(i)
+                        break
+                    }
+                }
+            }
+            if typo.session_picker.select_model(picker_items, rest, current)? is .Some(.Selected { index, .. }) {
+                let p = models[index].at("provider").as_str() ?? ""
+                let m = models[index].at("id").as_str() ?? ""
+                if !p.is_empty() && !m.is_empty() {
+                    let full = "$p/$m"
+                    agent.aside.set_model(.Some((move p, move m)))
+                    agent.aside.set_enabled(true)
+                    let _ = try typo.resources.update_global_settings({ s => {
+                        s.put("asideModel", full.clone())
+                        s.put("asideEnabled", true)
+                    } })
+                    let ctx = agent.aside_runtime_context(Option.None)
+                    agent.aside.narrate_async(move ctx)
+                    emit_notice(fullscreen, typo.canvas.success("Aside enabled using $full (type `? <question>` anytime without interrupting)."))
+                }
+            }
+        }
+        "on" if rest.is_empty() => {
+            agent.aside.set_enabled(true)
+            save_aside_setting("asideEnabled", typo.json.Value.Bool(true))
+            let ctx = agent.aside_runtime_context(Option.None)
+            agent.aside.narrate_async(move ctx)
+            let cfg = agent.aside.config()
+            let model_note = if cfg.model is .Some((p, m)) { "$p/$m" } else { "auto cheap/fast model" }
+            emit_notice(fullscreen, typo.canvas.success("Aside live narrator: ON ($model_note, every ${cfg.interval_secs}s). Ask side questions anytime with `? <question>`."))
+        }
+        "off" if rest.is_empty() => {
+            agent.aside.set_enabled(false)
+            save_aside_setting("asideEnabled", typo.json.Value.Bool(false))
+            emit_notice(fullscreen, typo.canvas.muted("Aside live narrator: OFF"))
+        }
+        "clear" if rest.is_empty() => {
+            agent.aside.clear()
+            emit_notice(fullscreen, typo.canvas.muted("Cleared Aside panel and Q&A history."))
+        }
+        "status" if rest.is_empty() => {
+            let ctx = agent.aside_runtime_context(Option.None)
+            agent.aside.narrate_async(move ctx)
+            emit_notice(fullscreen, typo.canvas.muted("Refreshing Aside status summary..."))
+        }
+        "interval" => {
+            let secs: u64 = match (try std.num.parse_u64(rest)).ok() {
+                .Some(n) => n
+                .None => fail typo.Error.new("Usage: /aside interval <seconds> (10..=120)")
+            }
+            agent.aside.set_interval_secs(secs)
+            let clamped = agent.aside.config().interval_secs
+            save_aside_setting("asideIntervalSecs", typo.json.of(clamped))
+            emit_notice(fullscreen, typo.canvas.success("Aside update interval set to ${clamped}s."))
+        }
+        _ => {
+            let ctx = agent.aside_runtime_context(Option.None)
+            agent.aside.ask_async(move ctx, trimmed.clone())
+        }
+    }
+}
+
 /// Shared check (used by both the idle loop and mid-turn input handler) for
 /// Typo built-in commands whose unexpected extra arguments must be rejected
 /// locally rather than billed to the LLM as a user prompt.
-pub fn rejects_extra_args_command(bare: str) -> bool { typo.todo() }
+pub fn rejects_extra_args_command(bare: str) -> bool {
+    match std.text.ascii_lower_str(bare) {
+        "help" | "?" | "context" | "settings" | "scoped-models" | "favorites" | "favourites" | "status" | "usage" | "panel" | "tasks" | "subagents" | "peers" | "fast" | "hooks" | "extensions" | "clear" | "changelog" | "hotkeys" | "reload" | "reload-app" | "hot-reload" | "reexec" | "share" | "trust" | "logout" | "copy" | "debug" | "exit" | "quit" | "q" | "resume" | "new" | "tree" | "fork" | "clone" | "session" | "agents" | "skills" | "cost" | "price" | "shortcuts" | "keys" => true
+        _ => false
+    }
+}
 
 /// Validate a slash command line that takes optional sub-arguments (`/fast`,
 /// `/peers`, `/tasks`, `/subagents`) or no arguments at all. Returns
 /// `Some(warning)` when the command has invalid/unexpected arguments and must
 /// NOT be sent to the model.
-pub fn reject_invalid_typo_command_args(trimmed: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn reject_invalid_typo_command_args(trimmed: str) -> Option<str> needs { typo.Sys } {
+    if trimmed.contains("\n") || !trimmed.starts_with("/") || trimmed.starts_with("//") { return .None }
+    let cmd_word = trimmed.clone()
+    let rest = ""
+    if typo.text.split_once(trimmed, " ") is .Some((word, more)) {
+        cmd_word = word.clone()
+        rest = more.clone()
+    }
+    let arg = typo.text.trim(rest)
+    if arg.is_empty() { return .None }
+    let bare = typo.text.strip_prefix(cmd_word, "/") ?? ""
+    if !rejects_extra_args_command(bare) { return .None }
+    match std.text.ascii_lower_str(bare) {
+        "panel" | "tasks" | "subagents" => match typo.interactive.panel.open.parse(trimmed) {
+            .Some(.Err(error)) => .Some(error.message.clone())
+            _ => .None
+        }
+        "peers" => {
+            let low = std.text.ascii_lower_str(arg)
+            if low == "on" || low == "enable" || low == "off" || low == "disable" || low == "ui" || low == "open" { .None } else { .Some("Usage: /peers [on|off|ui]") }
+        }
+        "fast" => match std.text.ascii_lower_str(arg) {
+            "off" | "standard" | "auto" | "default" | "none" | "fast" | "ultrafast" | "priority" | "flex" | "spark" => .None
+            _ => .Some("Usage: /fast [off|fast|ultrafast|priority|flex|spark]")
+        }
+        "resume" => .Some("Usage: /resume, then type to search your saved sessions.")
+        _ => .Some("Unexpected arguments for \"$cmd_word\". Type /help to see usage.")
+    }
+}
 
 pub const HELP_MARK: str = "\u{1b}]typo-help\u{7}"
 
 /// The `/help` notice laid out for the current width.
 /// Starts with a reset: styled rows own their text, also in a terminal without colours.
-pub fn help_notice() -> str needs { typo.Sys } { typo.todo() }
+pub fn help_notice() -> str needs { typo.Sys } {
+    "\u{1b}[0m\n${notice_block(slash_help_text())}"
+}
 
-pub fn run(move agent: typo.agent.Agent, args: typo.Args, move prompts: Vec<str>, move images: Vec<typo.json.Value>, migrated_credentials: Vec<str>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// A section heading of `/help`.
+priv fn help_section(mut out: str, title: str) needs { typo.Sys } {
+    if !out.is_empty() { out.push("\n") }
+    out.push("${typo.canvas.bold_accent(title)}\n")
+}
+
+/// The columns of `/help`: stacked rows, the command column and the description width.
+@derive(Copy) priv struct HelpColumns {
+    stacked: bool
+    col_w: u64
+    desc_w: u64
+}
+
+priv fn help_row(mut out: str, columns: HelpColumns, cmd: str, desc: str) needs { typo.Sys } {
+    let wrapped = typo.session_picker.wrap_with_hang(desc, "", "", columns.desc_w)
+    if columns.stacked {
+        let painted = typo.canvas.accent(cmd)
+        out.push("  $painted\n")
+        for line in wrapped {
+            let muted = typo.canvas.muted(line)
+            out.push("    $muted\n")
+        }
+        return
+    }
+    let pad = std.text.repeat(" ", columns.col_w.saturating_sub(typo.width.visible_width(cmd)))
+    if wrapped.len() > 0 {
+        let painted = typo.canvas.accent(cmd)
+        let first = typo.canvas.muted(wrapped[0])
+        out.push("  $painted$pad  $first\n")
+    }
+    let hang = std.text.repeat(" ", columns.col_w + 4)
+    for i in 1..wrapped.len() {
+        let cont = typo.canvas.muted(wrapped[i])
+        out.push("$hang$cont\n")
+    }
+}
+
+priv fn slash_help_text() -> str needs { typo.Sys } {
+    let max_w = std.num.max(terminal_width().saturating_sub(2), 16)
+    let col_w: u64 = 24
+    // Below 60 columns two columns leave the description too little room: stack
+    // each row (command, then its description indented) instead.
+    let stacked = max_w < 58
+    let desc_w = if stacked { std.num.max(max_w.saturating_sub(4), 12) } else { std.num.max(max_w.saturating_sub(col_w + 4), 16) }
+    let c = HelpColumns { stacked, col_w, desc_w }
+    let out = ""
+    help_section(mut out, "Sessions, Agents & Peers")
+    help_row(mut out, c, "/new", "Start a fresh conversation")
+    help_row(mut out, c, "/resume", "Search and reopen saved sessions")
+    help_row(mut out, c, "/session", "Session info, token counts and cost")
+    help_row(mut out, c, "/usage", "Cost of this session, and FreePi credits")
+    help_row(mut out, c, "/context", "How full the conversation is")
+    help_row(mut out, c, "/compact", "Shorten the conversation")
+    help_row(mut out, c, "/tree", "Browse branches (Shift+L labels one)")
+    help_row(mut out, c, "/fork", "Start a new session from an earlier message")
+    help_row(mut out, c, "/clone", "Copy this session as it is")
+    help_row(mut out, c, "/name <name>", "Name this session")
+    help_row(mut out, c, "/export", "Save the session as HTML or JSONL")
+    help_row(mut out, c, "/import", "Import a session or project history")
+    help_row(mut out, c, "/share", "Share the session as a secret gist")
+    help_row(mut out, c, "/preview <file>", "View images, video, audio or 3D")
+    help_row(mut out, c, "/skill:<name> [task]", "Use a skill for your task")
+    help_row(mut out, c, "/skills", "Browse your skills")
+    help_row(mut out, c, "/undo", "Restore project files")
+    help_row(mut out, c, "/agents", "List external agents set up here")
+    help_row(mut out, c, "/panel [section]", "One screen for agents, changes, schedule, MCP, skills, permissions (Ctrl+R)")
+    help_row(mut out, c, "/tasks", "Agents at work now: watch, message, stop")
+    help_row(mut out, c, "/workflow", "Manage and run saved workflows")
+    help_row(mut out, c, "/shells", "Inspect or stop background commands")
+    help_row(mut out, c, "/peers [on|off|ui]", "Message other Typo sessions in this folder")
+    help_row(mut out, c, "/fast", "Change the speed tier")
+    help_row(mut out, c, "/freehand", "Minimal mode: bash only, editable context")
+    help_row(mut out, c, "/hive", "Share this session")
+    help_row(mut out, c, "/remote", "Link Telegram")
+    help_row(mut out, c, "/d", "Dismiss the yearly recap")
+    help_row(mut out, c, "/secret-shield", "Mask secrets before they are sent to FreePi")
+    help_row(mut out, c, "/spend-bonus-credits", "Choose when FreePi uses saved credits")
+    if typo.interactive.freepi.byo_enabled() {
+        help_row(mut out, c, "/connect", "Add your own provider key")
+        help_row(mut out, c, "/disconnect", "Remove that key")
+    }
+    help_row(mut out, c, "/drive", "Set up Agent Drive, list files, manage recovery")
+    help_section(mut out, "Tools, Shortcuts & Utilities")
+    help_row(mut out, c, "@<file>", "Attach a file")
+    help_row(mut out, c, "!<command>", "Run a shell command; the model sees the output")
+    help_row(mut out, c, "!!<command>", "Run a shell command the model does not see")
+    help_row(mut out, c, "/thinking", "Reasoning level (Shift+Tab cycles it)")
+    help_row(mut out, c, "/copy", "Copy the last reply (Ctrl+X)")
+    help_row(mut out, c, "/copy-code", "Copy a code block by number or picker")
+    help_row(mut out, c, "/mcp", "Add, remove and check MCP servers")
+    help_row(mut out, c, "/reload", "Reload settings, skills and context files")
+    help_row(mut out, c, "/hooks", "List configured hooks")
+    help_row(mut out, c, "/extensions", "List loaded extensions")
+    help_row(mut out, c, "/hotkeys", "Show keyboard shortcuts")
+    help_row(mut out, c, "/changelog", "Show release notes")
+    help_row(mut out, c, "/bug", "Report a bug")
+    help_row(mut out, c, "/help", "Show this list")
+    help_row(mut out, c, "/permissions [mode]", "Run freely (unrestricted), Ask when risky (auto), Ask me first (ask), Look only (read-only), reload")
+    help_row(mut out, c, "/agent", "Choose the role the model plays with you")
+    help_row(mut out, c, "/goal", "Run until an objective is verified")
+    help_row(mut out, c, "/loop", "Schedule prompts in this session")
+    help_row(mut out, c, "/todo", "The task checklist")
+    help_row(mut out, c, "/tutorial [topic|off]", "Interactive hands-on tutorial")
+    help_row(mut out, c, "/journal [now|off]", "Periodic session journal (/journal html)")
+    help_row(mut out, c, "/sound [on|off|max]", "Toggle interface sounds")
+    help_row(mut out, c, "/plan <what>", "Plan a change with you first; nothing is built until you say so")
+    help_row(mut out, c, "/dream", "Review past sessions. On FreePi use status, apply, discard, --dry-run or --reset")
+    help_row(mut out, c, "/tools", "Choose compact, full or hidden tool output in FreePi sessions")
+    help_row(mut out, c, "/reload-app", "Restart Typo in place, keeping running agents")
+    help_row(mut out, c, "/quit", "Exit Typo (or Ctrl+D on an empty box)")
+    if typo.timp.enabled() {
+        help_section(mut out, "TIMP (TEE Inference)")
+        help_row(mut out, c, "/wallet [qr]", "TIMP wallet, Base Sepolia balances, proxy health, or QR code")
+        help_row(mut out, c, "/proof", "TEE attestation, pinned provider, active channel, and latest receipt")
+        help_row(mut out, c, "/keeper", "Settlement keeper telemetry or Base Sepolia contract events")
+    }
+    help_section(mut out, "FreePi")
+    help_row(mut out, c, "/free [on|off|model]", "Switch between FreePi and your own provider for this session")
+    help_row(mut out, c, "/buy-credits", "Top-up packs")
+    help_row(mut out, c, "/dashboard", "Your account page")
+    help_row(mut out, c, "/redeem", "Redeem a code")
+    help_row(mut out, c, "/invite", "Your referral code")
+    help_row(mut out, c, "/referrals", "Referral counts and bonuses")
+    help_row(mut out, c, "/gift", "Gift codes")
+    help_row(mut out, c, "/whats-new", "Typo's version and notices")
+    help_row(mut out, c, "/update", "Install the latest version (--check only looks)")
+    help_row(mut out, c, "/feedback", "Triage session issues into a shareable doc or prevention skill")
+    help_row(mut out, c, "/close-other-session", "Release another active FreePi session")
+    help_row(mut out, c, "/tos", "Terms of Service")
+    help_row(mut out, c, "/privacy-policy", "Privacy Policy")
+    // Last, because a full screen opens at the end of this.
+    help_section(mut out, "Quick Start & Appearance")
+    help_row(mut out, c, "/provider", "Your providers: models, keys, add or remove")
+    help_row(mut out, c, "/login", "Connect a provider")
+    help_row(mut out, c, "/logout", "Sign out: remove a provider's key or sign-in")
+    help_row(mut out, c, "/model", "Choose or add a model")
+    help_row(mut out, c, "/favourites", "Choose the models Ctrl+P switches between")
+    help_row(mut out, c, "/theme [name]", "Colors (blood, obsidian, freepi, freepi-day, ember, nord, paper, system, dark, light, <light>/<dark>)")
+    help_row(mut out, c, "/settings", "Open the settings menu")
+    help_row(mut out, c, "/trust", "Manage trust for this project folder")
+    let scroll = "More above: scroll up with the mouse wheel, or PgUp in full screen."
+    for line in typo.session_picker.wrap_with_hang(scroll, "", "", max_w) {
+        let muted = typo.canvas.muted(line)
+        out.push("$muted\n")
+    }
+    typo.text.trim_end(out)
+}
+
+/// The top of the Freepi themes. It stays the same once the conversation starts, and leaves
+/// the folder and model to the footer.
+priv fn crew_header(agent: typo.agent.Agent) -> str needs { typo.Sys } {
+    let (cols, height) = terminal_dimensions()
+    let next = if agent.connection.is_some() {
+        let help = "${typo.canvas.accent("/help")} ${typo.canvas.muted("for commands")}"
+        let plan = "${typo.canvas.accent("/plan")} ${typo.canvas.muted("to plan first")}"
+        let panel = "${typo.canvas.accent("/panel")} ${typo.canvas.muted("to see everything")}"
+        if cols < 50 { move help } else if cols < 90 { "$plan   $help" } else { "$plan   $panel   $help" }
+    } else if has_models(agent) {
+        typo.canvas.warning("Type /model to choose a model.")
+    } else {
+        typo.canvas.warning("Type /login to connect a provider.")
+    }
+    let by = typo.canvas.bold_accent("Freepi")
+    let version = typo.canvas.muted(typo.VERSION)
+    let name = "\u{1b}[1mTypo\u{1b}[22m by $by $version"
+    let rows: Vec<str> = if cols < 62 || height < 18 { [] } else { typo.crew.logo(agent.settings.fullscreen) }
+    if rows.is_empty() {
+        let mark = typo.canvas.bold_accent("›π")
+        return "\n  $mark  $name\n      $next\n"
+    }
+    // The first row may hold an image, which cannot share it with text.
+    while rows.len() < 4 { rows.push("") }
+    for i in 0..2 {
+        let line = if i == 0 { name.clone() } else { next.clone() }
+        let row = i + 1
+        let gap = typo.crew.LOGO_WIDTH + 3 - std.num.min(typo.width.visible_width(rows[row]), typo.crew.LOGO_WIDTH)
+        let spaces = std.text.repeat(" ", gap)
+        rows[row] = "${rows[row]}$spaces$line"
+    }
+    let body = std.text.join(["  $row" for row in rows], "\n")
+    "\n$body\n"
+}
+
+priv fn card_border(width: u64, left: str, right: str) -> str needs { typo.Sys } {
+    let line = "$left${std.text.repeat("─", width.saturating_sub(3))}$right"
+    " ${typo.canvas.border_accent(line)}"
+}
+
+/// The welcome card, redrawn to fit `width` columns: borders are drawn again and rows are
+/// cut, never wrapped.
+priv fn refit_card(card: str, width: u64) -> str needs { typo.Sys } {
+    let inner = width.saturating_sub(5)
+    let rows: Vec<str> = []
+    for line in card.split("\n") {
+        if typo.width.visible_width(line) <= width {
+            rows.push(line.clone())
+            continue
+        }
+        if line.contains("╭") {
+            rows.push(card_border(width, "╭", "╮"))
+            continue
+        }
+        if line.contains("╰") {
+            rows.push(card_border(width, "╰", "╯"))
+            continue
+        }
+        let found: Option<str> = .None
+        if typo.text.split_once(line, "│") is .Some((_, rest)) && typo.text.rsplit_once(rest, "│") is .Some((body, _)) {
+            found = .Some(body.clone())
+        }
+        match found {
+            .Some(framed) => {
+                // Drop the gap before the right border and the padding around the text.
+                let body: str = framed.clone()
+                if typo.text.rsplit_once(framed, " ") is .Some((before, _)) { body = "$before" }
+                let content: str = "$body"
+                if typo.text.split_once(body, " ") is .Some((a, b)) { content = "$a$b" }
+                while content.ends_with(" ") { content = content[0..content.len() - 1] }
+                let cut = card_row(inner, content)
+                rows.push(" $cut")
+            }
+            .None => rows.push(typo.footer.truncate(line, width, "…"))
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn padded_card_row(inner: u64, content: str) -> str needs { typo.Sys } { " ${card_row(inner, content)}" }
+
+/// `format!("{label:<11}")`, painted muted.
+priv fn card_key(md: typo.interactive.markdown.Markdown, label: str) -> str needs { typo.Sys } {
+    let padded = "$label${std.text.repeat(" ", std.u64.saturating_sub(11, label.len()))}"
+    md.paint("muted", padded)
+}
+
+priv fn builtin_header(agent: typo.agent.Agent) -> str needs { typo.Sys } {
+    if typo.crew.enabled() { return crew_header(agent) }
+    let md = typo.interactive.markdown.Markdown.for_agent(agent)
+    let cols = terminal_width()
+    let version = "typo ${typo.VERSION}"
+    if cols < 52 {
+        let title = typo.canvas.bold_accent(version)
+        let model = match agent.connection {
+            .None => typo.canvas.warning("No model selected")
+            .Some(c) => typo.canvas.success(printable("${c.provider}/${c.model}"))
+        }
+        return " $title   $model"
+    }
+    // Inset 1 cell on both sides so the welcome card aligns with the transcript
+    // gutter and the scrollbar at col W-1 never overwrites the right border.
+    let width = cols.saturating_sub(2)
+    let inner = width.saturating_sub(4)
+    let rule = std.text.repeat("─", width - 2)
+    let top = " ${typo.canvas.border_accent("╭$rule╮")}"
+    let bottom = " ${typo.canvas.border_accent("╰$rule╯")}"
+
+    let home = typo.path_input.home_dir()
+    let cwd = typo.footer.format_cwd(agent.settings.shell.cwd, move home)
+    // From settings.json or an extension, so it may hold control characters.
+    let theme_name = match move agent.extension_commands().active_theme() {
+        .Some(name) => name
+        .None => match agent.settings.theme {
+            .Some(name) => name.clone()
+            .None => if agent.settings.default_canvas { "blood" } else { "system" }
+        }
+    }
+    let theme_name = printable(theme_name)
+    let subtitle = if agent.connection.is_some() {
+        "A terminal coding assistant."
+    } else if has_models(agent) {
+        "Type /model to choose a model."
+    } else {
+        "Coding assistant. Run /login."
+    }
+    let model_value = match agent.connection {
+        .Some(c) => {
+            let shown = typo.provider_names.shown_name(c.provider)
+            let provider = if shown == typo.provider_names.display_name(c.provider) { c.provider.clone() } else { shown.clone() }
+            let named = printable("$provider/${c.model}")
+            typo.canvas.success("● $named")
+        }
+        .None => if has_models(agent) { typo.canvas.warning("none chosen, run /model") } else { typo.canvas.warning("not connected, run /login") }
+    }
+    let painted_theme = typo.canvas.accent(theme_name)
+    let change_hint = md.paint("dim", "(run /theme to change)")
+    let theme_value = "$painted_theme  $change_hint"
+    let badge_top = typo.canvas.bold_accent("▀█▀ █▄█ █▀█ █▀█")
+    let badge_bot = typo.canvas.accent(" █   █  █▀▀ █▄█")
+    let hello = typo.canvas.bold_accent("Welcome to Typo!")
+    let dim_version = md.paint("dim", version)
+    let welcome = "$hello  $dim_version"
+
+    // Most useful first: whole hints drop off the end on a narrow terminal.
+    let first = if agent.connection.is_some() {
+        ("/model", "switch")
+    } else if has_models(agent) {
+        ("/model", "choose")
+    } else {
+        ("/login", "connect")
+    }
+    let hint_bar = ""
+    let used: u64 = 0
+    for (name, label) in [first, ("/help", "commands"), ("/tutorial", "tour"), ("@", "files"), ("!", "shell"), ("/panel", "control"), ("/provider", "manage"), ("/theme", "colors")] {
+        used += name.len() + label.len() + 3
+        if used > width { break }
+        let painted = typo.canvas.accent(name)
+        let dim = md.paint("dim", label)
+        hint_bar.push(" $painted $dim ")
+    }
+
+    let painted_subtitle = md.paint("muted", subtitle)
+    let directory_key = card_key(md, "Directory:")
+    // The end of a path names the project, so the start is what gets cut.
+    let directory = typo.session_picker.tail_ellipsis(printable(cwd), inner.saturating_sub(14))
+    let model_key = card_key(md, "Model:")
+    let theme_key = card_key(md, "Theme:")
+    let rows: Vec<str> = [
+        move top,
+        padded_card_row(inner, " $badge_top   $welcome"),
+        padded_card_row(inner, " $badge_bot   $painted_subtitle"),
+        padded_card_row(inner, ""),
+        padded_card_row(inner, " $directory_key $directory"),
+        padded_card_row(inner, " $model_key $model_value"),
+        padded_card_row(inner, " $theme_key $theme_value"),
+        move bottom,
+        move hint_bar,
+    ]
+    if agent.connection is .Some(c) && typo.freepi.is_freepi_provider(c.provider) && typo.freepi.header.update_banner_if_available(cols) is .Some(banner) {
+        rows.push(banner.clone())
+    }
+    rows.push("")
+    std.text.join(rows, "\n")
+}
+
+priv fn viewport_messages(agent: typo.agent.Agent, fullscreen: bool) -> Vec<(bool, str)> needs { typo.Sys } {
+    let header: Vec<str> = match move agent.extension_commands().terminal_header() {
+        .Some(lines) => lines
+        .None => {
+            let built: Vec<str> = []
+            if agent.settings.show_startup_header {
+                let header = builtin_header(agent)
+                if fullscreen && !typo.crew.enabled() { built.push("$CARD_MARK$header") } else { built.push(move header) }
+            }
+            built
+        }
+    }
+    let messages: Vec<(bool, str)> = [(false, line.clone()) for line in header]
+    for section in typo.interactive.startup.details(agent) { messages.push(section.clone()) }
+    if agent.settings.startup_changelog is .Some(text) { messages.push((false, text.clone())) }
+    for message in history_text(agent, fullscreen) { messages.push(message.clone()) }
+    messages
+}
+
+priv fn write_debug_log(mut editor: typo.editor.Editor, agent: typo.agent.Agent, fullscreen: bool, before: str, after: str) needs { typo.Sys } fails { typo.Error } {
+    let (width, height) = editor.dimensions()
+    let editor_rows = editor.debug_rows(before, after)?
+    let rows: Vec<str> = match move editor.scrolled_transcript() {
+        .Some(scrolled) => scrolled
+        .None => {
+            let rows: Vec<str> = []
+            for (_, section) in viewport_messages(agent, fullscreen) {
+                for row in typo.display_rows.display_rows(section, std.num.max(width, 1)) { rows.push(row.text(section)) }
+            }
+            if fullscreen {
+                let hidden = rows.len().saturating_sub(height.saturating_sub(editor_rows.len()))
+                rows = rows.slice(hidden, rows.len())
+            }
+            rows
+        }
+    }
+    for row in editor_rows { rows.push(row.clone()) }
+    let messages: Vec<typo.json.Value> = []
+    if agent.session is .Some(session) { messages = session.projected_messages()? }
+    let dir = typo.resources.agent_dir()?
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+    let path = std.path.join(dir, "pi-debug.log")
+    // The log holds the whole conversation: only its owner may read it.
+    let file = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600)?
+        typo.rt.File { fd: std.os.into_raw(move fd) }
+    } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+    defer file.close()
+    // An existing file keeps its old mode unless it is changed.
+    try { std.os.fchmod(file.fd, 0o600)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    let out = "Debug output at ${typo.session.timestamp(typo.session.millis())}\n"
+    out.push("Terminal: ${width}x$height\n")
+    out.push("Total lines: ${rows.len()}\n\n")
+    out.push("=== All rendered lines with visible widths ===\n")
+    for index in 0..rows.len() {
+        let shown = typo.json.of(rows[index].clone()).dump()
+        out.push("[$index] (w=${typo.width.visible_width(rows[index])}) $shown\n")
+    }
+    out.push("\n=== Agent messages (JSONL) ===\n")
+    for message in messages { out.push("${message.dump()}\n") }
+    file.write_str(out)?
+    editor.show_status("✓ Debug log written\n${printable(path)}")
+}
+
+priv fn show_document(agent: typo.agent.Agent) needs { typo.Sys } {
+    if agent.extension_commands().terminal_header() is .Some(header) {
+        for line in header { out_line(typo.width.normalize_terminal_text(line)) }
+    }
+    for (_, section) in typo.interactive.startup.details(agent) { out_line(typo.width.normalize_terminal_text(section)) }
+    if agent.settings.startup_changelog is .Some(notice) { out_line(notice) }
+    show_history(agent, false)
+}
+
+priv fn prepare_startup_changelog(mut agent: typo.agent.Agent) needs { typo.Sys } {
+    let resumed = false
+    if agent.session is .Some(session) {
+        for entry in session.branch_entries() {
+            if entry.at("type").is("message") {
+                resumed = true
+                break
+            }
+        }
+    }
+    match typo.interactive.changelog.startup_outcome(agent.settings.last_changelog_version.clone(), resumed, { => typo.interactive.changelog.installed_entries() }) {
+        .UpToDate => return
+        .Record => {}
+        .Display { notes, latest } => {
+            agent.settings.startup_changelog = .Some(typo.interactive.changelog.render_startup(notes, latest, agent.settings.collapse_changelog, terminal_width()))
+        }
+    }
+    let version = typo.interactive.changelog.current_version()
+    agent.settings.last_changelog_version = .Some(version.clone())
+    // Pi continues interactive startup when its settings store cannot save.
+    let _ = try typo.resources.update_global_settings({ settings => settings.put("lastChangelogVersion", version.clone()) })
+}
+
+priv fn show_history(agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } {
+    for (_, text) in history_text(agent, fullscreen) { out_line(typo.width.normalize_terminal_text(text)) }
+}
+
+priv fn populate_history(mut editor: typo.editor.Editor, agent: typo.agent.Agent) needs { typo.Sys } {
+    if agent.session is .Some(session) {
+        let newest_first = session.branch_entries()
+        let path: Vec<typo.json.Value> = []
+        let i = newest_first.len()
+        while i > 0 {
+            i -= 1
+            path.push(newest_first[i].clone())
+        }
+        for entry in typo.session_message.context_entries(move path) {
+            if entry.at("type").is("message") && entry.at("message").at("role").is("user") {
+                editor.add_history(printable(typo.session_message.user_text(entry.at("message").value())))
+            }
+        }
+    }
+}
+
+priv fn cycle_model(mut agent: typo.agent.Agent, move direction: typo.model_scope.Direction, sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } {
+    // Cycling stays in the same mode. Entering FreePi requires the
+    // explicit disclosure in /model or /free. Leaving may incur paid usage.
+    let free = false
+    let private = false
+    let current = typo.json.Value.Null
+    if agent.connection is .Some(c) {
+        free = typo.freepi.is_freepi_provider(c.provider)
+        private = c.provider == typo.freepi.PRIVATE_PROVIDER_ID
+        current = c.descriptor.clone()
+    }
+    let available: Vec<typo.json.Value> = []
+    for m in typo.catalog.available(agent.prompt_resources.providers)? {
+        let free_one = if m.at("provider").as_str() is .Some(provider) { typo.freepi.is_freepi_provider(provider) } else { false }
+        if free_one == free && m.at("provider").is(typo.freepi.PRIVATE_PROVIDER_ID) == private { available.push(m.clone()) }
+    }
+    if typo.model_scope.cycle(available, agent.r#scope, current, move direction) is .Some((next, level)) {
+        let notice: Option<str> = if free { freepi_switch_notice(agent, next) } else { Option.None }
+        switch_and_publish(mut agent, next, level.clone(), "cycle", sink)?
+        let name = next.at("name").as_str() ?? ""
+        if name.is_empty() { name = next.at("id").as_str() ?? "" }
+        let thinking = ""
+        if next.at("reasoning").value() == typo.json.Value.Bool(true) && agent.thinking() != "off" { thinking = " (thinking: ${agent.thinking()})" }
+        let label = if free { typo.freepi.credits.switch_label(next) } else { printable(name) }
+        let notice = if notice is .Some(said) { "\n$said" } else { "" }
+        "Switched to $label$thinking$notice"
+    } else if agent.r#scope.is_empty() {
+        "Only one model available"
+    } else {
+        "Only one model in scope"
+    }
+}
+
+/// Stops what an interactive screen started. Rust drops `InteractiveGuard`.
+priv fn interactive_teardown() needs { typo.Sys } {
+    typo.freepi.dream.stop()
+    typo.media.view.clear()
+    typo.media_file.clear_pastes()
+    typo.freepi.rooms.stop()
+    typo.freepi.recap.shutdown(true)
+    typo.freepi.shield.clear_all()
+    typo.freepi.video_notify.stop()
+    typo.sound.set_interactive(false)
+}
+
+priv fn stdin_is_terminal() -> bool needs { typo.Sys } { typo.rt.Posix.isatty(0) != 0 }
+
+priv fn stdout_is_terminal() -> bool needs { typo.Sys } { typo.rt.Posix.isatty(1) != 0 }
+
+priv fn both_terminals() -> bool needs { typo.Sys } { stdin_is_terminal() && stdout_is_terminal() }
+
+priv fn editor_mode(fullscreen: bool) -> typo.terminal.Mode {
+    if fullscreen { typo.terminal.Mode.FullscreenEditor } else { typo.terminal.Mode.InlineEditor }
+}
+
+/// A line under the conversation: a status in full screen, else printed.
+priv fn show_note(mut editor: typo.editor.Editor, fullscreen: bool, note: str) needs { typo.Sys } {
+    if fullscreen { editor.show_status(note) } else { out_line(" $note") }
+}
+
+/// A warning kept off the model: a status in full screen, else on standard error.
+priv fn show_warning(mut editor: typo.editor.Editor, fullscreen: bool, warning: str) needs { typo.Sys } {
+    if fullscreen { editor.show_status(warning) } else { error_line(warning) }
+}
+
+/// Draws the transcript again, when the screen is full, then shows the queued notices.
+/// The redraw's failure is ignored.
+priv fn redraw_full(mut editor: typo.editor.Editor, agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } {
+    if fullscreen {
+        let _ = try editor.redraw_transcript(viewport_messages(agent, fullscreen))
+        flush_notices(mut editor)
+    }
+}
+
+priv fn session_header_id(agent: typo.agent.Agent) -> Option<typo.json.Value> {
+    if agent.session is .Some(s) { .Some(s.header.at("id").value()) } else { .None }
+}
+
+priv fn set_editor_theme(mut editor: typo.editor.Editor, agent: typo.agent.Agent, md: typo.interactive.markdown.Markdown) needs { typo.Sys } {
+    editor.set_scrollbar(agent.settings.fullscreen_scrollbar, md.scrollbar_styles())
+    editor.set_search_styles(md.search_styles())
+    editor.set_border_color(typo.canvas.border_pair())
+}
+
+/// The settings the editor takes from the agent after a theme or provider change.
+priv fn set_editor_look(mut editor: typo.editor.Editor, agent: typo.agent.Agent, move md: typo.interactive.markdown.Markdown) needs { typo.Sys } {
+    set_editor_theme(mut editor, agent, md)
+    editor.media_images = typo.interactive.transcript.Images.for_agent(agent)
+    editor.freepi_mode = typo.interactive.freepi.active(agent)
+    editor.set_padding_x(agent.settings.editor_padding_x)
+    editor.set_bottom_margin(agent.settings.fullscreen_bottom_margin)
+    editor.markdown = .Some(move md)
+}
+
+priv fn set_editor_state(mut editor: typo.editor.Editor, agent: typo.agent.Agent) {
+    editor.set_subagents(agent.subagents.clone())
+    editor.set_tasks_and_crons(agent.todos, agent.goal, agent.crons)
+    editor.set_aside(agent.aside.clone())
+}
+
+/// What a harness hot reload left for the new process.
+priv struct Resumed {
+    notice: Option<str> = .None
+    draft: Option<str> = .None
+    r#continue: Option<str> = .None
+}
+
+priv fn take_reload_handoff(mut agent: typo.agent.Agent, args: typo.Args) -> Resumed needs { typo.Sys } {
+    let resumed = Resumed {}
+    let path: Option<str> = match args.reload_handoff {
+        .Some(p) => .Some(p.clone())
+        .None => typo.rt.var(typo.hot_reload.ENV_HANDOFF)
+    }
+    let .Some(file) = path else { return resumed }
+    let .Some(handoff) = typo.hot_reload.HandoffState.take_from_path(file) else { return resumed }
+    agent.reload_window = typo.hot_reload.ReloadWindow.from_handoff(handoff.reload_count_window, handoff.reload_window_start_ms)
+    if handoff.active_agent is .Some(mode_name) { let _ = try agent.set_active_agent(.Some(mode_name.clone())) }
+    if handoff.active_coordinator is .Some(coord_name) { let _ = try agent.set_active_coordinator(.Some(coord_name.clone()), Option.None) }
+    let surviving: u64 = 0
+    if handoff.subagent_state_path is .Some(sa_path) {
+        let model: Option<str> = .None
+        if agent.connection is .Some(c) { model = .Some("${c.provider}/${c.model}") }
+        surviving = agent.subagents.clone().reattach_session(sa_path, move model) ?? 0
+    }
+    let reason_part = if handoff.reload_reason.is_empty() { "" } else { " · ${handoff.reload_reason}" }
+    let plural = if surviving == 1 { "" } else { "s" }
+    let sub_part = if surviving > 0 { " · $surviving subagent$plural survived" } else { "" }
+    resumed.notice = .Some(typo.canvas.success("↻ Harness hot-reloaded$reason_part$sub_part"))
+    if handoff.scheduled is .Some(saved) {
+        let scheduler = typo.tasks_loop.CronScheduler.from_handoff(saved)
+        agent.crons.with { mut crons => crons = scheduler.clone() }
+    }
+    if !handoff.composer_draft.is_empty() { resumed.draft = .Some(handoff.composer_draft.clone()) }
+    resumed.r#continue = handoff.continue_prompt.clone()
+    resumed
+}
+
+/// The first-run tutorial tip, or the `/resume` hint for an earlier session.
+priv fn offer_tutorial(mut editor: typo.editor.Editor, agent: typo.agent.Agent, args: typo.Args, fullscreen: bool) needs { typo.Sys } {
+    let .Ok(agent_dir) = try typo.resources.agent_dir() else { return }
+    let marker = std.path.join(agent_dir, ".tutorial-offered")
+    let current: Option<str> = .None
+    if agent.session is .Some(s) { current = .Some(s.path.clone()) }
+    let resume: Option<str> = .None
+    if (try typo.session_list.scan(args, false)) is .Ok(items) {
+        for item in items {
+            let is_current = if current is .Some(path) { item.path == path } else { false }
+            if item.message_count > 0 && !is_current {
+                // A `/plan` or skill message is saved expanded: name it as it was typed.
+                let typed = typo.tasks_loop.goal_label_flat(item.first)
+                let title = if !item.name.is_empty() { item.name.clone() } else { typed.clone() ?? item.first.clone() }
+                let lines = typo.text.lines(title)
+                let first_line = if lines.len() > 0 { lines[0].clone() } else { "" }
+                let title = typo.session_list.clean(first_line)
+                let lead = typo.canvas.accent("Type /resume to continue")
+                // Cut where the line is drawn, so a resize keeps it on one line.
+                let quoted = typo.canvas.muted("\"${typo.text.trim(title)}\"")
+                resume = .Some("$lead $quoted")
+                break
+            }
+        }
+    }
+    // The tour needs a model, so it is not offered before there is one.
+    if resume.is_some() || (!path_exists(marker) && agent.connection.is_some()) {
+        if (try std.path.parent(marker)) is .Ok(parent) { let _ = try std.sys.Fs.make_dir_all(parent) }
+        let _ = try std.sys.Fs.write(marker, std.bytes.of_str("1\n"))
+        let tip = match move resume {
+            .Some(said) => said
+            .None => {
+                let lead = typo.canvas.accent("First time in Typo?")
+                let hint = typo.canvas.muted("Type /tutorial for a hands-on tour.")
+                "$lead $hint"
+            }
+        }
+        if fullscreen {
+            editor.show_status("$TIP_MARK$tip")
+        } else {
+            out_line(cut_tip(" $tip", terminal_width().saturating_sub(1)))
+        }
+    }
+}
+
+/// The periodic journal's background summary of one session.
+pub struct JournalJob {
+    path: str
+    provider: str
+    model: str
+    window_label: str
+    window_ms: Option<u64>
+    config: typo.journal.JournalConfig
+    providers: typo.catalog.ProviderRegistrations
+    notice: typo.world.CellOptionStrStr
+}
+
+pub fn run_journal_job(move job: JournalJob) needs { typo.Sys } {
+    let stats = typo.journal.collect_for_provider(job.path, job.window_ms, job.provider)
+    if stats.turns == 0 { return }
+    let made = try typo.journal.generate_and_save(move stats, job.window_label, Option.None, job.config, .Some(job.provider.clone()), .Some((job.provider.clone(), job.model.clone())), job.providers, typo.provider.Cancellation.new())
+    if made is .Ok((summary, _)) {
+        let msg = typo.canvas.muted("Journal updated (${summary.model_used}) — ${summary.headline} · run /journal to view")
+        job.notice.with { mut slot => slot = .Some((job.path.clone(), msg.clone())) }
+    }
+}
+
+/// When the periodic journal last ran, and at which entry.
+priv struct JournalClock {
+    tick: typo.rt.Instant
+    entry: Option<typo.json.Value>
+}
+
+priv fn journal_tick(mut clock: JournalClock, agent: typo.agent.Agent, args: typo.Args, notice: typo.world.CellOptionStrStr) needs { typo.Sys } {
+    let jcfg = typo.journal.JournalConfig.load()
+    if !jcfg.enabled || typo.resources.offline(args.offline) { return }
+    let .Some(session) = agent.session else { return }
+    if session.path.is_empty() { return }
+    let .Some(conn) = agent.connection else { return }
+    let leaf: typo.json.Value = session.leaf_id().to_owned()
+    let seen = if clock.entry is .Some(last) { last == leaf } else { false }
+    if seen || clock.tick.elapsed().as_secs() < jcfg.interval_minutes.saturating_mul(60) { return }
+    clock.tick = typo.rt.Instant.now()
+    clock.entry = .Some(move leaf)
+    let job = JournalJob {
+        path: session.path.clone(),
+        provider: conn.provider.clone(),
+        model: conn.model.clone(),
+        window_label: "${jcfg.interval_minutes}m",
+        window_ms: .Some(jcfg.interval_minutes.saturating_mul(60_000)),
+        config: jcfg.clone(),
+        providers: agent.prompt_resources.providers.clone(),
+        notice,
+    }
+    let _ = typo.rt.spawn(typo.jobs.Job.InteractiveJournal(move job))
+}
+
+/// A cancelled signal is replaced, also for the signal handler.
+priv fn reset_cancel(mut sink: typo.events.Events, signal_cancel: typo.world.CellProviderCancellation) needs { typo.Sys } {
+    sink.cancel = typo.provider.Cancellation.new()
+    let fresh = sink.cancel.clone()
+    signal_cancel.with { mut cancel => cancel = fresh.clone() }
+}
+
+/// Ctrl+T and Ctrl+O.
+priv fn toggle_view(mut editor: typo.editor.Editor, thinking: bool, mut agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } fails { typo.Error } {
+    let status = if thinking {
+        let hidden = !agent.settings.hide_thinking
+        let settings = typo.resources.update_global_settings({ s => s.put("hideThinkingBlock", hidden) })?
+        agent.settings.hide_thinking = hidden
+        agent.extension_commands().settings_changed(move settings, [["hideThinkingBlock"]])?
+        if hidden { "Thinking blocks: hidden" } else { "Thinking blocks: visible" }
+    } else {
+        let expanded = !agent.settings.transcript_display.with { mut display => display.expanded }
+        agent.set_tools_expanded(expanded)?
+        if expanded { "Tool output: expanded" } else { "Tool output: collapsed" }
+    }
+    editor.redraw_transcript(viewport_messages(agent, fullscreen))?
+    typo.sound.play_max(typo.sound.Cue.Toggle)
+    // The final viewport repaint must include the notice
+    // in both modes, or it can paint over a printed line.
+    editor.show_status(status)
+}
+
+/// `/tree`, `/fork` and double Escape, run while the editor waits.
+priv fn session_command_event(mut editor: typo.editor.Editor, name: str, mut agent: typo.agent.Agent, args: typo.Args, sink: typo.events.Events, mut decisions: Map<str, bool>, fullscreen: bool) needs { typo.Sys } {
+    let previous_id = session_header_id(agent)
+    let result: Result<bool, typo.Error> = if name == "/tree" {
+        let cursor = sink.editor_context()
+        let has_draft = false
+        for k in ["before", "after"] {
+            if cursor.at(k).as_str() is .Some(s) && !typo.text.trim(s).is_empty() { has_draft = true }
+        }
+        match try typo.interactive.tree.run(mut agent, sink, has_draft) {
+            .Ok(_) => .Ok(true)
+            .Err(error) => .Err(error.clone())
+        }
+    } else {
+        try command(name, mut agent, args, mut decisions, fullscreen, sink)
+    }
+    match result {
+        .Err(error) => {
+            if fullscreen {
+                let _ = try editor.redraw_transcript(viewport_messages(agent, fullscreen))
+                editor.show_status(typo.canvas.error(printable(error.message)))
+            } else {
+                error_line(printable(error.message))
+            }
+        }
+        .Ok(_) => redraw_full(mut editor, agent, fullscreen)
+    }
+    if session_header_id(agent) != previous_id {
+        populate_history(mut editor, agent)
+        editor.set_widget_host(agent.extension_commands().widget_host())
+        editor.set_shortcuts(agent.extension_commands().shortcuts)
+    }
+}
+
+/// What the editor asks of the screen while it waits for a line.
+priv fn editor_event(mut editor: typo.editor.Editor, move event: typo.terminal.EditorEvent, before: str, after: str, mut agent: typo.agent.Agent, args: typo.Args, mut sink: typo.events.Events, mut images: Vec<typo.json.Value>, mut idle_plan: Option<typo.idle_compaction.Plan>, mut decisions: Map<str, bool>, fullscreen: bool, signal_cancel: typo.world.CellProviderCancellation) -> Vec<typo.events.EditorChange> needs { typo.Sys } {
+    if event == typo.terminal.EditorEvent.Debug {
+        if (try write_debug_log(mut editor, agent, fullscreen, before, after)) is .Err(error) {
+            error_line("Could not write debug log: ${printable(error.message)}")
+        }
+    }
+    sink.set_editor_cursor(before.clone(), after.clone())
+    let idle = before.is_empty() && after.is_empty() && images.is_empty()
+    match event {
+        .Debug => {}
+        .RoomActivity => {
+            if (try typo.interactive.freepi.room_activity(mut agent, mut editor, idle)) is .Err(error) {
+                editor.show_status(printable(error.message))
+            }
+        }
+        .DreamActivity => {
+            match try typo.freepi.dream.poll(agent, idle) {
+                .Ok(.Some(message)) => editor.show_status(strip_ansi_and_controls(message, true))
+                .Ok(.None) => {}
+                .Err(error) => editor.show_status(printable(error.message))
+            }
+        }
+        .PasteImage => {
+            match try typo.clipboard_image.paste_changes(before, after) {
+                .Ok(changes) => for change in changes { sink.edit_draft(change.clone()) }
+                .Err(error) => error_line(printable("Failed to paste from clipboard: ${error.message}"))
+            }
+        }
+        .Shortcut(index) => {
+            // The last prompt may have been stopped, and its signal with it.
+            let cancel = typo.provider.Cancellation.new()
+            let ran: Result<(), typo.Error> = run_extension("Running a shortcut · Esc to stop", cancel, { => try agent.extension_shortcut(index, cancel, sink) })
+            if ran is .Err(error) {
+                editor.show_status(if cancel.aborted() { "Stopped the shortcut" } else { printable(error.message) })
+            }
+        }
+        .SessionCommand(_) | .DoubleEscape => {
+            let name: Option<str> = if event is .SessionCommand(named) {
+                .Some(named.clone())
+            } else if !agent.has_conversation_turns() {
+                // Someone leaving menus with Esc has nothing to go back to yet.
+                Option.None
+            } else {
+                match agent.settings.double_escape_action {
+                    "none" => Option.None
+                    "fork" => .Some("/fork")
+                    _ => .Some("/tree")
+                }
+            }
+            let .Some(command_name) = name else { return sink.take_editor_changes() }
+            session_command_event(mut editor, command_name, mut agent, args, sink, mut decisions, fullscreen)
+        }
+        .ToggleThinking | .ExpandTools => {
+            if (try toggle_view(mut editor, event == typo.terminal.EditorEvent.ToggleThinking, mut agent, fullscreen)) is .Err(error) {
+                editor.print_error(printable(error.message))
+            }
+        }
+        .UpdateReady => {
+            let note = typo.auto_update.take_notice() ?? "↻ New typo binary ready on disk · run /reload to switch without losing your session or subagents"
+            show_note(mut editor, fullscreen, typo.canvas.muted(note))
+        }
+        .IdleCompaction => {
+            // A switch, branch edit or changed setting invalidates the timer.
+            if move std.mem.replace(mut idle_plan, Option.None) is .Some(plan) {
+                let still = if typo.idle_compaction.Plan.for_turn(agent) is .Some(now) { now == plan } else { false }
+                if still {
+                    let cancel = sink.cancel.clone()
+                    let compacted: Result<Option<str>, typo.Error> = cancellable(cancel, { => try agent.compact_idle(sink) })
+                    if cancel.aborted() { reset_cancel(mut sink, signal_cancel) }
+                    match compacted {
+                        .Ok(.Some(path)) => editor.show_status("Compacted idle context. Work log saved to ${printable(path)}")
+                        .Ok(.None) => {}
+                        .Err(error) => editor.show_status("Idle compaction failed. ${printable(error.message)}")
+                    }
+                }
+            }
+        }
+        .CacheWarmed => {
+            if (try agent.publish_cache_warms(sink)) is .Err(error) { error_line(printable(error.message)) }
+        }
+        .RefreshHeader => {
+            // A live view only needs its messages replaced; the
+            // editor then draws it with the prompt in one frame.
+            if editor.has_viewport() {
+                editor.replace_header(viewport_messages(agent, fullscreen))
+            } else if (try editor.update_header(viewport_messages(agent, fullscreen))) is .Err(error) {
+                editor.print_error(printable(error.message))
+            }
+        }
+        .TerminalColors => {
+            let markdown = typo.interactive.markdown.Markdown.for_agent(agent)
+            editor.set_scrollbar(agent.settings.fullscreen_scrollbar, markdown.scrollbar_styles())
+            editor.set_border_color(typo.canvas.border_pair())
+            editor.markdown = .Some(move markdown)
+            editor.set_footer(typo.footer.Footer.from_agent(agent))
+            if fullscreen {
+                if (try editor.redraw_transcript(viewport_messages(agent, fullscreen))) is .Err(error) { error_line(printable(error.message)) }
+            }
+        }
+        .RefreshTranscript => {
+            if (try editor.redraw_transcript(viewport_messages(agent, fullscreen))) is .Err(error) { editor.print_error(printable(error.message)) }
+        }
+        .LoadTranscript => editor.set_transcript(viewport_messages(agent, fullscreen))
+        .CopyCode(pick) => {
+            match try copy_code(agent, if pick { "pick" } else { "" }, true) {
+                .Ok(_) => flush_notices(mut editor)
+                .Err(error) => editor.show_status(printable(error.message))
+            }
+        }
+        .CopyMessage => {
+            // The editor is live here: report through it, not stdout.
+            match try copy_message(agent, true) {
+                .Ok(_) => flush_notices(mut editor)
+                .Err(error) => editor.show_status(printable(error.message))
+            }
+        }
+        .Redraw => if fullscreen { show_document(agent) }
+        .SelectModel => {
+            if (try select_model(mut agent, args, fullscreen, "", sink)) is .Err(error) {
+                if fullscreen {
+                    let _ = try editor.redraw_transcript(viewport_messages(agent, fullscreen))
+                    editor.show_status(typo.canvas.error(printable(error.message)))
+                } else {
+                    error_line(printable(error.message))
+                }
+            } else {
+                redraw_full(mut editor, agent, fullscreen)
+            }
+        }
+        .CycleThinking => {
+            let level: Option<str> = if agent.connection is .Some(c) { typo.thinking.next(c.descriptor, c.thinking) } else { Option.None }
+            if level is .Some(level) {
+                let chosen = try select_thinking_level(mut agent, level, sink)
+                let kept = if chosen is .Ok(_) { try remember_thinking(mut agent) } else { chosen }
+                match kept {
+                    .Ok(_) => {
+                        if fullscreen {
+                            editor.show_status_replacing("Thinking level: ", "Thinking level: $level")
+                        } else {
+                            out_line("Thinking level: $level")
+                        }
+                    }
+                    .Err(error) => {
+                        if fullscreen {
+                            editor.show_status(typo.canvas.error(printable(error.message)))
+                        } else {
+                            error_line(printable(error.message))
+                        }
+                    }
+                }
+            } else if fullscreen {
+                editor.show_status("Current model does not support thinking")
+            } else {
+                out_line("Current model does not support thinking")
+            }
+        }
+        .CycleModel(direction) => {
+            match try cycle_model(mut agent, direction, sink) {
+                // Printed, full screen would paint over it.
+                .Ok(said) => if fullscreen { editor.show_status(said) } else { out_line(said) }
+                .Err(error) => error_line(printable(error.message))
+            }
+        }
+        .Dequeue => editor.show_dequeue_status(0)
+        .AbortTurn => {}
+    }
+    set_editor_state(mut editor, agent)
+    editor.set_footer(typo.footer.Footer.from_agent(agent))
+    sink.take_editor_changes()
+}
+
+/// Starts the pending hot reload: hands the state to the new program and replaces this one.
+priv fn reload_in_place(mut agent: typo.agent.Agent, args: typo.Args, mut editor: typo.editor.Editor, sink: typo.events.Events, pending_commands: std.VecDeque<str>, request: typo.hot_reload.HotReloadRequest, target_bin: str) needs { typo.Sys } fails { typo.Error } {
+    let session_path: Option<str> = .None
+    if agent.session is .Some(s) { session_path = .Some(s.path.clone()) }
+    let _ = agent.drain_cache_warms()
+    let subagent_state_path = agent.subagents.detach_for_reload()?
+    let active_agent: Option<str> = .None
+    if agent.active_agent is .Some(m) { active_agent = .Some(m.name.clone()) }
+    let active_coordinator: Option<str> = .None
+    if agent.active_coordinator is .Some(c) { active_coordinator = .Some(c.name.clone()) }
+    let composer_draft = reload_draft(sink.editor_context(), pending_commands)
+    let scheduled = agent.crons.with { mut crons => crons.to_handoff() }
+    let handoff = typo.hot_reload.HandoffState {
+        version: typo.hot_reload.HANDOFF_VERSION,
+        session_path: session_path.clone(),
+        cwd: agent.settings.shell.cwd.clone(),
+        original_args: args.raw_args.clone(),
+        subagent_state_path: move subagent_state_path,
+        active_agent: move active_agent,
+        active_coordinator: move active_coordinator,
+        composer_draft: move composer_draft,
+        scroll_offset: 0,
+        continue_prompt: request.continue_prompt.clone(),
+        reload_reason: request.reason.clone(),
+        reload_count_window: agent.reload_window.count,
+        reload_window_start_ms: agent.reload_window.window_start_ms,
+        last_error_diagnostic: .None,
+        scheduled: .Some(move scheduled),
+    }
+    // The new process reads the session file: write waiting entries first.
+    agent.flush_extension_entries(sink)?
+    let handoff_path = handoff.write_secure()?
+    let reexec_args = typo.hot_reload.build_reexec_args(args.raw_args, move session_path)
+    editor.dispose()
+    agent.close_claude()
+    typo.hot_reload.exec_replace(target_bin, reexec_args, handoff_path)?
+}
+
+/// The program a hot reload starts: the one asked for, else this one.
+priv fn reload_target(request: typo.hot_reload.HotReloadRequest) -> str needs { typo.Sys } fails { typo.Error } {
+    let current = try { std.os.self_path()? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    request.binary_path.clone() ?? move current
+}
+
+/// What the main loop does after a command handled the line.
+priv fn after_command(line: str, mut editor: typo.editor.Editor, mut agent: typo.agent.Agent, args: typo.Args, mut sink: typo.events.Events, mut fullscreen: bool, move session_id: Option<typo.json.Value>, move theme_before: Option<str>, dialogs_before: i64, mut pending_commands: std.VecDeque<str>) -> bool needs { typo.Sys } fails { typo.Error } {
+    let trimmed = typo.text.trim(line)
+    if trimmed == "/settings" {
+        if agent.settings.fullscreen != fullscreen {
+            fullscreen = agent.settings.fullscreen
+            if fullscreen && agent.settings.theme.is_none() && typo.rt.var("PI_CODING_AGENT_DIR").is_none() {
+                agent.settings.default_canvas = true
+            } else if !fullscreen {
+                agent.settings.default_canvas = false
+            }
+            let _ = typo.interactive.markdown.Markdown.for_agent(agent)
+            sink.set_fullscreen(fullscreen)
+            let capabilities = typo.terminal_image.effective_capabilities(fullscreen)
+            if (try agent.extension_commands().set_terminal_capabilities(typo.terminal_image.capabilities_json(move capabilities))) is .Err(error) {
+                error_line(printable(error.message))
+            }
+            editor.dispose()
+            typo.terminal_image.reset_image_lifecycle()
+            let shown = if fullscreen { "fullscreen" } else { "regular" }
+            out_line(" TUI mode: $shown")
+            editor = typo.editor.Editor.open(editor_mode(fullscreen))?
+            set_editor_state(mut editor, agent)
+            populate_history(mut editor, agent)
+            if fullscreen {
+                editor.show_initial_transcript(viewport_messages(agent, fullscreen))?
+            } else {
+                show_history(agent, fullscreen)
+            }
+        } else if fullscreen {
+            // What was printed (/help, a notice) stays through the settings screen.
+            if theme_before == agent.settings.theme {
+                editor.redraw_transcript_keeping_notes(viewport_messages(agent, fullscreen))?
+            } else {
+                editor.redraw_transcript_in_new_theme(viewport_messages(agent, fullscreen))?
+            }
+            flush_notices(mut editor)
+        }
+    }
+    let words = typo.text.words(trimmed)
+    let cmd_name = if words.len() > 0 { words[0].clone() } else { "" }
+    let sync_theme = match cmd_name {
+        "/theme" | "/provider" | "/connect" | "/disconnect" | "/setup" | "/login" | "/logout" | "/model" | "/free" | "/new" | "/clear" => true
+        _ => false
+    }
+    if sync_theme {
+        set_editor_look(mut editor, agent, typo.interactive.markdown.Markdown.for_agent(agent))
+    }
+    if move std.mem.replace(mut agent.pending_goal_prompt, Option.None) is .Some(goal_prompt) {
+        pending_commands.push_front(goal_prompt)
+    }
+    let needs_redraw = sync_theme
+        // Any dialog leaves the screen to be painted again.
+        || typo.modal.DRAWS.load() != dialogs_before
+        || trimmed.starts_with("!")
+        || match cmd_name {
+            "/compact" | "/scoped-models" | "/tools" | "/dream" | "/hive" | "/remote" | "/thinking" | "/resume" | "/tree" | "/panel" | "/tasks" | "/subagents" | "/shells" | "/peers" | "/agent" | "/mode" | "/tutorial" | "/card" | "/fork" | "/clone" | "/import" | "/export" | "/share" | "/trust" | "/bug" | "/llama" => true
+            _ => false
+        }
+    if fullscreen && needs_redraw {
+        // Commands that switch the session or branch, or reload the project
+        // (/trust), start from a fresh transcript; the rest only closed a
+        // dialog, so earlier notices stay.
+        let switches = match cmd_name {
+            "/resume" | "/tree" | "/fork" | "/clone" | "/import" | "/trust" => true
+            _ => false
+        }
+        let same_transcript = !switches && session_header_id(agent) == session_id
+        if !same_transcript {
+            editor.redraw_transcript(viewport_messages(agent, fullscreen))?
+        } else if theme_before == agent.settings.theme {
+            editor.redraw_transcript_keeping_notes(viewport_messages(agent, fullscreen))?
+        } else {
+            editor.redraw_transcript_in_new_theme(viewport_messages(agent, fullscreen))?
+        }
+        flush_notices(mut editor)
+    } else if fullscreen {
+        flush_notices(mut editor)
+    }
+    if trimmed == "/reload" {
+        editor.reload_bindings()
+        // Upstream rebuilds the chat from the session on reload,
+        // which is why earlier messages stay on screen.
+        if fullscreen {
+            editor.redraw_transcript(viewport_messages(agent, fullscreen))?
+            flush_notices(mut editor)
+            editor.show_status(reload_notice(agent))
+        }
+    }
+    if session_header_id(agent) != session_id {
+        populate_history(mut editor, agent)
+    }
+    if move agent.take_pending_hot_reload() is .Some(request) {
+        let target_bin = reload_target(request)?
+        reload_in_place(mut agent, args, mut editor, sink, pending_commands, request, target_bin)?
+        return true
+    }
+    false
+}
+
+/// A command failed: the error is shown where it stays readable.
+priv fn show_command_error(line: str, mut editor: typo.editor.Editor, agent: typo.agent.Agent, fullscreen: bool, error: str, dialogs_before: i64) needs { typo.Sys } {
+    let words = typo.text.words(line)
+    let cmd_name = if words.len() > 0 { words[0].clone() } else { "" }
+    let had_overlay = typo.modal.DRAWS.load() != dialogs_before || match cmd_name {
+        "/settings" | "/theme" | "/provider" | "/setup" | "/login" | "/logout" | "/model" | "/scoped-models" | "/favorites" | "/favourites" | "/dream" | "/resume" | "/tree" | "/panel" | "/tasks" | "/subagents" | "/shells" | "/peers" | "/agent" | "/mode" | "/tutorial" | "/card" | "/fork" | "/import" | "/trust" | "/bug" | "/llama" => true
+        _ => false
+    }
+    let explained: Option<str> = if agent.session is .Some(session) { typo.interactive.transcript.session_save_error(error, session.path) } else { Option.None }
+    let message = printable(explained.clone() ?? error.clone())
+    if fullscreen {
+        if had_overlay { let _ = try editor.redraw_transcript_keeping_notes(viewport_messages(agent, fullscreen)) }
+        flush_notices(mut editor)
+        // A bare eprintln lands inside the editor frame in fullscreen.
+        editor.show_status(typo.canvas.error(message))
+    } else {
+        // Margin only: the terminal wraps, and errors must stay copyable whole.
+        error_line(typo.canvas.error(" ${message.replace("\n", "\n ")}"))
+    }
+}
+
+/// A turn failed: the sound, the error in plain words and what to do next.
+priv fn report_turn_error(mut editor: typo.editor.Editor, agent: typo.agent.Agent, sink: typo.events.Events, fullscreen: bool, failed: str, was_cancelled: bool, tour_opening: bool) needs { typo.Sys } fails { typo.Error } {
+    if was_cancelled {
+        typo.sound.play(typo.sound.Cue.Press)
+    } else {
+        typo.sound.play(typo.sound.Cue.Error)
+    }
+    sink.set_terminal_progress(false)?
+    typo.working_indicator.active(false)?
+    // Without a model there is no key to look for, so say what to do instead.
+    let error = if agent.connection.is_none() && has_models(agent) {
+        "Choose a model with /model, then press Enter to send your message."
+    } else if agent.connection.is_none() && failed.starts_with("No API key found") {
+        "No model is connected yet. Run /login to connect a provider, then press Enter to send your message."
+    } else {
+        failed.clone()
+    }
+    typo.interactive.panel.open.tell_kept("The turn stopped with an error. Esc shows it in the chat.")
+    let plain: Option<str> = .None
+    if agent.session is .Some(session) { plain = typo.interactive.transcript.session_save_error(error, session.path) }
+    if plain.is_none() && agent.connection is .Some(c) { plain = typo.interactive.transcript.no_tools(error, c.model) }
+    if plain.is_none() { plain = typo.interactive.transcript.plain_error(error, endpoint(agent)) }
+    let lower = std.text.ascii_lower_str(error)
+    let next_step: Option<str> = if plain.is_some() || lower.contains(" /model") || lower.contains(" /login") || lower.contains(" /provider") {
+        Option.None
+    } else if lower.contains("401") || lower.contains("unauthorized") || lower.contains("invalid_api_key") || lower.contains("authentication_error") || lower.contains("user not found") {
+        .Some("The provider refused your key. Run /login to replace it.")
+    } else if (lower.contains("404") && lower.contains("model")) || lower.contains("model_not_found") || lower.contains("no longer available") {
+        .Some("This model is not available. Run /model to choose another.")
+    } else {
+        Option.None
+    }
+    if typo.terminal.process_signal() == 0 && !sink.already_rendered_error(error) {
+        let shown = printable(plain.clone() ?? error.clone())
+        let painted = if fullscreen {
+            let rows = typo.wrap.wrap_text_with_ansi(shown, std.num.max(terminal_width().saturating_sub(2), 1))
+            std.text.join([" ${typo.canvas.error(row)}" for row in rows], "\n")
+        } else {
+            // Margin only: the terminal wraps, and errors must stay copyable whole.
+            typo.canvas.error(" ${shown.replace("\n", "\n ")}")
+        }
+        editor.show_turn_error(painted)
+    }
+    // The tour's opening message was not typed by the reader: say what became of the tour.
+    let next_step: Option<str> = if tour_opening {
+        .Some("The tour needs a working model. Start it or pick another with /model, then type /tutorial again. /tutorial off leaves the tour.")
+    } else {
+        next_step.clone()
+    }
+    if typo.terminal.process_signal() == 0 && next_step is .Some(step) {
+        let tip = std.text.join([typo.canvas.warning(row) for row in typo.text.lines(notice_block(step))], "\n")
+        show_warning(mut editor, fullscreen, tip)
+    }
+}
+
+/// The last lines of a session: background commands are stopped, the screen is left behind
+/// and the way back is named.
+priv fn say_goodbye(args: typo.Args, agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } {
+    let stopped: Vec<str> = []
+    for shell in typo.background_shells.manager().list() {
+        if shell.status.is_running() { stopped.push(strip_ansi_and_controls(shell.command, false)) }
+    }
+    typo.background_shells.manager().stop_all()
+    // Upstream signal shutdown exits after terminal restore without the
+    // resume hint or exit transcript printed by an interactive quit.
+    let signalled = typo.terminal.process_signal() != 0
+    if !signalled && !agent.settings.exit_transcript && stdout_is_terminal() {
+        // Scroll what is on screen into the scrollback, then start clean: earlier shell
+        // output stays reachable.
+        let rows = terminal_dimensions().1
+        let scrolled = std.text.repeat("\n", rows)
+        out_text("\u{1b}[0m\u{1b}[$rows;1H$scrolled\u{1b}[H\u{1b}[2J")
+    }
+    if fullscreen {
+        // The regular-screen copy is a fresh component tree in Pi, so it gets
+        // fresh image IDs after the alternate screen's images are deleted.
+        typo.terminal_image.reset_image_lifecycle()
+        if agent.settings.exit_transcript && !signalled { show_history(agent, fullscreen) }
+    }
+    // stdin can reach EOF (or the terminal can disappear) before these final lines; a dead
+    // stdout must not turn an ordinary quit into a panic.
+    if !signalled {
+        out_line("Bye from Typo!")
+        if !stopped.is_empty() {
+            let count = background_commands(stopped.len())
+            out_line("Stopped $count: ${std.text.join(stopped, ", ")}")
+        }
+    }
+    if !signalled && agent.session is .Some(session) && path_is_file(session.path) {
+        let id: Option<str> = .None
+        if session.header.at("id").as_str() is .Some(found) && !found.is_empty() && args.session_dir.is_none() {
+            if (try typo.session.Session.directory(args, agent.settings.shell.cwd)) is .Ok(default_dir) {
+                let in_default = if (try std.path.parent(session.path)) is .Ok(parent) { parent == default_dir } else { false }
+                // In full: ids start with the time, so a short one also fits a session
+                // started within the same minute.
+                if in_default { id = .Some(found.clone()) }
+            }
+        }
+        if id is .Some(id) {
+            out_line("To resume this session: typo --session ${printable(id)}")
+        } else {
+            let quoted = session.path.replace("'", "'\\''")
+            out_line("To resume this session: typo --session '${printable(quoted)}'")
+        }
+    }
+}
+
+/// Whether settings.json exists but is not a JSON object.
+priv fn unreadable_settings() -> bool needs { typo.Sys } {
+    let .Ok(dir) = try typo.resources.agent_dir() else { return false }
+    if !path_exists(std.path.join(dir, "settings.json")) { return false }
+    match try typo.resources.config(dir, "settings.json") {
+        .Ok(v) => !v.is_object()
+        .Err(_) => true
+    }
+}
+
+priv fn close_herdr(mut herdr: Option<typo.freepi.herdr.Reporter>) needs { typo.Sys } {
+    if move std.mem.replace(mut herdr, Option.None) is .Some(taken) {
+        let reporter = move taken
+        reporter.dispose()
+    }
+}
+
+priv fn tutorial_active(agent: typo.agent.Agent) -> bool {
+    if agent.active_agent is .Some(m) { std.text.eq_ignore_ascii_case(m.name, "tutorial") } else { false }
+}
+
+priv fn command_listed(agent: typo.agent.Agent, bare: str) -> bool needs { typo.Sys } {
+    for c in agent.commands() {
+        if c.at("name").is(bare) { return true }
+    }
+    false
+}
+
+/// Whether the FreePi prompt may be sent: `None` when the person declined it.
+priv fn send_decision(mut agent: typo.agent.Agent, args: typo.Args, line: str, images: Vec<typo.json.Value>, mut sink: typo.events.Events, fullscreen: bool, mut decisions: Map<str, bool>, mut prepared: Option<(str, Vec<typo.json.Value>)>) -> Option<bool> needs { typo.Sys } fails { typo.Error } {
+    let claude = if agent.connection is .Some(c) { c.provider == typo.claude_code.PROVIDER } else { false }
+    if claude && !typo.claude_code.choose_sign_in()? { return .Some(false) }
+    if typo.interactive.freepi.active(agent) && !typo.resources.offline(args.offline) {
+        prepared = agent.prepare_interactive_prompt((line.clone(), images.clone()), mut sink)?
+        if prepared.is_none() { return Option.None }
+    }
+    let text: Option<str> = if prepared is .Some((prompt, _)) { .Some(prompt.clone()) } else { Option.None }
+    let send = typo.interactive.freepi.before_send(mut agent, args, mut text, sink, fullscreen, mut decisions)?
+    // The check may rewrite the prompt it was handed.
+    if text is .Some(changed) {
+        if move std.mem.replace(mut prepared, Option.None) is .Some((_, attached)) {
+            prepared = .Some((changed.clone(), attached.clone()))
+        }
+    }
+    .Some(send)
+}
+
+pub fn run(move agent: typo.agent.Agent, args: typo.Args, move prompts: Vec<str>, move images: Vec<typo.json.Value>, migrated_credentials: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    let agent = move agent
+    let images = move images
+    let usage = typo.plan_usage.Open {}
+    defer usage.dispose()
+    if both_terminals() { typo.claude_code.user_can_answer() }
+    let fullscreen = agent.settings.fullscreen
+    if args.tui_mode is .Some(mode) { fullscreen = mode == "fullscreen" }
+    agent.settings.fullscreen = fullscreen
+    agent.set_interactive_prompt_available(true)
+    typo.sound.set_interactive(true)
+    defer interactive_teardown()
+    typo.sound.set_level(agent.settings.sound)
+    typo.sound.play(typo.sound.Cue.Bloom)
+    let binary_fp = typo.hot_reload.BinaryFingerprint.capture_current()
+    agent.binary_fingerprint = binary_fp.clone()
+    typo.auto_update.start(typo.auto_update.Mode.resolve(agent.settings.auto_update.clone()))
+    let binary_update_notified = false
+    let resumed = take_reload_handoff(mut agent, args)
+    if resumed.notice.is_none() && prompts.is_empty() && !args.no_context_files {
+        if (try typo.freepi.shield_prompt.maybe_prompt(agent)) is .Err(error) {
+            error_line("Secret Shield preference unchanged. ${strip_ansi_and_controls(error.message, false)}")
+        }
+    }
+    let editor = typo.editor.Editor.open(editor_mode(fullscreen))?
+    defer editor.dispose()
+    set_editor_state(mut editor, agent)
+    editor.query_terminal_colors()?
+    editor.wait_for_terminal_colors()?
+    let theme_markdown = typo.interactive.markdown.Markdown.for_agent(agent)
+    set_editor_theme(mut editor, agent, theme_markdown)
+    editor.media_images = typo.interactive.transcript.Images.for_agent(agent)
+    editor.freepi_mode = typo.interactive.freepi.active(agent)
+    editor.set_padding_x(agent.settings.editor_padding_x)
+    editor.set_bottom_margin(agent.settings.fullscreen_bottom_margin)
+    editor.set_show_hardware_cursor(agent.settings.show_hardware_cursor)
+    editor.set_copy_on_select(agent.settings.fullscreen_copy_on_select)
+    editor.set_wheel_scroll_lines(agent.settings.fullscreen_wheel_scroll_lines)
+    if !migrated_credentials.is_empty() {
+        out_line("Migrated credentials to auth.json: ${std.text.join(migrated_credentials.clone(), ", ")}")
+    }
+    show_model_config_error(fullscreen, agent.permissions.settings_problem.clone(), agent.prompt_resources.providers, agent.settings.theme_files)?
+    for problem in typo.start_problems(agent) {
+        let problem = typo.canvas.warning(printable(problem))
+        startup_warning(fullscreen, problem.clone(), problem)
+    }
+    if agent.settings.show_startup_details && !agent.r#scope.is_empty() {
+        let names: Vec<str> = []
+        for entry in agent.r#scope {
+            let id = entry.model.at("id").as_str() ?? ""
+            names.push(if entry.level is .Some(level) { "$id:$level" } else { id.clone() })
+        }
+        let models = std.text.join(names, ", ")
+        let key = editor.model_cycle_label()
+        let hint = if key.is_empty() { "" } else { " ($key to cycle)" }
+        out_line("Model scope: ${printable(models)}$hint")
+    }
+    if !fullscreen && agent.settings.show_startup_header { out_line(builtin_header(agent)) }
+    if !fullscreen {
+        for (_, section) in typo.interactive.startup.details(agent) { out_line(section) }
+    }
+    prepare_startup_changelog(mut agent)
+    if !fullscreen && agent.settings.startup_changelog is .Some(notice) { out_line(notice) }
+    if agent.session.is_none() {
+        agent.session = .Some(typo.session.Session.memory(args.session_id.clone())?)
+    }
+    let sink = typo.events.Events.terminal(fullscreen, agent.settings.hide_thinking, agent.settings.show_cache_miss_notices)
+    if fullscreen && agent.settings.theme.is_none() && !unreadable_settings()
+        && args.tui_mode.is_none()
+        && args.use_theme.is_none()
+        && args.session.is_none()
+        && args.session_dir.is_none()
+        && !args.continue_session
+        && !args.resume
+        && !args.no_session
+        && !args.offline
+        && args.extension.is_empty()
+        && args.model.is_none()
+        && args.provider.is_none()
+        && prompts.is_empty()
+        && typo.rt.var("PI_CODING_AGENT_DIR").is_none()
+        && typo.rt.var("TYPO_SKIP_ONBOARDING").is_none() {
+        if (try typo.interactive.settings.onboarding_theme(mut agent, sink)) is .Err(error) {
+            error_line(printable(error.message))
+        }
+        let refreshed = typo.interactive.markdown.Markdown.for_agent(agent)
+        set_editor_theme(mut editor, agent, refreshed)
+    }
+    if (try ask_how_to_work(mut agent, resumed.notice.is_some())) is .Err(error) {
+        error_line(printable(error.message))
+    }
+    if fullscreen && prompts.is_empty() && !agent.has_conversation_turns() && !typo.modal.quit_requested() {
+        // Loads the theme colours the card asks about.
+        let _ = typo.interactive.markdown.Markdown.for_agent(agent)
+        typo.crew.show_release()?
+    }
+    populate_history(mut editor, agent)
+    if fullscreen {
+        editor.show_initial_transcript(viewport_messages(agent, fullscreen))?
+        flush_notices(mut editor)
+    } else {
+        show_history(agent, fullscreen)
+    }
+    // Fetch fd and rg if needed. Without this, search silently depends on the user's
+    // PATH even though Pi provisions its own copies.
+    typo.tools_manager.ensure_interactive()
+    // SIGTERM/SIGHUP: upstream disposes the session (session_shutdown) before
+    // restoring the terminal and exits 0. Keep the handle alive until the
+    // editor has been dropped below; the cell tracks cancel replacement.
+    let signal_cancel = typo.world.CellProviderCancellation.new(sink.cancel.clone())
+    let signal_handle = typo.terminal.install_signal_handler(signal_cancel, false)?
+    defer signal_handle.dispose()
+    let start = typo.json.object()
+    start.put("type", "session_start")
+    start.put("reason", "startup")
+    agent.session_event(move start, sink)?
+    typo.catalog.refresh_background(agent.prompt_resources.providers, args.offline)
+    editor.set_widget_host(agent.extension_commands().widget_host())
+    if editor.sync_header() { editor.update_header(viewport_messages(agent, fullscreen))? }
+    let initial: std.VecDeque<str> = std.VecDeque.new()
+    for prompt in move prompts { initial.push_back(move prompt) }
+    let decisions: Map<str, bool> = Map.new()
+    // A command submitted mid-turn runs as soon as the turn is over.
+    let pending_commands: std.VecDeque<str> = std.VecDeque.new()
+    let herdr: Option<typo.freepi.herdr.Reporter> = .None
+    defer close_herdr(mut herdr)
+    if args.import_source is .Some(source) { pending_commands.push_back("/import $source") }
+    let idle_plan: Option<typo.idle_compaction.Plan> = .None
+    if agent.args.permission_mode.is_none() {
+        keep_mode(mut agent, fullscreen)
+        flush_notices(mut editor)
+    }
+    if resumed.draft is .Some(draft) { sink.edit_draft(typo.events.EditorChange.Set(draft.clone())) }
+    if resumed.r#continue is .Some(cont) { pending_commands.push_back(continuation_as_prompt(cont.clone())) }
+    // The first-run choice leads straight to connecting that provider.
+    let first_run = typo.startup_session.FIRST_RUN.with { mut v => v.clone() }
+    if agent.connection.is_none() && first_run is .Some(provider) {
+        pending_commands.push_back(typo.text.trim_end("/login $provider"))
+    }
+    if pending_commands.is_empty()
+        && initial.is_empty()
+        && !agent.has_conversation_turns()
+        && agent.connection.is_some()
+        && tutorial_active(agent) {
+        pending_commands.push_back("Start the Typo interactive tutorial and show me the track menu.")
+    } else if pending_commands.is_empty()
+        && initial.is_empty()
+        && !agent.has_conversation_turns()
+        && agent.active_agent.is_none()
+        && !agent.freehand.enabled
+        && !args.resume
+        && !args.continue_session {
+        offer_tutorial(mut editor, agent, args, fullscreen)
+    }
+    if resumed.notice is .Some(notice) { show_note(mut editor, fullscreen, notice) }
+    let dream_tips = typo.freepi.dream.Suggestions {}
+    let clock = JournalClock { tick: typo.rt.Instant.now(), entry: .None }
+    // The message held back because its `@path` names no file; sent if submitted again.
+    let unsent_path: Option<str> = .None
+    // The message kept in the box while a provider was being connected.
+    let kept_message: Option<str> = .None
+    let asked_to_connect = false
+    // A line held because it looked like a mistyped command; Enter again sends it.
+    let held_command: Option<str> = .None
+    if agent.session is .Some(s) { clock.entry = .Some(s.leaf_id().to_owned()) }
+    let journal_bg_notice = typo.world.CellOptionStrStr.new(Option.None)
+    typo.modal.first_start_over()
+    while !sink.shutdown_requested() && typo.terminal.process_signal() == 0 && !typo.modal.quit_requested() {
+        let journaled = journal_bg_notice.with { mut slot => std.mem.replace(mut slot, Option.None) }
+        if journaled is .Some((path, msg)) {
+            let here = if agent.session is .Some(s) { s.path == path } else { false }
+            if here { show_note(mut editor, fullscreen, msg) }
+        }
+        journal_tick(mut clock, agent, args, journal_bg_notice)
+        if !binary_update_notified && !typo.auto_update.active() && typo.hot_reload.newer_binary(binary_fp.clone(), false).is_some() {
+            binary_update_notified = true
+            let note = typo.canvas.muted("↻ New typo binary ready on disk · run /reload to switch without losing your session or subagents")
+            show_note(mut editor, fullscreen, note)
+        }
+        if !typo.auto_update.active() && typo.auto_update.take_notice() is .Some(update) {
+            show_note(mut editor, fullscreen, typo.canvas.muted(update))
+        }
+        if dream_tips.check(agent, args) is .Some(tip) {
+            if fullscreen { editor.show_status(tip) } else { out_line(" $tip") }
+        }
+        agent.run_triggered_messages(mut sink)?
+        if agent.prompt_resources.resolved_project_trust && !decisions.contains(agent.settings.shell.cwd.clone()) {
+            decisions.insert(agent.settings.shell.cwd.clone(), agent.prompt_resources.trusted)
+        }
+        if typo.interactive.freepi.active(agent) {
+            if herdr is .Some(reporter) {
+                reporter.switch(agent.session.clone())
+            } else {
+                herdr = typo.freepi.herdr.Reporter.start(agent.session.clone())
+            }
+        } else {
+            close_herdr(mut herdr)
+            typo.freepi.dream.stop()
+            if typo.freepi.video_notify.active() { typo.freepi.video_notify.stop() }
+            typo.freepi.rooms.stop()
+            typo.freepi.recap.shutdown(false)
+        }
+        if typo.interactive.panel.open.take_asked() is .Some(asked) { pending_commands.push_back(asked.clone()) }
+        // The panel was open when a turn or a scheduled prompt took over: go back to it.
+        if pending_commands.is_empty()
+            && initial.is_empty()
+            && typo.interactive.panel.open.kept()
+            && !(agent.crons.with { mut crons => crons.has_due(typo.session.millis()) }) {
+            pending_commands.push_back("/panel")
+        }
+        let initial_prompt: Option<str> = if pending_commands.is_empty() { initial.pop_front() } else { Option.None }
+        let run_as_shell = false
+        // A prompt from the command line is text for the model, even when it starts with `!`.
+        let from_command_line = initial_prompt.is_some()
+        let line = ""
+        if move initial_prompt is .Some(prompt) {
+            line = move prompt
+        } else {
+            out_text("")
+            let markdown = typo.interactive.markdown.Markdown.for_agent(agent)
+            set_editor_theme(mut editor, agent, markdown)
+            editor.media_images = typo.interactive.transcript.Images.for_agent(agent)
+            editor.freepi_mode = typo.interactive.freepi.active(agent)
+            editor.set_padding_x(agent.settings.editor_padding_x)
+            editor.set_bottom_margin(agent.settings.fullscreen_bottom_margin)
+            editor.set_show_hardware_cursor(agent.settings.show_hardware_cursor)
+            editor.set_copy_on_select(agent.settings.fullscreen_copy_on_select)
+            editor.set_wheel_scroll_lines(agent.settings.fullscreen_wheel_scroll_lines)
+            editor.markdown = .Some(move markdown)
+            editor.commands = typo.editor_completion.Catalog.load(agent)
+            editor.set_shortcuts(agent.extension_commands().shortcuts)
+            editor.set_widget_host(agent.extension_commands().widget_host())
+            set_editor_state(mut editor, agent)
+            editor.set_footer(typo.footer.Footer.from_agent(agent))
+            // Built-in help only emits a notice. When it is the last queued
+            // command, send it with the resumed draft instead of clearing the
+            // screen separately. Extension commands own their own terminal I/O.
+            if !fullscreen && initial.is_empty() && pending_commands.len() == 1 {
+                let help = if pending_commands.front() is .Some(front) { builtin_help(front, agent) } else { false }
+                if help {
+                    let _ = pending_commands.pop_front()
+                    editor.queue_line(notice_block(slash_help_text()))
+                }
+            }
+            if asked_to_connect && agent.connection.is_some() {
+                asked_to_connect = false
+                editor.drop_status("Connect a provider to send")
+            }
+            let edited: Option<str> = .None
+            if move pending_commands.pop_front() is .Some(queued) {
+                // No prompt draw follows: clear a finished turn's frame
+                // before the command prints where it stood.
+                editor.flush_erase()
+                edited = .Some(move queued)
+            } else {
+                let shutdown = sink.shutdown_handle()
+                let changes = sink.take_editor_changes()
+                let external = agent.settings.external_editor.clone()
+                let warming = agent.cache_warmer.monitor()
+                let window: Option<typo.idle_compaction.Window> = if idle_plan is .Some(plan) { .Some(plan.window) } else { Option.None }
+                let typed_line = editor.read(
+                    move changes,
+                    external,
+                    { => shutdown.load() || typo.terminal.process_signal() != 0 || typo.interactive.panel.open.asked() },
+                    { => warming.call() },
+                    window,
+                    { e, move event, move before, move after => editor_event(mut e, move event, before, after, mut agent, args, mut sink, mut images, mut idle_plan, mut decisions, fullscreen, signal_cancel) },
+                )?
+                // Asked in the panel: send that first. The editor keeps the draft.
+                if typed_line.is_none() && typo.interactive.panel.open.asked() {
+                    sink.set_editor_cursor("", "")
+                    continue
+                }
+                // The editor is empty now; what its events last reported is stale.
+                sink.set_editor_cursor("", "")
+                edited = move typed_line
+            }
+            let .Some(entered) = move edited else {
+                out_text("\n")
+                break
+            }
+            let cut: str = "$entered"
+            while cut.ends_with("\r") || cut.ends_with("\n") { cut = cut[0..cut.len() - 1] }
+            line = canonical_command(cut)
+            let trimmed = typo.text.trim(line)
+            if trimmed.is_empty() { continue }
+            if trimmed == "/debug" {
+                if (try write_debug_log(mut editor, agent, fullscreen, "", "")) is .Err(error) {
+                    error_line("Could not write debug log: ${printable(error.message)}")
+                }
+                continue
+            }
+            if trimmed == "/hotkeys" {
+                // Through the notice path, so a resize keeps it like other command output.
+                emit_notice(fullscreen, editor.hotkeys_text())
+                flush_notices(mut editor)
+                continue
+            }
+            // Leaving plan mode, or a bare /plan, is answered here, not by the model.
+            let planning = false
+            if agent.session is .Some(session) { planning = typo.builtin_files.planning(session.branch_entries()) }
+            // An extension that registers /plan keeps it.
+            if (typo.builtin_files.plan_off(line) || trimmed == "/plan") && agent.extension_commands().resolve(line).is_none() {
+                let notice = if planning {
+                    match try agent.receive_custom_message(typo.builtin_files.plan_off_note(), typo.json.Value.Null, false) {
+                        .Ok(_) => "Plan mode is off. Nothing is built from that plan unless you ask."
+                        .Err(error) => printable(error.message)
+                    }
+                } else if trimmed == "/plan" {
+                    "What should Typo plan? Type /plan and then what to build."
+                } else {
+                    "Typo is not planning."
+                }
+                emit_notice(fullscreen, move notice)
+                flush_notices(mut editor)
+                continue
+            }
+            if trimmed.starts_with("/plan ") {
+                emit_notice(fullscreen, "Planning first: Typo is asked to change nothing until you agree. Then say \"build it\", or what to change. /plan off stops planning.")
+                flush_notices(mut editor)
+            }
+            if exit_word(line) {
+                // Leaving stops agents and background commands, and stopping asks first.
+                let agents = agent.subagents.running_agents()
+                let shells = typo.background_shells.manager().running_count()
+                if running_work(agents, shells) is .Some(work) {
+                    if !typo.session_picker.confirm_leaving("Exit Typo? $work will be stopped.")? { continue }
+                }
+                break
+            }
+            let session_id = session_header_id(agent)
+            let theme_before = agent.settings.theme.clone()
+            let dialogs_before = typo.modal.DRAWS.load()
+            // In the editor a `!command` runs like a turn: live, inside the conversation.
+            let handled: Result<bool, typo.Error> = if shell_script(line).is_some() {
+                .Ok(false)
+            } else {
+                try command(line, mut agent, args, mut decisions, fullscreen, sink)
+            }
+            if sink.cancel.aborted() { reset_cancel(mut sink, signal_cancel) }
+            if typo.terminal.process_signal() != 0 { break }
+            match handled {
+                .Ok(true) => {
+                    if after_command(line, mut editor, mut agent, args, mut sink, mut fullscreen, move session_id, move theme_before, dialogs_before, mut pending_commands)? {
+                        return
+                    }
+                    continue
+                }
+                .Err(error) => {
+                    show_command_error(line, mut editor, agent, fullscreen, error.message, dialogs_before)
+                    continue
+                }
+                .Ok(false) => {
+                    let trimmed = typo.text.trim(line)
+                    let words = typo.text.words(trimmed)
+                    let cmd_word = if words.len() > 0 { words[0].clone() } else { trimmed.clone() }
+                    let bare = typo.text.strip_prefix(cmd_word, "/") ?? ""
+                    let builtin = is_builtin_name(bare)
+                    if reject_invalid_typo_command_args(trimmed) is .Some(msg) && agent.extension_commands().resolve(trimmed).is_none() {
+                        show_warning(mut editor, fullscreen, typo.canvas.warning(msg))
+                        continue
+                    }
+                    let known_command = builtin
+                        || typo.editor_completion.builtin_names().contains(bare)
+                        || agent.accepts_guide_command(trimmed)
+                        || command_listed(agent, bare)
+                    let bare_single_slash = !trimmed.contains("\n") && trimmed == cmd_word && !bare.is_empty() && !bare.contains("/")
+                    let suggestion: Option<str> = .None
+                    if !known_command && !trimmed.contains("\n") && !bare.is_empty() && !bare.contains("/") {
+                        let others: Vec<str> = []
+                        for c in agent.commands() {
+                            if c.at("name").as_str() is .Some(name) { others.push(name.clone()) }
+                        }
+                        suggestion = unknown_command(bare, others)
+                    }
+                    let confirmed = if move std.mem.replace(mut held_command, Option.None) is .Some(held) { held == line } else { false }
+                    if (agent.connection.is_none() || bare_single_slash || suggestion.is_some())
+                        && !confirmed
+                        && trimmed.starts_with("/")
+                        && !trimmed.starts_with("//")
+                        && !known_command
+                        && agent.extension_commands().resolve(trimmed).is_none() {
+                        // What was typed after it stays in the box to be corrected.
+                        if trimmed != cmd_word { sink.edit_draft(typo.events.EditorChange.Set(line.clone())) }
+                        let msg = suggestion.clone() ?? "Unknown command \"$cmd_word\". Type /help to see commands."
+                        // More than a name may be a message that happens to start with a
+                        // slash: it is held once, and a second Enter sends it as it is.
+                        if trimmed != cmd_word && agent.connection.is_some() {
+                            held_command = .Some(line.clone())
+                            msg.push(" Press Enter again to send it as a message.")
+                        }
+                        show_warning(mut editor, fullscreen, typo.canvas.warning(msg))
+                        continue
+                    }
+                    if !line.starts_with("/") && !line.starts_with("!") {
+                        let again = if unsent_path is .Some(held) { held == line } else { false }
+                        if !again && missing_attachment(line, agent.settings.shell.cwd) is .Some(path) {
+                            unsent_path = .Some(line.clone())
+                            sink.edit_draft(typo.events.EditorChange.Set(line.clone()))
+                            let said = notice_block("No file at ${printable(path)}. Fix the path, or press Enter again to send it as plain text.")
+                            show_warning(mut editor, fullscreen, typo.canvas.warning(said))
+                            continue
+                        }
+                    }
+                    run_as_shell = shell_script(line).is_some()
+                }
+            }
+        }
+        let tour_opening = line.starts_with("Start the Typo interactive tutorial")
+        sink.hide_thinking = agent.settings.hide_thinking
+        sink.transcript_display = agent.settings.transcript_display
+        let free = if agent.connection is .Some(c) { typo.freepi.is_freepi_provider(c.provider) } else { false }
+        sink.transcript_display.with { mut display => display.freepi = free }
+        let found_endpoint = endpoint(agent)
+        let attempts = agent.settings.retry.attempts()
+        sink.transcript_display.with { mut display => {
+            display.endpoint = found_endpoint.clone()
+            display.attempts = attempts
+        } }
+        sink.set_transcript_renderers(agent)
+        // Upstream resets the abort controller for every prompt, so a turn
+        // escaped earlier must not poison this one.
+        reset_cancel(mut sink, signal_cancel)
+        let ran_turn = false
+        IN_COMMAND.store(true)
+        let label: Option<str> = .None
+        if agent.extension_commands().resolve(line) is .Some((name, _)) { label = .Some("Running /${printable(name)} · Esc to stop") }
+        let handled: Result<bool, typo.Error> = if label is .Some(running) {
+            let cancel = sink.cancel.clone()
+            let ran: Result<bool, typo.Error> = run_extension(running, cancel, { => try agent.handle_prompt_command(line, mut sink) })
+            if cancel.aborted() && ran.is_err() {
+                // `replacen("Running", "Stopped", 1)`: the label starts with it.
+                emit_notice(fullscreen, "Stopped${running[7..]}".replace(" · Esc to stop", ""))
+                .Ok(true)
+            } else {
+                ran
+            }
+        } else {
+            try agent.handle_prompt_command(line, mut sink)
+        }
+        IN_COMMAND.store(false)
+        let failure: Option<str> = .None
+        match handled {
+            // Local commands (e.g. /mcp, extension commands with custom UI) can open
+            // selectors and clear the alternate screen; redraw fullscreen cleanly on return.
+            .Ok(true) => redraw_full(mut editor, agent, fullscreen)
+            .Err(error) => {
+                redraw_full(mut editor, agent, fullscreen)
+                failure = .Some(error.message.clone())
+            }
+            .Ok(false) => {
+                // With nothing connected the message cannot go anywhere yet: connect first, keep it.
+                // A `!command` needs no provider.
+                if !run_as_shell && agent.connection.is_none() && !has_models(agent) && both_terminals() {
+                    let connected = try typo.interactive.provider_setup.connect(mut agent, args, sink)
+                    // `/login` typed after the kept message was meant for this list, not the model.
+                    let kept = without_typed_command(line, kept_message.clone())
+                    sink.edit_draft(typo.events.EditorChange.Set(kept.clone()))
+                    kept_message = .Some(move kept)
+                    match connected {
+                        // Saving a server without a model leaves nothing to send to yet.
+                        .Ok(true) => if agent.connection.is_none() {
+                            emit_notice(fullscreen, "Your message is still in the box. It needs a model first: clear the box (Ctrl+C) and load one in /provider.")
+                        } else {
+                            emit_notice(fullscreen, "Your message is still in the box. Press Enter to send it.")
+                        }
+                        .Ok(false) => {
+                            asked_to_connect = true
+                            emit_notice(fullscreen, "Connect a provider to send your message. Press Enter to see the list again.")
+                        }
+                        .Err(error) => emit_notice(fullscreen, printable(error.message))
+                    }
+                    redraw_full(mut editor, agent, fullscreen)
+                    continue
+                }
+                // Connected, but no model chosen: nothing is sent, so nothing joins the chat.
+                if !run_as_shell && !typo.text.trim_start(line).starts_with("/") && agent.connection.is_none() && has_models(agent) && both_terminals() {
+                    sink.edit_draft(typo.events.EditorChange.Set(move line))
+                    emit_notice(fullscreen, "Your message is still in the box. Choose a model with Ctrl+L, then press Enter.")
+                    if fullscreen {
+                        let _ = try editor.redraw_transcript_keeping_notes(viewport_messages(agent, fullscreen))
+                        flush_notices(mut editor)
+                    }
+                    continue
+                }
+                if run_as_shell {
+                    let turn = try typo.turn_input.run(mut agent, mut sink, mut editor, line.clone(), true, [], Option.None)
+                    if fullscreen {
+                        let _ = try editor.redraw_transcript_keeping_notes(viewport_messages(agent, fullscreen))
+                        flush_notices(mut editor)
+                    }
+                    match turn {
+                        .Ok(turn) => {
+                            for queued in turn.commands { pending_commands.push_back(queued.clone()) }
+                            if turn.result is .Err(error) { failure = .Some(error.message.clone()) }
+                        }
+                        .Err(error) => failure = .Some(error.message.clone())
+                    }
+                } else {
+                    if herdr is .Some(h) { h.blocked() }
+                    let prepared: Option<(str, Vec<typo.json.Value>)> = .None
+                    // `None`: the prompt was declined.
+                    let decision: Result<Option<bool>, typo.Error> = try send_decision(mut agent, args, line, images, mut sink, fullscreen, mut decisions, mut prepared)
+                    if herdr is .Some(h) { h.unblocked() }
+                    if decision is .Ok(.None) {
+                        images = []
+                        continue
+                    }
+                    if !(decision is .Ok(.Some(true))) {
+                        agent.discard_prepared_guide()
+                        typo.freepi.rooms.busy(true)
+                        // A goal whose first message was not sent has not started: give the command back.
+                        let unstarted: Option<str> = agent.goal.with { mut held =>
+                            if held is .Some(goal) && goal.initial_prompt() == line { .Some("/goal --max ${goal.max_continuations} ${goal.objective}") } else { Option.None }
+                        }
+                        if unstarted.is_some() {
+                            let _ = typo.tasks_loop.cancel_goal(agent.todos, agent.goal)
+                            agent.save_cancelled_goal()?
+                            emit_notice(fullscreen, "The goal has not started. Press Enter to try again.")
+                        }
+                        sink.edit_draft(typo.events.EditorChange.Set(unstarted.clone() ?? line.clone()))
+                        if decision is .Err(error) { emit_notice(fullscreen, strip_ansi_and_controls(error.message, true)) }
+                        redraw_full(mut editor, agent, fullscreen)
+                        continue
+                    }
+                    ran_turn = true
+                    typo.sound.play_max(typo.sound.Cue.Click)
+                    if herdr is .Some(h) { h.busy() }
+                    if typo.freepi.rooms.active() {
+                        typo.freepi.rooms.busy(false)
+                        // Share only the submitted line, never expanded files or image data.
+                        typo.freepi.rooms.output(typo.freepi.rooms.OutputKind.UserPrompt, typo.freepi.ads.redact_secrets(line))
+                    }
+                    let unsent: Option<str> = if agent.connection.is_none() { .Some(line.clone()) } else { Option.None }
+                    let expanded = agent.settings.transcript_display.with { mut display => display.expanded }
+                    let sent_images = std.mem.replace(mut images, [])
+                    let turn = try typo.turn_input.run(mut agent, mut sink, mut editor, line.clone(), !from_command_line, move sent_images, move prepared)
+                    // Ctrl+O during the turn changed only later calls. Apply it to the earlier ones.
+                    let expanded_now = agent.settings.transcript_display.with { mut display => display.expanded }
+                    if expanded_now != expanded {
+                        let _ = try editor.redraw_transcript(viewport_messages(agent, fullscreen))
+                    }
+                    // With no model the message went nowhere: put it back in the editor.
+                    if unsent is .Some(text) && turn is .Ok(done) && done.result.is_err() {
+                        sink.edit_draft(typo.events.EditorChange.Set(text.clone()))
+                    }
+                    if herdr is .Some(h) { h.settled() }
+                    match turn {
+                        .Ok(turn) => {
+                            for queued in turn.commands { pending_commands.push_back(queued.clone()) }
+                            if turn.result is .Err(error) { failure = .Some(error.message.clone()) }
+                        }
+                        .Err(error) => failure = .Some(error.message.clone())
+                    }
+                }
+            }
+        }
+        typo.freepi.rooms.busy(true)
+        if ran_turn {
+            // A session that cannot be written must not take the typed text down with it.
+            // `/goal clear` typed during the turn.
+            if (try agent.save_cancelled_goal()) is .Err(error) {
+                emit_notice(fullscreen, printable("Could not save the cleared goal: ${error.message}"))
+            }
+            if (try remember_mode(mut agent)) is .Err(error) {
+                emit_notice(fullscreen, printable("Could not save the permission mode: ${error.message}"))
+            }
+            typo.interactive.freepi.tell_checkpoint(agent, fullscreen)
+            typo.interactive.freepi.tell_no_undo(agent, fullscreen)
+            // A proposal that completed during a turn must wait for explicit
+            // review. Do not open a selector over the resumed editor.
+            if typo.freepi.dream.ready() {
+                match try typo.freepi.dream.poll(agent, false) {
+                    .Ok(.Some(message)) => emit_notice(fullscreen, strip_ansi_and_controls(message, true))
+                    .Ok(.None) => {}
+                    .Err(error) => emit_notice(fullscreen, printable(error.message))
+                }
+            }
+            let codex = if agent.connection is .Some(connection) { connection.provider == typo.plan_usage.CODEX } else { false }
+            if codex { typo.plan_usage.refresh_codex(agent.prompt_resources.providers, args.offline) }
+            // An answer proves the key, whatever could be checked when it was pasted.
+            if failure.is_none() && !sink.cancel.aborted() && agent.connection is .Some(connection) {
+                let _ = try typo.interactive.provider_setup.mark_key(connection.provider, true)
+            }
+            idle_plan = if failure.is_none() && !sink.cancel.aborted() && pending_commands.is_empty() {
+                typo.idle_compaction.Plan.for_turn(agent)
+            } else {
+                Option.None
+            }
+            // Fullscreen queues notices; show them now, not after the next command.
+            flush_notices(mut editor)
+        }
+        let was_cancelled = sink.cancel.aborted()
+        if failure is .Some(failed) {
+            report_turn_error(mut editor, agent, sink, fullscreen, failed, was_cancelled, tour_opening)?
+        } else if was_cancelled {
+            typo.sound.play(typo.sound.Cue.Press)
+        } else if ran_turn {
+            typo.sound.play(typo.sound.Cue.Success)
+        }
+        if sink.cancel.aborted() { reset_cancel(mut sink, signal_cancel) }
+        if move agent.take_pending_hot_reload() is .Some(request) {
+            let target_bin = reload_target(request)?
+            match try typo.hot_reload.verify_binary(target_bin) {
+                .Ok(_) => {
+                    reload_in_place(mut agent, args, mut editor, sink, pending_commands, request, target_bin)?
+                    return
+                }
+                .Err(err) => show_warning(mut editor, fullscreen, typo.canvas.error("Hot-reload aborted: ${err.message}"))
+            }
+        }
+    }
+    let _ = agent.drain_cache_warms()
+    agent.note_agents_stopped_by_close()
+    let shutdown_event = typo.json.object()
+    shutdown_event.put("type", "session_shutdown")
+    shutdown_event.put("reason", "quit")
+    agent.session_event(move shutdown_event, sink)?
+    // The editor holds the manager too, so its Drop cannot be relied on to clean up.
+    agent.subagents.shutdown()
+    editor.dispose()
+    say_goodbye(args, agent, fullscreen)
+}
 
