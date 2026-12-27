@@ -1,6 +1,141 @@
 namespace typo.catalog.availability
 
-pub fn provider_auth(provider: str, cfg: typo.json.Value, record: typo.json.Value, virtuals: typo.json.Value, registry: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn check_cancel(cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    if cancel.aborted() { fail typo.Error.new("Request was aborted") }
+}
 
-pub fn available_of_type(kind: str, move provider: Option<str>, snapshot: typo.json.Value, registry: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn resolved(spec: str, env: typo.json.Value) -> bool needs { typo.Sys } {
+    let value = try typo.connection.resolve_value(spec, env, true)
+    if value is .Ok(v) { !v.is_empty() } else { false }
+}
+
+/// The body of the thread that runs a stored `!command` key.
+pub fn report_stored_key(spec: str, done: typo.world.ChanBool) needs { typo.Sys } {
+    let _ = done.send(resolved(spec, typo.json.Value.Null))
+}
+
+priv fn stored_key(record: typo.json.Value, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } fails { typo.Error } {
+    if !record.at("type").is("api_key") { return false }
+    let .Some(spec) = record.at("key").as_str() else { return false }
+    if !spec.starts_with("!") { return resolved(spec, record.at("env").value()) }
+    // The command cache and its timeout belong to credential storage. The caller
+    // may cancel its wait while a bounded command completes for another consumer.
+    let done = typo.world.ChanBool.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.StoredKey(spec.clone(), done))
+    while true {
+        check_cancel(cancel)?
+        match done.recv_timeout(20_000_000) {
+            .Ok(result) => { return result }
+            .Err(e) => match e {
+                .Empty => {}
+                .Disconnected => { fail typo.Error.new("receiving on a closed channel") }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the environment holds a usable value for `name`.
+priv fn present(name: str) -> bool needs { typo.Sys } {
+    let .Some(value) = typo.rt.var(name) else { return false }
+    !value.is_empty() && !typo.connection.is_claude_subscription_token(value)
+}
+
+priv fn routed(provider: str, vars: typo.json.Value) -> bool needs { typo.Sys } {
+    let route = try typo.cloudflare.Route.load(provider, vars)
+    route is .Ok(_)
+}
+
+pub fn provider_auth(provider: str, cfg: typo.json.Value, record: typo.json.Value, virtuals: typo.json.Value, registry: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } fails { typo.Error } {
+    if provider == typo.claude_code.PROVIDER {
+        return typo.catalog.has_credentials(provider, cfg, record, false)
+    }
+    let runtime = registry.api_key(provider).is_some()
+    // A runtime API key replaces the whole stored credential for this provider.
+    let record: typo.json.Value = if runtime { typo.json.Value.Null } else { record.clone() }
+    let kind = typo.connection.stored_kind(record)
+    if kind == typo.connection.StoredKind.OAuth { return typo.extensions.oauth.supported(provider, cfg) }
+    // A truthy record that is not a recognized credential still owns the
+    // provider, so ambient environment credentials are not consulted for it.
+    if kind == typo.connection.StoredKind.Unusable { return false }
+    let builtin = typo.catalog.chat_group(provider).is_some() || typo.catalog.is_additional_provider(provider)
+    if !builtin && cfg.is_null() { return !virtuals.is_empty() }
+    let has_api_auth = cfg.at("apiKey").is_string()
+        || (provider != "openai-codex" && (builtin || !cfg.at("oauth").is_object()))
+    if !has_api_auth { return false }
+    let has_key = runtime || stored_key(record, cancel)?
+    if provider == typo.timp.ID { return has_key || typo.timp.is_configured() }
+    if provider == typo.llama.ID && (cfg.at("llamaRouter").as_bool() ?? false) && !cfg.at("apiKey").is_string() {
+        let client = try typo.llama.Client.configured(record)
+        return if client is .Ok(c) { c.is_some() } else { false }
+    }
+    // Configured providers expose a check method. A stored key takes priority;
+    // unexecuted models.json command keys and resolved templates pass that check.
+    if cfg.is_object() {
+        if has_key { return true }
+        if kind == typo.connection.StoredKind.Absent && !runtime && cfg.at("apiKey").as_str() is .Some(spec) {
+            return typo.connection.configured(spec, typo.json.Value.Null)
+        }
+    }
+    let vars = record.at("env").value()
+    if has_key { return routed(provider, vars) }
+    let ambient: Option<str> = if cfg.at("oauth").is("radius") { .Some("RADIUS_API_KEY") } else { typo.catalog.env_name(provider) }
+    if ambient is .Some(name) && present(name) { return routed(provider, vars) }
+    match provider {
+        "free-pi" | "free-pi-defense" | "free-pi-private" => {
+            let dir = try typo.resources.agent_dir()
+            if dir is .Ok(d) { typo.freepi.credentials.load_credential(d, typo.freepi.base_url()).is_some() } else { false }
+        }
+        "amazon-bedrock" => !(vars.at("AWS_PROFILE").as_str() ?? "").is_empty()
+            || present("AWS_PROFILE")
+            || present("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+            || present("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+            || present("AWS_WEB_IDENTITY_TOKEN_FILE")
+            || (present("AWS_ACCESS_KEY_ID") && present("AWS_SECRET_ACCESS_KEY"))
+        "google-vertex" => typo.vertex_auth.Credentials.discover(vars).is_some()
+        "anthropic" => present("ANTHROPIC_AUTH_TOKEN")
+            || present("ANTHROPIC_OAUTH_TOKEN")
+            || (present("ANTHROPIC_FEDERATION_RULE_ID")
+                && present("ANTHROPIC_ORGANIZATION_ID")
+                && present("ANTHROPIC_IDENTITY_TOKEN_FILE"))
+        _ => false
+    }
+}
+
+pub fn available_of_type(kind: str, move provider: Option<str>, snapshot: typo.json.Value, registry: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    check_cancel(cancel)?
+    let dir = typo.resources.agent_dir()?
+    let configs = registry.disk_config(dir)
+    let registrations = registry.entries.get()
+    if registry.llama && !registrations.has_key(typo.llama.ID) {
+        typo.llama.restore(dir, typo.catalog.cached_catalogs(dir), mut configs)?
+    }
+    for (id, registration) in registrations.entries() {
+        configs.edit("providers") { mut providers =>
+            providers.edit(id) { mut target => typo.catalog.overlay(mut target, registration) }
+        }
+    }
+    let auth = typo.resources.usable_auth_config(dir)?
+    let virtuals = registry.virtuals.get()
+    let available: Set<str> = Set.new()
+    for (id, _) in snapshot.at("providers").entries() {
+        if provider is .Some(p) && p != id { continue }
+        check_cancel(cancel)?
+        if provider_auth(id, configs.at("providers").at(id).value(), auth.at(id).value(), virtuals.at(id).value(), registry, cancel)? {
+            let _ = available.insert(id.clone())
+        }
+    }
+    let allowed = typo.catalog.copilot_models("github-copilot", auth.at("github-copilot").value(), registry.api_key("github-copilot").is_some())
+    check_cancel(cancel)?
+    let models = typo.catalog.snapshot_models_of_type(snapshot, kind) { p => available.contains(p) }
+    if kind == "chat" && allowed is .Some(ids) {
+        models.retain { model =>
+            !model.at("provider").is("github-copilot")
+                || model.at("api").is("pi-virtual")
+                || (model.at("id").as_str() is .Some(id) && ids.contains(id))
+        }
+    }
+    check_cancel(cancel)?
+    models
+}
 

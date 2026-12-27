@@ -1,10 +1,46 @@
 namespace typo.cache_warmer
 
-pub fn prompt_tokens(usage: typo.json.Value) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn prompt_tokens(usage: typo.json.Value) -> u64 needs { typo.Sys } {
+    let total: u64 = 0
+    for k in ["input", "cacheRead", "cacheWrite"] { total = total.saturating_add(usage.at(k).as_u64() ?? 0) }
+    total
+}
 
-pub fn lifetime(descriptor: typo.json.Value) -> u64 needs { typo.Sys } { typo.todo() }
+priv fn price(model: typo.json.Value, k: str) -> f64 { (model.at("cost").at(k).as_f64() ?? 0.0) / 1000000.0 }
 
-pub fn delay(ttl: u64) -> Option<u64> { typo.todo() }
+priv fn decision(model: typo.json.Value, tokens: u64, idle: bool) -> typo.json.Value {
+    let read = tokens.to_f64() * price(model, "cacheRead")
+    let write = price(model, "cacheWrite")
+    let miss = tokens.to_f64() * (if write > 0.0 { write } else { price(model, "input") })
+    let miss_cost = std.f64.max(miss - read, 0.0)
+    let warm = read + price(model, "output")
+    let probability = if idle { 0.15f64 } else { 1.0f64 }
+    let savings = probability * miss_cost - warm
+    let d = typo.json.object()
+    d.put("phase", if idle { "idle" } else { "streaming" })
+    d.put("warmCost", warm)
+    d.put("missCost", miss_cost)
+    d.put("continuationProbability", probability)
+    d.put("expectedSavings", savings)
+    d.put("economicsAvailable", tokens > 0 && (read > 0.0 || miss > 0.0))
+    d.put("action", if savings >= 0.05 { "warm" } else { "stop" })
+    d
+}
+
+pub fn lifetime(descriptor: typo.json.Value) -> u64 needs { typo.Sys } {
+    lifetime_for(descriptor, (typo.rt.var("PI_CACHE_RETENTION") ?? "") == "long")
+}
+
+priv fn lifetime_for(descriptor: typo.json.Value, long: bool) -> u64 {
+    let supported = (descriptor.at("compat").at("supportsLongCacheRetention").as_bool() ?? true)
+    let tier = if long && supported { "long" } else { "short" }
+    std.f64.to_u64((descriptor.at("promptCache").at(tier).as_f64() ?? 0.0) * 1000.0)
+}
+
+pub fn delay(ttl: u64) -> Option<u64> {
+    if ttl <= 10_000 { return .None }
+    .Some(std.num.max<u64>(std.num.min<u64>(ttl / 10 * 9 + (ttl % 10 * 9) / 10, ttl - 10_000), 1))
+}
 
 pub struct Run {
     started: u64
@@ -26,13 +62,55 @@ pub struct State {
     pending: std.VecDeque<(str, typo.json.Value)>
 }
 
-pub fn State.default() -> typo.cache_warmer.State { typo.todo() }
+pub fn State.default() -> typo.cache_warmer.State {
+    typo.cache_warmer.State {
+        generation: 0,
+        run: .None,
+        inactive: inactive_because("waiting for first request"),
+        pending: std.VecDeque.new(),
+    }
+}
+
+priv fn inactive_because(reason: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("state", "inactive")
+    o.put("reason", reason.clone())
+    o
+}
+
+priv fn stop(mut s: typo.cache_warmer.State, reason: str) needs { typo.Sys } {
+    s.generation = s.generation.wrapping_add(1)
+    let run = std.mem.replace(mut s.run, Option.None)
+    if run is .Some(r) { r.cancel.abort() }
+    s.inactive = inactive_because(reason)
+}
+
+priv fn horizon(s: typo.cache_warmer.State) -> Option<str> needs { typo.Sys } {
+    let .Some(run) = s.run else { return .None }
+    let limit: u64 = if run.idle { 1_800_000 } else { 3_600_000 }
+    let end = run.started.saturating_add(limit)
+    if !(run.next > end || typo.session.millis() >= end) { return .None }
+    .Some(if run.idle { "30-minute idle safety limit reached" } else { "one-hour safety limit reached" })
+}
 
 pub struct CacheWarmer {
     shared: (typo.world.CellCacheWarmerState, typo.rt.Signal)
 }
 
-pub fn CacheWarmer.dispose(mut this: typo.cache_warmer.CacheWarmer) needs { typo.Sys } { typo.todo() }
+pub fn CacheWarmer.default() -> typo.cache_warmer.CacheWarmer needs { typo.Sys } {
+    typo.cache_warmer.CacheWarmer { shared: (typo.world.CellCacheWarmerState.new(typo.cache_warmer.State.default()), typo.rt.Signal.new()) }
+}
+
+pub fn CacheWarmer.dispose(mut this: typo.cache_warmer.CacheWarmer) needs { typo.Sys } { this.cancel("inactive") }
+
+/// Whether a run is scheduled and whether results wait to be taken.
+pub struct Monitor {
+    state: typo.world.CellCacheWarmerState
+}
+
+pub fn Monitor.call(this: typo.cache_warmer.Monitor) -> (bool, bool) needs { typo.Sys } {
+    this.state.with { mut s => (s.run.is_some(), !s.pending.is_empty()) }
+}
 
 pub struct Replay {
     connection: typo.connection.Connection
@@ -44,23 +122,370 @@ pub struct Replay {
     notify: Option<typo.world.ChanRpcInput>
 }
 
-pub fn CacheWarmer.cancel(this: typo.cache_warmer.CacheWarmer, reason: str) needs { typo.Sys } { typo.todo() }
+priv fn replay_refresh(replay: typo.cache_warmer.Replay, cancel: typo.provider.Cancellation) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let sink = typo.events.Events.new(false)
+    sink.cancel = cancel.clone()
+    let observer: Option<typo.extensions.ProviderObserver> = Option.None
+    if replay.extensions is .Some(pair) {
+        let ctx = pair.1
+        observer = pair.0.observe_provider({ => ctx.get() }, cancel, false)?
+    }
+    let options = typo.provider.RequestOptions {
+        message_start: Option.None,
+        observer: move observer,
+        output_limit: 1,
+        block_images: replay.block_images,
+        cache_retention: Option.None,
+        cache_session: .Some(replay.session_id.clone()),
+        sdk_hooks: Option.None,
+        request_metadata: Option.None,
+    }
+    let stream = typo.stream.Stream.default()
+    let (_, reason) = typo.provider.complete_warm(replay.connection, replay.messages, replay.tools, options, mut stream, sink)?
+    let finished: Vec<str> = ["stop", "end", "length", "tool_calls", "function_call"]
+    if !finished.contains(reason) { return .None }
+    let result = typo.json.object()
+    result.put("provider", replay.connection.provider.clone())
+    result.put("model", replay.connection.model.clone())
+    result.put("usage", typo.session_message.normalized_usage(typo.json.Value.Null, replay.connection.descriptor))
+    stream.finish_message(mut result, replay.connection.descriptor)
+    if result.at("stopReason").is("aborted") || result.at("stopReason").is("error") { return .None }
+    let entry = typo.json.object()
+    entry.put("type", "usage")
+    entry.put("kind", "cache_warm")
+    entry.put("provider", result.at("provider").value())
+    let named: Option<str> = if result.at("responseModel").as_str() is .Some(m) { .Some(m.clone()) } else { result.at("model").as_str() }
+    entry.put("model", move named)
+    entry.put("usage", result.at("usage").value())
+    .Some(entry)
+}
 
-pub fn CacheWarmer.reconcile(this: typo.cache_warmer.CacheWarmer, mode: str, settled: bool) needs { typo.Sys } { typo.todo() }
+priv fn replay_action(replay: typo.cache_warmer.Replay, choice: typo.json.Value, idle: bool, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } {
+    let action = choice.at("action").as_str() ?? "stop"
+    if replay.extensions is .Some(pair) && pair.0.listens("cache_warming_decision") {
+        let event = typo.json.object()
+        event.put("type", "cache_warming_decision")
+        event.put("warmCost", choice.at("warmCost").value())
+        event.put("missCost", choice.at("missCost").value())
+        event.put("continuationProbability", choice.at("continuationProbability").value())
+        event.put("action", action.clone())
+        let ctx = pair.1.get()
+        ctx.put("busy", !idle)
+        let closed = false
+        let res = try pair.0.commands.lifecycle(event, move ctx, cancel) { move update =>
+            if replay.notify is .Some(tx) {
+                if !closed && !tx.send(typo.rpc.Input.Event(move update)) { closed = true }
+            }
+        }
+        if !closed && res is .Ok(res) && res.at("action").as_str() is .Some(next) {
+            if next == "warm" || next == "stop" { action = next.clone() }
+        }
+    }
+    action
+}
 
-pub fn CacheWarmer.tokens(this: typo.cache_warmer.CacheWarmer, n: u64) needs { typo.Sys } { typo.todo() }
+pub fn CacheWarmer.cancel(this: typo.cache_warmer.CacheWarmer, reason: str) needs { typo.Sys } {
+    this.shared.0.with { mut s => stop(mut s, reason) }
+    this.shared.1.notify()
+}
 
-pub fn CacheWarmer.update_context(this: typo.cache_warmer.CacheWarmer, build: () -> typo.json.Value from { build } fails E) needs { typo.Sys } fails E { typo.todo() }
+pub fn CacheWarmer.reconcile(this: typo.cache_warmer.CacheWarmer, mode: str, settled: bool) needs { typo.Sys } {
+    this.shared.0.with { mut s => reconcile_state(mut s, mode, settled) }
+    this.shared.1.notify()
+}
 
-pub fn CacheWarmer.start(this: typo.cache_warmer.CacheWarmer, mode: str, conn: typo.connection.Connection, tokens: u64, prepare: () -> typo.cache_warmer.Replay from { prepare } fails E) needs { typo.Sys } fails E { typo.todo() }
+priv fn reconcile_state(mut s: typo.cache_warmer.State, mode: str, settled: bool) needs { typo.Sys } {
+    if mode == "off" {
+        stop(mut s, "cache warming disabled")
+        return
+    }
+    let held = std.mem.replace(mut s.run, Option.None)
+    let .Some(run) = move held else { return }
+    run.idle = run.idle || settled
+    let done = mode == "streaming" && run.idle
+    s.run = .Some(move run)
+    if done { stop(mut s, "agent run settled") }
+    else if horizon(s) is .Some(reason) { stop(mut s, reason) }
+}
 
-pub fn CacheWarmer.take(this: typo.cache_warmer.CacheWarmer) -> std.VecDeque<(str, typo.json.Value)> needs { typo.Sys } { typo.todo() }
+pub fn CacheWarmer.tokens(this: typo.cache_warmer.CacheWarmer, n: u64) needs { typo.Sys } {
+    this.shared.0.with { mut s =>
+        let held = std.mem.replace(mut s.run, Option.None)
+        if move held is .Some(run) {
+            run.tokens = n
+            s.run = .Some(move run)
+        }
+    }
+}
 
-pub fn CacheWarmer.monitor(this: typo.cache_warmer.CacheWarmer) -> typo.rt.Callback needs { typo.Sys } { typo.todo() }
+pub fn CacheWarmer.update_context(this: typo.cache_warmer.CacheWarmer, build: () -> Result<typo.json.Value, typo.Error>) needs { typo.Sys } {
+    let ctx: Option<typo.world.CellJsonValue> = this.shared.0.with { mut s =>
+        if s.run is .Some(run) { run.extension_context } else { Option.None }
+    }
+    if ctx is .Some(ctx) {
+        let built = build()
+        if move built is .Ok(value) { ctx.set(move value) }
+    }
+}
 
-pub fn CacheWarmer.status(this: typo.cache_warmer.CacheWarmer, mode: str) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn CacheWarmer.start(this: typo.cache_warmer.CacheWarmer, mode: str, conn: typo.connection.Connection, tokens: u64, prepare: () -> Result<typo.cache_warmer.Replay, typo.Error>) needs { typo.Sys } {
+    if mode == "off" {
+        this.cancel("cache warming disabled")
+        return
+    }
+    // FreePi publishes cache lifetimes for idle compaction only; replaying a request there
+    // would be an extra inference call, so an extension cannot turn it on either.
+    if typo.freepi.is_freepi_provider(conn.provider) {
+        this.cancel("not used with FreePi models")
+        return
+    }
+    if conn.thinking != "off" && conn.descriptor.at("api").is("anthropic-messages") && !(conn.descriptor.at("compat").at("forceAdaptiveThinking").as_bool() ?? false) {
+        this.cancel("request cannot be replayed safely")
+        return
+    }
+    let ttl = lifetime(conn.descriptor)
+    let .Some(wait) = delay(ttl) else {
+        this.cancel("cache lifetime unavailable")
+        return
+    }
+    this.cancel("inactive")
+    let prepared = prepare()
+    let replay = match move prepared {
+        .Ok(replay) => replay
+        .Err(_) => {
+            this.cancel("cache warming unavailable")
+            return
+        }
+    }
+    let cancel = typo.provider.Cancellation {
+        v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+        v1: typo.rt.Signal.new(),
+        v2: Option.None,
+    }
+    let now = typo.session.millis()
+    let next = now.saturating_add(wait)
+    let context: Option<typo.world.CellJsonValue> = if replay.extensions is .Some(pair) { .Some(pair.1) } else { .None }
+    let run = typo.cache_warmer.Run {
+        started: now,
+        next,
+        deadline: next.saturating_add((ttl - wait) / 2),
+        idle: false,
+        refreshing: false,
+        overridden: false,
+        cancel: cancel.clone(),
+        model: conn.descriptor.clone(),
+        tokens,
+        extension_context: context,
+    }
+    let generation: Option<u64> = this.shared.0.with { mut s =>
+        s.run = .Some(run.clone())
+        if horizon(s) is .Some(reason) {
+            stop(mut s, reason)
+            Option.None
+        } else {
+            Option.Some(s.generation)
+        }
+    }
+    let .Some(generation) = generation else { return }
+    let _ = typo.rt.spawn(typo.jobs.Job.CacheWarm(this.shared.0, this.shared.1, generation, move replay, move cancel, ttl, wait))
+}
 
-pub fn describe(status: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+pub fn CacheWarmer.take(this: typo.cache_warmer.CacheWarmer) -> std.VecDeque<(str, typo.json.Value)> needs { typo.Sys } {
+    this.shared.0.with { mut s => std.mem.replace(mut s.pending, std.VecDeque.new()) }
+}
 
-pub fn entry_text(entry: typo.json.Value) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn CacheWarmer.monitor(this: typo.cache_warmer.CacheWarmer) -> typo.cache_warmer.Monitor needs { typo.Sys } {
+    typo.cache_warmer.Monitor { state: this.shared.0 }
+}
 
+pub fn CacheWarmer.status(this: typo.cache_warmer.CacheWarmer, mode: str) -> typo.json.Value needs { typo.Sys } {
+    this.shared.0.with { mut s => status_of(s, mode) }
+}
+
+priv fn status_of(s: typo.cache_warmer.State, mode: str) -> typo.json.Value needs { typo.Sys } {
+    if mode == "off" { return inactive_because("cache warming disabled") }
+    let .Some(run) = s.run else { return s.inactive.clone() }
+    let d = decision(run.model, run.tokens, run.idle)
+    if !(d.at("economicsAvailable").as_bool() ?? true) && !run.refreshing {
+        return inactive_because("cache economics unavailable")
+    }
+    let o = typo.json.object()
+    o.put("state", if run.refreshing { "refreshing" } else { "scheduled" })
+    o.put("nextWarmAt", run.next)
+    o.put("decision", move d)
+    o.put("extensionOverride", run.overridden)
+    o
+}
+
+priv enum Step {
+    Exit
+    Wait(u64)
+    Go(typo.json.Value, bool)
+}
+
+priv fn next_step(mut s: typo.cache_warmer.State, generation: u64) -> Step needs { typo.Sys } {
+    if s.generation != generation { return Step.Exit }
+    let held = std.mem.replace(mut s.run, Option.None)
+    let .Some(run) = move held else { return Step.Exit }
+    let now = typo.session.millis()
+    let remaining = if run.next > now { run.next - now } else { 0 }
+    if remaining > 0 {
+        s.run = .Some(move run)
+        return Step.Wait(remaining)
+    }
+    if typo.session.millis() > run.deadline {
+        s.run = .Some(move run)
+        stop(mut s, "cache refresh deadline missed")
+        return Step.Exit
+    }
+    run.refreshing = true
+    let idle = run.idle
+    let d = decision(run.model, run.tokens, idle)
+    s.run = .Some(move run)
+    Step.Go(move d, idle)
+}
+
+/// Whether the refresh should go ahead.
+priv fn decided(mut s: typo.cache_warmer.State, generation: u64, d: typo.json.Value, action: str) -> bool needs { typo.Sys } {
+    if s.generation != generation { return false }
+    let deadline: u64 = if s.run is .Some(run) { run.deadline } else { 0 }
+    if typo.session.millis() > deadline {
+        stop(mut s, "cache refresh deadline missed")
+        return false
+    }
+    let override_action = !d.at("action").is(action)
+    if action == "stop" {
+        stop(mut s, if override_action { "stopped by extension" }
+            else if d.at("economicsAvailable").as_bool() ?? false { "expected savings below threshold" }
+            else { "cache economics unavailable" })
+        s.inactive.put("extensionOverride", override_action)
+        s.inactive.put("decision", d.clone())
+        return false
+    }
+    let held = std.mem.replace(mut s.run, Option.None)
+    if move held is .Some(run) {
+        run.overridden = override_action
+        s.run = .Some(move run)
+    }
+    true
+}
+
+/// Records a finished refresh. Returns whether to announce it and whether the worker ends.
+/// `None` means the run was replaced meanwhile.
+priv fn refreshed(mut s: typo.cache_warmer.State, generation: u64, move result: Option<typo.json.Value>, override_action: bool, session_id: str, ttl: u64, wait: u64) -> Option<(bool, bool)> needs { typo.Sys } {
+    if s.generation != generation { return .None }
+    let notify = false
+    if move result is .Some(entry) {
+        if override_action { entry.put("note", "extension override") }
+        s.pending.push_back((session_id.clone(), move entry))
+        notify = true
+    }
+    let held = std.mem.replace(mut s.run, Option.None)
+    if move held is .Some(run) {
+        run.next = typo.session.millis().saturating_add(wait)
+        run.deadline = run.next.saturating_add((ttl - wait) / 2)
+        run.refreshing = false
+        run.overridden = false
+        s.run = .Some(move run)
+    }
+    let stopped = false
+    if horizon(s) is .Some(reason) {
+        stop(mut s, reason)
+        stopped = true
+    }
+    .Some((notify, stopped))
+}
+
+/// The body of the cache warming thread.
+pub fn worker(shared: typo.world.CellCacheWarmerState, wake: typo.rt.Signal, generation: u64, replay: typo.cache_warmer.Replay, cancel: typo.provider.Cancellation, ttl: u64, wait: u64) needs { typo.Sys } {
+    while true {
+        let seen = wake.epoch()
+        let step: Step = shared.with { mut s => next_step(mut s, generation) }
+        match move step {
+            .Exit => { return }
+            .Wait(ms) => { let _ = wake.wait(seen, ms.saturating_mul(1_000_000)) }
+            .Go(d, idle) => {
+                let action = replay_action(replay, d, idle, cancel)
+                let go: bool = shared.with { mut s => decided(mut s, generation, d, action) }
+                if !go { return }
+                let override_action = !d.at("action").is(action)
+                let attempt = try replay_refresh(replay, cancel)
+                let result: Option<typo.json.Value> = match move attempt {
+                    .Ok(entry) => entry
+                    .Err(_) => Option.None
+                }
+                let after: Option<(bool, bool)> = shared.with { mut s =>
+                    refreshed(mut s, generation, result.clone(), override_action, replay.session_id, ttl, wait)
+                }
+                let .Some(flags) = after else { return }
+                if flags.0 && replay.notify is .Some(tx) { let _ = tx.send(typo.rpc.Input.CacheWarmed) }
+                if flags.1 { return }
+            }
+        }
+    }
+}
+
+pub fn describe(status: typo.json.Value) -> str needs { typo.Sys } {
+    let d = status.at("decision").value()
+    let reason = status.at("reason").as_str() ?? "unknown reason"
+    let available = d.at("economicsAvailable").as_bool() ?? false
+    let overridden = status.at("extensionOverride").as_bool() ?? false
+    if !d.is_object() || (status.at("state").is("inactive") && !available && !overridden) {
+        return "Inactive ($reason)"
+    }
+    let economics = "cache economics unavailable"
+    if available {
+        let probability = (d.at("continuationProbability").as_f64() ?? 0.0) * 100.0
+        let savings = d.at("expectedSavings").as_f64() ?? 0.0
+        let text = ""
+        std.text.push_f64_ties_even(mut text, probability, 0)
+        text.push("% continuation probability")
+        if d.at("phase").is("streaming") { text.push(" while agent is running") }
+        text.push(", expected savings ")
+        if savings < 0.0 { text.push("-") }
+        text.push("$$")
+        std.text.push_f64_ties_even(mut text, std.f64.abs(savings), 3)
+        text.push(if d.at("action").is("warm") { " >= $$0.050" } else { " < $$0.050" })
+        economics = text
+    }
+    let action = "${d.at("action")}"
+    let details = if overridden { "extension override, $economics" } else { "$economics -> $action" }
+    let state = status.at("state").as_str() ?? ""
+    let label = if state == "refreshing" { "Warming cache" }
+    else if state == "inactive" { "Stopped" }
+    else {
+        let next = status.at("nextWarmAt").as_u64() ?? 0
+        let now = typo.session.millis()
+        let ms = if next > now { next - now } else { 0 }
+        let n = ms / 1000 + (if ms % 1000 > 0 { 1 } else { 0 })
+        if n == 0 {
+            "Decision now"
+        } else {
+            let units: Vec<str> = []
+            for (v, u) in [(n / 3600, "h"), (n / 60 % 60, "m"), (n % 60, "s")] {
+                if v > 0 { units.push("$v$u") }
+            }
+            "Decision in ${std.text.join(units, " ")}"
+        }
+    }
+    "$label ($details)"
+}
+
+/// How many digits follow the point.
+priv fn decimals(text: str) -> u64 {
+    if typo.text.split_once(text, ".") is .Some(parts) { parts.1.len() } else { 0 }
+}
+
+pub fn entry_text(entry: typo.json.Value) -> Option<str> needs { typo.Sys } {
+    if !entry.at("type").is("usage") || !entry.at("kind").is("cache_warm") { return .None }
+    let note = ""
+    if entry.at("note").as_str() is .Some(s) { note = " (${typo.interactive.printable(s)})" }
+    let total = entry.at("usage").at("cost").at("total").as_f64() ?? 0.0
+    if total > 0.0 && total < 0.001 { return .Some("Cache warmed$note: ${typo.usage.money(total)}") }
+    let cost = ""
+    std.text.push_f64_ties_even(mut cost, total, 6)
+    while cost.ends_with("0") && decimals(cost) > 3 {
+        cost = cost[0..cost.len() - 1].clone()
+    }
+    .Some("Cache warmed$note: $$$cost")
+}
