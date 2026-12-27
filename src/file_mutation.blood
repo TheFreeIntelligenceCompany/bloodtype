@@ -1,16 +1,56 @@
+/// Serialize file mutations that resolve to the same file.
+///
+/// Pi's `withFileMutationQueue` keys a process-wide queue by
+/// `realpath(path.resolve(path))`, falling back to the resolved path when the
+/// file is missing (`ENOENT`) or a path component is not a directory
+/// (`ENOTDIR`). Other resolution failures surface as the tool error, with the
+/// reference executable reporting the failed `lstat`. Write and edit tools
+/// hold the queue for the whole read/modify/write so parallel calls through
+/// relative, absolute and symlinked spellings cannot lose each other's work.
 namespace typo.file_mutation
 
 pub struct FileQueue {
-    order: typo.world.CellStdVecDeque
+    /// The tokens waiting, in the order they registered.
+    order: std.VecDeque<u64>
     changed: typo.rt.Signal
+    /// The token the next caller takes.
+    next: u64
 }
 
 pub const QUEUES: typo.world.CellMapStrTypoFileMutationFileQueue = typo.world.CellMapStrTypoFileMutationFileQueue { id: 0 }
 
+/// The unit tests' hold on a write, Rust's `cfg(test)` `BEFORE_WRITE`. Below zero it is off;
+/// a test sets it to zero, each write then counts itself, and the first waits for `WRITE_RELEASE`.
+pub const BEFORE_WRITE: typo.rt.Counter = typo.rt.Counter { id: 18 }
+pub const WRITE_RELEASE: typo.rt.Flag = typo.rt.Flag { id: 23 }
+
+priv fn before_write() needs { typo.Sys } {
+    if BEFORE_WRITE.load() < 0 || BEFORE_WRITE.add(1) != 0 { return }
+    let started = typo.rt.Instant.now()
+    while !WRITE_RELEASE.load() {
+        assert started.elapsed().as_secs() < 5
+        typo.rt.sleep(typo.rt.millis(1))
+    }
+}
+
 /// Resolve the queue key the way Pi does. Only a missing target (`ENOENT`) or a
 /// non-directory ancestor (`ENOTDIR`) falls back to the requested path; any
 /// other resolution error is reported before the tool runs.
-pub fn queue_key(path: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn queue_key(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    // `resolve` also answers for a missing last part, so existence is asked first.
+    let found: Result<str, std.sys.IoError> = match try std.sys.Fs.stat(path) {
+        .Ok(_) => try std.sys.Fs.resolve(path)
+        .Err(error) => .Err(error.clone())
+    }
+    match found {
+        .Ok(key) => key.clone()
+        .Err(error) => match error.kind {
+            .NotFound => path.clone()
+            .NotDir => path.clone()
+            _ => fail typo.tools.fs_error(typo.rt.io_error(error), "lstat", .Some(path.clone()))
+        }
+    }
+}
 
 /// A reserved place in one file's mutation queue.
 /// Call [`Reservation::wait`] on the executing thread, then drop the
@@ -18,32 +58,214 @@ pub fn queue_key(path: str) -> str needs { typo.Sys } fails { typo.Error } { typ
 /// waiter even when the operation failed or was aborted.
 pub struct Reservation {
     key: str
-    queue: typo.file_mutation.FileQueue
-    token: ()
+    changed: typo.rt.Signal
+    token: u64
 }
 
-pub fn Reservation.wait(this: typo.file_mutation.Reservation) needs { typo.Sys } { typo.todo() }
+pub fn Reservation.wait(this: typo.file_mutation.Reservation) needs { typo.Sys } {
+    while true {
+        let seen = this.changed.epoch()
+        let first = QUEUES.with { mut queues =>
+            if std.Map.get_view(queues, this.key) is .Some(queue) { queue.order.front() is .Some(front) && front == this.token } else { false }
+        }
+        if first { break }
+        let _ = this.changed.wait(seen, typo.rt.FOREVER)
+    }
+}
 
-pub fn Reservation.dispose(mut this: typo.file_mutation.Reservation) needs { typo.Sys } { typo.todo() }
+pub fn Reservation.dispose(mut this: typo.file_mutation.Reservation) needs { typo.Sys } {
+    // Registration and removal use the same lock, including when the
+    // last owner releases the key while a new caller is registering.
+    QUEUES.with { mut queues =>
+        if queues.shift_remove(this.key) is .Some(queue) {
+            let order: std.VecDeque<u64> = std.VecDeque.new()
+            let index: u64 = 0
+            let i: u64 = 0
+            while queue.order.pop_front() is .Some(token) {
+                if token == this.token { index = i } else { order.push_back(token) }
+                i += 1
+            }
+            if !order.is_empty() {
+                queue.order = move order
+                queues.insert(this.key.clone(), move queue)
+                if index == 0 { this.changed.notify() }
+            }
+        }
+    }
+}
 
-pub fn reserve(path: str) -> typo.file_mutation.Reservation needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn reserve(path: str) -> typo.file_mutation.Reservation needs { typo.Sys } fails { typo.Error } {
+    let key = queue_key(path)?
+    QUEUES.with { mut queues =>
+        if !queues.contains(key) {
+            queues.insert(key.clone(), FileQueue { order: std.VecDeque.new(), changed: typo.rt.Signal.new(), next: 0 })
+        }
+        let queue = queues.shift_remove(key) ?? FileQueue { order: std.VecDeque.new(), changed: typo.rt.Signal.new(), next: 0 }
+        let token = queue.next
+        queue.next += 1
+        queue.order.push_back(token)
+        let changed = queue.changed
+        queues.insert(key.clone(), move queue)
+        Reservation { key: key.clone(), changed, token }
+    }
+}
 
 /// Whether reading `metadata`'s file ends: a regular file, or `/dev/null`. A pipe can block
 /// for ever and a device such as `/dev/zero` never runs out.
-pub fn is_readable_to_end(metadata: std.sys.Stat) -> bool needs { typo.Sys } { typo.todo() }
+pub fn is_readable_to_end(metadata: std.sys.CStat) -> bool needs { typo.Sys } {
+    let kind = std.sys.stat_mode(metadata) & 0o170000
+    if kind == 0o100000 { return true }
+    kind == 0o020000 && (try std.os.stat_bytes(std.bytes.of_str("/dev/null"))) is .Ok(null)
+        && std.sys.stat_rdev(null) == std.sys.stat_rdev(metadata)
+}
 
 /// Open `path` for reading it whole, or `None` when it is not a file that can be. The type is
 /// checked on the opened file, and opening never waits for the other end of a pipe.
-pub fn open_readable(mut options: typo.rt.Opaque, path: str) -> Option<typo.rt.File> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn open_readable(how: std.sys.OpenHow, path: str) -> Option<typo.rt.File> needs { typo.Sys } fails { typo.Error } {
+    let flags = std.sys.open_flags(how) | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd = std.os.Libc.open(path, flags, 0o666) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    let file = typo.rt.File { fd }
+    let metadata = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(fd, mut metadata) catch {
+        std.os.Errno { code } => {
+            file.close()
+            fail typo.Error.os(code)
+        }
+    }
+    if !is_readable_to_end(metadata) {
+        file.close()
+        return .None
+    }
+    .Some(file)
+}
 
 /// Take the lock `edit` and `write` hold while they change a file. Another program may hold it
 /// for as long as it likes, so the wait ends on cancel and after half a minute.
-pub fn lock(file: typo.rt.File, name: str, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn lock(file: typo.rt.File, name: str, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let started = typo.rt.Instant.now()
+    while true {
+        match try std.os.Libc.flock(file.fd, std.os.LOCK_EX | std.os.LOCK_NB) {
+            .Ok(_) => { return }
+            .Err(error) => if error.code != std.os.EAGAIN && error.code != std.os.EINTR { fail typo.Error.os(error.code) }
+        }
+        if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+        if started.elapsed().as_secs() >= 30 {
+            fail typo.Error.new("Did not change $name: another program holds a lock on it. Stop that program or wait for it to finish, then try again.")
+        }
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+}
 
 /// Both built-ins keep their reservation through the last write and length update.
 /// A regular file (`truncate`) is overwritten in place, which keeps hard links, locks and
 /// permissions. So that a failure cannot leave a mix of old and new content, the space is
 /// reserved before the first byte is written, and the bytes being replaced are kept to put
 /// back if the write still fails. Pipes and devices are only written to.
-pub fn write_contents(mut file: typo.rt.File, prefix: Vec<u8>, content: Vec<u8>, truncate: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn write_contents(mut file: typo.rt.File, prefix: Vec<u8>, content: Vec<u8>, truncate: bool) needs { typo.Sys } fails { typo.Error } {
+    before_write()
+    let length = prefix.len() + content.len()
+    if !truncate {
+        try {
+            file.write_all(prefix)?
+            file.write_all(content)?
+        } catch { typo.Error { message, kind } => fail typo.tools.fs_error(typo.Error { message, kind }, "write", .None) }
+        return
+    }
+    let metadata = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(file.fd, mut metadata) catch {
+        std.os.Errno { code } => fail typo.tools.fs_error(typo.Error.os(code), "fstat", .None)
+    }
+    let old_length = std.sys.stat_size(metadata).to_u64()
+    // Only the overwritten range needs keeping: the rest is cut off after success.
+    let previous = read_start(file, std.num.min<u64>(old_length, length))
+    reserve_space(file, old_length, length) catch {
+        typo.Error { message, kind } => {
+            // A failed reservation may already have grown the file.
+            let _ = try set_len(file, old_length)
+            fail typo.tools.fs_error(typo.Error { message, kind }, "write", .None)
+        }
+    }
+    try {
+        write_at(file, prefix, 0)?
+        write_at(file, content, prefix.len())?
+    } catch {
+        typo.Error { message, kind } => {
+            if previous is .Some(bytes) { restore(file, bytes, old_length) }
+            fail typo.tools.fs_error(typo.Error { message, kind }, "write", .None)
+        }
+    }
+    set_len(file, length) catch {
+        typo.Error { message, kind } => fail typo.tools.fs_error(typo.Error { message, kind }, "ftruncate", .None)
+    }
+}
 
+priv fn set_len(file: typo.rt.File, length: u64) needs { std.os.Libc } fails { typo.Error } {
+    let fd = std.os.from_raw(file.fd)
+    let done = try std.os.ftruncate(mut fd, length)
+    let _ = std.os.into_raw(move fd)
+    if done is .Err(error) { fail typo.Error.os(error.code) }
+}
+
+priv fn write_at(file: typo.rt.File, bytes: Vec<u8>, offset: u64) needs { std.os.Libc } fails { typo.Error } {
+    let fd = std.os.from_raw(file.fd)
+    let done: u64 = 0
+    let failed: i32 = 0
+    while done < bytes.len() && failed == 0 {
+        match try fd.pwrite(bytes[done..], offset + done) {
+            .Ok(n) => done += n
+            .Err(error) => if error.code != std.os.EINTR { failed = error.code }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if failed != 0 { fail typo.Error.os(failed) }
+}
+
+/// The first `length` bytes of `file`. `None` when the
+/// file cannot be read; the caller then relies on the reservation alone.
+priv fn read_start(file: typo.rt.File, length: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let bytes = Vec.filled<u8>(length, 0)
+    let done: u64 = 0
+    while done < length {
+        match try std.os.Libc.pread(file.fd, mut bytes[done..], done.to_i64()) {
+            .Ok(n) => {
+                if n == 0 { break }
+                done += n.to_u64()
+            }
+            .Err(error) => if error.code != std.os.EINTR { return .None }
+        }
+    }
+    bytes.truncate(done)
+    .Some(bytes)
+}
+
+/// Allocate room for `length` bytes, so a full disk, quota or size limit is reported before
+/// anything is overwritten. File systems without the operation are written as before.
+priv fn reserve_space(file: typo.rt.File, old_length: u64, length: u64) needs { std.os.Libc } fails { typo.Error } {
+    // macOS truncates when the requested range is shorter than the file, so only ask to grow.
+    if length > 0 && (std.os.linux() || length > old_length) {
+        let fd = std.os.from_raw(file.fd)
+        let failed: i32 = 0
+        while true {
+            match try std.os.preallocate(fd, length) {
+                .Ok(_) => { break }
+                .Err(error) => {
+                    if error.code == std.os.EINTR { continue }
+                    let quota = if std.os.linux() { 122i32 } else { 69 }
+                    if error.code == std.os.ENOSPC || error.code == quota || error.code == std.os.EFBIG || error.code == std.os.EIO {
+                        failed = error.code
+                    }
+                    break
+                }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if failed != 0 { fail typo.Error.os(failed) }
+    }
+}
+
+/// Best effort: the original write error is what gets reported.
+priv fn restore(file: typo.rt.File, bytes: Vec<u8>, length: u64) needs { std.os.Libc } {
+    // Under a size limit this write can fail too, after restoring every byte that changed.
+    let _ = try write_at(file, bytes, 0)
+    let _ = try set_len(file, length)
+}
