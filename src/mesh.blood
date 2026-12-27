@@ -1,5 +1,9 @@
 namespace typo.mesh
 
+priv const MAX_3D_BYTES: u64 = 25 * 1024 * 1024
+priv const MAX_TRIANGLES: u64 = 250_000
+priv const MAX_VERTICES: u64 = 1_000_000
+
 /// A parsed triangle mesh: 9 flat f32 coordinates per triangle.
 pub struct Mesh {
     /// "stl-binary" | "stl-ascii" | "obj"
@@ -9,14 +13,518 @@ pub struct Mesh {
     positions: Vec<f32>
 }
 
-pub fn Mesh.triangles(this: typo.mesh.Mesh) -> u64 { typo.todo() }
+pub fn Mesh.triangles(this: typo.mesh.Mesh) -> u64 { this.positions.len() / 9 }
 
 /// Renders the CAD viewport (dark rounded frame, ground grid, shaded
 /// faces with depth test, purple -> mint wireframe) at `(yaw, pitch)`.
 /// `width`/`height` clamp to 96..=800 / 72..=600 like the TS original.
-pub fn Mesh.render(this: typo.mesh.Mesh, yaw: f32, pitch: f32, width: u32, height: u32) -> typo.rt.Opaque needs { typo.Sys } { typo.todo() }
+pub fn Mesh.render(this: typo.mesh.Mesh, yaw: f32, pitch: f32, width: u32, height: u32) -> typo.image.RgbaImage needs { typo.Sys } {
+    render_viewport(this, yaw.to_f64(), pitch.to_f64(), width, height)
+}
 
 /// Parses `bytes` as the mesh format named by `extension` ("stl" or "obj",
 /// no leading dot, case-insensitive). Enforces the 25 MiB input cap.
-pub fn parse(bytes: Vec<u8>, extension: str) -> typo.mesh.Mesh needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn parse(bytes: Vec<u8>, extension: str) -> typo.mesh.Mesh needs { typo.Sys } fails { typo.Error } {
+    if bytes.len() > MAX_3D_BYTES { fail typo.Error.of("InvalidData", "file_too_large") }
+    if bytes.is_empty() { fail typo.Error.of("InvalidData", "empty_file") }
+    if std.text.eq_ignore_ascii_case(extension, "stl") {
+        parse_stl(bytes)?
+    } else if std.text.eq_ignore_ascii_case(extension, "obj") {
+        parse_obj(bytes)?
+    } else {
+        fail typo.Error.of("InvalidData", "unsupported_extension")
+    }
+}
 
+priv fn compute_bounds(positions: Vec<f32>) -> ([f32; 3], [f32; 3]) {
+    let min = [std.f32.INFINITY; 3]
+    let max = [std.f32.NEG_INFINITY; 3]
+    let i: u64 = 0
+    while i + 3 <= positions.len() {
+        let x = positions[i]
+        let y = positions[i + 1]
+        let z = positions[i + 2]
+        i += 3
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) { continue }
+        if x < min[0] { min[0] = x }
+        if x > max[0] { max[0] = x }
+        if y < min[1] { min[1] = y }
+        if y > max[1] { max[1] = y }
+        if z < min[2] { min[2] = z }
+        if z > max[2] { max[2] = z }
+    }
+    if !std.f32.is_finite(min[0]) || !std.f32.is_finite(min[1]) || !std.f32.is_finite(min[2])
+        || !std.f32.is_finite(max[0]) || !std.f32.is_finite(max[1]) || !std.f32.is_finite(max[2]) {
+        return ([0.0; 3], [0.0; 3])
+    }
+    (min, max)
+}
+
+/// Parses binary or ASCII STL buffers into a normalized mesh.
+priv fn parse_stl(buf: Vec<u8>) -> typo.mesh.Mesh fails { typo.Error } {
+    if buf.len() < 15 { fail invalid_stl() }
+
+    // Binary STL: 80-byte header + uint32 triangle count + 50 bytes/triangle.
+    if buf.len() >= 84 {
+        let tri_count = std.bytes.load_u32_le(buf, 80).to_u64()
+        if tri_count > 0 && tri_count <= MAX_TRIANGLES && 84 + tri_count * 50 == buf.len() {
+            let positions = Vec.with_capacity<f32>(tri_count * 9)
+            for i in 0..tri_count {
+                let base = 84 + i * 50 + 12 // skip 12-byte normal
+                let tri: Vec<f32> = []
+                let valid = true
+                for v in 0..9u64 {
+                    let o = base + v * 4
+                    let val = std.f32.from_bits(std.bytes.load_u32_le(buf, o))
+                    if !std.f32.is_finite(val) { valid = false; break }
+                    tri.push(val)
+                }
+                if valid { positions.append_cloned(tri) }
+            }
+            if positions.is_empty() { fail invalid_stl() }
+            let (min, max) = compute_bounds(positions)
+            return Mesh { format: "stl-binary", min, max, positions: move positions }
+        }
+    }
+
+    // ASCII STL fallback: must start with `solid` (word boundary, any case).
+    let text = typo.rt.lossy(buf)
+    let head = std.text.trim_start_view(text)
+    if !(head.len() >= 5 && std.text.eq_ignore_ascii_case(head[0..5], "solid"))
+        || (head.len() > 5 && (std.text.is_ascii_alnum(head.byte(5)) || head.byte(5) == '_')) {
+        fail invalid_stl()
+    }
+
+    let n = head.len()
+    let coords: Vec<f32> = []
+    let i: u64 = 0
+    while i + 6 <= n {
+        if head.byte(i) == 'v' && head.byte(i + 1) == 'e' && head.byte(i + 2) == 'r' && head.byte(i + 3) == 't' && head.byte(i + 4) == 'e' && head.byte(i + 5) == 'x' {
+            match scan_vertex(head, i + 6) {
+                .Some(tri) => {
+                    if std.f32.is_finite(tri[0]) && std.f32.is_finite(tri[1]) && std.f32.is_finite(tri[2]) {
+                        coords.push(tri[0])
+                        coords.push(tri[1])
+                        coords.push(tri[2])
+                        if coords.len() >= MAX_TRIANGLES * 9 { break }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    let tri_count = coords.len() / 9
+    if tri_count == 0 { fail invalid_stl() }
+    coords.truncate(tri_count * 9)
+    let (min, max) = compute_bounds(coords)
+    Mesh { format: "stl-ascii", min, max, positions: move coords }
+}
+
+priv fn invalid_stl() -> typo.Error { typo.Error.of("InvalidData", "invalid_stl") }
+priv fn invalid_obj() -> typo.Error { typo.Error.of("InvalidData", "invalid_obj") }
+
+/// Scans `vertex\s+num\s+num\s+num` starting after the keyword at `at`.
+/// Returns the three f32 coordinates, or None if the grammar does not match.
+priv fn scan_vertex(text: str, start: u64) -> Option<[f32; 3]> {
+    let at = start
+    let out = [0.0f32; 3]
+    for slot in 0..3u64 {
+        let w: u64 = 0
+        while at + w < text.len() && is_ascii_ws(text.byte(at + w)) { w += 1 }
+        if w == 0 { return .None }
+        at += w
+        let (val, len) = match scan_float(text, at) { .Some(p) => p, .None => return .None }
+        at += len
+        out[slot] = val.to_f32()
+    }
+    .Some(out)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+/// Scans the JS regex `[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?` at byte `from`.
+/// Returns the parsed f64 and bytes consumed, or None.
+priv fn scan_float(text: str, from: u64) -> Option<(f64, u64)> {
+    let n = text.len()
+    let i: u64 = from
+    if i < n && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+    let int_start = i
+    while i < n && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    let int_digits = i - int_start
+    if i < n && text.byte(i) == '.' {
+        i += 1
+        let frac_start = i
+        while i < n && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if int_digits == 0 && i == frac_start { return .None } // bare "."
+    } else if int_digits == 0 {
+        return .None
+    }
+    if i < n && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        let save = i
+        i += 1
+        if i < n && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+        let exp_start = i
+        while i < n && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if i == exp_start { i = save } // backtrack: "e" not followed by digits stays unmatched
+    }
+    match (try std.num.parse_f64(text[from..i])) {
+        .Ok(v) => .Some((v, i - from))
+        .Err(_) => .None
+    }
+}
+
+/// Parses Wavefront .obj files (v + f, fan-triangulating quads/n-gons).
+priv fn parse_obj(buf: Vec<u8>) -> typo.mesh.Mesh fails { typo.Error } {
+    let text = typo.rt.lossy(buf)
+    let verts: Vec<f32> = []
+    let tris: Vec<f32> = []
+
+    for raw_line in std.text.lines_views(text) {
+        if tris.len() >= MAX_TRIANGLES * 9 { break }
+        let line = std.text.trim(raw_line)
+        if line.is_empty() || line.byte(0) == '#' { continue }
+        if line.len() >= 2 && line.byte(0) == 'v' && line.byte(1) == ' ' {
+            if verts.len() / 3 >= MAX_VERTICES { continue }
+            let parts = std.text.split_whitespace(line)
+            if parts.len() >= 4 {
+                let x = (std.num.parse_f64(parts[1]) ?? std.f64.NAN).to_f32()
+                let y = (std.num.parse_f64(parts[2]) ?? std.f64.NAN).to_f32()
+                let z = (std.num.parse_f64(parts[3]) ?? std.f64.NAN).to_f32()
+                if std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z) {
+                    verts.push(x)
+                    verts.push(y)
+                    verts.push(z)
+                }
+            }
+        } else if line.len() >= 2 && line.byte(0) == 'f' && line.byte(1) == ' ' {
+            let v_count = (verts.len() / 3).to_i64()
+            let idxs: Vec<u64> = []
+            let parts = std.text.split_whitespace(line)
+            for t in 1..parts.len() {
+                let tok = parts[t]
+                let first = std.text.split(tok, "/")
+                let raw = std.num.parse_f64(if first.is_empty() { "" } else { first[0] }) ?? std.f64.NAN
+                if !std.f64.is_finite(raw) || std.f64.fract(raw) != 0.0 || raw == 0.0 { continue }
+                let raw_idx = raw.to_i64()
+                let resolved = if raw_idx > 0 { raw_idx - 1 } else { v_count + raw_idx }
+                if resolved >= 0 && resolved < v_count { idxs.push(resolved.to_u64()) }
+            }
+            let i: u64 = 1
+            while i + 1 < idxs.len() {
+                if tris.len() >= MAX_TRIANGLES * 9 { break }
+                for idx in [idxs[0], idxs[i], idxs[i + 1]] {
+                    let a = idx * 3
+                    tris.push(verts[a])
+                    tris.push(verts[a + 1])
+                    tris.push(verts[a + 2])
+                }
+                i += 1
+            }
+        }
+    }
+
+    let triangle_count = tris.len() / 9
+    if triangle_count == 0 { fail invalid_obj() }
+    tris.truncate(triangle_count * 9)
+    let (min, max) = compute_bounds(tris)
+    Mesh { format: "obj", min, max, positions: move tris }
+}
+
+/// `Math.round`: half away from zero toward +infinity (round-half-up).
+priv fn js_round(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+/// `Math.min` of three values: NaN in any operand propagates (unlike
+/// `f64::min`, which discards NaN).
+priv fn min3(a: f64, b: f64, c: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_nan(c) { std.f64.NAN } else { std.f64.min(std.f64.min(a, b), c) }
+}
+
+/// `Math.max` of three values, with JS NaN propagation.
+priv fn max3(a: f64, b: f64, c: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_nan(c) { std.f64.NAN } else { std.f64.max(std.f64.max(a, b), c) }
+}
+
+/// Alpha-blends one Z-tested line into `rgba` (port of `blendLine`).
+priv fn blend_line(mut rgba: Vec<u8>, zbuf: Vec<f64>, width: u64, height: u64, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, r: f64, g: f64, b: f64, alpha: f64, test_z: bool) {
+    let steps = std.f64.max(std.f64.ceil(std.f64.hypot(x1 - x0, y1 - y0)), 1.0)
+    if !(steps <= (width + height).to_f64()) { return } // NaN or over-long lines draw nothing
+    let steps_i = steps.to_i64()
+    for s in 0..steps_i + 1 {
+        let t = s.to_f64() / steps
+        let px = js_round(x0 + (x1 - x0) * t)
+        let py = js_round(y0 + (y1 - y0) * t)
+        if px < 1 || px >= width.to_i64() - 1 || py < 1 || py >= height.to_i64() - 1 { continue }
+        let pz = z0 + (z1 - z0) * t
+        let idx = py.to_u64() * width + px.to_u64()
+        if test_z && pz + 0.04 < zbuf[idx] { continue }
+        let o = idx * 4
+        rgba[o] = js_round(r * alpha + rgba[o].to_f64() * (1.0 - alpha)).to_u8()
+        rgba[o + 1] = js_round(g * alpha + rgba[o + 1].to_f64() * (1.0 - alpha)).to_u8()
+        rgba[o + 2] = js_round(b * alpha + rgba[o + 2].to_f64() * (1.0 - alpha)).to_u8()
+    }
+}
+
+/// 1px anti-aliased rounded border (port of `drawRoundedBorder`).
+priv fn draw_rounded_border(mut rgba: Vec<u8>, w: u64, h: u64, radius_px: i64, border: [u8; 4]) {
+    let r = std.num.clamp(radius_px, 1, (std.num.min(w, h) / 2).to_i64()).to_u64()
+    let br = border[0].to_f64()
+    let bg = border[1].to_f64()
+    let bb = border[2].to_f64()
+    let b_alpha = border[3].to_f64() / 255.0
+
+    for x in r..w.saturating_sub(r) {
+        border_blend_at(mut rgba, w, x, 0, br, bg, bb, b_alpha, 1.0)
+        border_blend_at(mut rgba, w, x, h - 1, br, bg, bb, b_alpha, 1.0)
+    }
+    for y in r..h.saturating_sub(r) {
+        border_blend_at(mut rgba, w, 0, y, br, bg, bb, b_alpha, 1.0)
+        border_blend_at(mut rgba, w, w - 1, y, br, bg, bb, b_alpha, 1.0)
+    }
+
+    // Anti-aliased corner arcs (ring between r-1.15 and r), 4x4 subsamples.
+    let r_outer2 = (r * r).to_f64()
+    let r_inner = r.to_f64() - 1.15
+    let r_inner2 = r_inner * r_inner
+
+    for y in 0..r {
+        for x in 0..r {
+            border_arc_corner(mut rgba, w, x, y, r, r, r_outer2, r_inner2, br, bg, bb, b_alpha)
+            border_arc_corner(mut rgba, w, w - 1 - x, y, w - r, r, r_outer2, r_inner2, br, bg, bb, b_alpha)
+            border_arc_corner(mut rgba, w, x, h - 1 - y, r, h - r, r_outer2, r_inner2, br, bg, bb, b_alpha)
+            border_arc_corner(mut rgba, w, w - 1 - x, h - 1 - y, w - r, h - r, r_outer2, r_inner2, br, bg, bb, b_alpha)
+        }
+    }
+}
+
+priv fn border_blend_at(mut rgba: Vec<u8>, w: u64, px: u64, py: u64, br: f64, bg: f64, bb: f64, b_alpha: f64, cov: f64) {
+    let idx = (py * w + px) * 4
+    let a = cov * b_alpha
+    rgba[idx] = js_round(br * a + rgba[idx].to_f64() * (1.0 - a)).to_u8()
+    rgba[idx + 1] = js_round(bg * a + rgba[idx + 1].to_f64() * (1.0 - a)).to_u8()
+    rgba[idx + 2] = js_round(bb * a + rgba[idx + 2].to_f64() * (1.0 - a)).to_u8()
+    rgba[idx + 3] = std.f64.min(255.0, js_round(rgba[idx + 3].to_f64() + (255.0 - rgba[idx + 3].to_f64()) * a).to_f64()).to_u8()
+}
+
+priv fn border_arc_corner(mut rgba: Vec<u8>, w: u64, px: u64, py: u64, cx: u64, cy: u64, r_outer2: f64, r_inner2: f64, br: f64, bg: f64, bb: f64, b_alpha: f64) {
+    let inside: u32 = 0
+    let on_ring: u32 = 0
+    for sy in [0.125f64, 0.375, 0.625, 0.875] {
+        let dy = py.to_f64() + sy - cy.to_f64()
+        for sx in [0.125f64, 0.375, 0.625, 0.875] {
+            let dx = px.to_f64() + sx - cx.to_f64()
+            let d2 = dx * dx + dy * dy
+            if d2 <= r_outer2 {
+                inside += 1
+                if d2 >= r_inner2 { on_ring += 1 }
+            }
+        }
+    }
+    if on_ring > 0 { border_blend_at(mut rgba, w, px, py, br, bg, bb, b_alpha, on_ring.to_f64() / 16.0) }
+    let idx = (py * w + px) * 4 + 3
+    rgba[idx] = js_round(rgba[idx].to_f64() * (inside.to_f64() / 16.0)).to_u8()
+}
+
+/// Yaw/pitch trig state shared by `camera`/`project` (the Rust closures
+/// captured these; Blood closures can't capture, so they travel in a struct).
+priv struct Cam {
+    cyaw: f64
+    syaw: f64
+    cpitch: f64
+    spitch: f64
+}
+
+priv fn camera(cam: Cam, nx: f64, ny: f64, nz: f64) -> (f64, f64, f64) {
+    let rx = nx * cam.cyaw + nz * cam.syaw
+    let rz1 = 0.0 - nx * cam.syaw + nz * cam.cyaw
+    let ry = ny * cam.cpitch - rz1 * cam.spitch
+    let rz = ny * cam.spitch + rz1 * cam.cpitch
+    let persp = 1.0 / (1.0 - rz * 0.16)
+    (rx * persp, ry * persp, rz)
+}
+
+priv fn project(cam: Cam, width: f64, height: f64, scale: f64, nx: f64, ny: f64, nz: f64) -> (f64, f64, f64) {
+    let (x, y, z) = camera(cam, nx, ny, nz)
+    (width * 0.5 + x * scale, height * 0.5 - y * scale, z)
+}
+
+/// Port of `render3dViewport`: editorial dark rounded CAD viewport.
+priv fn render_viewport(mesh: typo.mesh.Mesh, yaw_raw: f64, pitch_raw: f64, w: u32, h: u32) -> typo.image.RgbaImage {
+    let width = std.num.clamp(w, 96, 800).to_u64()
+    let height = std.num.clamp(h, 72, 600).to_u64()
+    let rgba = Vec.filled<u8>(width * height * 4, 0)
+    let zbuf = Vec.filled<f64>(width * height, std.f64.NEG_INFINITY)
+
+    for i in 0..width * height {
+        let o = i * 4
+        rgba[o] = 16
+        rgba[o + 1] = 16
+        rgba[o + 2] = 24
+        rgba[o + 3] = 255
+    }
+
+    let yaw = if std.f64.is_finite(yaw_raw) { yaw_raw } else { 0.65 }
+    let pitch = if std.f64.is_finite(pitch_raw) { pitch_raw } else { -0.42 }
+    let cx = (mesh.min[0].to_f64() + mesh.max[0].to_f64()) * 0.5
+    let cy = (mesh.min[1].to_f64() + mesh.max[1].to_f64()) * 0.5
+    let cz = (mesh.min[2].to_f64() + mesh.max[2].to_f64()) * 0.5
+    let dx = mesh.max[0].to_f64() - mesh.min[0].to_f64()
+    let dy = mesh.max[1].to_f64() - mesh.min[1].to_f64()
+    let dz = mesh.max[2].to_f64() - mesh.min[2].to_f64()
+    let radius = std.f64.max(std.f64.hypot(dx, dy).hypot(dz) * 0.5, 0.000001)
+
+    let cam = Cam {
+        cyaw: std.f64.cos(yaw)
+        syaw: std.f64.sin(yaw)
+        cpitch: std.f64.cos(pitch)
+        spitch: std.f64.sin(pitch)
+    }
+
+    // Fit the visible silhouette, not the bounding sphere. Flat objects would
+    // otherwise occupy just a handful of text cells in a narrow terminal.
+    let span = [0.0f64; 2]
+    let p: u64 = 0
+    while p + 3 <= mesh.positions.len() {
+        let (x, y, _) = camera(
+            cam,
+            (mesh.positions[p].to_f64() - cx) / radius,
+            (mesh.positions[p + 1].to_f64() - cy) / radius,
+            (mesh.positions[p + 2].to_f64() - cz) / radius,
+        )
+        span[0] = std.f64.max(span[0], std.f64.abs(x))
+        span[1] = std.f64.max(span[1], std.f64.abs(y))
+        p += 3
+    }
+    let scale = std.f64.min(width.to_f64() * 0.425 / std.f64.max(span[0], 0.4), height.to_f64() * 0.415 / std.f64.max(span[1], 0.4))
+    let w_f = width.to_f64()
+    let h_f = height.to_f64()
+
+    // 1. Subtle perspective ground grid below the mesh.
+    let grid_y = std.f64.max((mesh.min[1].to_f64() - cy) / radius - 0.04, -1.2)
+    let grid_n: i64 = 5
+    let grid_span = std.f64.min(w_f / scale * 0.55, 1.25)
+    for i in -grid_n..grid_n + 1 {
+        let u = (i.to_f64() / grid_n.to_f64()) * grid_span
+        let fade = 1.0 - std.i64.abs(i).to_f64() / (grid_n.to_f64() + 2.0)
+        let a = 0.22 * fade
+        let (gx0, gy0, gz0) = project(cam, w_f, h_f, scale, -grid_span, grid_y, u)
+        let (gx1, gy1, gz1) = project(cam, w_f, h_f, scale, grid_span, grid_y, u)
+        blend_line(mut rgba, zbuf, width, height, gx0, gy0, gz0, gx1, gy1, gz1, 86.0, 86.0, 118.0, a, false)
+        let (hx0, hy0, hz0) = project(cam, w_f, h_f, scale, u, grid_y, -grid_span)
+        let (hx1, hy1, hz1) = project(cam, w_f, h_f, scale, u, grid_y, grid_span)
+        blend_line(mut rgba, zbuf, width, height, hx0, hy0, hz0, hx1, hy1, hz1, 86.0, 86.0, 118.0, a, false)
+    }
+
+    // 2. Subtle dark-indigo shaded surface + Z-buffer.
+    let llen = std.f64.hypot(0.45, 0.7).hypot(0.55)
+    let nlx = 0.45 / llen
+    let nly = 0.7 / llen
+    let nlz = 0.55 / llen
+    let pos = mesh.positions
+    let tri_count = mesh.triangles()
+    let pixel_budget: i64 = (width * height).to_i64() * 96
+    let min_y_norm = (mesh.min[1].to_f64() - cy) / radius
+    let span_y_norm = std.f64.max((mesh.max[1].to_f64() - mesh.min[1].to_f64()) / radius, 0.0001)
+
+    let wire_stride = if tri_count > 12_000 { (tri_count + 11_999) / 12_000 } else { 1 }
+
+    for t in 0..tri_count {
+        let o = t * 9
+        let nax = (pos[o].to_f64() - cx) / radius
+        let nay = (pos[o + 1].to_f64() - cy) / radius
+        let naz = (pos[o + 2].to_f64() - cz) / radius
+        let nbx = (pos[o + 3].to_f64() - cx) / radius
+        let nby = (pos[o + 4].to_f64() - cy) / radius
+        let nbz = (pos[o + 5].to_f64() - cz) / radius
+        let ncx = (pos[o + 6].to_f64() - cx) / radius
+        let ncy = (pos[o + 7].to_f64() - cy) / radius
+        let ncz = (pos[o + 8].to_f64() - cz) / radius
+
+        let (sx0, sy0, az) = project(cam, w_f, h_f, scale, nax, nay, naz)
+        let (sx1, sy1, bz) = project(cam, w_f, h_f, scale, nbx, nby, nbz)
+        let (sx2, sy2, cz3) = project(cam, w_f, h_f, scale, ncx, ncy, ncz)
+
+        let ux = nbx - nax
+        let uy = nby - nay
+        let uz = nbz - naz
+        let vx = ncx - nax
+        let vy = ncy - nay
+        let vz = ncz - naz
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        let nlen = std.f64.hypot(nx, ny).hypot(nz)
+        if !(nlen >= 0.00000001) { continue } // NaN and degenerate triangles draw nothing
+        let ndl = std.f64.abs((nx / nlen) * nlx + (ny / nlen) * nly + (nz / nlen) * nlz)
+        let sr = std.num.clamp(js_round(28.0 + ndl * 34.0), 0, 255).to_u8()
+        let sg = std.num.clamp(js_round(28.0 + ndl * 38.0), 0, 255).to_u8()
+        let sb = std.num.clamp(js_round(48.0 + ndl * 64.0), 0, 255).to_u8()
+
+        // Keep the bounding box in f64 so NaN propagates like Math.min/max.
+        let min_x = std.f64.max(std.f64.floor(min3(sx0, sx1, sx2)), 1.0)
+        let max_x = std.f64.min(std.f64.ceil(max3(sx0, sx1, sx2)), width.to_f64() - 2.0)
+        let min_y = std.f64.max(std.f64.floor(min3(sy0, sy1, sy2)), 1.0)
+        let max_y = std.f64.min(std.f64.ceil(max3(sy0, sy1, sy2)), height.to_f64() - 2.0)
+        if max_x >= min_x && max_y >= min_y && pixel_budget > 0 {
+            pixel_budget -= ((max_x - min_x + 1.0) * (max_y - min_y + 1.0)).to_i64()
+            let denom = (sy1 - sy2) * (sx0 - sx2) + (sx2 - sx1) * (sy0 - sy2)
+            if std.f64.abs(denom) >= 0.00001 {
+                let inv_denom = 1.0 / denom
+                for py in min_y.to_i64()..max_y.to_i64() + 1 {
+                    let fy = py.to_f64() + 0.5
+                    for px in min_x.to_i64()..max_x.to_i64() + 1 {
+                        let fx = px.to_f64() + 0.5
+                        let w0 = ((sy1 - sy2) * (fx - sx2) + (sx2 - sx1) * (fy - sy2)) * inv_denom
+                        let w1 = ((sy2 - sy0) * (fx - sx2) + (sx0 - sx2) * (fy - sy2)) * inv_denom
+                        let w2 = 1.0 - w0 - w1
+                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue }
+                        let z = w0 * az + w1 * bz + w2 * cz3
+                        let p_idx = py.to_u64() * width + px.to_u64()
+                        if z > zbuf[p_idx] {
+                            zbuf[p_idx] = z
+                            let c = p_idx * 4
+                            rgba[c] = sr
+                            rgba[c + 1] = sg
+                            rgba[c + 2] = sb
+                            rgba[c + 3] = 255
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Purple (#9b6bff) -> Mint (#5ce1b8) wireframe edges (height-mapped).
+    let t: u64 = 0
+    while t < tri_count {
+        let o = t * 9
+        let nax = (pos[o].to_f64() - cx) / radius
+        let nay = (pos[o + 1].to_f64() - cy) / radius
+        let naz = (pos[o + 2].to_f64() - cz) / radius
+        let nbx = (pos[o + 3].to_f64() - cx) / radius
+        let nby = (pos[o + 4].to_f64() - cy) / radius
+        let nbz = (pos[o + 5].to_f64() - cz) / radius
+        let ncx = (pos[o + 6].to_f64() - cx) / radius
+        let ncy = (pos[o + 7].to_f64() - cy) / radius
+        let ncz = (pos[o + 8].to_f64() - cz) / radius
+        let (sx0, sy0, az) = project(cam, w_f, h_f, scale, nax, nay, naz)
+        let (sx1, sy1, bz) = project(cam, w_f, h_f, scale, nbx, nby, nbz)
+        let (sx2, sy2, cz3) = project(cam, w_f, h_f, scale, ncx, ncy, ncz)
+
+        let avg_y = ((nay + nby + ncy) / 3.0 - min_y_norm) / span_y_norm
+        let h_mix = std.f64.clamp(avg_y, 0.0, 1.0)
+        let wr = js_round(155.0 + (92.0 - 155.0) * h_mix).to_f64()
+        let wg = js_round(107.0 + (225.0 - 107.0) * h_mix).to_f64()
+        let wb = js_round(255.0 + (184.0 - 255.0) * h_mix).to_f64()
+        blend_line(mut rgba, zbuf, width, height, sx0, sy0, az, sx1, sy1, bz, wr, wg, wb, 0.72, true)
+        blend_line(mut rgba, zbuf, width, height, sx1, sy1, bz, sx2, sy2, cz3, wr, wg, wb, 0.72, true)
+        blend_line(mut rgba, zbuf, width, height, sx2, sy2, cz3, sx0, sy0, az, wr, wg, wb, 0.72, true)
+        t += wire_stride
+    }
+
+    draw_rounded_border(mut rgba, width, height, 14, [46, 46, 66, 255])
+
+    typo.image.RgbaImage.from_raw(width.to_u32(), height.to_u32(), move rgba)
+}

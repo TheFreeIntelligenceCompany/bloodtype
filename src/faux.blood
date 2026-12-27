@@ -1,9 +1,365 @@
 namespace typo.faux
 
-pub fn default_usage() -> typo.json.Value { typo.todo() }
+priv const DEFAULT_API: str = "faux"
+priv const DEFAULT_PROVIDER: str = "faux"
+priv const DEFAULT_MODEL_ID: str = "faux-1"
+priv const DEFAULT_MODEL_NAME: str = "Faux Model"
+priv const DEFAULT_BASE_URL: str = "http://localhost:0"
+priv const DEFAULT_MIN_TOKEN_SIZE: u64 = 3
+priv const DEFAULT_MAX_TOKEN_SIZE: u64 = 5
+priv const DEFAULT_CONTEXT_WINDOW: u64 = 128_000
+priv const DEFAULT_MAX_TOKENS: u64 = 16_384
+priv const ABORTED_MESSAGE: str = "Request was aborted"
+priv const NO_RESPONSE_MESSAGE: str = "No more faux responses queued"
+priv const NO_STOP_REASON_MESSAGE: str = "Faux response ended without a stop reason"
+
+/// `static FALLBACK: AtomicU64` from `fresh_seed` — counter slot 19.
+priv const FALLBACK: typo.rt.Counter = typo.rt.Counter { id: 19 }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    typo.rt.SystemTime.now().unix().as_millis()
+}
+
+priv fn empty_array() -> typo.json.Value {
+    let items: Vec<typo.json.Value> = []
+    typo.json.array(move items)
+}
+
+/// Builds `{k0: v0, ...}` in insertion order, like `object!{...}`.
+priv fn obj(fields: Vec<(str, typo.json.Value)>) -> typo.json.Value {
+    let o = typo.json.Object {}
+    for i in 0..fields.len() {
+        let (k, v) = fields[i].clone()
+        o.insert(k, move v)
+    }
+    typo.json.Value.Object(move o)
+}
+
+/// JavaScript string length in UTF-16 code units, as used by Pi's estimator.
+priv fn js_len(text: str) -> u64 {
+    std.utf16.utf8_to_utf16(text).len()
+}
+
+/// `Math.ceil(text.length / 4)` from `estimateTokens`.
+priv fn estimate_tokens(text: str) -> u64 {
+    (js_len(text) + 3) / 4
+}
+
+priv fn zero_cost() -> typo.json.Value {
+    obj([("input", typo.json.of(0u64)), ("output", typo.json.of(0u64)), ("cacheRead", typo.json.of(0u64)), ("cacheWrite", typo.json.of(0u64)), ("total", typo.json.of(0u64))])
+}
+
+/// `Model.cost` carries the per-token prices without the `total` rollup.
+priv fn zero_model_cost() -> typo.json.Value {
+    obj([("input", typo.json.of(0u64)), ("output", typo.json.of(0u64)), ("cacheRead", typo.json.of(0u64)), ("cacheWrite", typo.json.of(0u64))])
+}
+
+pub fn default_usage() -> typo.json.Value {
+    obj([
+        ("input", typo.json.of(0u64)),
+        ("output", typo.json.of(0u64)),
+        ("cacheRead", typo.json.of(0u64)),
+        ("cacheWrite", typo.json.of(0u64)),
+        ("totalTokens", typo.json.of(0u64)),
+        ("cost", zero_cost()),
+    ])
+}
+
+/// `contentText(content)` with a `\n` separator; text blocks only.
+priv fn text_content_text(content: typo.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text }
+    let parts: Vec<str> = []
+    for block in content.members() {
+        if block.at("type").is("text") {
+            parts.push(block.at("text").as_str() ?? "")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// `contentText` from `packages/ai/src/utils/transcript.ts`.
+priv fn content_text(content: typo.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text }
+    let parts: Vec<str> = []
+    for block in content.members() {
+        if block.at("type").is("text") {
+            parts.push(block.at("text").as_str() ?? "")
+        } else {
+            let mime = block.at("mimeType").as_str() ?? ""
+            let length = match block.at("data").as_str() { .Some(d) => js_len(d), .None => 0 }
+            parts.push("[image:${mime}:${length}]")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn assistant_content_to_text(content: typo.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text }
+    let parts: Vec<str> = []
+    for block in content.members() {
+        match block.at("type").as_str() ?? "" {
+            "text" => parts.push(block.at("text").as_str() ?? "")
+            "thinking" => parts.push(block.at("thinking").as_str() ?? "")
+            _ => {
+                let name = block.at("name").as_str() ?? ""
+                let args = block.at("arguments").dump()
+                parts.push("${name}:${args}")
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// `getSystemMessageText`: prompt content followed by prompt sections.
+priv fn system_message_text(message: typo.json.Value) -> str {
+    let parts: Vec<str> = [text_content_text(message.at("content").value())]
+    match message.at("sections").value() {
+        .Object(sections) => {
+            for text in sections.values { if text.as_str() is .Some(t) { parts.push(t) } }
+        }
+        _ => {}
+    }
+    let kept: Vec<str> = []
+    for part in move parts { if !part.is_empty() { kept.push(move part) } }
+    std.text.join(kept, "\n\n")
+}
+
+priv fn message_to_text(message: typo.json.Value) -> str {
+    match message.at("role").as_str() ?? "" {
+        "system" => {
+            let parts: Vec<str> = [system_message_text(message)]
+            for tool in message.at("toolsRemoved").members() {
+                parts.push("tool-:${tool.dump()}")
+            }
+            for tool in message.at("toolsAdded").members() {
+                parts.push("tool+:${tool.dump()}")
+            }
+            let kept: Vec<str> = []
+            for part in move parts { if !part.is_empty() { kept.push(move part) } }
+            std.text.join(kept, "\n")
+        }
+        "user" => content_text(message.at("content").value())
+        "assistant" => assistant_content_to_text(message.at("content").value())
+        "toolResult" => {
+            let tool_name = message.at("toolName").as_str() ?? ""
+            let body = content_text(message.at("content").value())
+            "${tool_name}\n${body}"
+        }
+        _ => ""
+    }
+}
 
 /// `serializeContext` from the pinned transcript utility.
-pub fn serialize_context(context: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+pub fn serialize_context(context: typo.json.Value) -> str needs { typo.Sys } {
+    let parts: Vec<str> = []
+    for message in context.at("messages").members() {
+        let role = message.at("role").as_str() ?? ""
+        parts.push("${role}:${message_to_text(message.clone())}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// `commonPrefixLength` from `utils/prompt-cache.ts`, measured in UTF-16 code
+/// units so the cache accounting matches JavaScript's `slice` indexes.
+priv fn common_prefix_units(left: str, right: str) -> u64 {
+    let a = std.utf16.utf8_to_utf16(left)
+    let b = std.utf16.utf8_to_utf16(right)
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+priv fn with_usage_estimate(move message: typo.json.Value, context: typo.json.Value, options: typo.json.Value, mut prompt_cache: Map<str, str>) -> typo.json.Value needs { typo.Sys } {
+    let prompt_text = serialize_context(context)
+    let prompt_tokens = estimate_tokens(prompt_text)
+    let output_tokens = estimate_tokens(assistant_content_to_text(message.at("content").value()))
+    let input = prompt_tokens
+    let cache_read: u64 = 0
+    let cache_write: u64 = 0
+    let session_id: Option<str> = match options.at("sessionId").as_str() {
+        .Some(id) => if id.is_empty() { Option.None } else { .Some(move id) }
+        .None => Option.None
+    }
+    match session_id {
+        .Some(session_id) => {
+            if !options.at("cacheRetention").is("none") {
+                match prompt_cache.lookup(session_id) {
+                    .Some(previous) => {
+                        let cached_units = common_prefix_units(previous, prompt_text)
+                        // `estimateTokens(previous.slice(0, cachedUnits))`.
+                        cache_read = (cached_units + 3) / 4
+                        cache_write = (js_len(prompt_text) - cached_units + 3) / 4
+                        input = if prompt_tokens > cache_read { prompt_tokens - cache_read } else { 0 }
+                    }
+                    .None => { cache_write = prompt_tokens }
+                }
+                prompt_cache.insert(move session_id, move prompt_text)
+            }
+        }
+        .None => {}
+    }
+    message.put("usage", obj([
+        ("input", typo.json.of(input)),
+        ("output", typo.json.of(output_tokens)),
+        ("cacheRead", typo.json.of(cache_read)),
+        ("cacheWrite", typo.json.of(cache_write)),
+        ("totalTokens", typo.json.of(input + output_tokens + cache_read + cache_write)),
+        ("cost", zero_cost()),
+    ]))
+    message
+}
+
+/// xorshift64*, used only for streams that arrive without a JS chunk plan.
+priv fn next_random(mut rng: u64) -> u64 {
+    rng ^= rng >> 12
+    rng ^= rng << 25
+    rng ^= rng >> 27
+    rng * 0x2545_f491_4f6c_dd1d
+}
+
+priv fn fresh_seed() -> u64 needs { typo.Sys } {
+    match (try std.sys.Random.bytes(8)) {
+        .Ok(bytes) => {
+            let seed = std.bytes.load_u64_le(bytes, 0)
+            if seed != 0 { return seed }
+        }
+        .Err(_) => {}
+    }
+    // Keep same-millisecond fallback streams distinct if entropy is unavailable.
+    let counter = FALLBACK.add(1)
+    now_ms() ^ (counter.to_u64() * 0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d
+}
+
+/// `splitStringByTokenSize`, with the JS character counts injected when the
+/// facade supplied them. `plan` holds one UTF-16 length per chunk; a stream
+/// that runs past the plan (or has none) draws fresh token sizes from `rng`.
+priv fn split_by_token_size(text: str, min_token: u64, max_token: u64, plan: Vec<u64>, mut rng: u64) -> Vec<Vec<u16>> {
+    // Pi measures and slices JavaScript strings in UTF-16 code units, including
+    // lone surrogates. Keep the same unit vectors until an event is encoded.
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.is_empty() {
+        // `chunks.length > 0 ? chunks : [""]` in Pi.
+        return [[]]
+    }
+    let span = max_token - min_token + 1
+    let chunks: Vec<Vec<u16>> = []
+    let index: u64 = 0
+    let step: u64 = 0
+    while index < units.len() {
+        let char_size = match plan.get_cloned(step) {
+            .Some(size) => size
+            .None => {
+                let token_size = min_token + next_random(mut rng) % span
+                // `Math.max(1, tokenSize * 4)`.
+                std.num.max(token_size * 4, 1)
+            }
+        }
+        step += 1
+        let end = std.num.min(index + std.num.max(char_size, 1), units.len())
+        chunks.push(units[index..end].to_vec())
+        index = end
+    }
+    chunks
+}
+
+/// Encode a JavaScript string as JSON. A slice can end in the middle of a
+/// surrogate pair; the `json` crate only accepts valid UTF-8, so carry those
+/// code units in a marker the host expands back with `String.fromCharCode`.
+priv fn utf16_value(units: Vec<u16>) -> typo.json.Value {
+    match (try std.sys.utf16_to_utf8(units.clone())) {
+        .Ok(text) => typo.json.of(move text)
+        .Err(_) => {
+            let arr: Vec<typo.json.Value> = []
+            for unit in units { arr.push(typo.json.of(unit)) }
+            obj([("$$piFauxUtf16", typo.json.Value.Array(move arr))])
+        }
+    }
+}
+
+priv fn clone_message(message: typo.json.Value, api: str, provider: str, model_id: str) -> typo.json.Value needs { std.sys.Clock } {
+    let cloned = message.clone()
+    if !cloned.is_object() { cloned = typo.json.object() }
+    cloned.put("api", api.clone())
+    cloned.put("provider", provider.clone())
+    cloned.put("model", model_id.clone())
+    if cloned.at("timestamp").is_null() { cloned.put("timestamp", now_ms()) }
+    if cloned.at("usage").is_null() { cloned.put("usage", default_usage()) }
+    cloned
+}
+
+priv fn error_message(text: str, api: str, provider: str, model_id: str) -> typo.json.Value needs { std.sys.Clock } {
+    obj([
+        ("role", typo.json.of("assistant")),
+        ("content", empty_array()),
+        ("api", typo.json.of(api.clone())),
+        ("provider", typo.json.of(provider.clone())),
+        ("model", typo.json.of(model_id.clone())),
+        ("usage", default_usage()),
+        ("stopReason", typo.json.of("error")),
+        ("errorMessage", typo.json.of(text.clone())),
+        ("timestamp", typo.json.of(now_ms())),
+    ])
+}
+
+priv fn aborted_message(partial: typo.json.Value) -> typo.json.Value needs { std.sys.Clock } {
+    let message = partial.clone()
+    if !message.is_object() { message = typo.json.object() }
+    message.put("stopReason", "aborted")
+    message.put("errorMessage", ABORTED_MESSAGE.clone())
+    message.put("timestamp", now_ms())
+    message
+}
+
+priv fn deferred_message(model: typo.json.Value, handle: typo.json.Value) -> typo.json.Value needs { std.sys.Clock } {
+    obj([
+        ("role", typo.json.of("assistant")),
+        ("content", empty_array()),
+        ("api", typo.json.of((model.at("api").as_str() ?? DEFAULT_API).clone())),
+        ("provider", typo.json.of((model.at("provider").as_str() ?? DEFAULT_PROVIDER).clone())),
+        ("model", typo.json.of((model.at("id").as_str() ?? DEFAULT_MODEL_ID).clone())),
+        ("usage", default_usage()),
+        ("stopReason", typo.json.of("deferred")),
+        ("deferred", handle.clone()),
+        ("timestamp", typo.json.of(now_ms())),
+    ])
+}
+
+priv fn default_model_definition() -> typo.json.Value {
+    obj([
+        ("id", typo.json.of(DEFAULT_MODEL_ID.clone())),
+        ("name", typo.json.of(DEFAULT_MODEL_NAME.clone())),
+        ("reasoning", typo.json.of(false)),
+        ("input", text_image_input()),
+    ])
+}
+
+priv fn text_image_input() -> typo.json.Value {
+    let items: Vec<typo.json.Value> = [typo.json.of("text"), typo.json.of("image")]
+    typo.json.array(move items)
+}
+
+priv fn model_from_definition(definition: typo.json.Value, api: str, provider: str) -> typo.json.Value {
+    let id = definition.at("id").as_str() ?? DEFAULT_MODEL_ID
+    let name = definition.at("name").as_str() ?? id.clone()
+    let input = if definition.at("input").is_array() { definition.at("input").value() } else { text_image_input() }
+    let cost = if definition.at("cost").is_object() { definition.at("cost").value() } else { zero_model_cost() }
+    let model = obj([
+        ("id", typo.json.of(id.clone())),
+        ("name", typo.json.of(name)),
+        ("api", typo.json.of(api.clone())),
+        ("provider", typo.json.of(provider.clone())),
+        ("baseUrl", typo.json.of(DEFAULT_BASE_URL.clone())),
+        ("reasoning", typo.json.of(definition.at("reasoning").as_bool() ?? false)),
+        ("input", input),
+        ("cost", cost),
+        ("contextWindow", typo.json.of(definition.at("contextWindow").as_u64() ?? DEFAULT_CONTEXT_WINDOW)),
+        ("maxTokens", typo.json.of(definition.at("maxTokens").as_u64() ?? DEFAULT_MAX_TOKENS)),
+    ])
+    if definition.at("inputLimits").is_object() {
+        model.put("inputLimits", definition.at("inputLimits").value())
+    }
+    model
+}
 
 pub struct FauxProvider {
     api: str
@@ -15,6 +371,44 @@ pub struct FauxProvider {
     prompt_cache: Map<str, str>
 }
 
+priv fn FauxProvider.from_options(options: typo.json.Value, move api: str) -> typo.faux.FauxProvider {
+    let provider = options.at("provider").as_str() ?? DEFAULT_PROVIDER
+    let definitions: Vec<typo.json.Value> = if options.at("models").is_array() {
+        let defs: Vec<typo.json.Value> = []
+        for m in options.at("models").members() { defs.push(m.to_owned()) }
+        defs
+    } else {
+        [default_model_definition()]
+    }
+    let definitions = if definitions.is_empty() {
+        let d: Vec<typo.json.Value> = [default_model_definition()]
+        d
+    } else {
+        definitions
+    }
+    let models: Vec<typo.json.Value> = []
+    for definition in definitions { models.push(model_from_definition(definition, api, provider)) }
+    let requested_min = options.at("tokenSize").at("min").as_u64() ?? DEFAULT_MIN_TOKEN_SIZE
+    let requested_max = options.at("tokenSize").at("max").as_u64() ?? DEFAULT_MAX_TOKEN_SIZE
+    let min_token = std.num.max(std.num.min(requested_min, requested_max), 1)
+    let max_token = std.num.max(requested_max, min_token)
+    FauxProvider {
+        api: move api
+        provider
+        models: move models
+        min_token
+        max_token
+        tokens_per_second: options.at("tokensPerSecond").as_f64()
+        prompt_cache: std.Map.new()
+    }
+}
+
+priv fn FauxProvider.resolve(mut this: typo.faux.FauxProvider, message: typo.json.Value, context: typo.json.Value, options: typo.json.Value, model_id: str) -> typo.faux.FauxStream needs { typo.Sys } {
+    let cloned = clone_message(message, this.api, this.provider, model_id)
+    let message = with_usage_estimate(move cloned, context, options, mut this.prompt_cache)
+    new_stream(move message, this.min_token, this.max_token, this.tokens_per_second)
+}
+
 pub struct FauxRegistry {
     providers: Map<str, typo.faux.FauxProvider>
 }
@@ -24,21 +418,102 @@ pub struct FauxRegistry {
 /// Provider state is keyed by registration identity, not api, so a newer
 /// registration that replaces the same api does not share or destroy the
 /// older registration's captured state.
-pub fn FauxRegistry.register(mut this: typo.faux.FauxRegistry, registration: str, options: typo.json.Value, move api: str) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn FauxRegistry.register(mut this: typo.faux.FauxRegistry, registration: str, options: typo.json.Value, move api: str) -> typo.json.Value needs { typo.Sys } {
+    let provider = FauxProvider.from_options(options, move api)
+    let models = typo.json.Value.Array(provider.models.clone())
+    let provider_name = provider.provider.clone()
+    let api_name = provider.api.clone()
+    this.providers.insert(registration.clone(), move provider)
+    obj([
+        ("api", typo.json.of(api_name)),
+        ("provider", typo.json.of(provider_name)),
+        ("models", models),
+    ])
+}
 
-pub fn FauxRegistry.unregister(mut this: typo.faux.FauxRegistry, registration: str) -> bool { typo.todo() }
+pub fn FauxRegistry.unregister(mut this: typo.faux.FauxRegistry, registration: str) -> bool {
+    this.providers.remove(registration) is .Some(_)
+}
 
 /// Start a stream from a step already reserved synchronously by the
 /// JavaScript facade. The facade owns queue order, factory callbacks and
 /// `state.callCount`; this method owns provider resolution and streaming.
-pub fn FauxRegistry.start(mut this: typo.faux.FauxRegistry, registration: str, request: typo.json.Value) -> typo.faux.FauxStream needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn FauxRegistry.start(mut this: typo.faux.FauxRegistry, registration: str, request: typo.json.Value) -> typo.faux.FauxStream needs { typo.Sys } fails { typo.Error } {
+    // Like `providers.get_mut(registration).ok_or(...)`: the provider comes
+    // out, the arms below use or mutate it, and it goes back before returning.
+    let provider = match this.providers.remove(registration.clone()) {
+        .Some(p) => p
+        .None => fail typo.Error.new("No API provider registered for registration: ${registration}")
+    }
+    let model = request.at("model").value()
+    let model_id = model.at("id").as_str() ?? DEFAULT_MODEL_ID
+    let outcome: Option<typo.faux.FauxStream> = match request.at("kind").as_str() ?? "" {
+        "message" => {
+            let message = request.at("message").value()
+            if request.at("estimate").as_bool() ?? true {
+                .Some(provider.resolve(message, request.at("context").value(), request.at("options").value(), model_id))
+            } else {
+                .Some(new_stream(move message, provider.min_token, provider.max_token, provider.tokens_per_second))
+            }
+        }
+        "exhausted" => {
+            let message = error_message(NO_RESPONSE_MESSAGE, provider.api.clone(), provider.provider.clone(), model_id.clone())
+            let message = with_usage_estimate(move message, request.at("context").value(), request.at("options").value(), mut provider.prompt_cache)
+            // Pi reports an exhausted queue with a lone terminal error, not
+            // a `start` followed by an error.
+            .Some(immediate_error_stream(move message))
+        }
+        // A factory that throws synchronously before the initial stream is
+        // started also produces a lone terminal error, without a usage
+        // estimate.
+        "factory_error" => .Some(immediate_error_stream(error_message(request.at("messageText").as_str() ?? "", provider.api.clone(), provider.provider.clone(), model_id.clone()))),
+        // A deferred factory resolves inside `fetchDeferred`, where Pi
+        // streams the resulting error message (start, then error).
+        "factory_error_stream" => .Some(new_stream(error_message(request.at("messageText").as_str() ?? "", provider.api.clone(), provider.provider.clone(), model_id.clone()), provider.min_token, provider.max_token, provider.tokens_per_second)),
+        "deferred" => .Some(new_stream(deferred_message(model, request.at("handle").value()), provider.min_token, provider.max_token, provider.tokens_per_second)),
+        other => {
+            this.providers.insert(registration.clone(), move provider)
+            fail typo.Error.new("unknown faux start kind: ${other}")
+        }
+    }
+    this.providers.insert(registration.clone(), move provider)
+    match move outcome { .Some(stream) => stream, .None => fail typo.Error.new("unreachable") }
+}
 
 /// Abort signal plus a condition variable, so a paced worker wakes immediately
 /// when the host aborts instead of sleeping out the current token delay.
-pub struct StreamControl {
+@derive(Copy) pub struct StreamControl {
     aborted: typo.rt.Flag
     gate: typo.world.Cell
     wake: typo.rt.Signal
+}
+
+priv fn new_control() -> typo.faux.StreamControl needs { typo.rt.Rt } {
+    StreamControl {
+        aborted: typo.rt.Flag.new(false)
+        gate: typo.world.Cell.new(())
+        wake: typo.rt.Signal.new()
+    }
+}
+
+priv fn StreamControl.abort(this: typo.faux.StreamControl) needs { typo.rt.Rt } {
+    this.gate.with { mut _guard =>
+        this.aborted.store(true)
+        this.wake.notify()
+    }
+}
+
+priv fn StreamControl.is_aborted(this: typo.faux.StreamControl) -> bool needs { typo.rt.Rt } {
+    this.aborted.load()
+}
+
+priv fn StreamControl.wait(this: typo.faux.StreamControl, ns: u64) needs { typo.rt.Rt } {
+    if this.is_aborted() { return }
+    let seen = this.gate.with { mut _guard =>
+        let e = this.wake.epoch()
+        if this.is_aborted() { Option.None } else { Option.Some(e) }
+    }
+    if seen is .Some(e) { let _ = this.wake.wait(e, ns) }
 }
 
 /// Production bridge used by the extension host's `registerFauxProvider`.
@@ -54,7 +529,85 @@ pub struct HostBridge {
     next_stream: typo.rt.Counter
 }
 
-pub fn HostBridge.dispatch(this: typo.faux.HostBridge, request: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+/// `HostBridge::default()`.
+pub fn HostBridge.new() -> typo.faux.HostBridge needs { typo.Sys } {
+    HostBridge {
+        registry: typo.world.CellFauxFauxRegistry.new(FauxRegistry { providers: std.Map.new() })
+        streams: typo.world.CellMapU64TypoWorldCellFauxFauxStream.new(std.Map.new())
+        aborts: typo.world.CellMapU64TypoFauxStreamControl.new(std.Map.new())
+        next_stream: typo.rt.Counter.new(0)
+    }
+}
+
+pub fn HostBridge.dispatch(this: typo.faux.HostBridge, request: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let registration = request.at("registration").as_str() ?? ""
+    match request.at("op").as_str() ?? "" {
+        "register" => {
+            let api = request.at("api").as_str() ?? DEFAULT_API
+            this.registry.with { mut registry =>
+                registry.register(registration, request.at("options").value(), move api.clone())
+            }
+        }
+        "unregister" => {
+            let removed = this.registry.with { mut registry => registry.unregister(registration) }
+            // In-flight streams keep their own provider state and remain
+            // readable after unregister, matching Pi's stream objects.
+            obj([("removed", typo.json.of(removed))])
+        }
+        "start" => {
+            let result = this.registry.with { mut registry => (try registry.start(registration, request)) }
+            match result {
+                .Ok(stream) => {
+                    let seq = this.next_stream.add(1).to_u64()
+                    let message = stream.message().to_owned()
+                    let paced = stream.is_paced()
+                    let control = stream.abort_handle()
+                    let cell = typo.world.CellFauxFauxStream.new(move stream)
+                    this.streams.with { mut streams => streams.insert(seq, move cell) }
+                    this.aborts.with { mut aborts => aborts.insert(seq, control) }
+                    obj([
+                        ("seq", typo.json.of(seq)),
+                        ("message", message),
+                        ("paced", typo.json.of(paced)),
+                    ])
+                }
+                .Err(err) => obj([("error", typo.json.of(err.message.clone()))])
+            }
+        }
+        "next" => {
+            let seq = request.at("seq").as_u64() ?? 0
+            let stream = this.streams.with { mut streams => streams.lookup(seq) }
+            match stream {
+                .Some(stream) => {
+                    let sizes: Vec<u64> = []
+                    for size in request.at("chunks").members() {
+                        if size.as_u64() is .Some(n) { sizes.push(n) }
+                    }
+                    match (stream.with { mut s => s.next_event(sizes) }) {
+                        .Some(event) => obj([("event", event)])
+                        .None => obj([("done", typo.json.of(true))])
+                    }
+                }
+                .None => obj([("error", typo.json.of("unknown stream seq: ${seq}"))])
+            }
+        }
+        "abort" => {
+            let seq = request.at("seq").as_u64() ?? 0
+            match (this.aborts.with { mut aborts => aborts.lookup(seq) }) {
+                .Some(control) => control.abort()
+                .None => {}
+            }
+            obj([("ok", typo.json.of(true))])
+        }
+        "release" => {
+            let seq = request.at("seq").as_u64() ?? 0
+            this.streams.with { mut streams => let _ = streams.remove(seq) }
+            this.aborts.with { mut aborts => let _ = aborts.remove(seq) }
+            obj([("ok", typo.json.of(true))])
+        }
+        other => obj([("error", typo.json.of("unknown op: ${other}"))])
+    }
+}
 
 pub struct FauxStream {
     message: typo.json.Value
@@ -76,18 +629,263 @@ pub struct FauxStream {
     finished: bool
 }
 
-pub fn FauxStream.message(this: typo.faux.FauxStream) -> view typo.json.Value {
-    assert false
-    FauxStream.message(this)
+priv fn new_stream(move message: typo.json.Value, min_token: u64, max_token: u64, tokens_per_second: Option<f64>) -> typo.faux.FauxStream needs { typo.Sys } {
+    let blocks: Vec<typo.json.Value> = []
+    for block in message.at("content").members() { blocks.push(block.to_owned()) }
+    let partial = message.clone()
+    if !partial.is_object() { partial = typo.json.object() }
+    partial.put("content", empty_array())
+    partial.put("stopReason", "pending")
+    FauxStream {
+        message
+        partial
+        blocks: move blocks
+        block_headers: []
+        block_units: []
+        min_token
+        max_token
+        tokens_per_second
+        rng: fresh_seed()
+        control: new_control()
+        started: false
+        index: 0
+        block_started: false
+        chunks: []
+        chunk_index: 0
+        pending_error: .None
+        finished: false
+    }
 }
 
-pub fn FauxStream.is_paced(this: typo.faux.FauxStream) -> bool { typo.todo() }
+/// A stream that yields exactly one terminal error event (Pi's exhausted
+/// queue and pre-start factory error paths, which never push `start`).
+priv fn immediate_error_stream(move message: typo.json.Value) -> typo.faux.FauxStream needs { typo.Sys } {
+    let event = obj([
+        ("type", typo.json.of("error")),
+        ("reason", typo.json.of("error")),
+        ("error", message.clone()),
+    ])
+    let stream = new_stream(move message, 0, 0, .None)
+    stream.blocks.clear()
+    stream.pending_error = .Some(event)
+    stream
+}
+
+pub fn FauxStream.message(this: typo.faux.FauxStream) -> view typo.json.Value {
+    this.message
+}
+
+pub fn FauxStream.is_paced(this: typo.faux.FauxStream) -> bool {
+    match this.tokens_per_second {
+        .Some(rate) => rate > 0.0 && !this.blocks.is_empty()
+        .None => false
+    }
+}
 
 /// Signal accepted while another thread is pacing this stream.
-pub fn FauxStream.abort_handle(this: typo.faux.FauxStream) -> typo.faux.StreamControl { typo.todo() }
+pub fn FauxStream.abort_handle(this: typo.faux.FauxStream) -> typo.faux.StreamControl {
+    StreamControl { aborted: this.control.aborted, gate: this.control.gate, wake: this.control.wake }
+}
+
+priv fn FauxStream.is_aborted(this: typo.faux.FauxStream) -> bool needs { typo.rt.Rt } {
+    this.control.is_aborted()
+}
+
+priv fn FauxStream.block_type(this: typo.faux.FauxStream) -> str {
+    match this.blocks.get_view(this.index) {
+        .Some(block) => block.at("type").as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn FauxStream.partial_value(this: typo.faux.FauxStream) -> typo.json.Value {
+    let content: Vec<typo.json.Value> = []
+    for index in 0..this.block_headers.len() {
+        let block = this.block_headers[index].clone()
+        match block.at("type").as_str() ?? "" {
+            "thinking" => block.put("thinking", utf16_value(this.block_units[index].clone()))
+            "text" => block.put("text", utf16_value(this.block_units[index].clone()))
+            _ => {}
+        }
+        content.push(move block)
+    }
+    let partial = this.partial.clone()
+    partial.put("content", typo.json.Value.Array(move content))
+    partial
+}
+
+pub fn FauxStream.start_block(mut this: typo.faux.FauxStream) {
+    this.block_started = true
+    let block = this.blocks[this.index].clone()
+    let header = match block.at("type").as_str() ?? "" {
+        "thinking" => obj([("type", typo.json.of("thinking")), ("thinking", typo.json.of(""))])
+        "toolCall" => obj([
+            ("type", typo.json.of("toolCall")),
+            ("id", block.at("id").value()),
+            ("name", block.at("name").value()),
+            ("arguments", typo.json.object()),
+        ])
+        _ => obj([("type", typo.json.of("text")), ("text", typo.json.of(""))])
+    }
+    this.block_headers.push(header)
+    this.block_units.push([])
+}
+
+pub fn FauxStream.prepare_chunks(mut this: typo.faux.FauxStream, sizes: Vec<u64>) {
+    let block = this.blocks[this.index].clone()
+    let text = match block.at("type").as_str() ?? "" {
+        "thinking" => block.at("thinking").as_str() ?? ""
+        "toolCall" => block.at("arguments").dump()
+        _ => block.at("text").as_str() ?? ""
+    }
+    this.chunks = split_by_token_size(text, this.min_token, this.max_token, sizes, mut this.rng)
+    this.chunk_index = 0
+}
+
+/// Pi names tool-call events `toolcall_*`, not `toolCall_*`.
+priv fn FauxStream.event_kind(this: typo.faux.FauxStream) -> str {
+    match this.block_type() {
+        "thinking" => "thinking"
+        "toolCall" => "toolcall"
+        _ => "text"
+    }
+}
+
+priv fn FauxStream.start_event(this: typo.faux.FauxStream) -> typo.json.Value {
+    let kind = this.event_kind()
+    obj([
+        ("type", typo.json.of("${kind}_start")),
+        ("contentIndex", typo.json.of(this.index)),
+        ("partial", this.partial_value()),
+    ])
+}
+
+priv fn FauxStream.delta_event(mut this: typo.faux.FauxStream, chunk: Vec<u16>) -> typo.json.Value {
+    let kind = this.block_type()
+    if kind != "toolCall" {
+        this.block_units[this.index].append_cloned(chunk.clone())
+    }
+    let ekind = this.event_kind()
+    obj([
+        ("type", typo.json.of("${ekind}_delta")),
+        ("contentIndex", typo.json.of(this.index)),
+        ("delta", utf16_value(chunk)),
+        ("partial", this.partial_value()),
+    ])
+}
+
+priv fn FauxStream.end_block(mut this: typo.faux.FauxStream) -> typo.json.Value {
+    let block = this.blocks[this.index].clone()
+    let kind = this.event_kind()
+    match kind {
+        "toolcall" => {
+            let arguments = block.at("arguments").value()
+            this.block_headers[this.index].put("arguments", move arguments)
+            obj([
+                ("type", typo.json.of("toolcall_end")),
+                ("contentIndex", typo.json.of(this.index)),
+                ("toolCall", move block),
+                ("partial", this.partial_value()),
+            ])
+        }
+        "thinking" => obj([
+            ("type", typo.json.of("thinking_end")),
+            ("contentIndex", typo.json.of(this.index)),
+            ("content", typo.json.of(block.at("thinking").as_str() ?? "")),
+            ("partial", this.partial_value()),
+        ])
+        _ => obj([
+            ("type", typo.json.of("text_end")),
+            ("contentIndex", typo.json.of(this.index)),
+            ("content", typo.json.of(block.at("text").as_str() ?? "")),
+            ("partial", this.partial_value()),
+        ])
+    }
+}
+
+priv fn FauxStream.finish_abort(mut this: typo.faux.FauxStream) -> typo.json.Value needs { std.sys.Clock } {
+    this.finished = true
+    obj([
+        ("type", typo.json.of("error")),
+        ("reason", typo.json.of("aborted")),
+        ("cancelledBySignal", typo.json.of(true)),
+        ("error", aborted_message(this.partial_value())),
+    ])
+}
+
+priv fn FauxStream.finish_end(mut this: typo.faux.FauxStream) -> typo.json.Value needs { std.sys.Clock } {
+    this.finished = true
+    match this.message.at("stopReason").as_str() ?? "pending" {
+        "pending" => obj([
+            ("type", typo.json.of("error")),
+            ("reason", typo.json.of("error")),
+            ("error", error_message(
+                NO_STOP_REASON_MESSAGE,
+                this.message.at("api").as_str() ?? DEFAULT_API,
+                this.message.at("provider").as_str() ?? DEFAULT_PROVIDER,
+                this.message.at("model").as_str() ?? DEFAULT_MODEL_ID,
+            )),
+        ])
+        reason => {
+            if reason == "error" || reason == "aborted" {
+                obj([
+                    ("type", typo.json.of("error")),
+                    ("reason", typo.json.of(reason)),
+                    ("error", this.message.clone()),
+                ])
+            } else {
+                obj([
+                    ("type", typo.json.of("done")),
+                    ("reason", typo.json.of(reason)),
+                    ("message", this.message.clone()),
+                ])
+            }
+        }
+    }
+}
 
 /// One step of `streamWithDeltas`, mirroring Pi's generator exactly:
 /// `start`, then per content block `*_start`, one `*_delta` per chunk, and
 /// `*_end`, then `done` (or a terminal `error`).
-pub fn FauxStream.next_event(mut this: typo.faux.FauxStream, sizes: Vec<u64>) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
-
+pub fn FauxStream.next_event(mut this: typo.faux.FauxStream, sizes: Vec<u64>) -> Option<typo.json.Value> needs { typo.Sys } {
+    if this.finished { return .None }
+    if this.pending_error is .Some(_) {
+        let event = std.mem.replace(mut this.pending_error, .None)
+        this.finished = true
+        return event
+    }
+    if !this.started {
+        this.started = true
+        if this.is_aborted() { return .Some(this.finish_abort()) }
+        return .Some(obj([
+            ("type", typo.json.of("start")),
+            ("partial", this.partial_value()),
+        ]))
+    }
+    if this.index >= this.blocks.len() { return .Some(this.finish_end()) }
+    if !this.block_started {
+        if this.is_aborted() { return .Some(this.finish_abort()) }
+        this.start_block()
+        return .Some(this.start_event())
+    }
+    if this.chunks.is_empty() { this.prepare_chunks(sizes) }
+    if this.chunk_index < this.chunks.len() {
+        let chunk = this.chunks[this.chunk_index].clone()
+        if this.tokens_per_second is .Some(tokens_per_second) && tokens_per_second > 0.0 {
+            let tokens = (chunk.len() + 3) / 4
+            let delay_ms = tokens.to_f64() / tokens_per_second * 1000.0
+            if delay_ms > 0.0 {
+                this.control.wait((delay_ms * 1_000_000.0).to_u64())
+            }
+        }
+        if this.is_aborted() { return .Some(this.finish_abort()) }
+        this.chunk_index += 1
+        return .Some(this.delta_event(chunk))
+    }
+    let event = this.end_block()
+    this.index += 1
+    this.block_started = false
+    this.chunks.clear()
+    this.chunk_index = 0
+    .Some(event)
+}
