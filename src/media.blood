@@ -1,9 +1,11 @@
+//! Project media is decoded locally. Only small, structured facts go in tool
+//! results and session logs. The terminal owns the pixels and playback state.
 namespace typo.media
 
 pub enum Body {
-    Image(typo.rt.Opaque)
+    Image(image.Image)
     Audio(typo.audio_card.Audio)
-    Video(Option<typo.rt.Opaque>)
+    Video(Option<image.Image>)
     Mesh(typo.mesh.Mesh)
     Document
 }
@@ -16,9 +18,254 @@ pub struct Media {
     body: typo.media.Body
 }
 
-pub fn preview(cwd: str, name: str, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn extension(path: str) -> str {
+    match std.path.extension_view(path) {
+        .Some(ext) => std.text.ascii_lower_str("$ext")
+        .None => ""
+    }
+}
+
+pub fn safe_text(s: str) -> str needs { typo.Sys } { typo.interactive.strip_ansi_and_controls(s, false) }
+
+/// `image::imageops::thumbnail` (0.24.9) for a target no larger than the source, where every
+/// output pixel covers at least one whole source pixel: the fraction branches cannot be reached.
+priv fn box_thumbnail(px: image.Image, new_width: u32, new_height: u32) -> image.Image {
+    let width = px.w
+    let height = px.h
+    let out: Vec<u8> = Vec.with_capacity(new_width.to_u64() * new_height.to_u64() * 4)
+    let x_ratio = width.to_f32() / new_width.to_f32()
+    let y_ratio = height.to_f32() / new_height.to_f32()
+    for outy in 0..new_height {
+        let bottomf = outy.to_f32() * y_ratio
+        let topf = bottomf + y_ratio
+        let bottom = std.num.clamp(std.f32.ceil(bottomf).to_u32(), 0, height - 1)
+        let top = std.num.clamp(std.f32.ceil(topf).to_u32(), bottom, height)
+        for outx in 0..new_width {
+            let leftf = outx.to_f32() * x_ratio
+            let rightf = leftf + x_ratio
+            let left = std.num.clamp(std.f32.ceil(leftf).to_u32(), 0, width - 1)
+            let right = std.num.clamp(std.f32.ceil(rightf).to_u32(), left, width)
+            let r: u32 = 0
+            let g: u32 = 0
+            let b: u32 = 0
+            let a: u32 = 0
+            for y in bottom..top {
+                for x in left..right {
+                    let k = typo.image.rgba_get(px, x, y)
+                    r += k[0].to_u32()
+                    g += k[1].to_u32()
+                    b += k[2].to_u32()
+                    a += k[3].to_u32()
+                }
+            }
+            let n = (right - left) * (top - bottom)
+            let round = n / 2
+            for sum in [r, g, b, a] { out.push(std.num.min<u32>((sum + round) / n, 255).to_u8()) }
+        }
+    }
+    image.Image { w: new_width, h: new_height, pixels: move out }
+}
+
+priv fn thumbnail(move px: image.Image, limit: u32) -> image.Image {
+    let w = px.w
+    let h = px.h
+    if std.num.max(w, h) <= limit { return px }
+    let scale = limit.to_f64() / std.num.max(w, h).to_f64()
+    box_thumbnail(px, std.num.max((w.to_f64() * scale).to_u32(), 1), std.num.max((h.to_f64() * scale).to_u32(), 1))
+}
+
+priv fn load_image(cwd: str, path: str, limit: u32) -> (image.Image, str) needs { typo.Sys } fails { typo.Error } {
+    let (_, bytes, mime) = typo.media_file.open_image(cwd, path, typo.media_file.IMAGE_LIMIT)?
+    let pixels = match typo.image_render.decode_rgba(bytes) {
+        .Some(pixels) => pixels
+        .None => fail typo.Error.new("Image could not be decoded within the 4096 pixel limit.")
+    }
+    let kind = mime.clone()
+    while typo.text.strip_prefix(kind, "image/") is .Some(rest) { kind = rest.clone() }
+    let info = "${std.text.ascii_upper_str(kind)} · ${pixels.w} × ${pixels.h}"
+    (thumbnail(move pixels, limit), info)
+}
+
+pub fn request_paths(args: typo.json.Value) -> Vec<str> fails { typo.Error } {
+    if !args.at("path").is_null() && !args.at("paths").is_null() { fail typo.Error.new("Choose path or paths.") }
+    let paths: Vec<str> = []
+    if args.at("path").as_str() is .Some(path) {
+        paths.push(path.clone())
+    } else if args.at("paths").is_array() && args.at("paths").len() <= 4 {
+        for p in args.at("paths").members() {
+            match p.as_str() {
+                .Some(s) => paths.push(s.clone())
+                .None => fail typo.Error.new("Expected an image path.")
+            }
+        }
+    } else {
+        fail typo.Error.new("Choose one media file or up to four images.")
+    }
+    check_paths(paths)?
+    paths
+}
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        let x: u32 = c
+        if x < 32 || (x >= 127 && x <= 159) { return true }
+    }
+    false
+}
+
+pub fn check_paths(paths: Vec<str>) fails { typo.Error } {
+    let bad = paths.len() < 1 || paths.len() > 4
+    for s in paths {
+        if s.is_empty() || s.len() > 4096 || has_control(s) { bad = true }
+    }
+    if bad { fail typo.Error.new("Choose one project file or up to four images with valid paths.") }
+}
+
+priv fn fixed2(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }
+
+pub fn Media.load(cwd: str, move paths: Vec<str>, pixels: bool, allow_document: bool) -> typo.media.Media needs { typo.Sys } fails { typo.Error } {
+    check_paths(paths)?
+    let path = paths[0].clone()
+    let ext = extension(path)
+    let files: Vec<str> = []
+    for s in paths {
+        let name = match std.path.file_name_view(s) {
+            .Some(name) => "$name"
+            .None => s.clone()
+        }
+        files.push(safe_text(name))
+    }
+    let title = std.text.join(files, "  ·  ")
+    let (summary, body) = if paths.len() > 1 {
+        let images: Vec<image.Image> = []
+        for p in paths {
+            let (image, _) = load_image(cwd, p, 360)?
+            images.push(move image)
+        }
+        let grid = match typo.image_render.compose_image_grid(images, typo.image_render.GridOptions.default()) {
+            .Some(grid) => grid
+            .None => fail typo.Error.new("No images to compare.")
+        }
+        let line = "${paths.len()} images · ${grid.columns} × ${grid.rows} grid"
+        (line, Body.Image(grid.image.clone()))
+    } else {
+        match ext {
+            "obj" | "stl" => {
+                let limit: u64 = 25 * 1024 * 1024
+                let (_, file) = typo.media_file.open(cwd, path, limit)?
+                let bytes = typo.media_file.read(file, limit)?
+                let model = match try typo.mesh.parse(bytes, ext) {
+                    .Ok(model) => model.clone()
+                    .Err(why) => fail typo.Error.new("Cannot preview this model (${why.message}).")
+                }
+                let x = model.max[0].to_f64() - model.min[0].to_f64()
+                let y = model.max[1].to_f64() - model.min[1].to_f64()
+                let z = model.max[2].to_f64() - model.min[2].to_f64()
+                let count = model.triangles()
+                let noun = if count == 1 { "triangle" } else { "triangles" }
+                let line = "${std.text.ascii_upper_str(model.format)} · $count $noun · ${fixed2(x)} × ${fixed2(y)} × ${fixed2(z)}"
+                (line, Body.Mesh(move model))
+            }
+            "wav" | "mp3" | "m4a" | "aac" | "ogg" | "flac" | "opus" => {
+                let audio = typo.audio_card.load(cwd, path)?
+                (audio.summary.clone(), Body.Audio(move audio))
+            }
+            "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => {
+                let video = typo.video_card.inspect(cwd, path, pixels)?
+                let frames: Option<image.Image> = match video.storyboard {
+                    .Some(bytes) => typo.image_render.decode_rgba(bytes)
+                    .None => Option.None
+                }
+                (video.metadata.clone(), Body.Video(move frames))
+            }
+            "html" | "svg" if allow_document => {
+                let (_, file) = typo.media_file.open(cwd, path, typo.media_file.IMAGE_LIMIT)?
+                defer file.close()
+                let size = typo.media_file.file_len(file)?
+                ("${std.text.ascii_upper_str(ext)} · $size bytes", Body.Document)
+            }
+            _ => {
+                let (image, summary) = load_image(cwd, path, 1000)?
+                (summary, Body.Image(move image))
+            }
+        }
+    }
+    Media { cwd: cwd.clone(), paths, title, summary, body }
+}
+
+priv fn floats(v: [f32; 3]) -> typo.json.Value {
+    let parts: Vec<f64> = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
+    typo.json.array(move parts)
+}
+
+pub fn preview(cwd: str, name: str, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let paths = request_paths(args)?
+    if name == "preview_3d_model" {
+        let model = paths.len() == 1 && { let e = extension(paths[0]); e == "obj" || e == "stl" }
+        if !model { fail typo.Error.new("Choose an OBJ or STL file.") }
+    }
+    let media = Media.load(cwd, move paths, false, false)?
+    let details = typo.json.object()
+    details.put("ok", true)
+    if media.paths.len() == 1 {
+        details.put("path", media.paths[0].clone())
+    } else {
+        details.put("paths", media.paths.clone())
+    }
+    if media.body is .Mesh(m) {
+        details.put("triangleCount", m.triangles())
+        details.put("format", m.format.clone())
+        let bounds = typo.json.object()
+        bounds.put("min", floats(m.min))
+        bounds.put("max", floats(m.max))
+        details.put("bounds", move bounds)
+    }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", "${media.title} · ${media.summary}")
+    let out = typo.json.object()
+    let content: Vec<typo.json.Value> = [move block]
+    out.put("content", typo.json.array(move content))
+    out.put("details", move details)
+    out
+}
+
+priv fn is_video(ext: str) -> bool {
+    match ext { "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => true, _ => false }
+}
 
 /// Recheck the target at click time. A file can have been replaced since the
 /// card was drawn. Never dispatch a program based on an untrusted extension.
-pub fn open_local(cwd: str, path: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
+pub fn open_local(cwd: str, path: str) needs { typo.Sys } fails { typo.Error } {
+    if typo.media_file.remote() { fail typo.Error.new("A local viewer is unavailable over SSH.") }
+    let ext = extension(path)
+    let real = if is_video(ext) {
+        let video = typo.video_card.inspect(cwd, path, false)?
+        video.real_path.clone()
+    } else if ext == "svg" || ext == "html" {
+        let (real, file) = typo.media_file.open(cwd, path, typo.media_file.IMAGE_LIMIT)?
+        file.close()
+        let found = extension(real)
+        if found != "svg" && found != "html" { fail typo.Error.new("Document type changed.") }
+        real.clone()
+    } else {
+        let (real, bytes, mime) = typo.media_file.open_image(cwd, path, typo.media_file.IMAGE_LIMIT)?
+        let found = extension(real)
+        let matches = (found == "png" && mime == "image/png")
+            || ((found == "jpg" || found == "jpeg") && mime == "image/jpeg")
+            || (found == "gif" && mime == "image/gif")
+            || (found == "webp" && mime == "image/webp")
+            || (found == "bmp" && mime == "image/bmp")
+        if !matches || typo.image_render.decode_rgba(bytes).is_none() {
+            fail typo.Error.new("Image type does not match its filename.")
+        }
+        real.clone()
+    }
+    let cmd = typo.media_file.command(if std.os.linux() { "xdg-open" } else { "/usr/bin/open" })
+    cmd.args.push(real)
+    cmd.stdin = .Null
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let child = cmd.spawn()?
+    let _ = typo.rt.spawn(typo.jobs.Job.MediaReap(move child))
+}
