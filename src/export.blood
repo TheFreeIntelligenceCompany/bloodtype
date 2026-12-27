@@ -1,17 +1,300 @@
+//! Self-contained transcript exports. The bundled viewer is from Pi v1.0.0.
 namespace typo.export
 
-pub fn resolve(path: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn resolve(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let normalized = typo.path_input.normalize(path)?
+    typo.path_input.resolve(".", normalized)?
+}
 
-pub fn theme_files(resources: typo.resources.Resources, args: typo.Args) -> std.BTreeMap<str, str> needs { typo.Sys } { typo.todo() }
+/// `Path::parent`, empty for a bare name.
+priv fn parent_of(path: str) -> str { (std.path.parent_view(path) ?? "").to_owned() }
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { typo.Sys } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => .Some(st.kind)
+        .Err(_) => .None
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { typo.Sys } { kind_at(path) is .Some(std.sys.FileKind.File) }
+priv fn is_dir(path: str) -> bool needs { typo.Sys } { kind_at(path) is .Some(std.sys.FileKind.Dir) }
+
+priv fn read_string(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => typo.rt.utf8(bytes)?
+        .Err(e) => fail typo.rt.io_error(e)
+    }
+}
+
+/// `trim_start_matches('\u{feff}')`, then parsed; `None` for anything that cannot be.
+priv fn read_document(path: str) -> Option<typo.json.Value> needs { typo.Sys } {
+    let .Ok(text) = try read_string(path) else { return Option.None }
+    (try typo.json.parse(without_bom(text))).ok()
+}
+
+priv fn without_bom(text: str) -> str {
+    let at: u64 = 0
+    while text[at..text.len()].starts_with("\u{feff}") { at += 3 }
+    text[at..text.len()].clone()
+}
+
+priv fn html_destination(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let destination = path.clone()
+    for _i in 0..40u64 {
+        match try std.sys.Fs.lstat(destination) {
+            .Ok(metadata) => {
+                if metadata.kind != std.sys.FileKind.Symlink { return destination }
+                let target = match try std.sys.Fs.read_link(destination) {
+                    .Ok(t) => t
+                    .Err(e) => fail typo.rt.io_error(e)
+                }
+                let parent = parent_of(destination)
+                let next = std.path.join(parent, target)
+                destination = next
+            }
+            .Err(e) => {
+                let error = typo.rt.io_error(e)
+                if error.kind == "NotFound" { return destination }
+                fail error
+            }
+        }
+    }
+    fail typo.Error.new("Too many symbolic links in the HTML export destination")
+}
+
+/// Whether writing to `path` loses nothing: it is free, empty, or an earlier export
+/// (HTML or JSONL) of this same session.
+priv fn may_replace(path: str, session_id: typo.json.Value) -> bool needs { typo.Sys } {
+    if (try std.sys.Fs.lstat(path)) is .Err(error) { return typo.rt.io_error(error).kind == "NotFound" }
+    // Reading a pipe or a device would wait forever.
+    if !is_file(path) { return false }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return false }
+    // The session data every export viewer carries: base64 of `{"header":`.
+    bytes.is_empty() || html_of(bytes, session_id) || jsonl_of(bytes, session_id)
+}
+
+priv fn html_of(bytes: Vec<u8>, session_id: typo.json.Value) -> bool {
+    let marker = std.bytes.of_str("<script id=\"session-data\" type=\"application/json\">")
+    let at = std.bytes.find(bytes, 0, bytes.len(), marker)
+    if at >= bytes.len() { return false }
+    // The header comes first; a whole number of base64 groups decodes alone.
+    let start = at + marker.len()
+    let end = std.bytes.find_byte(bytes, start, bytes.len(), 60)
+    let length = std.num.min(end - start, 4096)
+    let data = bytes.slice(start, start + length)
+    let id = std.bytes.of_str("\"id\":${session_id.dump()}")
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(data, .Standard)
+    let .Ok(text) = move decoded else { return false }
+    std.bytes.find(text, 0, text.len(), id) < text.len()
+}
+
+priv fn jsonl_of(bytes: Vec<u8>, session_id: typo.json.Value) -> bool {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 10)
+    let .Ok(line) = try typo.rt.utf8(bytes.slice(0, end)) else { return false }
+    let .Ok(header) = try typo.json.parse(line) else { return false }
+    header.at("type").is("session") && header.at("id").value() == session_id
+}
+
+priv fn save_failed(path: str, code: i32) -> typo.Error {
+    let kind = typo.rt.kind_of(code)
+    if kind == "NotFound" || kind == "PermissionDenied" {
+        typo.Error.of(kind, "Could not save $path. Check that the folder exists and you can write to it.")
+    } else {
+        typo.Error.of(kind, "Could not save $path: ${std.os.Errno { code }.message()}.")
+    }
+}
+
+priv fn random_hex(n: u64) -> str needs { typo.Sys } fails { typo.Error } {
+    match try std.sys.Random.bytes(n) {
+        .Ok(bytes) => std.text.to_hex(bytes)
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+}
+
+/// Publish the completed export with one rename so an interrupted write cannot truncate it.
+priv fn publish(path: str, source: str, session_id: typo.json.Value, write: (mut typo.rt.Writer) -> Result<(), typo.Error> from { write }) needs { typo.Sys } fails { typo.Error } {
+    if (try std.sys.Fs.resolve(source)) is .Ok(file) {
+        if (try std.sys.Fs.resolve(path)) is .Ok(target) && target == file {
+            fail typo.Error.new("Export path points to the active session file")
+        }
+    }
+    if !may_replace(path, session_id) {
+        fail typo.Error.new("$path already exists and is not an export of this session. Choose another name.")
+    }
+    let name = ".typo-${random_hex(16)?}.tmp"
+    let tmp = std.path.join(parent_of(path), name)
+    let flags = std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.O_CLOEXEC
+    let file = match try std.os.Libc.open(tmp, flags, 0o600u32) {
+        .Ok(fd) => typo.rt.File { fd }
+        .Err(e) => fail save_failed(path, e.code)
+    }
+    defer file.close()
+    errdefer { let _ = try std.os.Libc.unlink(tmp) }
+    let out = file.writer()
+    if write(mut out) is .Err(error) { fail error }
+    out.flush()?
+    // On disk before it replaces an earlier export.
+    if (try std.os.Libc.fsync(file.fd)) is .Err(e) { fail typo.Error.os(e.code) }
+    if (try std.os.Libc.rename(tmp, path)) is .Err(e) { fail save_failed(path, e.code) }
+}
+
+pub fn theme_files(resources: typo.resources.Resources, args: typo.Args) -> std.BTreeMap<str, str> needs { typo.Sys } {
+    let files: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for root in typo.resource_paths.roots(resources, "themes", args.no_themes, args.theme) {
+        let from_root: std.BTreeMap<str, str> = std.BTreeMap.new()
+        let candidates: Vec<str> = if is_dir(root.path) {
+            if root.scope_is_discovered() && root.source != "auto" {
+                typo.package_resources.resource_files(root.path, "themes")
+            } else {
+                // Auto-discovered and temporary CLI directories are shallow.
+                json_files(root.path, true)
+            }
+        } else {
+            [root.path.clone()]
+        }
+        for path in candidates {
+            if !root.enabled(path) || !is_file(path) { continue }
+            let .Some(name) = file_stem(path) else { continue }
+            let declared: Option<str> = match read_document(path) {
+                .Some(v) => v.at("name").as_str()
+                .None => .None
+            }
+            // Pi's theme registry is keyed by declaration name. Roots are
+            // ordered by precedence (CLI, project, user, packages, explicit
+            // paths), so the first root to provide a name owns it. Within one
+            // root, keep the last sorted file, which matches the winner Pi
+            // observes from Node's directory iteration for duplicate names.
+            let _ = from_root.replace(declared ?? name, path.clone())
+        }
+        for (name, path) in from_root.entries_cloned() {
+            if !files.contains(name) { files.insert(name.clone(), path.clone()) }
+        }
+    }
+    files
+}
+
+priv fn file_stem(path: str) -> Option<str> {
+    let .Some(view_name) = std.path.file_name_view(path) else { return Option.None }
+    let name: str = view_name.to_owned()
+    match std.path.extension_view(path) {
+        .Some(extension) => {
+            let stem: str = name[0..name.len() - extension.len() - 1].clone()
+            .Some(stem)
+        }
+        .None => .Some(name)
+    }
+}
+
+/// The `.json` files of one folder, sorted.
+priv fn json_files(dir: str, skip_hidden: bool) -> Vec<str> needs { typo.Sys } {
+    let found: Vec<str> = []
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for entry in entries {
+            let path = std.path.join(dir, entry.name)
+            if is_file(path) && std.path.extension_view(path) == .Some("json") && !(skip_hidden && entry.name.starts_with(".")) {
+                found.push(path)
+            }
+        }
+    }
+    found.sort()
+    found
+}
 
 /// Load theme JSON files supplied by an extension's `resources_discover`
 /// handler. Directories are scanned one level deep, matching Pi's theme path
 /// loader. Only documents with a non-empty declared name enter the registry.
-pub fn discovered_themes(path: str) -> Vec<(str, str, typo.json.Value)> needs { typo.Sys } { typo.todo() }
+pub fn discovered_themes(path: str) -> Vec<(str, str, typo.json.Value)> needs { typo.Sys } {
+    let files: Vec<str> = []
+    if is_dir(path) {
+        files = json_files(path, false)
+    } else if is_file(path) && std.path.extension_view(path) == .Some("json") {
+        files.push(path.clone())
+    }
+    let themes: Vec<(str, str, typo.json.Value)> = []
+    for file in files {
+        let .Some(document) = read_document(file) else { continue }
+        let .Some(declared) = document.at("name").as_str() else { continue }
+        let name = typo.text.trim(declared)
+        if name.is_empty() { continue }
+        themes.push((name, file.clone(), move document))
+    }
+    themes
+}
 
-pub fn extension_themes(resources: typo.resources.Resources, args: typo.Args) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+priv fn bundled_document(body: str) -> typo.json.Value {
+    match try typo.json.parse(body) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            typo.json.Value.Null
+        }
+    }
+}
 
-pub fn file(input: str, move output: Option<str>, args: typo.Args) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn extension_themes(resources: typo.resources.Resources, args: typo.Args) -> typo.json.Value needs { typo.Sys } {
+    let files = theme_files(resources, args)
+    let terminal = typo.rt.var("COLORFGBG")
+    let themes = typo.json.object()
+    let system = typo.json.object()
+    system.put("document", bundled_document(typo.assets.ASSETS_THEMES_SYSTEM_JSON))
+    themes.put("system", system)
+    for (name, body) in [("light", typo.assets.ASSETS_THEMES_LIGHT_JSON), ("dark", typo.assets.ASSETS_THEMES_DARK_JSON)] {
+        let entry = typo.json.object()
+        entry.put("document", bundled_document(body))
+        // The bundled themes are embedded: there is no source folder to point at.
+        entry.put("path", typo.json.Value.Null)
+        themes.put(name, entry)
+    }
+    for (name, path) in files.entries_cloned() {
+        if themes.has_key(name) { continue }
+        // Pi only exposes successfully loaded, named themes to extensions.
+        let .Some(doc) = read_document(path) else { continue }
+        let declared = doc.at("name").as_str() ?? ""
+        if typo.text.trim(declared).is_empty() { continue }
+        if (try theme_vars(.Some(name.clone()), terminal.clone(), files)) is .Err(_) { continue }
+        let entry = typo.json.object()
+        entry.put("path", path.clone())
+        entry.put("document", move doc)
+        themes.put(name, entry)
+    }
+    themes
+}
+
+pub fn file(input: str, move output: Option<str>, args: typo.Args) -> str needs { typo.Sys } fails { typo.Error } {
+    let path = resolve(input)?
+    if kind_at(path) is .None { fail typo.Error.new("File not found: $path") }
+    if is_dir(path) { fail typo.Error.new("Not a session file: $path is a folder") }
+    let session = match try typo.session.Session.read_export(path.clone()) {
+        .Ok(session) => session
+        .Err(error) => {
+            if error.kind == "InvalidSessionHeader" {
+                fail typo.Error.new("Session file is not a valid pi session: $path")
+            }
+            if is_io_kind(error.kind) { fail typo.Error.new("Cannot read $path: ${error.message}") }
+            fail error
+        }
+    }
+    let files: std.BTreeMap<str, str> = if args.use_theme.is_some() {
+        let cwd = match try std.sys.Fs.resolve(".") {
+            .Ok(dir) => dir
+            .Err(e) => fail typo.rt.io_error(e)
+        }
+        let resources = typo.resources.Resources.load(cwd, args.project_trust_override)?
+        resources.extension_sources = args.extension.clone()
+        theme_files(resources, args)
+    } else {
+        std.BTreeMap.new()
+    }
+    let snapshot = Snapshot.from_sessionsession(session)
+    html(move snapshot, move output, args.use_theme.clone(), files, Option.None)?
+}
+
+/// Whether an error kind names an operating system error (Rust's `std::io::Error`).
+priv fn is_io_kind(kind: str) -> bool {
+    kind is "NotFound" | "PermissionDenied" | "AlreadyExists" | "WouldBlock" | "Interrupted" | "BrokenPipe"
+        | "TimedOut" | "InvalidInput" | "NotADirectory" | "IsADirectory" | "DirectoryNotEmpty" | "AddrInUse"
+        | "ConnectionRefused" | "ConnectionReset" | "ConnectionAborted" | "InvalidData" | "UnexpectedEof" | "Other"
+}
 
 pub struct Snapshot {
     path: str
@@ -21,21 +304,369 @@ pub struct Snapshot {
     renderers: Option<(typo.extensions.Commands, str)>
 }
 
-pub fn Snapshot.from_sessionsession(s: typo.session.Session) -> typo.export.Snapshot { typo.todo() }
+pub fn Snapshot.from_sessionsession(s: typo.session.Session) -> typo.export.Snapshot {
+    typo.export.Snapshot {
+        path: s.path.clone(),
+        header: s.header.clone(),
+        entries: s.transcript.clone(),
+        leaf: s.leaf_id().to_owned(),
+        renderers: Option.None,
+    }
+}
 
-pub fn terminal_is_light(move colorfgbg: Option<str>) -> bool needs { typo.Sys } { typo.todo() }
+pub fn terminal_is_light(move colorfgbg: Option<str>) -> bool needs { typo.Sys } {
+    typo.terminal_palette.terminal_theme(colorfgbg) == typo.terminal_palette.Appearance.Light
+}
 
-pub fn resolve_theme(move theme: Option<str>, move colorfgbg: Option<str>) -> (Option<str>, bool) needs { typo.Sys } { typo.todo() }
+pub fn resolve_theme(move theme: Option<str>, move colorfgbg: Option<str>) -> (Option<str>, bool) needs { typo.Sys } {
+    let light = terminal_is_light(colorfgbg)
+    let selected: Option<str> = match theme {
+        .Some(setting) => match typo.text.split_once(setting, "/") {
+            .Some((day, night)) => {
+                let day = typo.text.trim(day)
+                let night = typo.text.trim(night)
+                if day.is_empty() || night.is_empty() || night.contains("/") { Option.None }
+                else { Option.Some(if light { day } else { night }) }
+            }
+            .None => Option.Some(setting.clone())
+        }
+        .None => Option.None
+    }
+    (selected, light)
+}
 
-pub fn theme_vars(move theme: Option<str>, move colorfgbg: Option<str>, files: std.BTreeMap<str, str>) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn default_system_color(appearance: typo.terminal_palette.Appearance) -> str {
+    match appearance {
+        .Dark => "#e5e5e7"
+        .Light => "#000000"
+    }
+}
+
+priv fn default_system_background(appearance: typo.terminal_palette.Appearance) -> str {
+    match appearance {
+        .Dark => "#000000"
+        .Light => "#ffffff"
+    }
+}
+
+priv fn parse_css_hex(value: str) -> Option<[u8; 3]> {
+    let .Some(hex) = typo.text.strip_prefix(value, "#") else { return Option.None }
+    if hex.len() != 6 { return Option.None }
+    let digits: Vec<u8> = []
+    for i in 0..6u64 {
+        let b = hex.byte(i)
+        if b >= 48 && b <= 57 { digits.push(b - 48) }
+        else if b >= 97 && b <= 102 { digits.push(b - 87) }
+        else if b >= 65 && b <= 70 { digits.push(b - 55) }
+        else { return Option.None }
+    }
+    .Some([digits[0] * 16 + digits[1], digits[2] * 16 + digits[3], digits[4] * 16 + digits[5]])
+}
+
+/// CSS for the generated system theme. Terminal CSS keeps empty foreground
+/// tokens so the terminal's own default color is used. Export CSS resolves
+/// them to concrete colors because a browser has no terminal defaults.
+priv fn system_css(colors: typo.terminal_palette.TerminalColors, appearance: typo.terminal_palette.Appearance, resolve_defaults: bool) -> str needs { typo.Sys } {
+    let generated = typo.system_theme.generate(colors, appearance)
+    let css = ""
+    for (token, color) in generated.colors {
+        let value: str = if color.is_empty() && resolve_defaults {
+            if typo.system_theme.is_background_token(token) {
+                match colors.background {
+                    .Some(c) => c.hex()
+                    .None => default_system_background(appearance)
+                }
+            } else {
+                match colors.foreground {
+                    .Some(c) => c.hex()
+                    .None => default_system_color(appearance)
+                }
+            }
+        } else {
+            color.clone()
+        }
+        css.push(typo.system_theme.css_line(token, value))
+        css.push("\n")
+    }
+    let found: Option<[u8; 3]> = Option.None
+    for (token, value) in generated.colors {
+        if token == "userMessageBg" {
+            found = parse_css_hex(value)
+            break
+        }
+    }
+    let base: [u8; 3] = match found {
+        .Some(rgb) => rgb
+        .None => match colors.background {
+            .Some(c) => c.array()
+            .None => [0, 0, 0]
+        }
+    }
+    let panels = typo.export.theme.backgrounds(base)
+    css.push("--exportPageBg: ${panels[0]};\n")
+    css.push("--exportCardBg: ${panels[1]};\n")
+    css.push("--exportInfoBg: ${panels[2]};\n")
+    css
+}
+
+priv fn appearance_of(light: bool) -> typo.terminal_palette.Appearance {
+    if light { typo.terminal_palette.Appearance.Light } else { typo.terminal_palette.Appearance.Dark }
+}
+
+priv fn load_named(name: str, files: std.BTreeMap<str, str>, light: bool, resolve_defaults: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let .Some(path) = files.get_cloned(name) else { fail typo.Error.new("Theme not found: $name") }
+    typo.export.theme.load(path, light, typo.terminal_palette.colors(), resolve_defaults)?
+}
+
+// System palettes are generated from the colors the terminal reports. Without
+// a reported background, use Pi's indexed-color fallback and COLORFGBG.
+pub fn theme_vars(move theme: Option<str>, move colorfgbg: Option<str>, files: std.BTreeMap<str, str>) -> str needs { typo.Sys } fails { typo.Error } {
+    let (selected, light) = resolve_theme(theme, colorfgbg)
+    let name = selected ?? "system"
+    if name == "blood" { typo.assets.ASSETS_EXPORT_BLOOD_CSS }
+    else if name == "obsidian" { typo.assets.ASSETS_EXPORT_OBSIDIAN_CSS }
+    else if name == "freepi" { typo.assets.ASSETS_EXPORT_FREEPI_CSS }
+    else if name == "freepi-day" { typo.assets.ASSETS_EXPORT_FREEPI_DAY_CSS }
+    else if name == "ember" { typo.assets.ASSETS_EXPORT_EMBER_CSS }
+    else if name == "nord" { typo.assets.ASSETS_EXPORT_NORD_CSS }
+    else if name == "paper" { typo.assets.ASSETS_EXPORT_PAPER_CSS }
+    else if name == "light" { typo.assets.ASSETS_EXPORT_LIGHT_CSS }
+    else if name == "system" && typo.terminal_palette.has_background() {
+        system_css(typo.terminal_palette.colors(), appearance_of(light), true)
+    }
+    else if name == "system" && light { typo.assets.ASSETS_EXPORT_SYSTEM_LIGHT_CSS }
+    else if name == "system" { typo.assets.ASSETS_EXPORT_SYSTEM_DARK_CSS }
+    else if name == "dark" { typo.assets.ASSETS_EXPORT_DARK_CSS }
+    else { load_named(name, files, light, true)? }
+}
 
 /// Markdown's terminal palette keeps empty foreground tokens as `SGR 39` so
 /// body text follows the terminal default, as Pi's generated system theme does.
-pub fn terminal_theme_vars(move theme: Option<str>, move colorfgbg: Option<str>, files: std.BTreeMap<str, str>) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn terminal_theme_vars(move theme: Option<str>, move colorfgbg: Option<str>, files: std.BTreeMap<str, str>) -> str needs { typo.Sys } fails { typo.Error } {
+    let (selected, light) = resolve_theme(theme.clone(), colorfgbg.clone())
+    let system = selected is .None || selected == .Some("system")
+    if system && typo.terminal_palette.has_background() {
+        return system_css(typo.terminal_palette.colors(), appearance_of(light), false)
+    }
+    if selected is .Some(name) && !typo.canvas.is_builtin_theme(name) {
+        return load_named(name, files, light, false)?
+    }
+    if !system { return theme_vars(move theme, move colorfgbg, files)? }
+    // No reported background (tmux, SSH, terminals without OSC 11): keep the css
+    // greys for neutral text, but take signal colours from the terminal's own
+    // palette (ANSI indices) and draw no panel backgrounds, as Pi's system theme
+    // does. Fixed navy/green/maroon ignored the user's palette and read badly.
+    let base = theme_vars(move theme, move colorfgbg, files)?
+    let none = typo.terminal_palette.TerminalColors { foreground: Option.None, background: Option.None, palette: Option.None }
+    let generated = typo.system_theme.generate(none, appearance_of(light))
+    let overrides: Map<str, str> = Map.new()
+    for (token, color) in generated.colors {
+        if !color.is_empty() || typo.system_theme.is_background_token(token) { overrides.insert(token.clone(), color.clone()) }
+    }
+    // Replace each overridden line in place, so every reader (including the
+    // colour-blind remap, which takes the first declaration) sees one value.
+    let replaced: Vec<str> = []
+    for line in typo.text.lines(base) {
+        let key: Option<str> = match typo.text.strip_prefix(line, "--") {
+            .Some(rest) => match typo.text.split_once(rest, ":") {
+                .Some((key, _)) => .Some(key.clone())
+                .None => .None
+            }
+            .None => .None
+        }
+        match key {
+            .Some(token) => match overrides.lookup(token) {
+                .Some(color) => replaced.push(typo.system_theme.css_line(token, color))
+                .None => replaced.push(line.clone())
+            }
+            .None => replaced.push(line.clone())
+        }
+    }
+    let css = std.text.join(replaced, "\n")
+    css.push("\n")
+    for (token, color) in overrides.entries() {
+        if !base.contains("--$token:") {
+            css.push(typo.system_theme.css_line(token, color))
+            css.push("\n")
+        }
+    }
+    css
+}
 
-pub fn html(move session: typo.export.Snapshot, move output: Option<str>, move theme: Option<str>, files: std.BTreeMap<str, str>, move runtime: Option<(typo.json.Value, typo.json.Value)>) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The value of the `prefix...;` line of a theme.
+priv fn export_background(vars: str, prefix: str) -> str {
+    for line in typo.text.lines(vars) {
+        if typo.text.strip_prefix(line, prefix) is .Some(value) {
+            if typo.text.strip_suffix(value, ";") is .Some(value) { return value.clone() }
+            break
+        }
+    }
+    // bundled export background
+    assert false
+    ""
+}
 
-pub fn jsonl(session: typo.session.Session, path: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The session as the viewer reads it, before base64.
+priv fn session_data(session: typo.export.Snapshot, rendered_tools: typo.json.Value, runtime: Option<(typo.json.Value, typo.json.Value)>) -> str {
+    let data = "{\"header\":${session.header.dump()},\"entries\":["
+    for i in 0..session.entries.len() {
+        if i > 0 { data.push(",") }
+        data.push(session.entries[i].dump())
+    }
+    data.push("],\"leafId\":")
+    data.push(session.leaf.dump())
+    if !rendered_tools.is_empty() {
+        data.push(",\"renderedTools\":")
+        data.push(rendered_tools.dump())
+    }
+    if runtime is .Some((prompt, tools)) {
+        data.push(",\"systemPrompt\":")
+        data.push(prompt.dump())
+        data.push(",\"tools\":[")
+        let i: u64 = 0
+        for tool in tools.members() {
+            if i > 0 { data.push(",") }
+            i += 1
+            let function = tool.at("function").value()
+            data.push(exported_tool(function).dump())
+        }
+        data.push("]")
+    }
+    data.push("}")
+    data
+}
 
-pub fn branch_jsonl(session: typo.session.Session, path: str, move share_context: Option<(typo.json.Value, typo.json.Value)>) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn write_html(mut out: typo.rt.Writer, session: typo.export.Snapshot, theme: Option<str>, files: std.BTreeMap<str, str>, rendered_tools: typo.json.Value, runtime: Option<(typo.json.Value, typo.json.Value)>) needs { typo.Sys } fails { typo.Error } {
+    let vars = theme_vars(theme.clone(), typo.rt.var("COLORFGBG"), files)?
+    let css = typo.assets.ASSETS_EXPORT_TEMPLATE_CSS
+        .replace("{{THEME_VARS}}", typo.text.trim_end(vars))
+        .replace("{{BODY_BG}}", export_background(vars, "--exportPageBg: "))
+        .replace("{{CONTAINER_BG}}", export_background(vars, "--exportCardBg: "))
+        .replace("{{INFO_BG}}", export_background(vars, "--exportInfoBg: "))
+    let remaining: str = typo.assets.ASSETS_EXPORT_TEMPLATE_HTML
+    for marker in ["{{CSS}}", "{{SESSION_DATA}}", "{{MARKED_JS}}", "{{HIGHLIGHT_JS}}", "{{JS}}"] {
+        let (before, after) = match typo.text.split_once(remaining, marker) {
+            .Some(parts) => parts
+            .None => {
+                // bundled template marker
+                assert false
+                ("", "")
+            }
+        }
+        out.write(before)?
+        if marker == "{{SESSION_DATA}}" {
+            let data = session_data(session, rendered_tools, runtime)
+            out.write(std.enc.base64_str(std.bytes.of_str(data), .Standard))?
+        } else if marker == "{{CSS}}" {
+            out.write(css)?
+        } else if marker == "{{MARKED_JS}}" {
+            out.write(typo.assets.ASSETS_EXPORT_VENDOR_MARKED_MIN_JS)?
+        } else if marker == "{{HIGHLIGHT_JS}}" {
+            out.write(typo.assets.ASSETS_EXPORT_VENDOR_HIGHLIGHT_MIN_JS)?
+        } else {
+            out.write(typo.assets.ASSETS_EXPORT_TEMPLATE_JS)?
+        }
+        remaining = after.clone()
+    }
+    out.write(remaining)?
+    out.write("\n<!-- typo by dennisonbertram. Viewer from Pi v1.0.0.\n")?
+    for license in [
+        typo.assets.TESTS_REFERENCE_LICENSE,
+        typo.assets.ASSETS_EXPORT_VENDOR_MARKED_LICENSE,
+        typo.assets.ASSETS_EXPORT_VENDOR_HIGHLIGHT_LICENSE,
+    ] {
+        out.write(license.replace("--", "- -"))?
+    }
+    out.write("\n-->\n")?
+}
 
+pub fn html(move session: typo.export.Snapshot, move output: Option<str>, move theme: Option<str>, files: std.BTreeMap<str, str>, move runtime: Option<(typo.json.Value, typo.json.Value)>) -> str needs { typo.Sys } fails { typo.Error } {
+    if session.path.is_empty() { fail typo.Error.new("Cannot export in-memory session to HTML") }
+    if kind_at(session.path) is .None { fail typo.Error.new("Nothing to export yet - start a conversation first") }
+    let basename = (std.path.file_name_view(session.path) ?? "").to_owned()
+    let given: Option<str> = match output {
+        .Some(s) => if s.is_empty() { Option.None } else { Option.Some(typo.path_input.normalize(s)?) }
+        .None => Option.None
+    }
+    let output: str = match given {
+        .Some(path) => path
+        .None => {
+            let stem = match typo.text.strip_suffix(basename, ".jsonl") {
+                .Some(stem) => if stem.is_empty() { basename.clone() } else { stem }
+                .None => basename.clone()
+            }
+            "pi-session-$stem.html"
+        }
+    }
+    let rendered_tools: typo.json.Value = match session.renderers {
+        .Some((commands, cwd)) => commands.render_export_tools(session.entries, cwd)
+        .None => typo.json.Value.Null
+    }
+    let destination = html_destination(output)?
+    let session_id = session.header.at("id").value()
+    publish(destination, session.path, session_id) { out =>
+        try write_html(mut out, session, theme, files, rendered_tools, runtime)
+    }?
+    output
+}
+
+priv fn exported_tool(function: typo.json.Value) -> typo.json.Value {
+    let tool = typo.json.object()
+    for key in ["name", "description", "parameters"] {
+        if function.has_key(key) { tool.put(key, function.at(key).value()) }
+    }
+    tool
+}
+
+pub fn jsonl(session: typo.session.Session, path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    branch_jsonl(session, path, Option.None)?
+}
+
+priv fn write_branch(mut out: typo.rt.Writer, session: typo.session.Session, share_context: Option<(typo.json.Value, typo.json.Value)>) needs { typo.Sys } fails { typo.Error } {
+    let header = typo.json.object()
+    header.put("type", "session")
+    header.put("version", 3u64)
+    header.put("id", session.header.at("id").value())
+    header.put("timestamp", typo.session.timestamp(typo.session.millis()))
+    header.put("cwd", session.header.at("cwd").value())
+    out.write(header.dump())?
+    out.write("\n")?
+    let branch = session.branch_entries()
+    let parent = typo.json.Value.Null
+    for i in 0..branch.len() {
+        let entry = branch[branch.len() - 1 - i].clone()
+        entry.put("parentId", parent.clone())
+        parent = entry.at("id").value()
+        out.write(entry.dump())?
+        out.write("\n")?
+    }
+    if share_context is .Some((prompt, definitions)) {
+        let tools: Vec<typo.json.Value> = []
+        for definition in definitions.members() {
+            let function = definition.at("function").value()
+            tools.push(exported_tool(function))
+        }
+        let data = typo.json.object()
+        data.put("systemPrompt", prompt.clone())
+        data.put("tools", tools)
+        let entry = typo.json.object()
+        entry.put("type", "custom")
+        entry.put("customType", "pi.share")
+        entry.put("id", random_hex(4)?)
+        entry.put("parentId", parent.clone())
+        entry.put("timestamp", header.at("timestamp").value())
+        entry.put("data", data)
+        out.write(entry.dump())?
+        out.write("\n")?
+    }
+}
+
+pub fn branch_jsonl(session: typo.session.Session, path: str, move share_context: Option<(typo.json.Value, typo.json.Value)>) -> str needs { typo.Sys } fails { typo.Error } {
+    let output = resolve(path)?
+    if std.path.parent_view(output) is .Some(parent) && !parent.is_empty() {
+        if (try std.sys.Fs.make_dir_all(parent.clone())) is .Err(e) { fail typo.rt.io_error(e) }
+    }
+    let session_id = session.header.at("id").value()
+    publish(output, session.path, session_id) { out => try write_branch(mut out, session, share_context) }?
+    output
+}
