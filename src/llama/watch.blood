@@ -1,3 +1,4 @@
+//! Model lifecycle events from the router's SSE subscription.
 namespace typo.llama.watch
 
 pub struct Watcher {
@@ -5,9 +6,72 @@ pub struct Watcher {
     events: typo.world.ChanJsonValue
 }
 
-pub fn Watcher.poll(this: typo.llama.watch.Watcher) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn Watcher.poll(this: typo.llama.watch.Watcher) -> Option<typo.json.Value> needs { typo.Sys } {
+    match move this.events.try_recv() {
+        .Ok(event) => .Some(event.clone())
+        .Err(_) => .None
+    }
+}
 
-pub fn Watcher.dispose(mut this: typo.llama.watch.Watcher) needs { typo.Sys } { typo.todo() }
+pub fn Watcher.dispose(mut this: typo.llama.watch.Watcher) needs { typo.Sys } {
+    this.events.close()
+    this.child.kill()
+    let _ = try this.child.wait()
+}
 
-pub fn open(client: typo.llama.Client) -> typo.llama.watch.Watcher needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn open(client: typo.llama.Client) -> typo.llama.watch.Watcher needs { typo.Sys } fails { typo.Error } {
+    let config = "header = \"Accept: text/event-stream\"\n"
+    if client.key is .Some(key) {
+        for c in key.chars() {
+            if c < 32 || (c >= 127 && c < 160) { fail typo.Error.new("Invalid llama.cpp API key") }
+        }
+        config.push("header = ${typo.provider.config_value("Authorization: Bearer $key")}\n")
+    }
+    let cmd = typo.process_env.command("curl")
+    for arg in ["--disable", "--silent", "--fail", "--globoff", "--no-buffer", "--connect-timeout", "15", "--config", "-", "--url"] {
+        cmd.args.push(arg.clone())
+    }
+    cmd.args.push("${client.url}/models/sse")
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    cmd.stderr = .Null
+    let child = cmd.spawn()?
+    let watcher = Watcher { child: move child, events: typo.world.ChanJsonValue.new() }
+    errdefer watcher.dispose()
+    let .Some(input) = watcher.child.stdin else { fail typo.Error.new("Missing SSE input") }
+    watcher.child.stdin = .None
+    let sent = try input.write_str(config)
+    input.close()
+    if sent is .Err(error) { fail error.clone() }
+    let .Some(output) = watcher.child.stdout else { fail typo.Error.new("Missing SSE output") }
+    watcher.child.stdout = .None
+    let _ = typo.rt.spawn(typo.jobs.Job.LlamaWatch(output, watcher.events))
+    watcher
+}
 
+/// The body of the `llama-router-events` thread.
+/// ponytail: the channel is not bounded at 128 as Rust's is; `poll` drains it.
+pub fn read_events(output: typo.rt.File, events: typo.world.ChanJsonValue) needs { typo.Sys } {
+    defer output.close()
+    let reader = output.reader()
+    let data = ""
+    loop {
+        let .Ok(read) = try reader.until(10) else { break }
+        let .Some(bytes) = read else { break }
+        let end = bytes.len()
+        if end > 0 && bytes[end - 1] == 10 {
+            end -= 1
+            if end > 0 && bytes[end - 1] == 13 { end -= 1 }
+        }
+        let .Ok(line) = try typo.rt.utf8(bytes[0..end].to_vec()) else { break }
+        if line.is_empty() {
+            if (try typo.json.parse(data)) is .Ok(event) {
+                if event.at("event").is_string() && !events.send(event.clone()) { break }
+            }
+            data = ""
+        } else if typo.text.strip_prefix(line, "data:") is .Some(field) {
+            if !data.is_empty() { data.push("\n") }
+            data.push(typo.text.trim_start(field))
+        }
+    }
+}

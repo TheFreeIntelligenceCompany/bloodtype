@@ -16,7 +16,16 @@ pub struct PendingCall {
     session_recovered: bool
 }
 
-pub fn Batch.pending_indices(move this: typo.mcp.client.Batch) -> Vec<u64> { typo.todo() }
+pub fn Batch.pending_indices(move this: typo.mcp.client.Batch) -> Vec<u64> {
+    let out: Vec<u64> = []
+    this.pending.for_each { _, call => out.push(call.index) }
+    out
+}
+
+priv fn complete(mut batch: typo.mcp.client.Batch, id: u64) -> Option<typo.mcp.client.PendingCall> {
+    batch.http_replies.finish(id)
+    batch.pending.remove(id)
+}
 
 pub struct Pages {
     cursors: Set<str>
@@ -24,7 +33,32 @@ pub struct Pages {
     items: Vec<typo.json.Value>
 }
 
-pub fn Pages.append(mut this: typo.mcp.client.Pages, server: str, method: str, key: str, page: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Pages.default() -> typo.mcp.client.Pages { Pages { cursors: Set.new(), names: Set.new(), items: [] } }
+
+/// `server` is named in the warning about a tool listed twice.
+pub fn Pages.append(mut this: typo.mcp.client.Pages, server: str, method: str, key: str, page: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    for item in page.at(key).members() {
+        // A provider refuses a request that declares one tool name twice.
+        if key == "tools" {
+            if item.at("name").as_str() is .Some(name) {
+                if !this.names.insert(name.clone()) {
+                    std.sys.Stdio.eprintln("Warning: MCP: $server: lists the tool \"$name\" twice; the first is used.")
+                    continue
+                }
+            }
+        }
+        this.items.push(item.to_owned())
+    }
+    let cursor = page.at("nextCursor").as_str() ?? ""
+    if cursor.is_empty() { return .None }
+    if !this.cursors.insert(cursor.clone()) {
+        fail typo.Error.new("MCP $method returned duplicate cursor: $cursor")
+    }
+    if this.cursors.len() == 1000 { fail typo.Error.new("MCP $method exceeded 1000 pages") }
+    let next = typo.json.object()
+    next.put("cursor", move cursor)
+    .Some(move next)
+}
 
 pub struct ToolRefresh {
     id: u64
@@ -37,7 +71,7 @@ pub struct HttpToolRefresh {
     cancel: typo.provider.Cancellation
 }
 
-pub fn HttpToolRefresh.dispose(mut this: typo.mcp.client.HttpToolRefresh) needs { typo.Sys } { typo.todo() }
+pub fn HttpToolRefresh.dispose(mut this: typo.mcp.client.HttpToolRefresh) needs { typo.Sys } { this.cancel.abort() }
 
 pub enum BatchEvent {
     Waiting
@@ -47,14 +81,15 @@ pub enum BatchEvent {
 
 pub enum Transport {
     Stdio(typo.mcp.stdio.StdioTransport)
-    Http(Box<typo.mcp.http.Http>)
+    Http(typo.mcp.http.Http)
 }
 
 pub struct Client {
     server_name: str
     instructions: str
     offered_tools: Vec<str>
-    transport: typo.mcp.client.Transport
+    /// `None` only while a call that changes the transport has it out.
+    transport: Option<typo.mcp.client.Transport>
     root: typo.json.Value
     request_ids: typo.rt.Counter
     tools_changed: bool
@@ -68,33 +103,1030 @@ pub struct Client {
     closed: bool
 }
 
-pub fn Client.start_batch_request(mut this: typo.mcp.client.Client, mut batch: typo.mcp.client.Batch, index: u64, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `Drop for Client`: ends a refresh in flight and closes the transport.
+pub fn Client.dispose(mut this: typo.mcp.client.Client) needs { typo.Sys } {
+    if std.mem.replace(mut this.http_tool_refresh, Option.None) is .Some(found) {
+        let refresh = found.clone()
+        refresh.dispose()
+    }
+    match move std.mem.replace(mut this.transport, Option.None) {
+        .Some(taken) => match move taken {
+            .Stdio(peer) => {
+                let held = move peer
+                held.dispose()
+            }
+            .Http(http) => {
+                let held = move http
+                held.dispose()
+            }
+        }
+        .None => {}
+    }
+}
 
-pub fn Client.next_batch_event(mut this: typo.mcp.client.Client, mut batch: typo.mcp.client.Batch, cancel: typo.provider.Cancellation, max_wait: typo.rt.Duration) -> Option<typo.mcp.client.BatchEvent> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn is_stdio(client: typo.mcp.client.Client) -> bool {
+    if client.transport is .Some(t) {
+        match t { .Stdio(_) => true, .Http(_) => false }
+    } else {
+        false
+    }
+}
 
-pub fn Client.connect(name: str, config: typo.json.Value, move session_credentials: Option<typo.catalog.ProviderRegistrations>, cwd: str) -> (typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn take_transport(mut client: typo.mcp.client.Client) -> typo.mcp.client.Transport {
+    match move std.mem.replace(mut client.transport, Option.None) {
+        .Some(t) => t
+        .None => typo.unreachable()
+    }
+}
+
+priv fn workspace_root(cwd: str) -> typo.json.Value {
+    let name = ""
+    for part in cwd.split("/") {
+        if !part.is_empty() && part != "." { name = part.clone() }
+    }
+    if name == ".." { name = "" }
+    let uri = "file://"
+    if !cwd.starts_with("/") { uri.push("/") }
+    for byte in std.bytes.of_str(cwd) {
+        if std.text.is_ascii_alnum(byte) || kept(byte) {
+            std.text.push_byte(mut uri, byte)
+        } else {
+            uri.push("%")
+            std.text.push_byte(mut uri, "0123456789ABCDEF".byte((byte >> 4).to_u64()))
+            std.text.push_byte(mut uri, "0123456789ABCDEF".byte((byte & 15).to_u64()))
+        }
+    }
+    let out = typo.json.object()
+    out.put("uri", move uri)
+    out.put("name", move name)
+    out
+}
+
+priv fn kept(byte: u8) -> bool {
+    for k in std.bytes.of_str("!$$&'()*+,-./:;=@_") { if k == byte { return true } }
+    false
+}
+
+priv fn valid_stdio_message(msg: typo.json.Value) -> bool {
+    if !msg.is_object() || !msg.at("jsonrpc").is("2.0") { return false }
+    if !msg.has_key("id") { return msg.at("method").is_string() }
+    if !msg.at("id").is_string() && !msg.at("id").is_number() { return false }
+    if msg.at("method").is_string() { return true }
+    if msg.has_key("result") { return !msg.has_key("error") }
+    msg.at("error").at("code").is_number() && msg.at("error").at("message").is_string()
+}
+
+priv fn decode_message(client: typo.mcp.client.Client, line: str) -> Option<typo.json.Value> fails { typo.Error } {
+    if is_stdio(client) {
+        // Like Pi, discard invalid stdout frames and keep waiting for the reply.
+        if (try typo.json.parse(line)) is .Ok(msg) {
+            if valid_stdio_message(msg) { return .Some(msg.clone()) }
+        }
+        return .None
+    }
+    .Some(typo.json.parse(line)?)
+}
+
+priv fn message(move id: Option<u64>, method: str, move params: typo.json.Value) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("jsonrpc", "2.0")
+    if id is .Some(id) { out.put("id", id) }
+    out.put("method", method.clone())
+    out.put("params", move params)
+    out
+}
+
+priv fn cancelled_notification(id: u64, reason: str) -> typo.json.Value {
+    let params = typo.json.object()
+    params.put("requestId", id)
+    params.put("reason", reason.clone())
+    message(Option.None, "notifications/cancelled", move params)
+}
+
+priv fn timed_out(timeout: typo.rt.Duration) -> str {
+    "MCP request timed out after ${typo.mcp.arguments.plain_float(timeout.as_secs_f64() * 1000.0)}ms"
+}
+
+priv fn is_aborted(cancel: Option<typo.provider.Cancellation>) -> bool needs { typo.Sys } {
+    if cancel is .Some(c) { c.aborted() } else { false }
+}
+
+pub fn Client.start_batch_request(mut this: typo.mcp.client.Client, mut batch: typo.mcp.client.Batch, index: u64, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } {
+    start_batch_request_recovering(mut this, mut batch, index, method, move params, move cancel, false)?
+}
+
+priv fn start_batch_request_recovering(mut client: typo.mcp.client.Client, mut batch: typo.mcp.client.Batch, index: u64, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>, session_recovered: bool) needs { typo.Sys } fails { typo.Error } {
+    let base_params = params.clone()
+    let params = move params
+    let id = next_request_id(client)
+    if method == "tools/call" {
+        params.edit("_meta") { mut meta => meta.put("progressToken", id) }
+    }
+    let frame = message(Option.Some(id), method, move params)
+    let session_generation = session_generation(client)
+    let started = typo.rt.Instant.now()
+    match move take_transport(mut client) {
+        .Stdio(peer) => {
+            let held = move peer
+            let sent = try held.send(move frame)
+            client.transport = .Some(typo.mcp.client.Transport.Stdio(move held))
+            if sent is .Err(e) { fail e.clone() }
+            started = typo.rt.Instant.now()
+        }
+        .Http(http) => {
+            let held = move http
+            started = typo.rt.Instant.now()
+            held.start_batch_post(mut batch.http_replies, id, move frame)
+            client.transport = .Some(typo.mcp.client.Transport.Http(move held))
+        }
+    }
+    // Report requests that expire together in the order they were sent.
+    batch.pending.insert(id, PendingCall {
+        index,
+        method: method.clone(),
+        params: move base_params,
+        started,
+        cancel: move cancel,
+        session_generation,
+        session_recovered,
+    })
+}
+
+/// The time until the first pending request expires.
+priv fn shortest_wait(batch: typo.mcp.client.Batch, timeout: typo.rt.Duration) -> typo.rt.Duration needs { typo.Sys } {
+    let out: Option<typo.rt.Duration> = Option.None
+    let now = typo.rt.Instant.now()
+    batch.pending.for_each { _, call =>
+        let left = timeout.minus(now.since(call.started))
+        out = .Some(if out is .Some(best) { std.num.min(best, left) } else { left })
+    }
+    out ?? typo.rt.Duration.ZERO
+}
+
+/// The first request, in the order sent, that was aborted or has run out of time.
+priv fn expired_call(batch: typo.mcp.client.Batch, aborted: bool, now: typo.rt.Instant, timeout: typo.rt.Duration) -> Option<(u64, bool)> needs { typo.Sys } {
+    let out: Option<(u64, bool)> = Option.None
+    batch.pending.for_each { id, call =>
+        if out.is_none() {
+            let gone = aborted || is_aborted(call.cancel)
+            if gone || now.since(call.started) >= timeout { out = .Some((id, gone)) }
+        }
+    }
+    out
+}
+
+priv fn recv_stdio(mut client: typo.mcp.client.Client, wait: typo.rt.Duration) -> Option<typo.mcp.http.BatchFrame> needs { typo.Sys } fails { typo.Error } {
+    let got: Result<Result<(typo.rt.Instant, str), typo.Error>, typo.rt.TryRecv> = receive_frame(client, wait)
+    match move got {
+        .Ok(frame) => match move frame {
+            .Ok(pair) => .Some(typo.mcp.http.BatchFrame { received: pair.0, request: .None, message: .Ok(pair.1.clone()) })
+            .Err(error) => fail frame_error(mut client, error.clone())
+        }
+        .Err(why) => match why {
+            .Empty => .None
+            .Disconnected => {
+                client.closed = true
+                fail closed_error(client)
+            }
+        }
+    }
+}
+
+priv fn closed_error(client: typo.mcp.client.Client) -> typo.Error needs { typo.Sys } {
+    if client.transport is .Some(t) {
+        match t {
+            .Stdio(peer) => return peer.closed_error(client.server_name)
+            .Http(_) => {}
+        }
+    }
+    typo.Error.new("MCP connection closed")
+}
+
+priv fn decode_batch(client: typo.mcp.client.Client, move received: Result<str, typo.Error>) -> Option<typo.json.Value> fails { typo.Error } {
+    let line = ""
+    match move received {
+        .Ok(found) => line = found.clone()
+        .Err(error) => fail error.clone()
+    }
+    let msg = decode_message(client, line)?
+    if msg is .Some(m) {
+        if !m.at("jsonrpc").is("2.0") { fail typo.Error.new("Invalid JSON-RPC version") }
+    }
+    msg
+}
+
+priv fn completed(index: u64, move result: Result<typo.json.Value, typo.Error>) -> Option<typo.mcp.client.BatchEvent> {
+    .Some(typo.mcp.client.BatchEvent.Completed(index, move result))
+}
+
+priv fn failed(index: u64, move error: typo.Error) -> Option<typo.mcp.client.BatchEvent> {
+    let result: Result<typo.json.Value, typo.Error> = .Err(move error)
+    completed(index, move result)
+}
+
+/// Runs an expired session's request again, or completes it with the reason it cannot.
+priv fn recover_batch_call(mut client: typo.mcp.client.Client, mut batch: typo.mcp.client.Batch, id: u64) -> Option<typo.mcp.client.BatchEvent> needs { typo.Sys } fails { typo.Error } {
+    let .Some(call) = complete(mut batch, id) else { fail typo.Error.new("pending MCP batch request") }
+    let outcome = try {
+        recover_fresh_session(mut client, call.session_generation, call.cancel.clone())?
+        start_batch_request_recovering(mut client, mut batch, call.index, call.method, call.params.clone(), call.cancel.clone(), true)?
+    }
+    match move outcome {
+        .Ok(_) => .Some(typo.mcp.client.BatchEvent.Waiting)
+        .Err(recovery_error) => failed(call.index, recovery_error.clone())
+    }
+}
+
+priv fn recoverable_call(client: typo.mcp.client.Client, batch: typo.mcp.client.Batch, request: Option<u64>, error: typo.Error) -> Option<u64> needs { typo.Sys } {
+    if !typo.mcp.http.is_session_expired(error) || !client.established || client.recovering_session { return .None }
+    let .Some(id) = request else { return Option.None }
+    if batch.pending.get_view(id) is .Some(call) {
+        if !call.session_recovered { return .Some(id) }
+    }
+    .None
+}
+
+/// A progress notification for a pending tool call restarts that call's time limit.
+priv fn progress_event(mut batch: typo.mcp.client.Batch, msg: typo.json.Value, received: typo.rt.Instant) -> Option<typo.mcp.client.BatchEvent> {
+    let .Some(id) = msg.at("params").at("progressToken").as_u64() else { return Option.None }
+    let tool = if batch.pending.get_view(id) is .Some(call) { call.method == "tools/call" } else { false }
+    if !tool { return .None }
+    let .Some(found) = batch.pending.remove(id) else { return Option.None }
+    let call = move found
+    call.started = received
+    let index = call.index
+    batch.pending.insert(id, move call)
+    .Some(typo.mcp.client.BatchEvent.Progress(index, msg.at("params").value()))
+}
+
+priv fn batch_result(method: str, msg: typo.json.Value) -> Result<typo.json.Value, typo.Error> {
+    if method == "resources/templates/list" && msg.at("error").at("code").as_i64() == Option.Some(-32601) {
+        .Ok(no_templates())
+    } else if msg.has_key("error") {
+        .Err(typo.Error.new(msg.at("error").at("message").as_str() ?? "MCP request failed"))
+    } else if !msg.has_key("result") {
+        .Err(typo.Error.new("Missing MCP result"))
+    } else {
+        match try validated_result(method, msg.at("result").value()) {
+            .Ok(v) => .Ok(v.clone())
+            .Err(e) => .Err(e.clone())
+        }
+    }
+}
+
+priv fn no_templates() -> typo.json.Value {
+    let empty: Vec<typo.json.Value> = []
+    let out = typo.json.object()
+    out.put("resourceTemplates", typo.json.array(move empty))
+    out
+}
+
+pub fn Client.next_batch_event(mut this: typo.mcp.client.Client, mut batch: typo.mcp.client.Batch, cancel: typo.provider.Cancellation, max_wait: typo.rt.Duration) -> Option<typo.mcp.client.BatchEvent> needs { typo.Sys } fails { typo.Error } {
+    while !batch.pending.is_empty() {
+        poll_http_tool_refresh(mut this)
+        let aborted = cancel.aborted()
+        if !aborted && batch.buffered.is_none() {
+            let wait = std.num.min(shortest_wait(batch, this.timeout), max_wait)
+            if is_stdio(this) {
+                batch.buffered = recv_stdio(mut this, wait)?
+            } else {
+                let taken = take_transport(mut this)
+                match taken {
+                    .Http(http) => batch.buffered = http.recv_batch(mut batch.http_replies, wait)
+                    .Stdio(_) => {}
+                }
+                this.transport = .Some(move taken)
+            }
+        }
+        // A hook can occupy the agent while replies are already buffered.
+        // Expire requests against the arrival time of the next frame.
+        let now = if batch.buffered is .Some(frame) { frame.received } else { typo.rt.Instant.now() }
+        expire_tool_refresh(mut this, now)
+        if expired_call(batch, aborted, now, this.timeout) is .Some(found) {
+            let (id, gone) = found
+            let .Some(call) = complete(mut batch, id) else { fail typo.Error.new("pending request") }
+            let _ = try send_batch_notification(mut this, cancelled_notification(id, if gone { "Aborted" } else { "Request timed out" }))
+            return failed(call.index, typo.Error.new(if gone { "MCP request aborted" } else { timed_out(this.timeout) }))
+        }
+        let .Some(frame) = std.mem.replace(mut batch.buffered, Option.None) else { return .Some(typo.mcp.client.BatchEvent.Waiting) }
+        if frame.request is .Some(id) {
+            if !batch.pending.contains(id) { continue }
+        }
+        let msg = typo.json.Value.Null
+        match try decode_batch(this, frame.message.clone()) {
+            .Ok(decoded) => {
+                let .Some(found) = decoded else { continue }
+                msg = found.clone()
+            }
+            .Err(error) => {
+                if recoverable_call(this, batch, frame.request, error) is .Some(id) {
+                    return recover_batch_call(mut this, mut batch, id)?
+                }
+                if frame.request is .Some(id) {
+                    if complete(mut batch, id) is .Some(call) { return failed(call.index, error.clone()) }
+                }
+                fail error.clone()
+            }
+        }
+        if msg.at("method").as_str() is .Some(notification) {
+            if notification == "notifications/progress" && msg.at("params").at("progress").is_number() {
+                if progress_event(mut batch, msg, frame.received) is .Some(event) { return .Some(event.clone()) }
+            }
+            handle_method(mut this, notification, msg, true)?
+            start_tool_refresh(mut this)
+            continue
+        }
+        if accept_tool_refresh(mut this, msg) { continue }
+        let .Some(id) = msg.at("id").as_u64() else { continue }
+        let .Some(call) = complete(mut batch, id) else { continue }
+        return completed(call.index, batch_result(call.method, msg))
+    }
+    .None
+}
+
+priv fn send(mut client: typo.mcp.client.Client, move msg: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } {
+    match move take_transport(mut client) {
+        .Stdio(peer) => {
+            let held = move peer
+            let result = try held.send(move msg)
+            client.transport = .Some(typo.mcp.client.Transport.Stdio(move held))
+            if result is .Err(e) {
+                client.closed = true
+                fail e.clone()
+            }
+        }
+        .Http(http) => {
+            let held = move http
+            let result = try held.send(move msg, move cancel)
+            client.transport = .Some(typo.mcp.client.Transport.Http(move held))
+            if result is .Err(e) { fail e.clone() }
+        }
+    }
+}
+
+priv fn send_batch_notification(mut client: typo.mcp.client.Client, move msg: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    match move take_transport(mut client) {
+        .Stdio(peer) => {
+            let held = move peer
+            let result = try held.send(move msg)
+            client.transport = .Some(typo.mcp.client.Transport.Stdio(move held))
+            if result is .Err(e) { fail e.clone() }
+        }
+        .Http(http) => {
+            let held = move http
+            held.notify_batch(move msg)
+            client.transport = .Some(typo.mcp.client.Transport.Http(move held))
+        }
+    }
+}
+
+pub fn Client.connect(name: str, config: typo.json.Value, move session_credentials: Option<typo.catalog.ProviderRegistrations>, cwd: str) -> (typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    Client.connect_with_cancel(name, config, move session_credentials, cwd, Option.None)?
+}
 
 /// Background startup uses the session cancellation so a quit, reload, or
 /// shutdown closes a handshake that is still in flight instead of leaving
 /// its child process behind.
-pub fn Client.connect_with_cancel(name: str, config: typo.json.Value, move session_credentials: Option<typo.catalog.ProviderRegistrations>, cwd: str, move cancel: Option<typo.provider.Cancellation>) -> (typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Client.connect_with_cancel(name: str, config: typo.json.Value, move session_credentials: Option<typo.catalog.ProviderRegistrations>, cwd: str, move cancel: Option<typo.provider.Cancellation>) -> (typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    for delay in [250u64, 1000] {
+        if is_aborted(cancel) { fail typo.Error.new("MCP request aborted") }
+        match try connect_once(name, config, session_credentials.clone(), cwd, cancel.clone()) {
+            .Ok(connected) => return connected.clone()
+            .Err(e) => {
+                if !typo.mcp.http.is_transient(e) { fail e.clone() }
+                typo.rt.sleep(typo.rt.millis(delay))
+            }
+        }
+    }
+    connect_once(name, config, move session_credentials, cwd, move cancel)?
+}
 
-pub fn Client.initialize(mut this: typo.mcp.client.Client) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn unconnected(name: str, move transport: typo.mcp.client.Transport, cwd: str, timeout: typo.rt.Duration) -> typo.mcp.client.Client needs { typo.Sys } {
+    Client {
+        server_name: name.clone(),
+        instructions: "",
+        offered_tools: [],
+        transport: .Some(move transport),
+        root: workspace_root(cwd),
+        request_ids: typo.rt.Counter.new(0),
+        tools_changed: false,
+        tool_refresh: .None,
+        http_tool_refresh: .None,
+        refreshed_tools: .None,
+        timeout,
+        has_tools: false,
+        established: false,
+        recovering_session: false,
+        closed: false,
+    }
+}
 
-pub fn Client.request_with_cancel(mut this: typo.mcp.client.Client, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `Duration::try_from_secs_f64`.
+priv fn timeout_of(secs: f64) -> typo.rt.Duration fails { typo.Error } {
+    if secs < 0.0 { fail typo.Error.new("cannot convert float seconds to Duration: value is negative") }
+    let ns = secs * 1e9
+    if !(ns < 18446744073709551615.0) { fail typo.Error.new("cannot convert float seconds to Duration: value is either too big or NaN") }
+    typo.rt.Duration { ns: ns.to_u64() }
+}
 
-pub fn Client.request_with_progress(mut this: typo.mcp.client.Client, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>, progress: (typo.json.Value) -> () from { progress } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+priv fn setup(mut client: typo.mcp.client.Client, move cancel: Option<typo.provider.Cancellation>) -> (typo.json.Value, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    let result = initialize_with_cancel(mut client, cancel.clone())?
+    let caps = result.at("capabilities").value()
+    let tools: Vec<typo.json.Value> = []
+    if caps.has_key("tools") { tools = client.pages_with_cancel("tools/list", "tools", move cancel)? }
+    (caps, tools)
+}
 
-pub fn Client.changed_tools(mut this: typo.mcp.client.Client, cancel: typo.provider.Cancellation) -> Option<Vec<typo.json.Value>> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn connect_once(name: str, config: typo.json.Value, move session_credentials: Option<typo.catalog.ProviderRegistrations>, cwd: str, move cancel: Option<typo.provider.Cancellation>) -> (typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    let transport = if config.at("url").is_string() && !config.at("type").is("stdio") {
+        typo.mcp.client.Transport.Http(typo.mcp.http.Http.new(name, config, move session_credentials)?)
+    } else {
+        typo.mcp.client.Transport.Stdio(typo.mcp.stdio.StdioTransport.start(config, cwd)?)
+    }
+    let client = unconnected(name, move transport, cwd, typo.rt.Duration.ZERO)
+    errdefer client.dispose()
+    client.timeout = timeout_of(config.at("timeout").as_f64() ?? 60.0)?
+    match try setup(mut client, move cancel) {
+        .Ok(found) => {
+            let (caps, tools) = found
+            remember_offered_tools(mut client, tools)
+            client.established = true
+            (move client, caps.clone(), tools.clone())
+        }
+        .Err(error) => {
+            let out = error.clone()
+            match move take_transport(mut client) {
+                .Stdio(peer) => {
+                    let held = move peer
+                    out = held.setup_error(move out)
+                    client.transport = .Some(typo.mcp.client.Transport.Stdio(move held))
+                }
+                .Http(http) => client.transport = .Some(typo.mcp.client.Transport.Http(move http))
+            }
+            fail out
+        }
+    }
+}
 
-pub fn Client.peer_exited(mut this: typo.mcp.client.Client) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Client.initialize(mut this: typo.mcp.client.Client) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    initialize_with_cancel(mut this, Option.None)?
+}
+
+priv fn initialize_params() -> typo.json.Value {
+    let capabilities = typo.json.object()
+    capabilities.put("roots", typo.json.object())
+    let info = typo.json.object()
+    info.put("name", "typo")
+    info.put("version", typo.VERSION.clone())
+    let out = typo.json.object()
+    out.put("protocolVersion", "2025-11-25")
+    out.put("capabilities", move capabilities)
+    out.put("clientInfo", move info)
+    out
+}
+
+priv fn initialize_with_cancel(mut client: typo.mcp.client.Client, move cancel: Option<typo.provider.Cancellation>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let result = client.request_with_cancel("initialize", initialize_params(), cancel.clone())?
+    if !result.at("protocolVersion").is_string()
+        || !result.at("capabilities").is_object()
+        || !result.at("serverInfo").at("name").is_string()
+        || !result.at("serverInfo").at("version").is_string()
+        || (result.has_key("instructions") && !result.at("instructions").is_string()) {
+        fail typo.Error.new("Invalid MCP initialize result")
+    }
+    let version = result.at("protocolVersion").as_str() ?? ""
+    if !(version == "2025-11-25" || version == "2025-06-18" || version == "2025-03-26" || version == "2024-11-05") {
+        fail typo.Error.new("MCP server selected unsupported protocol version $version")
+    }
+    client.has_tools = result.at("capabilities").has_key("tools")
+    client.instructions = typo.text.trim(result.at("instructions").as_str() ?? "")
+    match move take_transport(mut client) {
+        .Stdio(peer) => client.transport = .Some(typo.mcp.client.Transport.Stdio(move peer))
+        .Http(http) => {
+            let held = move http
+            held.set_version(result.at("protocolVersion").as_str())
+            client.transport = .Some(typo.mcp.client.Transport.Http(move held))
+        }
+    }
+    let initialized = typo.json.object()
+    initialized.put("jsonrpc", "2.0")
+    initialized.put("method", "notifications/initialized")
+    send(mut client, move initialized, move cancel)?
+    result
+}
+
+pub fn Client.request_with_cancel(mut this: typo.mcp.client.Client, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let generation = session_generation(this)
+    let failure = typo.Error.new("")
+    match try request_once(mut this, method, params.clone(), cancel.clone()) {
+        .Ok(result) => return result.clone()
+        .Err(error) => failure = error.clone()
+    }
+    if !can_recover_session(this, failure, method) { fail failure }
+    // The server did not run this request. Retry it once on a fresh
+    // session; a sibling that already recovered shares that session.
+    recover_fresh_session(mut this, generation, cancel.clone())?
+    request_once(mut this, method, move params, move cancel)?
+}
+
+priv fn request_once(mut client: typo.mcp.client.Client, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let waiting = begin_request(mut client, method, move params, cancel.clone(), false)?
+    loop {
+        match request_step(mut client, method, mut waiting, cancel)? {
+            .Progress(_) => {}
+            .Done(result) => return result.clone()
+        }
+    }
+}
+
+/// `request_with_cancel` with Rust's `Some(progress)`, which also asks the server for
+/// progress with a `progressToken`.
+pub fn Client.request_with_progress(mut this: typo.mcp.client.Client, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>, progress: (typo.json.Value) -> () from { progress } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    let recovered = false
+    loop {
+        let generation = session_generation(this)
+        let failure: Option<typo.Error> = Option.None
+        let waiting = Waiting { id: 0, start: typo.rt.Instant.now() }
+        match try begin_request(mut this, method, params.clone(), cancel.clone(), true) {
+            .Ok(sent) => waiting = sent.clone()
+            .Err(error) => failure = .Some(error.clone())
+        }
+        while failure.is_none() {
+            match try request_step(mut this, method, mut waiting, cancel) {
+                .Ok(step) => match step {
+                    .Progress(params) => progress(params)?
+                    .Done(result) => return result.clone()
+                }
+                .Err(error) => failure = .Some(error.clone())
+            }
+        }
+        let .Some(error) = failure else { fail typo.Error.new("MCP request failed") }
+        if recovered || !can_recover_session(this, error, method) { fail error.clone() }
+        recovered = true
+        recover_fresh_session(mut this, generation, cancel.clone())?
+    }
+}
+
+priv fn session_generation(client: typo.mcp.client.Client) -> u64 needs { typo.Sys } {
+    if client.transport is .Some(t) {
+        match t {
+            .Http(http) => return http.session_generation()
+            .Stdio(_) => {}
+        }
+    }
+    0
+}
+
+priv fn can_recover_session(client: typo.mcp.client.Client, error: typo.Error, method: str) -> bool needs { typo.Sys } {
+    client.established && !client.recovering_session && method != "initialize" && !is_stdio(client)
+        && typo.mcp.http.is_session_expired(error)
+}
+
+priv fn refresh_session_tools(mut client: typo.mcp.client.Client, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } {
+    let _ = initialize_with_cancel(mut client, cancel.clone())?
+    if client.has_tools {
+        let tools = client.pages_with_cancel("tools/list", "tools", move cancel)?
+        remember_offered_tools(mut client, tools)
+        client.refreshed_tools = .Some(move tools)
+    }
+}
+
+priv fn recover_fresh_session(mut client: typo.mcp.client.Client, expected_generation: u64, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } {
+    if session_generation(client) != expected_generation { return }
+    client.recovering_session = true
+    match move take_transport(mut client) {
+        .Stdio(peer) => client.transport = .Some(typo.mcp.client.Transport.Stdio(move peer))
+        .Http(http) => {
+            let held = move http
+            held.begin_session_recovery()
+            client.transport = .Some(typo.mcp.client.Transport.Http(move held))
+        }
+    }
+    let outcome = try refresh_session_tools(mut client, move cancel)
+    if outcome is .Ok(_) {
+        if client.transport is .Some(t) {
+            match t {
+                .Http(http) => http.complete_session_recovery()
+                .Stdio(_) => {}
+            }
+        }
+    }
+    client.recovering_session = false
+    if outcome is .Err(error) { fail error.clone() }
+}
+
+/// A request on the wire: its number, and when its time limit last started.
+struct Waiting {
+    id: u64
+    start: typo.rt.Instant
+}
+
+enum Step {
+    Progress(typo.json.Value)
+    Done(typo.json.Value)
+}
+
+priv fn begin_request(mut client: typo.mcp.client.Client, method: str, move params: typo.json.Value, move cancel: Option<typo.provider.Cancellation>, wants_progress: bool) -> typo.mcp.client.Waiting needs { typo.Sys } fails { typo.Error } {
+    if is_aborted(cancel) { fail typo.Error.new("MCP request aborted") }
+    let id = next_request_id(client)
+    let params = move params
+    if wants_progress { params.edit("_meta") { mut meta => meta.put("progressToken", id) } }
+    let sent = try send(mut client, message(Option.Some(id), method, move params), cancel.clone())
+    if sent is .Err(error) {
+        if !is_aborted(cancel) { fail error.clone() }
+    }
+    // An abort during the send falls through, so the server is still told.
+    Waiting { id, start: typo.rt.Instant.now() }
+}
+
+/// Reads until the reply, or until progress to report. `method` is the request's.
+priv fn request_step(mut client: typo.mcp.client.Client, method: str, mut waiting: typo.mcp.client.Waiting, cancel: Option<typo.provider.Cancellation>) -> typo.mcp.client.Step needs { typo.Sys } fails { typo.Error } {
+    let id = waiting.id
+    loop {
+        let elapsed = waiting.start.elapsed()
+        let expired = elapsed > client.timeout
+        let aborted = is_aborted(cancel)
+        if aborted || expired {
+            if method != "initialize" {
+                let _ = try send(mut client, cancelled_notification(id, if aborted { "Aborted" } else { "Request timed out" }), Option.None)
+            }
+            fail typo.Error.new(if aborted { "MCP request aborted" } else { timed_out(client.timeout) })
+        }
+        let wait = client.timeout.minus(elapsed)
+        let interval = if cancel.is_some() { std.num.min(wait, typo.rt.millis(50)) } else { wait }
+        let got: Result<Result<(typo.rt.Instant, str), typo.Error>, typo.rt.TryRecv> = receive_frame(client, interval)
+        let received = waiting.start
+        let line = ""
+        match move got {
+            .Ok(frame) => match move frame {
+                .Ok(pair) => {
+                    received = pair.0
+                    line = pair.1.clone()
+                }
+                .Err(error) => fail frame_error(mut client, error.clone())
+            }
+            .Err(why) => match why {
+                .Empty => {
+                    expire_tool_refresh(mut client, typo.rt.Instant.now())
+                    continue
+                }
+                .Disconnected => {
+                    if is_stdio(client) {
+                        client.closed = true
+                        // During setup the caller adds the whole stderr tail itself.
+                        fail if client.established { closed_error(client) } else { typo.Error.new("MCP connection closed") }
+                    }
+                    fail typo.Error.new("MCP server closed the response stream")
+                }
+            }
+        }
+        expire_tool_refresh(mut client, received)
+        let .Some(msg) = decode_message(client, line)? else { continue }
+        if !msg.at("jsonrpc").is("2.0") { fail typo.Error.new("Invalid JSON-RPC version") }
+        if msg.at("method").as_str() is .Some(notification) {
+            // Only a request with a `progressToken` is sent progress for its number.
+            let progressed = notification == "notifications/progress"
+                && msg.at("params").at("progressToken").as_u64() == Option.Some(id)
+                && msg.at("params").at("progress").is_number()
+            if progressed { waiting.start = typo.rt.Instant.now() }
+            handle_method(mut client, notification, msg, false)?
+            if progressed { return .Progress(msg.at("params").value()) }
+            continue
+        }
+        if accept_tool_refresh(mut client, msg) || msg.at("id").as_u64() != Option.Some(id) { continue }
+        if msg.has_key("error") {
+            if method == "resources/templates/list" && msg.at("error").at("code").as_i32() == Option.Some(-32601) {
+                return .Done(no_templates())
+            }
+            fail typo.Error.new(msg.at("error").at("message").as_str() ?? "MCP request failed")
+        }
+        if !msg.has_key("result") { fail typo.Error.new("Missing MCP result") }
+        return .Done(validated_result(method, msg.at("result").value())?)
+    }
+}
+
+/// A stdio frame that cannot be read ends the reader, so the connection is over and the next
+/// call reconnects. HTTP errors pass through as they are.
+priv fn frame_error(mut client: typo.mcp.client.Client, move error: typo.Error) -> typo.Error {
+    if !is_stdio(client) { return error }
+    client.closed = true
+    if !client.established { return error }
+    typo.Error.new("MCP server \"${client.server_name}\": ${error.message}. The next call restarts it; ask the tool for less output if one result was too large.")
+}
+
+/// The next frame, or why none came: `Empty` when `wait` ran out, `Disconnected` when no more can.
+priv fn receive_frame(client: typo.mcp.client.Client, wait: typo.rt.Duration) -> Result<Result<(typo.rt.Instant, str), typo.Error>, typo.rt.TryRecv> needs { typo.Sys } {
+    if client.transport is .Some(t) {
+        match t {
+            .Stdio(peer) => return peer.messages.recv_timeout(wait.ns)
+            .Http(http) => {
+                let got: Result<Result<(typo.rt.Instant, str), typo.Error>, typo.rt.TryRecv> = try http.recv(wait)
+                return got.clone()
+            }
+        }
+    }
+    .Err(.Disconnected)
+}
+
+priv fn handle_method(mut client: typo.mcp.client.Client, method: str, msg: typo.json.Value, in_batch: bool) needs { typo.Sys } fails { typo.Error } {
+    if !msg.has_key("id") && method == "notifications/message" {
+        if (try typo.resources.agent_dir()) is .Ok(dir) {
+            let _ = try typo.mcp.log.append(dir, client.server_name, msg)
+        }
+    }
+    if !msg.has_key("id") && method == "notifications/tools/list_changed" { client.tools_changed = true }
+    if msg.has_key("id") {
+        let reply = typo.json.object()
+        reply.put("jsonrpc", "2.0")
+        reply.put("id", msg.at("id").value())
+        if method == "ping" {
+            reply.put("result", typo.json.object())
+        } else if method == "roots/list" {
+            let roots: Vec<typo.json.Value> = [client.root.clone()]
+            let result = typo.json.object()
+            result.put("roots", typo.json.array(move roots))
+            reply.put("result", move result)
+        } else {
+            let error = typo.json.object()
+            error.put("code", -32601i64)
+            error.put("message", "Method not found")
+            reply.put("error", move error)
+        }
+        if in_batch {
+            send_batch_notification(mut client, move reply)?
+        } else {
+            send(mut client, move reply, Option.None)?
+        }
+    }
+}
+
+pub fn Client.changed_tools(mut this: typo.mcp.client.Client, cancel: typo.provider.Cancellation) -> Option<Vec<typo.json.Value>> needs { typo.Sys } fails { typo.Error } {
+    // At a request boundary, consume queued notifications and completed refresh
+    // replies. A refresh started during a batch may still be in flight.
+    for _ in 0..256 {
+        let got: Result<Result<(typo.rt.Instant, str), typo.Error>, typo.rt.TryRecv> = receive_frame(this, typo.rt.Duration.ZERO)
+        let received = typo.rt.Instant.now()
+        let line = ""
+        match move got {
+            .Ok(frame) => match move frame {
+                .Ok(pair) => {
+                    received = pair.0
+                    line = pair.1.clone()
+                }
+                .Err(error) => fail frame_error(mut this, error.clone())
+            }
+            .Err(why) => {
+                if why == typo.rt.TryRecv.Disconnected && is_stdio(this) {
+                    this.closed = true
+                    fail closed_error(this)
+                }
+                expire_tool_refresh(mut this, typo.rt.Instant.now())
+                break
+            }
+        }
+        expire_tool_refresh(mut this, received)
+        let .Some(msg) = decode_message(this, line)? else { continue }
+        if !msg.at("jsonrpc").is("2.0") { continue }
+        if msg.at("method").as_str() is .Some(method) {
+            handle_method(mut this, method, msg, false)?
+        } else {
+            let _ = accept_tool_refresh(mut this, msg)
+        }
+    }
+    poll_http_tool_refresh(mut this)
+    if std.mem.replace(mut this.refreshed_tools, Option.None) is .Some(tools) {
+        start_tool_refresh(mut this)
+        remember_offered_tools(mut this, tools)
+        return .Some(tools.clone())
+    }
+    if this.tool_refresh.is_some() || this.http_tool_refresh.is_some() { return .None }
+    if !std.mem.replace(mut this.tools_changed, false) { return .None }
+    let tools = this.pages_with_cancel("tools/list", "tools", .Some(cancel.clone()))?
+    remember_offered_tools(mut this, tools)
+    .Some(move tools)
+}
+
+priv fn start_tool_refresh(mut client: typo.mcp.client.Client) needs { typo.Sys } {
+    if client.tool_refresh.is_some() || client.http_tool_refresh.is_some() || !std.mem.replace(mut client.tools_changed, false) { return }
+    if !is_stdio(client) {
+        // Paginate independently of both the tool batch and the next model request.
+        // The fork shares HTTP auth, the session ID, and the request number sequence.
+        let taken = take_transport(mut client)
+        match taken {
+            .Http(http) => {
+                let worker = Client {
+                    server_name: client.server_name.clone(),
+                    instructions: "",
+                    offered_tools: [],
+                    transport: .Some(typo.mcp.client.Transport.Http(http.fork_for_request())),
+                    root: client.root.clone(),
+                    request_ids: client.request_ids,
+                    tools_changed: false,
+                    tool_refresh: .None,
+                    http_tool_refresh: .None,
+                    refreshed_tools: .None,
+                    timeout: client.timeout,
+                    has_tools: client.has_tools,
+                    established: true,
+                    recovering_session: false,
+                    closed: false,
+                }
+                let result = typo.world.ChanResultVecTypoJsonValueBoolTypoError.new()
+                let cancel = typo.provider.Cancellation.new()
+                let _ = typo.rt.spawn(typo.jobs.Job.McpToolRefresh(move worker, result, cancel.clone()))
+                client.http_tool_refresh = .Some(HttpToolRefresh { result, cancel: move cancel })
+            }
+            .Stdio(_) => {}
+        }
+        client.transport = .Some(move taken)
+    } else if (try send_tool_list_page(mut client, typo.json.object(), Pages.default())) is .Err(error) {
+        warn_tool_refresh(client, error.message)
+    }
+}
+
+/// The thread of one HTTP refresh.
+pub fn run_tool_refresh(move client: typo.mcp.client.Client, result: typo.world.ChanResultVecTypoJsonValueBoolTypoError, cancel: typo.provider.Cancellation) needs { typo.Sys } {
+    let worker = move client
+    let found: Result<(Vec<typo.json.Value>, bool), typo.Error> = match try worker.pages_with_cancel("tools/list", "tools", .Some(cancel.clone())) {
+        .Ok(tools) => .Ok((tools.clone(), worker.tools_changed))
+        .Err(error) => .Err(error.clone())
+    }
+    let _ = result.send(move found)
+    result.close()
+    worker.dispose()
+}
+
+priv fn poll_http_tool_refresh(mut client: typo.mcp.client.Client) needs { typo.Sys } {
+    let .Some(refresh) = client.http_tool_refresh else { return }
+    let got: Result<Result<(Vec<typo.json.Value>, bool), typo.Error>, typo.rt.TryRecv> = refresh.result.try_recv()
+    let outcome: Result<(Vec<typo.json.Value>, bool), typo.Error> = match move got {
+        .Ok(found) => found
+        .Err(why) => {
+            if why == typo.rt.TryRecv.Empty { return }
+            .Err(typo.Error.new("MCP catalog refresh stopped"))
+        }
+    }
+    if std.mem.replace(mut client.http_tool_refresh, Option.None) is .Some(done) {
+        let held = done.clone()
+        held.dispose()
+    }
+    match move outcome {
+        .Ok(found) => {
+            client.refreshed_tools = .Some(found.0.clone())
+            client.tools_changed = client.tools_changed || found.1
+        }
+        .Err(error) => warn_tool_refresh(client, error.message)
+    }
+    start_tool_refresh(mut client)
+}
+
+priv fn next_request_id(client: typo.mcp.client.Client) -> u64 needs { typo.Sys } {
+    client.request_ids.add(1).to_u64() + 1
+}
+
+priv fn send_tool_list_page(mut client: typo.mcp.client.Client, move params: typo.json.Value, move pages: typo.mcp.client.Pages) needs { typo.Sys } fails { typo.Error } {
+    let id = next_request_id(client)
+    send(mut client, message(Option.Some(id), "tools/list", move params), Option.None)?
+    client.tool_refresh = .Some(ToolRefresh { id, sent: typo.rt.Instant.now(), pages: move pages })
+}
+
+priv fn accept_tool_refresh(mut client: typo.mcp.client.Client, msg: typo.json.Value) -> bool needs { typo.Sys } {
+    let wanted = if client.tool_refresh is .Some(r) { msg.at("id").as_u64() == Option.Some(r.id) } else { false }
+    if !wanted { return false }
+    let .Some(found) = std.mem.replace(mut client.tool_refresh, Option.None) else { return false }
+    let refresh = found.clone()
+    let outcome: Result<Option<typo.json.Value>, typo.Error> = if msg.has_key("error") {
+        .Err(typo.Error.new(msg.at("error").at("message").as_str() ?? "MCP request failed"))
+    } else {
+        let next = try {
+            let page = validated_result("tools/list", msg.at("result").value())?
+            refresh.pages.append(client.server_name, "tools/list", "tools", page)?
+        }
+        match move next {
+            .Ok(params) => .Ok(params.clone())
+            .Err(error) => .Err(error.clone())
+        }
+    }
+    match move outcome {
+        .Ok(more) => {
+            if more is .Some(params) {
+                if (try send_tool_list_page(mut client, params.clone(), refresh.pages.clone())) is .Err(error) {
+                    warn_tool_refresh(client, error.message)
+                }
+            } else {
+                client.refreshed_tools = .Some(refresh.pages.items.clone())
+            }
+        }
+        .Err(error) => warn_tool_refresh(client, error.message)
+    }
+    start_tool_refresh(mut client)
+    true
+}
+
+priv fn expire_tool_refresh(mut client: typo.mcp.client.Client, now: typo.rt.Instant) needs { typo.Sys } {
+    let timeout = client.timeout
+    let expired = if client.tool_refresh is .Some(r) { now.since(r.sent) >= timeout } else { false }
+    if !expired { return }
+    let .Some(refresh) = std.mem.replace(mut client.tool_refresh, Option.None) else { return }
+    let id = refresh.id
+    let _ = try send(mut client, cancelled_notification(id, "Request timed out"), Option.None)
+    warn_tool_refresh(client, timed_out(timeout))
+    start_tool_refresh(mut client)
+}
+
+priv fn warn_tool_refresh(client: typo.mcp.client.Client, error: str) needs { typo.Sys } {
+    std.sys.Stdio.eprintln("Warning: MCP: ${client.server_name}: $error")
+}
+
+pub fn Client.peer_exited(mut this: typo.mcp.client.Client) -> bool needs { typo.Sys } {
+    let exited = false
+    match move take_transport(mut this) {
+        .Stdio(peer) => {
+            let held = move peer
+            exited = held.has_exited()
+            this.transport = .Some(typo.mcp.client.Transport.Stdio(move held))
+        }
+        .Http(http) => this.transport = .Some(typo.mcp.client.Transport.Http(move http))
+    }
+    exited
+}
 
 /// True once the stdio peer is gone; the registry reconnects on the next call.
-pub fn Client.is_closed(this: typo.mcp.client.Client) -> bool { typo.todo() }
+pub fn Client.is_closed(this: typo.mcp.client.Client) -> bool { this.closed }
 
-pub fn Client.publish_reconnected_tools(mut this: typo.mcp.client.Client, move tools: Vec<typo.json.Value>) { typo.todo() }
+pub fn Client.publish_reconnected_tools(mut this: typo.mcp.client.Client, move tools: Vec<typo.json.Value>) {
+    this.refreshed_tools = .Some(move tools)
+}
 
-pub fn Client.pages(mut this: typo.mcp.client.Client, method: str, key: str) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn remember_offered_tools(mut client: typo.mcp.client.Client, tools: Vec<typo.json.Value>) {
+    let names: Vec<str> = []
+    for tool in tools { if tool.at("name").as_str() is .Some(name) { names.push(name.clone()) } }
+    client.offered_tools = move names
+}
 
-pub fn Client.pages_with_cancel(mut this: typo.mcp.client.Client, method: str, key: str, move cancel: Option<typo.provider.Cancellation>) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Client.pages(mut this: typo.mcp.client.Client, method: str, key: str) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    this.pages_with_cancel(method, key, Option.None)?
+}
 
+pub fn Client.pages_with_cancel(mut this: typo.mcp.client.Client, method: str, key: str, move cancel: Option<typo.provider.Cancellation>) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let params = typo.json.object()
+    let pages = Pages.default()
+    loop {
+        let result = this.request_with_cancel(method, move params, cancel.clone())?
+        let .Some(next) = pages.append(this.server_name, method, key, result)? else { return pages.items.clone() }
+        params = next.clone()
+    }
+}
+
+priv fn validated_result(method: str, move result: typo.json.Value) -> typo.json.Value fails { typo.Error } {
+    let out = move result
+    let key = ""
+    match method {
+        "tools/list" => key = "tools"
+        "resources/list" => key = "resources"
+        "resources/templates/list" => key = "resourceTemplates"
+        "resources/read" => {
+            if !out.at("contents").is_array() { fail typo.Error.new("Invalid MCP resources/read result") }
+            for item in out.at("contents").members() {
+                if !item.at("uri").is_string() || !(item.at("text").is_string() || item.at("blob").is_string()) {
+                    fail typo.Error.new("Invalid contents in MCP resources/read result")
+                }
+            }
+            return out
+        }
+        "tools/call" => {
+            if !out.is_object() || (out.has_key("content") && !out.at("content").is_array()) {
+                fail typo.Error.new("Invalid MCP tools/call result")
+            }
+            if out.has_key("structuredContent") && !out.at("structuredContent").is_object() {
+                fail typo.Error.new("Invalid MCP tools/call structured content")
+            }
+            if !out.has_key("content") {
+                let empty: Vec<typo.json.Value> = []
+                out.put("content", typo.json.array(move empty))
+            }
+            return out
+        }
+        _ => return out
+    }
+    if !out.at(key).is_array() { fail typo.Error.new("Invalid MCP $method result") }
+    let valid = true
+    out.edit(key) { mut items => items.edit_each { mut item => { if !valid_entry(mut item, key) { valid = false } } } }
+    if !valid { fail typo.Error.new("Invalid entry in MCP $method result") }
+    if out.at("nextCursor").is_null() || out.at("nextCursor").is("") {
+        let _ = out.remove("nextCursor")
+    } else if !out.at("nextCursor").is_string() {
+        fail typo.Error.new("Invalid MCP $method cursor")
+    }
+    out
+}
+
+priv fn valid_entry(mut item: typo.json.Value, key: str) -> bool {
+    if key == "tools" { return item.at("name").is_string() && item.at("inputSchema").is_object() }
+    let uri = if key == "resources" { "uri" } else { "uriTemplate" }
+    if item.at(uri).is_string() && !item.has_key("name") {
+        let value = item.at(uri).value()
+        item.put("name", move value)
+    }
+    item.at(uri).is_string() && item.at("name").is_string()
+}
