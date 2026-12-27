@@ -1,0 +1,502 @@
+/// Ported from tests/subagent_modes.rs. The Rust tests marked `#[ignore]` need a local llama-server;
+/// here they return early unless TYPO_WORKFLOW_TEST_KEY is set.
+namespace typo.suite.subagent_modes
+
+priv const LOCAL_MODEL_URL: str = "http://127.0.0.1:40479/v1"
+priv const LOCAL_MODEL_ID: str = "local-planner"
+
+/// TYPO_BIN, or ./typo in the project root.
+priv fn typo_bin() -> str needs { typo.Sys } fails { typo.Error } {
+    let bin = typo.rt.var("TYPO_BIN") ?? "typo"
+    if bin.starts_with("/") { return bin }
+    std.path.join(typo.rt.current_dir()?, bin)
+}
+
+priv fn j(text: str) -> typo.json.Value needs { typo.Sys } {
+    match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(_) => {
+            assert false
+            typo.json.Value.Null
+        }
+    }
+}
+
+priv fn local_key() -> Option<str> needs { typo.Sys } { typo.rt.var("TYPO_WORKFLOW_TEST_KEY") }
+
+priv fn local_subagent_session(transport: typo.subagent.SubagentTransportKind, api_key: str) -> (typo.sdk.AgentSession, typo.subagent.InheritedProvider) needs { typo.Sys } fails { typo.Error } {
+    let cwd = typo.rt.current_dir()?
+    let session = typo.sdk.AgentBuilder.new()
+        .working_dir(cwd)
+        .no_context_files()
+        .custom_provider(
+            "loopback",
+            LOCAL_MODEL_URL.clone(),
+            "openai-completions",
+            api_key.clone(),
+            LOCAL_MODEL_ID.clone(),
+        )
+        .with_subagents(transport)
+        .max_subagent_depth(2)
+        .offline()
+        .build()?
+    let inherited = typo.subagent.InheritedProvider {
+        provider: "loopback",
+        model: LOCAL_MODEL_ID.clone(),
+        thinking: .Some("off"),
+        service_tier: .None,
+        api_key: .Some(api_key.clone()),
+        custom_base_url: .Some(LOCAL_MODEL_URL.clone()),
+        custom_api: .Some("openai-completions"),
+        known_providers: [],
+        custom_providers: ["loopback"],
+    }
+    (session, inherited)
+}
+
+priv fn has_text(preview: typo.json.Ref) -> bool {
+    match preview.as_str() {
+        .Some(text) => !typo.text.trim(text).is_empty()
+        .None => false
+    }
+}
+
+priv fn parallel_and_chain(api_key: str) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = local_subagent_session(.InProcess, api_key)?
+    let manager = session.subagents().to_owned()
+    let cancel = typo.provider.Cancellation.new()
+
+    let parallel = manager.clone().execute_subagent(
+        j(r#"{"tasks":[
+            {"agent":"scout","task":"Reply with one short fact about addition."},
+            {"agent":"worker","task":"Reply with one short fact about multiplication."}
+        ]}"#),
+        [],
+        inherited,
+        cancel,
+    ) { move _ => {} }?
+    assert parallel.at("isError").as_bool() == .Some(false)
+    assert parallel.at("details").at("mode").is("parallel")
+    assert parallel.at("details").at("role").is("2/2 completed")
+    let parallel_runs = parallel.at("details").at("runs").members()
+    assert parallel_runs.len() == 2
+    let agents: Vec<str> = ["scout", "worker"]
+    for i in 0..2u64 {
+        let run = parallel_runs[i]
+        assert run.at("agent").is(agents[i])
+        assert run.at("status").is("completed")
+        assert has_text(run.at("preview"))
+    }
+
+    let chain = manager.clone().execute_subagent(
+        j(r#"{"chain":[
+            {"agent":"planner","task":"Reply with one short result for 17 + 26."},
+            {"agent":"reviewer","task":"Review this prior result and state whether it is plausible: {previous}"}
+        ]}"#),
+        [],
+        inherited,
+        cancel,
+    ) { move _ => {} }?
+    assert chain.at("isError").as_bool() == .Some(false)
+    assert chain.at("details").at("mode").is("chain")
+    let chain_runs = chain.at("details").at("runs").members()
+    assert chain_runs.len() == 2
+    assert chain_runs[0].at("agent").is("planner")
+    assert chain_runs[1].at("agent").is("reviewer")
+    for run in chain_runs {
+        assert run.at("status").is("completed")
+        assert has_text(run.at("preview"))
+    }
+    let records = manager.snapshot().records
+    assert records.len() == 4
+    for r in records { assert r.depth == 1 && r.max_depth == 1 }
+    let first_output: Option<str> = .None
+    for record in records {
+        if record.role == "planner" {
+            first_output = record.final_output.clone()
+            break
+        }
+    }
+    let .Some(first) = first_output else { assert false; return }
+    let reviewed = false
+    for record in records {
+        if record.role == "reviewer" {
+            reviewed = true
+            // the chain substitutes the previous child output into the next task
+            assert record.task.contains(first)
+            break
+        }
+    }
+    assert reviewed
+}
+
+test "real_local_subagent_parallel_and_chain_modes_generate_in_order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if local_key() is .Some(key) { assert (try parallel_and_chain(key)).is_ok() }
+    } }
+}
+
+test "real_local_workflow_plans_then_checks_addition_with_workers_and_reviewer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if local_key() is .Some(key) { assert (try verify_planned_workflow(.InProcess, key)).is_ok() }
+    } }
+}
+
+test "real_local_rpc_workflow_delegates_to_native_children" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if local_key() is .Some(key) { assert (try verify_planned_workflow(.LocalRpcProcess, key)).is_ok() }
+    } }
+}
+
+priv fn kill_first_child(update: typo.json.Value, manager: typo.subagent.SubagentManager, attempted: typo.rt.Flag, signaled_pid: typo.rt.Counter, signal_error: typo.rt.Flag) needs { typo.Sys } {
+    let has_delta = match update.at("textDelta").as_str() {
+        .Some(text) => !text.is_empty()
+        .None => false
+    }
+    if !has_delta || attempted.swap(true) { return }
+
+    let .Some(id) = update.at("subagentId").as_str() else {
+        signal_error.store(true)
+        return
+    }
+    let found: Option<u32> = .None
+    for record in manager.snapshot().records {
+        if record.id == id && record.status == typo.subagent.SubagentStatus.Running {
+            found = record.pid
+            break
+        }
+    }
+    let .Some(pid) = found else {
+        signal_error.store(true)
+        return
+    }
+    if pid <= 1 || pid.to_u64() == typo.rt.Posix.getpid().to_i64().to_u64() || pid > 2147483647 {
+        signal_error.store(true)
+        return
+    }
+    if !typo.rt.kill(pid.to_u64().to_i64().to_i32(), 9) {
+        signal_error.store(true)
+        return
+    }
+    signaled_pid.store(pid.to_u64().to_i64())
+}
+
+priv fn crash_stops_chain(api_key: str) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = local_subagent_session(.LocalRpcProcess, api_key)?
+    let manager = session.subagents().to_owned()
+    manager.set_typo_exe_override(typo_bin()?)
+    let cancel = typo.provider.Cancellation.new()
+    let attempted = typo.rt.Flag.new(false)
+    let signaled_pid = typo.rt.Counter.new(0)
+    let signal_error = typo.rt.Flag.new(false)
+    let update_manager = manager.clone()
+
+    let result = manager.clone().execute_subagent(
+        j(r#"{"chain":[
+            {"agent":"scout","task":"Return a numbered list from 1 through 120, with one short phrase per line. Do not stop early."},
+            {"agent":"reviewer","task":"Review the first step's output and state whether it completed all 120 items: {previous}"}
+        ]}"#),
+        [],
+        inherited,
+        cancel,
+    ) { move update => kill_first_child(update, update_manager, attempted, signaled_pid, signal_error) }?
+
+    // the first child must emit output before the test can terminate it
+    assert attempted.load()
+    assert !signal_error.load()
+    let raw_pid = signaled_pid.load()
+    assert raw_pid > 1
+    // the terminated native child must be reaped before the chain returns
+    assert !typo.rt.kill(raw_pid.to_i32(), 0)
+
+    let runs = result.at("details").at("runs").members()
+    assert runs.len() == 1
+    assert runs[0].at("agent").is("scout")
+    assert runs[0].at("status").is("failed")
+    assert manager.running_count() == 0
+}
+
+test "real_local_rpc_crash_stops_chain" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if local_key() is .Some(key) { assert (try crash_stops_chain(key)).is_ok() }
+    } }
+}
+
+priv fn verify_planned_workflow(transport: typo.subagent.SubagentTransportKind, api_key: str) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = local_subagent_session(transport, api_key)?
+    session.subagents().set_typo_exe_override(typo_bin()?)
+    let cancel = typo.provider.Cancellation.new()
+    let stop = cancel.clone()
+    let finished = try session.subagents().to_owned().execute_subagent(
+        j(r#"{"workflow":{"goal":"Calculate 17 + 26. Use submit_plan to assign two independent workers: one computes the sum and one verifies it independently. Have a reviewer check that their results agree, then return the sum."}}"#),
+        [],
+        inherited,
+        cancel,
+    ) { move update =>
+        // This calculation has no file tools and needs one plan.
+        // Stop a model stuck trying the same action repeatedly.
+        if update.at("toolCalls").len() >= 4 { stop.abort() }
+    }
+    if cancel.aborted() {
+        for record in session.subagents().snapshot().records {
+            for call in record.tool_calls {
+                let action = match call.name {
+                    "submit_plan" | "list_peers" | "send_message" => call.name.clone()
+                    _ => "other"
+                }
+                std.sys.Stdio.eprintln("workflow generation repeated ${record.role} $action ${call.status}")
+            }
+        }
+    }
+    let result = finished?
+    if result.at("isError").as_bool() == .Some(true) {
+        let calls: Vec<str> = []
+        for r in session.subagents().snapshot().records {
+            for call in r.tool_calls {
+                let tool = match call.name {
+                    "submit_plan" | "subagent" | "list_peers" | "send_message" => call.name.clone()
+                    _ => "other"
+                }
+                calls.push("($tool, ${call.status})")
+            }
+        }
+        let error = result.at("details").at("runs").idx(0).at("error").as_str()
+        let reason = match error {
+            .Some(msg) => if msg == "The planner did not call submit_plan." {
+                "no submitted plan"
+            } else if msg == "The planner submitted more than one plan." {
+                "multiple plans"
+            } else if msg.contains("permission") || msg.contains("denied") {
+                "permission denied"
+            } else {
+                "planner failed"
+            }
+            .None => "planner failed"
+        }
+        std.sys.Stdio.eprintln("workflow generation failed ($reason); tool calls ${std.text.join(calls, ", ")}")
+        assert false
+    }
+    assert result.at("isError").as_bool() == .Some(false)
+    assert result.at("details").at("mode").is("workflow")
+    assert result.at("details").at("handle").is("Workflow")
+    let records = session.subagents().snapshot().records
+    for r in records { assert r.depth == 1 && r.max_depth == 1 }
+    // workflow members must return results to their coordinator
+    for r in records {
+        for t in r.tool_calls { assert t.name != "list_peers" && t.name != "send_message" && t.name != "subagent" }
+    }
+    let planned = false
+    for planner in records {
+        if planner.role != "planner" { continue }
+        planned = true
+        // the planner submits exactly once
+        assert planner.tool_calls.len() == 1
+        for call in planner.tool_calls { assert call.name == "submit_plan" }
+        let submitted = false
+        for t in planner.tool_calls {
+            if t.name == "submit_plan" && t.status == "ok" { submitted = true }
+        }
+        assert submitted
+        break
+    }
+    assert planned
+    for r in records {
+        if r.role != "planner" { assert !r.allowed_tools.contains("submit_plan") }
+    }
+    let runs = result.at("details").at("runs").members()
+    let planners: u64 = 0
+    let reviewers: u64 = 0
+    let workers: u64 = 0
+    for run in runs {
+        if run.at("agent").is("planner") { planners += 1 }
+        if run.at("agent").is("reviewer") { reviewers += 1 }
+        if run.at("agent").is("worker") { workers += 1 }
+    }
+    assert planners > 0
+    assert reviewers > 0
+    // the plan should dispatch both independent worker tasks
+    assert workers >= 2
+    for run in runs {
+        assert run.at("status").is("completed")
+        assert has_text(run.at("preview"))
+    }
+}
+
+priv fn watch_group(update: typo.json.Value, watch: typo.subagent.SubagentManager, peak: typo.world.CellU64) needs { typo.Sys } {
+    assert update.at("groupMode").is("parallel")
+    let running = watch.running_count()
+    peak.with { mut p => if running > p { p = running } }
+}
+
+priv fn run_group(peer: typo.subagent.SubagentManager, provider: typo.subagent.InheritedProvider, gate: typo.rt.Counter, peak: typo.world.CellU64) needs { typo.Sys } {
+    gate.add(1)
+    while gate.load() < 2 { typo.rt.sleep(typo.rt.millis(1)) }
+    let watch = peer.clone()
+    let finished = try peer.clone().execute_subagent(
+        j(r#"{"tasks":[
+            {"agent":"scout","task":"Return the number 1."},
+            {"agent":"scout","task":"Return the number 2."},
+            {"agent":"scout","task":"Return the number 3."}
+        ]}"#),
+        [],
+        provider,
+        typo.provider.Cancellation.new(),
+    ) { move update => watch_group(update, watch, peak) }
+    let .Ok(result) = finished else { assert false; return }
+    let runs = result.at("details").at("runs")
+    assert runs.len() == 3
+    for r in runs.members() { assert r.at("status").is("completed") }
+}
+
+priv fn shared_limit(api_key: str) needs { typo.Sys, std.tasks.Tasks } fails { typo.Error } {
+    let (session, inherited) = local_subagent_session(.InProcess, api_key)?
+    let manager = session.subagents().to_owned()
+    let ready = typo.rt.Counter.new(0)
+    let peak = typo.world.CellU64.new(0)
+    scope {
+        let a = fork { run_group(manager.clone(), inherited, ready, peak) }
+        let b = fork { run_group(manager.clone(), inherited, ready, peak) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    assert manager.running_count() == 0
+    assert manager.snapshot().records.len() == 6
+    // both groups run within the parent's limit
+    let top = peak.with { mut p => p }
+    assert top >= 2 && top <= 6
+}
+
+test "real_local_groups_share_the_parent_concurrency_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if local_key() is .Some(key) { assert (try shared_limit(key)).is_ok() }
+    } }
+}
+
+priv fn abort_at_four(update: typo.json.Value, manager: typo.subagent.SubagentManager, starts: typo.world.CellSetStr, aborts: typo.rt.Counter, aborted_once: typo.rt.Flag) needs { typo.Sys } {
+    if !update.at("status").is("running") { return }
+    let .Some(id) = update.at("subagentId").as_str() else { return }
+    let distinct_starts = starts.with { mut observed =>
+        let _ = observed.insert(id.clone())
+        observed.len()
+    }
+    if distinct_starts == 4 && !aborted_once.swap(true) {
+        // abort_all should run after four distinct children start
+        assert manager.running_count() == 4
+        aborts.add(1)
+        // Do not hold the start-set lock while abort_all waits for and
+        // updates the running children; their progress callbacks may
+        // re-enter this closure.
+        manager.abort_all()
+    }
+}
+
+priv fn abort_queued(api_key: str) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = local_subagent_session(.InProcess, api_key)?
+    let manager = session.subagents().to_owned()
+    let parent_cancel = typo.provider.Cancellation.new()
+    let starts = typo.world.CellSetStr.new(Set.new())
+    let aborts = typo.rt.Counter.new(0)
+    let aborted_once = typo.rt.Flag.new(false)
+    let tasks: Vec<typo.json.Value> = []
+    for index in 0..8u64 {
+        let task = typo.json.object()
+        task.put("agent", "scout")
+        task.put("task", "Return one brief arithmetic fact, task $index.")
+        tasks.push(move task)
+    }
+    let args = typo.json.object()
+    args.put("tasks", typo.json.array(move tasks))
+
+    let callback_manager = manager.clone()
+    let result = try manager.clone().execute_subagent(
+        args,
+        [],
+        inherited,
+        parent_cancel,
+    ) { move update => abort_at_four(update, callback_manager, starts, aborts, aborted_once) }
+
+    // the parent token must remain untouched
+    assert !parent_cancel.aborted()
+    // abort_all runs exactly once
+    assert aborts.load() == 1
+    // the grouped operation should return an abort error
+    assert result is .Err(error) && std.text.ascii_lower_str(error.message).contains("abort")
+    // queued tasks must not start
+    assert starts.with { mut s => s.len() } == 4
+    // only the active wave is recorded
+    assert manager.snapshot().records.len() == 4
+    // all started children must be joined
+    assert manager.running_count() == 0
+    // all started children must reach a terminal status
+    for record in manager.snapshot().records { assert record.status.is_terminal() }
+}
+
+test "real_local_abort_all_stops_queued_work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if local_key() is .Some(key) { assert (try abort_queued(key)).is_ok() }
+    } }
+}
+
+priv fn strings(array: typo.json.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in array.members() {
+        if v.as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn describe_modes() needs { typo.Sys } fails { typo.Error } {
+    let c = typo.rt.Command.new(typo_bin()?)
+    c.args = ["--describe"]
+    let output = c.output()?
+    if !output.status.success() { std.sys.Stdio.eprintln(typo.rt.lossy(output.stderr)) }
+    assert output.status.success()
+    // --describe emits JSON
+    let schema = typo.json.parse(typo.rt.utf8(output.stdout)?)?
+
+    let listed = false
+    for tool in schema.at("subagentTools").members() {
+        if !tool.at("function").at("name").is("subagent") { continue }
+        listed = true
+        let parameters = tool.at("function").at("parameters")
+        let properties = parameters.at("properties")
+
+        assert properties.at("task").at("type").is("string")
+        assert properties.at("agent").at("type").is("string")
+        assert properties.at("agent").at("enum").is_null()
+        assert properties.at("harness").at("type").is("string")
+        // task must be optional when a workflow is supplied
+        for required in parameters.at("required").members() { assert !required.is("task") }
+
+        for field in ["tasks", "chain"] {
+            let array = properties.at(field)
+            assert array.at("type").is("array")
+            assert array.at("minItems").as_u64() == .Some(1)
+            assert array.at("maxItems").as_u64() == .Some(if field == "tasks" { 100 } else { 8 })
+            let item = array.at("items")
+            let item_properties = item.at("properties")
+            let required = strings(item.at("required"))
+            assert required.contains("agent")
+            assert required.contains("task")
+
+            let allowed_agents = strings(item_properties.at("agent").at("enum"))
+            for agent in ["scout", "planner", "worker", "reviewer"] {
+                assert allowed_agents.contains(agent)
+            }
+            // only four modes
+            assert allowed_agents.len() == 4
+        }
+
+        // workflow.goal is required
+        assert strings(properties.at("workflow").at("required")).contains("goal")
+        break
+    }
+    // subagent tool is listed
+    assert listed
+}
+
+test "describe_lists_subagent_modes_without_breaking_single_tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert (try describe_modes()).is_ok()
+    } }
+}
