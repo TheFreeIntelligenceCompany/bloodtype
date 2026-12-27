@@ -1,0 +1,422 @@
+namespace typo.workflows
+
+priv fn parsed(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn spec_of(text: str) -> Option<WorkflowSpec> needs { typo.Sys } {
+    match try WorkflowSpec.from_json(parsed(text)) {
+        .Ok(spec) => Option.Some(spec.clone())
+        .Err(_) => Option.None
+    }
+}
+
+/// The message `from_json` refuses `value` with, or nothing when it is accepted.
+priv fn refused(value: typo.json.Value) -> str needs { typo.Sys } {
+    match try WorkflowSpec.from_json(value) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn temp(name: str) -> str needs { typo.Sys } {
+    let dir = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-wf-$name-${typo.rt.Posix.getpid()}")
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn put_file(path: str, text: str) needs { typo.Sys } {
+    let _ = try std.sys.write_text(path, text)
+}
+
+priv fn pairs(items: Vec<(str, str)>) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (k, v) in items { out.insert(k.clone(), v.clone()) }
+    out
+}
+
+priv fn states(run: WorkflowRun) -> Vec<str> { [s.status.clone() for s in run.steps] }
+
+priv fn local_provider() -> typo.subagent.InheritedProvider {
+    typo.subagent.InheritedProvider {
+        provider: "local",
+        model: "none",
+        thinking: Option.None,
+        service_tier: Option.None,
+        api_key: Option.None,
+        custom_base_url: Option.None,
+        custom_api: Option.None,
+        known_providers: [],
+        custom_providers: [],
+    }
+}
+
+test "a_steps_output_is_the_answer_without_the_agent_header" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let val = parsed(r##"{"isError":false,"content":[{"type":"text","text":"[Subagent sa-1 (w1, depth 1/3, completed)]\ndone 1"}],"details":{"finalOutput":"done 1"}}"##)
+            assert step_text(val) == "done 1"
+            val.put("details", typo.json.object())
+            assert step_text(val).ends_with("done 1")
+        }
+    }
+}
+
+test "scalar_input_defaults_are_kept_as_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            for inputs in [r##"{"n":{"default":5},"b":{"default":true}}"##, r##"[{"name":"n","default":5},{"name":"b","default":true}]"##] {
+                let spec = WorkflowSpec.from_json(parsed("{\"name\":\"d\",\"inputs\":$inputs,\"steps\":[{\"id\":\"a\",\"prompt\":\"x\"}]}"))?
+                let resolved = resolve_inputs(spec, std.BTreeMap.new())?
+                assert resolved.get_cloned("n") == Option.Some("5")
+                assert resolved.get_cloned("b") == Option.Some("true")
+            }
+            assert spec_of(r##"{"name":"d","inputs":{"n":{"default":{}}},"steps":[{"id":"a","prompt":"x"}]}"##).is_none()
+        }
+    }
+}
+
+test "a_dependency_that_is_not_a_list_is_an_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            assert spec_of(r##"{"name":"d","steps":[{"id":"a","prompt":"x"},{"id":"b","dependsOn":"a","prompt":"y"}]}"##).is_none()
+        }
+    }
+}
+
+test "a_broken_project_workflow_is_not_replaced_by_the_global_one_and_a_bom_is_accepted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let dir = temp("shadow")
+            let agent_dir = std.path.join(dir, "agent")
+            let cwd = std.path.join(dir, "proj")
+            let folders: Vec<(str, str)> = [(global_workflows_dir(agent_dir), "global"), (project_workflows_dir(cwd), "project")]
+            for (folder, description) in folders {
+                std.sys.Fs.make_dir_all(folder)?
+                let bom = if description == "project" { "\u{feff}" } else { "" }
+                let body = "{\"name\":\"w\",\"description\":\"$description\",\"steps\":[{\"id\":\"a\",\"prompt\":\"x\"}]}"
+                put_file(std.path.join(folder, "w.json"), "$bom$body")
+            }
+            assert load_workflow("w", agent_dir, cwd, true)?.spec.description == "project"
+
+            put_file(std.path.join(project_workflows_dir(cwd), "w.json"), "{ \"name\": \"w\", ")
+            let error = match try load_workflow("w", agent_dir, cwd, true) {
+                .Ok(_) => ""
+                .Err(e) => e.message.clone()
+            }
+            assert error.contains("w.json")
+            assert list_workflows(agent_dir, cwd, true).is_empty()
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
+
+test "of_two_files_with_one_name_the_one_named_after_it_is_used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let dir = temp("twins")
+            let folder = global_workflows_dir(dir)
+            std.sys.Fs.make_dir_all(folder)?
+            // Enough backups that directory order alone would not pick the right file.
+            for n in 0..20u64 {
+                let description = "backup"
+                put_file(std.path.join(folder, "old$n.json"), "{\"name\":\"deploy\",\"description\":\"$description\",\"steps\":[{\"id\":\"a\",\"prompt\":\"x\"}]}")
+            }
+            let description = "current"
+            put_file(std.path.join(folder, "deploy.json"), "{\"name\":\"deploy\",\"description\":\"$description\",\"steps\":[{\"id\":\"a\",\"prompt\":\"x\"}]}")
+            assert load_workflow("deploy", dir, dir, false)?.spec.description == "current"
+            put_file(std.path.join(folder, "deploy.json"), "{")
+            assert (try load_workflow("deploy", dir, dir, false)).is_err() // a backup ran in place of the broken file
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
+
+test "a_skipped_step_that_says_continue_does_not_block_the_next" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let dir = temp("skip-continue")
+            let manager = typo.subagent.SubagentManager.new(typo.subagent.SubagentConfig.default(), dir.clone(), "sess-skip", Option.None)?
+            let spec = WorkflowSpec.from_json(parsed(r##"{"name":"s","steps":[
+                {"id":"a","prompt":"x"},
+                {"id":"b","dependsOn":["a"],"onError":"continue","prompt":"x"},
+                {"id":"c","dependsOn":["b"],"prompt":"x"}]}"##))?
+            // `a` and `c` fail on their templates before any agent is started, so no model is needed.
+            for id in [0u64, 2] { spec.steps[id].prompt = "{{inputs.missing}}" }
+            let agents = typo.agents_mode.AgentModes { modes: [], diagnostics: [] }
+            let run = execute_workflow(spec, std.BTreeMap.new(), Option.None, dir, manager, agents, [], local_provider(), typo.provider.Cancellation.new())?
+            assert states(run) == ["failed", "skipped", "failed"]
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
+
+test "a_run_is_saved_to_the_file_it_was_read_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let dir = temp("run-id")
+            std.sys.Fs.make_dir_all(runs_dir(dir))?
+            put_file(std.path.join(runs_dir(dir), "copy.json"), r##"{"runId":"../../escaped","workflow":"w","steps":[]}"##)
+            assert load_run(dir, "copy")?.run_id == "copy"
+            assert list_runs(dir, 5)[0].run_id == "copy"
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
+
+test "braces_that_are_not_a_placeholder_are_left_as_written" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let inputs = pairs([("topic", "tea")])
+            let cases: Vec<(str, str)> = [
+                ("To write {{ literally. Topic: {{inputs.topic}}", "To write {{ literally. Topic: tea"),
+                ("{{ .Values.name }}", "{{ .Values.name }}"),
+                ("{{{inputs.topic}}}", "{tea}"),
+                ("{{ inputs.topic }} and {{", "tea and {{"),
+            ]
+            for (template, filled) in cases {
+                assert interpolate_template_checked(template, inputs, std.BTreeMap.new())? == filled
+            }
+            assert referenced_step_ids("{{ x {{{steps.a.output}}} {{steps.b}} }}") == ["a", "b"]
+        }
+    }
+}
+
+test "an_apostrophe_inside_a_word_is_kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            assert split_shell_words("w q=what's n=2") == ["w", "q=what's", "n=2"]
+            assert split_shell_words("w msg='two words' \"a b\"") == ["w", "msg=two words", "a b"]
+            assert split_shell_words("~/\"My Dir\"/a.png it/'s b'/c") == ["~/My Dir/a.png", "it/s b/c"]
+        }
+    }
+}
+
+test "a_step_whose_template_cannot_be_filled_fails_the_run_instead_of_leaving_it_running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let agent_dir = temp("unfilled")
+            let spec = WorkflowSpec.from_json(parsed(r##"{"name":"unfilled","inputs":{"note":{"required":false}},
+                "steps":[{"id":"a","prompt":"Say {{inputs.note}}"},{"id":"bare","prompt":"Say {{note}} {{ vue }}"}]}"##))?
+            let subagents = typo.subagent.SubagentManager.new(typo.subagent.SubagentConfig.default(), agent_dir.clone(), "wf", Option.None)?
+            let agents = typo.agents_mode.AgentModes { modes: [], diagnostics: [] }
+            let run = execute_workflow(spec, std.BTreeMap.new(), Option.None, agent_dir, subagents, agents, [], local_provider(), typo.provider.Cancellation.new())?
+            assert run.status == "failed"
+            assert (run.steps[0].error ?? "").contains("inputs.note")
+            assert (run.steps[1].error ?? "").contains("{{note}}")
+            assert load_run(agent_dir, run.run_id)?.status == "failed"
+            let _ = try std.sys.Fs.remove_tree(agent_dir)
+        }
+    }
+}
+
+test "a_step_limit_of_the_wrong_type_is_an_error_naming_the_step_and_field" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let cases: Vec<(str, str)> = [("readOnly", "\"true\""), ("read_only", "1"), ("tools", "\"read\""), ("tools", "[1]")]
+            for (field, value) in cases {
+                let error = refused(parsed("{\"name\":\"d\",\"steps\":[{\"id\":\"look\",\"prompt\":\"x\",\"$field\":$value}]}"))
+                assert error.contains("\"look\"") && error.contains(field)
+            }
+        }
+    }
+}
+
+test "a_mistyped_input_is_refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let dir = temp("inputs")
+            let spec = WorkflowSpec.from_json(parsed(r##"{"name":"d","inputs":{"word":{"default":"w"}},
+                "steps":[{"id":"a","prompt":"{{inputs.word}} {{ extra }}"}]}"##))?
+            let error = match try prepare_run(spec, pairs([("wrod", "v")]), Option.None, dir) {
+                .Ok(_) => ""
+                .Err(e) => e.message.clone()
+            }
+            assert error == "unknown input \"wrod\"; this workflow takes word"
+            for known in ["word", "extra"] {
+                assert (try prepare_run(spec, pairs([(known.clone(), "v")]), Option.None, dir)).is_ok()
+            }
+            assert parse_inputs(["hello"]).is_none()
+            assert (parse_inputs(["a=b=c"]) ?? std.BTreeMap.new()).entries_cloned() == [("a", "b=c")]
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
+
+test "resume_runs_again_what_was_built_on_a_step_that_runs_again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let dir = temp("rebuilt")
+            // Listed out of dependency order on purpose.
+            let spec = WorkflowSpec.from_json(parsed(r##"{"name":"d","steps":[
+                {"id":"c","prompt":"z","dependsOn":["b"]},
+                {"id":"b","prompt":"y","dependsOn":["a"]},
+                {"id":"a","prompt":"x","onError":"continue"},
+                {"id":"other","prompt":"w"}]}"##))?
+            let run = prepare_run(spec, std.BTreeMap.new(), Option.None, dir)?
+            for i in 0..run.steps.len() {
+                run.steps[i].status = if run.steps[i].id == "a" { "failed" } else { "completed" }
+            }
+            run.status = "failed"
+            let _ = save_run(dir, run)?
+            let resumed = prepare_run(spec, std.BTreeMap.new(), Option.Some(run.run_id.clone()), dir)?
+            assert states(resumed) == ["pending", "pending", "pending", "completed"]
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
+
+test "a_workflow_is_deleted_from_the_file_it_is_listed_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let dir = temp("renamed")
+            let agent_dir = std.path.join(dir, "agent")
+            let cwd = std.path.join(dir, "proj")
+            let file = std.path.join(project_workflows_dir(cwd), "other-file.json")
+            std.sys.Fs.make_dir_all(project_workflows_dir(cwd))?
+            put_file(file, r##"{"name":"named","steps":[{"id":"a","prompt":"x"}]}"##)
+            let error = match try delete_workflow("named", "global", agent_dir, cwd) {
+                .Ok(_) => ""
+                .Err(e) => e.message.clone()
+            }
+            assert error.ends_with("add --project.")
+            assert delete_workflow("named", "project", agent_dir, cwd)? == file
+            assert !std.sys.Fs.exists(file)?
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
+
+test "a_run_left_running_by_a_dead_process_can_be_resumed_but_a_live_one_cannot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let agent_dir = temp("stale")
+            let spec = WorkflowSpec.from_json(parsed(r##"{"name":"stale","steps":[{"id":"a","prompt":"x"}]}"##))?
+            let run = prepare_run(spec, std.BTreeMap.new(), Option.None, agent_dir)?
+            let _ = save_run(agent_dir, run)?
+            let held = lock_run(agent_dir, run.run_id)?
+            assert (try lock_run(agent_dir, run.run_id)).is_err() // a live run is locked
+            held.close()
+            // A child another test is starting right now may still share the lock until it execs.
+            let relocked: Option<typo.rt.File> = Option.None
+            for _i in 0..100u64 {
+                if (try lock_run(agent_dir, run.run_id)) is .Ok(file) {
+                    relocked = .Some(file)
+                    break
+                }
+                typo.rt.sleep(typo.rt.millis(20))
+            }
+            assert relocked.is_some() // a dead run is unlocked
+            let resumed = prepare_run(spec, std.BTreeMap.new(), Option.Some(run.run_id.clone()), agent_dir)?
+            assert resumed.steps[0].status == "pending"
+            close_lock(mut relocked)
+            let _ = try std.sys.Fs.remove_tree(agent_dir)
+        }
+    }
+}
+
+test "validates_dag_and_rejects_cycles_and_unknown_deps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let spec = WorkflowSpec.from_json(parsed(r##"{"name":"review-pr","description":"Parallel review + synthesis",
+                "inputs":{"target":{"description":"Branch","required":true}},
+                "steps":[{"id":"sec","prompt":"Audit {{inputs.target}}"},
+                    {"id":"perf","prompt":"Profile {{inputs.target}}"},
+                    {"id":"synth","dependsOn":["sec","perf"],"prompt":"Combine {{steps.sec}} + {{steps.perf}}"}]}"##))?
+            assert spec.steps.len() == 3
+
+            assert spec_of(r##"{"name":"bad-cycle","steps":[{"id":"a","dependsOn":["b"],"prompt":"x"},{"id":"b","dependsOn":["a"],"prompt":"y"}]}"##).is_none()
+
+            assert spec_of(r##"{"name":"bad-dep","steps":[{"id":"a","dependsOn":["ghost"],"prompt":"x"}]}"##).is_none()
+
+            // Referencing a step that is NOT in dependsOn must be rejected.
+            assert spec_of(r##"{"name":"bad-ref","steps":[{"id":"a","prompt":"x"},{"id":"b","prompt":"Uses {{steps.a}} without dependsOn"}]}"##).is_none()
+        }
+    }
+}
+
+test "resume_migrates_changed_spec_and_rejects_input_override_and_long_names_fit_run_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let tmp = temp("resume")
+            let agent_dir = std.path.join(tmp, "agent")
+
+            // 55-char workflow name still produces a valid <=64-char run_id.
+            let long_name = std.text.repeat("a", 55)
+            let spec_v1 = WorkflowSpec.from_json(parsed("{\"name\":\"$long_name\",\"inputs\":{\"target\":{\"description\":\"t\",\"required\":true}},\"steps\":[{\"id\":\"keep\",\"prompt\":\"first {{inputs.target}}\"},{\"id\":\"removed_step\",\"dependsOn\":[\"keep\"],\"prompt\":\"old\"}]}"))?
+            let inputs = pairs([("target", "v1")])
+            let run = prepare_run(spec_v1, inputs, Option.None, agent_dir)?
+            assert is_valid_id(run.run_id)
+            run.status = "failed"
+            run.steps[0].status = "completed"
+            run.steps[0].output = "KEPT_OUT"
+            run.steps[1].status = "failed"
+            let _ = save_run(agent_dir, run)?
+
+            // Spec v2 removed `removed_step` and added `added_step`.
+            let spec_v2 = WorkflowSpec.from_json(parsed("{\"name\":\"$long_name\",\"inputs\":{\"target\":{\"description\":\"t\",\"required\":true}},\"steps\":[{\"id\":\"keep\",\"prompt\":\"first {{inputs.target}}\"},{\"id\":\"added_step\",\"dependsOn\":[\"keep\"],\"prompt\":\"new {{steps.keep}}\"}]}"))?
+
+            // Changing inputs on resume must be rejected.
+            let bad_inputs = pairs([("target", "v2")])
+            assert (try prepare_run(spec_v2, bad_inputs, Option.Some(run.run_id.clone()), agent_dir)).is_err()
+
+            // Resuming with matching inputs keeps `keep` completed and adds `added_step` pending.
+            let resumed = prepare_run(spec_v2, std.BTreeMap.new(), Option.Some(run.run_id.clone()), agent_dir)?
+            assert resumed.steps.len() == 2
+            assert resumed.steps[0].id == "keep"
+            assert resumed.steps[0].status == "completed"
+            assert resumed.steps[0].output == "KEPT_OUT"
+            assert resumed.steps[1].id == "added_step"
+            assert resumed.steps[1].status == "pending"
+
+            // Shell word splitting preserves quoted values with spaces.
+            assert split_shell_words("run demo target=\"fix the bug\" extra='two words'") == ["run", "demo", "target=fix the bug", "extra=two words"]
+
+            let _ = try std.sys.Fs.remove_tree(tmp)
+        }
+    }
+}
+
+test "interpolates_inputs_and_upstream_step_outputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let inputs = pairs([("target", "HEAD~1..HEAD")])
+            let outputs: std.BTreeMap<str, (str, str)> = std.BTreeMap.new()
+            outputs.insert("sec", ("completed", "No vulnerabilities"))
+            let rendered = interpolate_template("Review {{inputs.target}} | sec({{steps.sec.status}}): {{steps.sec}}", inputs, outputs)
+            assert rendered == "Review HEAD~1..HEAD | sec(completed): No vulnerabilities"
+        }
+    }
+}
+
+test "save_load_list_and_delete_roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let tmp = temp("test")
+            let agent_dir = std.path.join(tmp, "agent")
+            let cwd = std.path.join(tmp, "proj")
+            std.sys.Fs.make_dir_all(cwd)?
+
+            let spec = WorkflowSpec.from_json(parsed(r##"{"name":"demo_flow","description":"Demo","steps":[{"id":"one","prompt":"Say hi"}]}"##))?
+
+            let path = save_workflow(spec, "global", agent_dir, cwd)?
+            assert is_file(path)
+            let listed = list_workflows(agent_dir, cwd, true)
+            assert listed.len() == 1
+            assert listed[0].spec.name == "demo_flow"
+
+            let loaded = load_workflow("demo_flow", agent_dir, cwd, true)?
+            assert loaded.spec.steps[0].prompt == "Say hi"
+
+            let _ = delete_workflow("demo_flow", "global", agent_dir, cwd)?
+            assert list_workflows(agent_dir, cwd, true).is_empty()
+
+            let _ = try std.sys.Fs.remove_tree(tmp)
+        }
+    }
+}
+

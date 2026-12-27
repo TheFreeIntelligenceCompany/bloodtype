@@ -1,4 +1,10 @@
+/// Local video metadata and bounded storyboard extraction for the terminal card.
 namespace typo.video_card
+
+const MAX_VIDEO_BYTES: u64 = 500 * 1024 * 1024
+const TOOL_TIMEOUT_SECS: u64 = 5
+const PROBE_LIMIT: u64 = 256 * 1024
+const STORYBOARD_LIMIT: u64 = 8 * 1024 * 1024
 
 pub struct Video {
     real_path: str
@@ -12,7 +18,73 @@ pub struct Video {
     Avi
 }
 
-pub fn inspect(cwd: str, path: str, want_pixels: bool) -> typo.video_card.Video needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Format.label(this: Format) -> str {
+    match this {
+        .Mp4 => "MP4"
+        .Webm => "WebM"
+        .Avi => "AVI"
+    }
+}
+
+priv fn Format.demuxer(this: Format) -> str {
+    match this {
+        .Mp4 => "mov"
+        .Webm => "matroska"
+        .Avi => "avi"
+    }
+}
+
+priv fn Format.extension_ok(this: Format, ext: str) -> bool {
+    match this {
+        .Mp4 => ext == ".mp4" || ext == ".mov" || ext == ".m4v"
+        .Webm => ext == ".webm" || ext == ".mkv"
+        .Avi => ext == ".avi"
+    }
+}
+
+/// Whether `header` holds `want` at `at`.
+priv fn has_at(header: [u8], at: u64, want: [u8]) -> bool {
+    if header.len() < at + want.len() { return false }
+    for i in 0..want.len() { if header[at + i] != want[i] { return false } }
+    true
+}
+
+priv fn sniff(header: [u8]) -> Option<Format> {
+    if has_at(header, 4, b"ftyp") {
+        .Some(.Mp4)
+    } else if has_at(header, 0, b"\x1a\x45\xdf\xa3") {
+        .Some(.Webm)
+    } else if has_at(header, 0, b"RIFF") && has_at(header, 8, b"AVI ") {
+        .Some(.Avi)
+    } else {
+        Option.None
+    }
+}
+
+pub fn inspect(cwd: str, path: str, want_pixels: bool) -> typo.video_card.Video needs { typo.Sys } fails { typo.Error } {
+    let (real_path, file) = typo.media_file.open(cwd, path, MAX_VIDEO_BYTES)?
+    defer file.close()
+    let header = file.read(16)?
+    let format: Format = match sniff(header.view_of()) {
+        .Some(format) => format
+        .None => fail typo.Error.new("Unsupported video format")
+    }
+    let ext: str = match std.path.extension_view_in(std.path.host_flavor(), real_path) {
+        .Some(ext) => ext.to_owned()
+        .None => ""
+    }
+    let extension = ".${std.text.ascii_lower_str(ext)}"
+    if !format.extension_ok(extension) {
+        fail typo.Error.new("Video extension does not match its container format")
+    }
+    let size = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real_path))?.len } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+    let metadata = probe(real_path, format) ?? Meta { width: Option.None, height: Option.None, duration: Option.None, fps: Option.None }
+    let summary = format_metadata(format, metadata, size)
+    let storyboard: Option<Vec<u8>> = if want_pixels { extract(real_path, format, metadata.duration) } else { Option.None }
+    typo.video_card.Video { real_path: real_path.clone(), metadata: summary, storyboard }
+}
 
 pub struct Meta {
     width: Option<u32>
@@ -21,5 +93,195 @@ pub struct Meta {
     fps: Option<f64>
 }
 
-pub fn run_stdout(move command: typo.rt.Command, limit: u64) -> Option<Vec<u8>> needs { typo.Sys } { typo.todo() }
+priv fn probe(path: str, format: Format) -> Option<Meta> needs { typo.Sys } {
+    let args: Vec<str> = [
+        "-v",
+        "error",
+        "-f",
+        format.demuxer(),
+        "-protocol_whitelist",
+        "file",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate:format=duration",
+        "-of",
+        "json",
+    ]
+    let output = run_bounded("ffprobe", args, path, PROBE_LIMIT)?
+    let text = (try typo.rt.utf8(output)).ok()?
+    let parsed = (try typo.json.parse(text)).ok()?
+    let width = positive(parsed.at("streams").idx(0).at("width").as_u32())
+    let height = positive(parsed.at("streams").idx(0).at("height").as_u32())
+    let duration: Option<f64> = Option.None
+    if parsed.at("format").at("duration").as_str() is .Some(v) {
+        if (try std.num.parse_f64(v)) is .Ok(n) && std.f64.is_finite(n) && n > 0.0 { duration = .Some(n) }
+    }
+    let fps: Option<f64> = match parsed.at("streams").idx(0).at("r_frame_rate").as_str() {
+        .Some(raw) => parse_fps(raw)
+        .None => Option.None
+    }
+    .Some(Meta { width, height, duration, fps })
+}
 
+priv fn positive(n: Option<u32>) -> Option<u32> {
+    match n {
+        .Some(n) => if n > 0 { Option.Some(n) } else { Option.None }
+        .None => Option.None
+    }
+}
+
+priv fn parse_fps(raw: str) -> Option<f64> {
+    let (num, den) = typo.text.split_once(raw, "/") ?? (raw.clone(), "1")
+    let num = (try std.num.parse_f64(num)).ok()?
+    let den = (try std.num.parse_f64(den)).ok()?
+    let fps = num / den
+    if std.f64.is_finite(fps) && fps > 0.0 { .Some(std.f64.round(fps * 10.0) / 10.0) } else { Option.None }
+}
+
+priv fn format_metadata(format: Format, meta: Meta, bytes: u64) -> str {
+    let parts: Vec<str> = [format.label()]
+    if meta.width is .Some(w) && meta.height is .Some(h) {
+        parts.push("$w×$h")
+    }
+    if meta.duration is .Some(seconds) {
+        if seconds < 60.0 {
+            let text = ""
+            std.text.push_f64_ties_even(mut text, seconds, 1)
+            parts.push("${text}s")
+        } else {
+            let rounded = std.f64.round(seconds).to_u64()
+            let rest = rounded % 60
+            let pad = if rest < 10 { "0" } else { "" }
+            parts.push("${rounded / 60}m$pad${rest}s")
+        }
+    }
+    if meta.fps is .Some(fps) {
+        let text = ""
+        std.text.push_f64_shortest_compact(mut text, fps)
+        parts.push("${text}fps")
+    }
+    if parts.len() == 1 {
+        if bytes >= 1024 * 1024 {
+            let text = ""
+            std.text.push_f64_ties_even(mut text, bytes.to_f64() / 1_048_576.0, 1)
+            parts.push("$text MB")
+        } else {
+            parts.push("${bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 })} KB")
+        }
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn run_bounded(program: str, args: Vec<str>, input: str, limit: u64) -> Option<Vec<u8>> needs { typo.Sys } {
+    let command = typo.media_file.command(program.clone())
+    command.args.append_cloned(args)
+    command.args.push(input.clone())
+    command.stdin = .Null
+    command.stdout = .Piped
+    command.stderr = .Null
+    run_stdout(move command, limit)
+}
+
+/// Keeps at most `limit` bytes of the pipe; once there is more it is closed and the answer dropped.
+priv fn drain(mut pipe: Option<typo.rt.File>, mut bytes: Vec<u8>, mut failed: bool, limit: u64) needs { typo.Sys } {
+    let .Some(file) = pipe else { return }
+    if !file.wait_readable(10_000_000) { return }
+    let chunk = (try file.read(8192)).ok()
+    let stop = match chunk {
+        .Some(chunk) => {
+            if chunk.is_empty() {
+                true
+            } else if bytes.len() + chunk.len() > limit {
+                failed = true
+                true
+            } else {
+                bytes.append_cloned(chunk)
+                false
+            }
+        }
+        .None => {
+            failed = true
+            true
+        }
+    }
+    if stop {
+        file.close()
+        pipe = Option.None
+    }
+}
+
+priv fn close_pipe(mut pipe: Option<typo.rt.File>) needs { typo.Sys } {
+    if pipe is .Some(file) { file.close() }
+    pipe = Option.None
+}
+
+pub fn run_stdout(move command: typo.rt.Command, limit: u64) -> Option<Vec<u8>> needs { typo.Sys } {
+    let child: typo.rt.Child = (try command.spawn()).ok()?
+    let pipe: Option<typo.rt.File> = std.mem.replace(mut child.stdout, Option.None)
+    defer close_pipe(mut pipe)
+    if pipe.is_none() { return Option.None }
+    let bytes: Vec<u8> = []
+    let failed = false
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(TOOL_TIMEOUT_SECS))
+    // Drain the pipe while polling the child.
+    while true {
+        drain(mut pipe, mut bytes, mut failed, limit)
+        let polled = try child.try_wait()
+        if polled is .Ok(state) && state is .Some(status) {
+            if !status.success() { return Option.None }
+            break
+        }
+        if polled is .Ok(_) && typo.rt.Instant.now().ns < deadline.ns {
+            if pipe.is_none() { typo.rt.sleep(typo.rt.millis(10)) }
+            continue
+        }
+        child.kill()
+        let _ = try child.wait()
+        return Option.None
+    }
+    while pipe.is_some() { drain(mut pipe, mut bytes, mut failed, limit) }
+    if failed { Option.None } else { .Some(bytes) }
+}
+
+priv fn input_args(mut command: typo.rt.Command, format: Format, path: str) {
+    for arg in ["-threads", "1", "-f", format.demuxer(), "-protocol_whitelist", "file", "-i"] { command.args.push(arg.clone()) }
+    command.args.push(path.clone())
+}
+
+priv fn extract(path: str, format: Format, move duration: Option<f64>) -> Option<Vec<u8>> needs { typo.Sys } {
+    let command = typo.media_file.command("ffmpeg")
+    for arg in ["-nostdin", "-v", "error", "-filter_complex_threads", "1"] { command.args.push(arg.clone()) }
+    let scale = "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=0x16161c"
+    if duration is .Some(d) && d > 1.0 {
+        let graph = ""
+        let fracs: Vec<f64> = [0.08, 0.35, 0.65, 0.90]
+        for i in 0..4u64 {
+            let at = ""
+            std.text.push_f64_ties_even(mut at, d * fracs[i], 3)
+            command.args.push("-ss")
+            command.args.push(at)
+            input_args(mut command, format, path)
+            graph.push("[$i:v:0]$scale[v$i];")
+        }
+        graph.push("[v0][v1][v2][v3]xstack=inputs=4:layout=0_0|w0+6_0|0_h0+6|w0+6_h0+6:fill=0x16161c[out]")
+        command.args.push("-filter_complex")
+        command.args.push(graph)
+        command.args.push("-map")
+        command.args.push("[out]")
+    } else {
+        input_args(mut command, format, path)
+        command.args.push("-vf")
+        command.args.push("$scale,tile=2x2:padding=6:color=0x16161c")
+    }
+    for arg in ["-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"] { command.args.push(arg.clone()) }
+    command.stdin = .Null
+    command.stdout = .Piped
+    command.stderr = .Null
+    let bytes = run_stdout(move command, STORYBOARD_LIMIT)?
+    if valid_png(bytes.view_of()) { .Some(bytes.clone()) } else { Option.None }
+}
+
+priv fn valid_png(bytes: [u8]) -> bool {
+    has_at(bytes, 0, b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 && has_at(bytes, 12, b"IHDR")
+}

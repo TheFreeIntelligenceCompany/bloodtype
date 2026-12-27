@@ -4,9 +4,22 @@ pub struct Directory {
     v0: str
 }
 
-pub fn Directory.create(prefix: str) -> typo.upload.Directory needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Directory.create(prefix: str) -> typo.upload.Directory needs { typo.Sys } fails { typo.Error } {
+    let random: Vec<u8> = match try std.sys.Random.bytes(16) {
+        .Ok(bytes) => bytes.clone()
+        .Err(_) => fail typo.Error.new("failed to read random bytes")
+    }
+    let temp = typo.rt.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(temp, "$prefix-${std.enc.hex_str(random)}")
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+    typo.upload.Directory { v0: path }
+}
 
-pub fn Directory.dispose(mut this: typo.upload.Directory) needs { typo.Sys } { typo.todo() }
+pub fn Directory.dispose(mut this: typo.upload.Directory) needs { typo.Sys } {
+    let _ = try std.sys.Fs.remove_tree(this.v0)
+}
 
 pub struct Output {
     status: typo.rt.ExitStatus
@@ -14,5 +27,93 @@ pub struct Output {
     stderr: str
 }
 
-pub fn capture(mut cmd: typo.rt.Command, dir: str, message: str, move input: Option<str>) -> Option<typo.upload.Output> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn close_terminal(mut terminal: Option<typo.terminal.Terminal>) needs { typo.Sys } {
+    match std.mem.replace(mut terminal, Option.None) {
+        .Some(term) => term.dispose()
+        .None => {}
+    }
+}
 
+/// The thread that hands the child its upload configuration.
+pub fn send_config(pipe: typo.rt.File, data: str, done: typo.world.ChanResultTypoJsonValueTypoError) needs { typo.Sys } {
+    let sent = try pipe.write_str(data)
+    pipe.close()
+    let _ = match sent {
+        .Ok(_) => done.send(.Ok(typo.json.Value.Null))
+        .Err(error) => done.send(.Err(error.clone()))
+    }
+}
+
+priv fn create_file(path: str) -> typo.rt.File needs { typo.Sys } fails { typo.Error } { typo.rt.open(path, .Truncate)? }
+
+priv fn read_trimmed(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+    typo.text.trim(typo.rt.lossy(bytes))
+}
+
+pub fn capture(mut cmd: typo.rt.Command, dir: str, message: str, move input: Option<str>) -> Option<typo.upload.Output> needs { typo.Sys } fails { typo.Error } {
+    let terminal: Option<typo.terminal.Terminal> = Option.None
+    defer close_terminal(mut terminal)
+    if typo.rt.Posix.isatty(0) != 0 {
+        terminal = .Some(typo.terminal.Terminal.open(.Selector)?)
+    }
+    if std.mem.replace(mut terminal, Option.None) is .Some(term) {
+        let modal = typo.modal.Modal.new("Sharing session")
+        modal.rows = typo.modal.text(message, typo.modal.Layout.of(term).width, { s => typo.session_picker.plain(s) })
+        modal.hint = "${term.key_label(.Cancel, "Esc")} cancel"
+        let drawn = try modal.draw(mut term)
+        terminal = .Some(term)
+        if drawn is .Err(error) { fail error.clone() }
+    } else {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$message\n"))
+    }
+    let stdout = std.path.join(dir, "stdout")
+    let stderr = std.path.join(dir, "stderr")
+    let out_file = create_file(stdout)?
+    defer out_file.close()
+    let err_file = create_file(stderr)?
+    defer err_file.close()
+    cmd.stdin = if input.is_some() { .Piped } else { .Null }
+    cmd.stdout = .Fd(out_file.fd)
+    cmd.stderr = .Fd(err_file.fd)
+    let child = cmd.spawn()?
+    let writer: Option<(typo.rt.JoinHandle, typo.world.ChanResultTypoJsonValueTypoError)> = Option.None
+    if input is .Some(config) {
+        if std.mem.replace(mut child.stdin, Option.None) is .Some(pipe) {
+            let done = typo.world.ChanResultTypoJsonValueTypoError.new()
+            let handle = typo.rt.spawn(typo.jobs.Job.UploadStdin(pipe, config.clone(), done))
+            writer = .Some((handle, done))
+        }
+    }
+    let status = loop {
+        if child.try_wait()? is .Some(status) { break status }
+        if std.mem.replace(mut terminal, Option.None) is .Some(term) {
+            let outcome = try term.summary_cancelled()
+            terminal = .Some(term)
+            let stop = match outcome {
+                .Ok(cancelled) => cancelled
+                .Err(_) => true
+            }
+            if stop {
+                child.kill()
+                let _ = try child.wait()
+                if outcome is .Err(error) { fail error.clone() }
+                return Option.None
+            }
+        }
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+    if writer is .Some(entry) {
+        let (handle, done) = entry
+        handle.join()
+        let sent = done.recv()
+        done.close()
+        let .Some(sent) = sent else { fail typo.Error.new("Could not send upload configuration") }
+        if status.success() {
+            if sent is .Err(error) { fail error.clone() }
+        }
+    }
+    .Some(typo.upload.Output { status, stdout: read_trimmed(stdout)?, stderr: read_trimmed(stderr)? })
+}

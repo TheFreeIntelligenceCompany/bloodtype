@@ -4,6 +4,20 @@ pub const FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", 
 
 pub const DEFAULT_FRAMES: typo.world.CellVecStr = typo.world.WORKING_INDICATOR_DEFAULT_FRAMES
 
+const INTERVAL_MS: u64 = 80
+/// Most commands finish sooner; after this the working line names the command.
+const SLOW_COMMAND_SECS: u64 = 10
+
+const UNIVERSAL_WAIT_TIPS: [str; 4] = [
+    "Tip: Type ? <question> or /aside to ask a side question without interrupting",
+    "Tip: /coordinator lets you assign specialist models (planner, implementor, reviewer)",
+    "Tip: /panel shows live subagents, usage, skills, and changed files",
+    "Tip: /feedback triages a session and turns lessons into reusable skills",
+]
+
+const WIDE_WAIT_TIP: str =
+    "Tip: Click any Write or Edit block to inspect its git diff side-by-side"
+
 /// Mirrors upstream `CountdownTimer`: the first tick reports the full delay.
 pub struct Retry {
     attempt: u64
@@ -68,89 +82,774 @@ pub fn State.default() -> typo.working_indicator.State {
 pub const INDICATOR_SIGNAL: typo.rt.Signal = typo.world.WORKING_INDICATOR_INDICATOR_SIGNAL
 pub const INDICATOR: typo.world.CellWorkingIndicatorState = typo.world.WORKING_INDICATOR_INDICATOR
 
-pub fn current_phase_summary() -> Option<str> needs { typo.Sys } { typo.todo() }
+priv fn Retry.message(this: Retry) -> str needs { typo.Sys } {
+    let key = match this.interrupt_key {
+        "" => ""
+        "escape" => " · Esc to stop"
+        _ => " · ${this.interrupt_key} to stop"
+    }
+    let long = "${this.reason}. Trying again (${this.attempt} of ${this.max_attempts})$key"
+    // The key that stops it must not fall off a narrow terminal.
+    if typo.width.visible_width(long) + 4 <= typo.interactive.terminal_width() {
+        long
+    } else {
+        "${this.reason}. Retry ${this.attempt}/${this.max_attempts}$key"
+    }
+}
 
-pub fn active(active: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn State.reset_stream(mut this: State) {
+    this.stream_chars = 0
+    this.stream_started = Option.None
+    this.last_delta_at = Option.None
+    this.thought_tail = ""
+    this.tool_preparing = false
+}
+
+priv fn clear(mut state: State, mut out: typo.rt.Writer) needs { std.os.Libc } fails { typo.Error } {
+    if state.drawn {
+        out.write("\r\u{1b}[K")?
+        state.drawn = false
+    }
+}
+
+priv fn eligible(s: State) -> bool {
+    // A frame owner only writes whole lines above itself, so a half-streamed
+    // reply or thought never shares the working line's row.
+    s.active && (s.visible || s.retry.is_some()) && s.dialogs == 0 && (s.framed || !s.partial_line)
+}
+
+/// Upstream `RetryStatusIndicator` constructs its own `Loader` without the
+/// working-indicator options, so retry always uses the default frames and
+/// interval; custom settings only affect the normal working line.
+priv fn frames(s: State) -> Vec<str> needs { typo.rt.Rt } {
+    if s.retry.is_some() { DEFAULT_FRAMES.get() } else { s.frames.clone() }
+}
+
+priv fn interval(s: State) -> typo.rt.Duration {
+    if s.retry.is_some() { typo.rt.millis(INTERVAL_MS) } else { s.interval }
+}
+
+priv fn no_color() -> bool needs { typo.rt.Rt } {
+    match typo.rt.var("NO_COLOR") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+priv fn turn_line(s: State) -> Option<str> needs { typo.Sys } {
+    if !eligible(s) { return Option.None }
+    let retry = s.retry.is_some()
+    let elapsed_ns = s.since.elapsed().ns
+    let step_ns = std.num.max<u64>(interval(s).ns, 1)
+    let tick = elapsed_ns / step_ns
+    let all = frames(s)
+    let frame: str = if all.len() > 1 {
+        all[tick % all.len()].clone()
+    } else if all.len() == 1 {
+        all[0].clone()
+    } else {
+        ""
+    }
+    let no_color = no_color()
+    let default_style = !retry && s.style.0 == "\u{1b}[90m" && s.style.1 == "\u{1b}[39m"
+    let message_text: str = if s.retry is .Some(r) {
+        r.message()
+    } else if s.tool_preparing && s.message == "Working" {
+        "Preparing tool"
+    } else if s.thinking && s.message == "Working" {
+        "Thinking"
+    } else if s.message == "Working" && !s.active_tools.is_empty() {
+        s.active_tools[s.active_tools.len() - 1].1.clone()
+    } else {
+        s.message.clone()
+    }
+    if s.framed && !retry && !s.stop_key.is_empty() {
+        let stop = if s.agents { " twice to stop all" } else { " to stop" }
+        // A command that hangs looks the same as a thinking model unless this says so.
+        let running: Option<typo.rt.Duration> = if s.commands.is_empty() { Option.None } else { Option.Some(s.commands[0].1.elapsed()) }
+        if running is .Some(running) && running.ns >= typo.rt.secs(SLOW_COMMAND_SECS).ns && s.message == "Working" {
+            let active_desc: Option<str> = Option.None
+            if !s.active_tools.is_empty() {
+                let label = s.active_tools[s.active_tools.len() - 1].1.clone()
+                if label != "Running command..." { active_desc = .Some(label) }
+            }
+            message_text = match active_desc {
+                .Some(desc) => "$desc (${duration(running)}) · ${s.stop_key}$stop"
+                .None => "Running a command for ${duration(running)} · ${s.stop_key}$stop"
+            }
+        } else if s.message == "Running" {
+            // A `!command` the user started.
+            message_text = "Running · ${duration(s.since.elapsed())} · ${s.stop_key} stop"
+        } else {
+            let elapsed = s.since.elapsed()
+            let live = format_stream_telemetry(s, elapsed)
+            let label: str = if s.stream_chars == 0
+                && s.commands.is_empty()
+                && s.active_tools.is_empty()
+                && s.message == "Working"
+                && !s.thinking
+                && !s.tool_preparing
+                && elapsed.ns >= typo.rt.secs(10).ns
+            {
+                "Waiting for model"
+            } else {
+                message_text.clone()
+            }
+            message_text = if live.is_empty() {
+                "$label · ${duration(elapsed)} · ${s.stop_key}$stop"
+            } else {
+                "$label · ${duration(elapsed)} · $live · ${s.stop_key}$stop"
+            }
+        }
+    }
+    if ASKING.load() > 0 {
+        message_text = "Waiting for your answer above"
+    }
+    let text: str = if no_color {
+        if frame.is_empty() { " $message_text" } else { " $frame $message_text" }
+    } else if retry {
+        let styled_msg = typo.canvas.muted(message_text)
+        if frame.is_empty() { " $styled_msg" } else { " ${typo.canvas.warning(frame)} $styled_msg" }
+    } else if default_style {
+        let styled_msg: str = if s.verbatim {
+            typo.canvas.muted(message_text)
+        } else {
+            shimmer_text(message_text, tick)
+        }
+        if frame.is_empty() {
+            " $styled_msg"
+        } else if s.verbatim {
+            " $frame $styled_msg"
+        } else {
+            " ${typo.canvas.accent(frame)} $styled_msg"
+        }
+    } else {
+        let start = s.style.0.clone()
+        let end = s.style.1.clone()
+        let message = "$start$message_text$end"
+        if frame.is_empty() {
+            " $message"
+        } else if s.verbatim {
+            " $frame $message"
+        } else {
+            " $start$frame$end $message"
+        }
+    }
+    let width = std.u64.saturating_sub(typo.interactive.terminal_width(), 1)
+    let line = typo.editor_layout.status_line(text, width)
+    if line.is_empty() { Option.None } else { Option.Some(line) }
+}
+
+/// The byte where character `target` starts, or the length of `text`.
+priv fn byte_at(text: str, target: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if text.is_char_boundary(i) {
+            if seen == target { return i }
+            seen += 1
+        }
+    }
+    text.len()
+}
+
+priv fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+/// Sweep a 4-character accent highlight across muted status text so long
+/// thinking/tool waits visibly stay alive even between streaming deltas.
+priv fn shimmer_text(text: str, tick: u64) -> str needs { typo.Sys } {
+    let count = char_count(text)
+    if count == 0 { return "" }
+    let window: u64 = 4
+    let pause: u64 = 10
+    let cycle = count + window + pause
+    let pos = tick % cycle
+    let hi_start = std.u64.saturating_sub(pos, window)
+    let hi_end = std.num.min<u64>(pos, count)
+    if hi_start >= hi_end || hi_start >= count { return typo.canvas.muted(text) }
+    let b0 = byte_at(text, hi_start)
+    let b1 = byte_at(text, hi_end)
+    let out = ""
+    if b0 > 0 { out.push(typo.canvas.muted(text[..b0].clone())) }
+    if b1 > b0 { out.push(typo.canvas.accent(text[b0..b1].clone())) }
+    if b1 < text.len() { out.push(typo.canvas.muted(text[b1..].clone())) }
+    out
+}
+
+priv fn paint(mut s: State, mut out: typo.rt.Writer) needs { typo.Sys } fails { typo.Error } {
+    if s.embedded {
+        let retry = s.retry.is_some()
+        let all = frames(s)
+        let frame: str = if s.index < all.len() { all[s.index].clone() } else { "" }
+        let message: str = if s.retry is .Some(r) { r.message() } else { s.message.clone() }
+        typo.terminal.publish_working_frame(s.active && s.visible, frame, message, s.verbatim && !retry)
+    }
+    if s.framed { return }
+    clear(mut s, mut out)?
+    if turn_line(s) is .Some(line) {
+        out.write("$line\r")?
+        s.drawn = true
+    }
+    out.flush()?
+}
+
+priv fn paint_stdout(mut s: State) needs { typo.Sys } fails { typo.Error } {
+    let out = typo.rt.stdout()
+    paint(mut s, mut out)?
+}
+
+pub fn current_phase_summary() -> Option<str> needs { typo.Sys } {
+    INDICATOR.with { mut s =>
+        if !s.active { return Option.None }
+        if s.retry is .Some(retry) { return .Some(retry.message()) }
+        let elapsed = typo.rt.Instant.now().since(s.since).as_secs()
+        let label: str = if s.thinking { "Thinking" } else { s.message.clone() }
+        let dur: str = if elapsed < 60 { "${elapsed}s" } else { "${elapsed / 60}m ${elapsed % 60}s" }
+        Option.Some("$label · $dur")
+    }
+}
+
+priv fn animating(s: State) -> bool needs { typo.rt.Rt } {
+    s.active && (s.retry.is_some() || (s.visible && frames(s).len() > 1))
+}
+
+priv fn animate(mut s: State) needs { typo.rt.Rt } {
+    if animating(s) && !s.worker {
+        s.worker = true
+        let _ = typo.rt.spawn(typo.jobs.Job.WorkingIndicator)
+    }
+}
+
+priv enum Next { Again, Stop, Wait(u64, u64) }
+
+priv fn animation_step(mut s: State) -> Next needs { typo.Sys } {
+    if !animating(s) {
+        s.worker = false
+        return .Stop
+    }
+    // Read under the state's lock, so a later `notify` is never missed.
+    let seen = INDICATOR_SIGNAL.epoch()
+    if !eligible(s) { return .Wait(seen, typo.rt.FOREVER) }
+    let delay = s.next.since(typo.rt.Instant.now())
+    if delay.ns != 0 { return .Wait(seen, delay.ns) }
+    let frame_count = frames(s).len()
+    if frame_count == 0 { return .Wait(seen, typo.rt.FOREVER) }
+    s.index = (s.index + 1) % frame_count
+    s.next = typo.rt.Instant.now().plus(interval(s))
+    if (try paint_stdout(mut s)) is .Err(_) {
+        s.worker = false
+        return .Stop
+    }
+    .Again
+}
+
+/// The body of the spinner's thread.
+pub fn animation() needs { typo.Sys } {
+    while true {
+        match (INDICATOR.with { mut s => animation_step(mut s) }) {
+            .Again => {}
+            .Stop => break
+            .Wait(seen, ns) => { let _ = INDICATOR_SIGNAL.wait(seen, ns) }
+        }
+    }
+}
+
+pub fn active(active: bool) needs { typo.Sys } fails { typo.Error } {
+    INDICATOR.with { mut s =>
+        let changing_retry = active && s.retry.is_some()
+        if s.active == active && !changing_retry { return }
+        if !active || changing_retry {
+            // A failed turn, or a retried turn that is running normally again,
+            // must not leave the countdown behind.
+            s.retry = Option.None
+        }
+        s.active = active
+        s.thinking = false
+        s.partial_line = false
+        if !active {
+            s.active_tools = []
+            s.reset_stream()
+        }
+        s.index = 0
+        s.since = typo.rt.Instant.now()
+        s.next = typo.rt.Instant.now().plus(s.interval)
+        animate(mut s)
+        INDICATOR_SIGNAL.notify()
+        paint_stdout(mut s)?
+    }?
+}
 
 /// Show upstream Pi's retry countdown in place of the working spinner.
-pub fn retry_start(attempt: u64, max_attempts: u64, interrupt_key: str, reason: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn retry_start(attempt: u64, max_attempts: u64, interrupt_key: str, reason: str) needs { typo.Sys } fails { typo.Error } {
+    INDICATOR.with { mut s =>
+        s.retry = .Some(typo.working_indicator.Retry {
+            attempt,
+            max_attempts,
+            interrupt_key: interrupt_key.clone(),
+            reason: clean(reason),
+        })
+        s.active = true
+        s.partial_line = false
+        s.index = 0
+        s.since = typo.rt.Instant.now()
+        s.next = typo.rt.Instant.now().plus(typo.rt.millis(INTERVAL_MS))
+        animate(mut s)
+        INDICATOR_SIGNAL.notify()
+        paint_stdout(mut s)?
+    }?
+}
 
 /// Clear the retry status. A failed or cancelled retry also stops the line;
 /// a recovered retry leaves the normal working indicator running.
-pub fn retry_end(success: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn retry_end(success: bool) needs { typo.Sys } fails { typo.Error } {
+    if !success {
+        active(false)?
+        return
+    }
+    INDICATOR.with { mut s =>
+        if std.mem.replace(mut s.retry, Option.None).is_some() {
+            s.index = 0
+            s.since = typo.rt.Instant.now()
+            s.next = typo.rt.Instant.now().plus(s.interval)
+            INDICATOR_SIGNAL.notify()
+            paint_stdout(mut s)?
+        }
+    }?
+}
 
-pub fn configure(change: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn clean(v: str) -> str needs { typo.Sys } {
+    typo.interactive.transcript.renderer_text(v).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+}
+
+/// Only the escape sequences of a style value.
+priv fn escapes(v: typo.json.Value) -> str needs { typo.Sys } {
+    let text: str = v.as_str() ?? ""
+    let out = ""
+    for m in typo.rx.find_iter(typo.interactive.transcript.styles(), text) { out.push(text[m.lo..m.hi]) }
+    out
+}
+
+pub fn configure(change: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    INDICATOR.with { mut s =>
+        if change.at("style").len() == 2 {
+            s.style = (escapes(change.at("style").idx(0).value()), escapes(change.at("style").idx(1).value()))
+        } else if change.has_key("style") {
+            s.style = ("\u{1b}[90m", "\u{1b}[39m")
+        }
+        if change.at("embedded").as_bool() is .Some(embedded) { s.embedded = embedded }
+        if change.has_key("visible") {
+            let visible = change.at("visible").as_bool() ?? true
+            if visible && !s.visible {
+                s.index = 0
+                s.next = typo.rt.Instant.now().plus(s.interval)
+            }
+            s.visible = visible
+        }
+        if change.has_key("message") {
+            s.message = clean(change.at("message").as_str() ?? "Working")
+        }
+        if change.has_key("indicator") {
+            s.verbatim = change.at("indicator").is_object()
+            let chosen: Vec<str> = []
+            if change.at("indicator").at("frames").is_array() {
+                for v in change.at("indicator").at("frames").members() {
+                    if v.as_str() is .Some(frame) { chosen.push(clean(frame)) }
+                }
+            } else {
+                for f in FRAMES { chosen.push(f.clone()) }
+            }
+            s.frames = chosen
+            let millis: f64 = 80.0
+            if change.at("indicator").at("intervalMs").as_f64() is .Some(n) && n > 0.0 && std.f64.is_finite(n) { millis = n }
+            let whole: u64 = if millis >= 2147483647.0 { 2147483647 } else { std.num.max<u64>(millis.to_u64(), 1) }
+            s.interval = typo.rt.millis(whole)
+            s.index = 0
+            s.next = typo.rt.Instant.now().plus(s.interval)
+        }
+        animate(mut s)
+        INDICATOR_SIGNAL.notify()
+        if s.active { paint_stdout(mut s)? }
+    }?
+}
 
 /// Replace the indicator's label (e.g. while `/compact` runs) and return the old one.
-pub fn swap_message(message: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn swap_message(message: str) -> str needs { typo.Sys } {
+    INDICATOR.with { mut s => std.mem.replace(mut s.message, message.clone()) }
+}
 
 /// Says that a request waits for its turn, until dropped.
 pub struct WaitingInLine {
     v0: str
 }
 
-pub fn WaitingInLine.start() -> typo.working_indicator.WaitingInLine needs { typo.Sys } { typo.todo() }
+pub fn WaitingInLine.start() -> typo.working_indicator.WaitingInLine needs { typo.Sys } {
+    typo.working_indicator.WaitingInLine { v0: swap_message("Waiting for a free request slot") }
+}
 
-pub fn WaitingInLine.ahead(this: typo.working_indicator.WaitingInLine, ahead: u64) needs { typo.Sys } { typo.todo() }
+pub fn WaitingInLine.ahead(this: typo.working_indicator.WaitingInLine, ahead: u64) needs { typo.Sys } {
+    let more: str = if ahead == 0 { "" } else { " ($ahead ahead)" }
+    let _ = swap_message("Waiting for a free request slot$more")
+}
 
-pub fn WaitingInLine.dispose(mut this: typo.working_indicator.WaitingInLine) needs { typo.Sys } { typo.todo() }
+pub fn WaitingInLine.dispose(mut this: typo.working_indicator.WaitingInLine) needs { typo.Sys } {
+    let _ = swap_message(this.v0)
+}
 
 /// The working line of `/compact` and of an automatic compaction.
 pub const COMPACTING: str = "Compacting context · Esc to stop"
 
+/// The label and whether the line showed, from before an automatic compaction.
 pub const BEFORE_COMPACTING: typo.world.CellOptionStrBool = typo.world.WORKING_INDICATOR_BEFORE_COMPACTING
 
 /// Show "Compacting context" while an automatic compaction runs, then put the line back as it was:
 /// gone after a reply, still working in the middle of one.
-pub fn compacting(on: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn compacting(on: bool) needs { typo.Sys } fails { typo.Error } {
+    BEFORE_COMPACTING.with { mut before =>
+        if on {
+            let shown = INDICATOR.with { mut s => s.active }
+            before = .Some((swap_message(COMPACTING), shown))
+            // A fresh start, so the time on the line is the compaction's own.
+            active(false)?
+            active(true)?
+        } else if std.mem.replace(mut before, Option.None) is .Some(entry) {
+            active(false)?
+            let _ = swap_message(entry.0)
+            active(entry.1)?
+        }
+    }?
+}
 
 /// Human-friendly verb for an active tool call shown on the working line and subagent panel.
-pub fn format_tool_activity(tool_name: str, args: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+pub fn format_tool_activity(tool_name: str, args: typo.json.Value) -> str needs { typo.Sys } {
+    let path: Option<str> = args.at("path").as_str()
+    if path.is_none() { path = args.at("file_path").as_str() }
+    let path_base: Option<str> = Option.None
+    if path is .Some(p) {
+        if std.path.file_name_view_in(std.path.host_flavor(), p) is .Some(name) && !name.is_empty() { path_base = .Some(name.to_owned()) }
+    }
+    match tool_name {
+        "read" => match path_base {
+            .Some(name) => "Reading $name..."
+            .None => "Reading file..."
+        }
+        "edit" => match path_base {
+            .Some(name) => "Editing $name..."
+            .None => "Editing file..."
+        }
+        "write" => match path_base {
+            .Some(name) => "Writing $name..."
+            .None => "Writing file..."
+        }
+        "bash" | "powershell" => {
+            let desc = ""
+            if args.at("description").as_str() is .Some(s) {
+                desc = typo.text.trim(typo.interactive.strip_ansi_and_controls(s, false))
+            }
+            if desc.is_empty() {
+                "Running command..."
+            } else {
+                let clipped = typo.session_picker.clipped_ellipsis(desc, 48)
+                if clipped.ends_with("...") || clipped.ends_with("…") { clipped } else { "$clipped..." }
+            }
+        }
+        "grep" => "Searching files..."
+        "find" => "Finding files..."
+        "ls" => "Listing directory..."
+        _ => if tool_name.is_empty() { "Working" } else { "Running $tool_name..." }
+    }
+}
 
 /// A tool call started or ended; tracks both long-running shell commands and
 /// human-readable active tool verbs for the live working indicator.
-pub fn tool(event: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn tool(event: typo.json.Value) needs { typo.Sys } {
+    INDICATOR.with { mut s =>
+        let id: str = event.at("toolCallId").as_str() ?? ""
+        match event.at("type").as_str() ?? "" {
+            "tool_execution_start" => {
+                let tool_name: str = event.at("toolName").as_str() ?? ""
+                if tool_name == "bash" { s.commands.push((id.clone(), typo.rt.Instant.now())) }
+                let label = format_tool_activity(tool_name, event.at("args").value())
+                s.active_tools.retain { entry => entry.0 != id }
+                s.active_tools.push((id.clone(), label))
+            }
+            "tool_execution_end" => {
+                s.commands.retain { entry => entry.0 != id }
+                s.active_tools.retain { entry => entry.0 != id }
+            }
+            "agent_start" | "agent_end" => {
+                s.commands = []
+                s.active_tools = []
+            }
+            _ => {}
+        }
+    }
+}
 
 /// The key that stops the turn, once a command has run so long that a person wonders
 /// whether it is stuck.
-pub fn slow_command() -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn slow_command() -> Option<str> needs { typo.Sys } {
+    INDICATOR.with { mut s =>
+        if !s.commands.is_empty() && s.commands[0].1.elapsed().ns >= typo.rt.secs(SLOW_COMMAND_SECS).ns {
+            Option.Some(s.stop_key.clone())
+        } else {
+            Option.None
+        }
+    }
+}
+
+/// `45s`, `3m 05s`.
+priv fn duration(time: typo.rt.Duration) -> str {
+    let s = time.as_secs()
+    if s < 60 { return "${s}s" }
+    let pad = if s % 60 < 10 { "0" } else { "" }
+    "${s / 60}m $pad${s % 60}s"
+}
 
 /// Whether the model is reasoning right now.
-pub fn thinking(thinking: bool) needs { typo.Sys } { typo.todo() }
+pub fn thinking(thinking: bool) needs { typo.Sys } {
+    INDICATOR.with { mut s => s.thinking = thinking }
+}
+
+priv fn note_delta(mut s: State, delta: str) needs { std.sys.Clock } {
+    let now = typo.rt.Instant.now()
+    if s.stream_started.is_none() { s.stream_started = .Some(now) }
+    s.last_delta_at = .Some(now)
+    s.stream_chars = std.u64.saturating_add(s.stream_chars, char_count(delta))
+}
 
 /// Observe live streaming deltas (`thinking_delta`, `text_delta`,
 /// `toolcall_delta`) so the working line shows live token counts, tok/s,
 /// a rolling thought snippet, and quiet/stall warnings.
-pub fn observe_stream_event(event: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn observe_stream_event(event: typo.json.Value) needs { typo.Sys } {
+    INDICATOR.with { mut s =>
+        match event.at("type").as_str() ?? "" {
+            "message_update" => {
+                let kind: str = event.at("assistantMessageEvent").at("type").as_str() ?? ""
+                let delta: str = event.at("assistantMessageEvent").at("delta").as_str() ?? ""
+                match kind {
+                    "thinking_start" => {
+                        s.thinking = true
+                        s.tool_preparing = false
+                        s.last_delta_at = .Some(typo.rt.Instant.now())
+                        if s.stream_started.is_none() { s.stream_started = s.last_delta_at }
+                    }
+                    "thinking_delta" => {
+                        s.thinking = true
+                        s.tool_preparing = false
+                        note_delta(mut s, delta)
+                        if !delta.is_empty() { update_thought_tail(mut s.thought_tail, delta) }
+                    }
+                    "thinking_end" => s.thinking = false
+                    "text_delta" => {
+                        s.thinking = false
+                        s.tool_preparing = false
+                        note_delta(mut s, delta)
+                    }
+                    "toolcall_start" | "toolcall_delta" => {
+                        s.thinking = false
+                        s.tool_preparing = true
+                        note_delta(mut s, delta)
+                    }
+                    "toolcall_end" => s.tool_preparing = false
+                    _ => {}
+                }
+            }
+            "agent_start" | "message_start" | "message_end" | "tool_execution_start" => {
+                s.thinking = false
+                s.reset_stream()
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn update_thought_tail(mut buf: str, delta: str) needs { typo.Sys } {
+    let clean = typo.interactive.strip_ansi_and_controls(delta, true)
+    buf.push(clean)
+    // Keep only the last ~640 bytes so memory stays tiny during long reasoning
+    // turns while retaining enough text for a 3-line rolling preview.
+    if buf.len() > 640 {
+        let cut = buf.len() - 640
+        while !buf.is_char_boundary(cut) { cut += 1 }
+        buf = buf[cut..].clone()
+    }
+}
 
 /// Quiet one-line contextual tip shown under the working line while genuinely
 /// waiting (>= 6s) and when live thinking lines are not already shown.
-pub fn wait_tip_row(width: u64) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn wait_tip_row(width: u64) -> Option<str> needs { typo.Sys } {
+    if width < 44 || ASKING.load() > 0 { return Option.None }
+    let elapsed: Option<u64> = INDICATOR.with { mut s =>
+        let waiting_for_work = s.thinking || !s.commands.is_empty() || !s.active_tools.is_empty() || s.stream_chars == 0
+        if !s.framed
+            || !eligible(s)
+            || s.retry.is_some()
+            || s.message != "Working"
+            || !waiting_for_work
+            || (s.thinking && !s.thought_tail.is_empty())
+        {
+            return Option.None
+        }
+        let wait_since: typo.rt.Instant = if !s.commands.is_empty() || !s.active_tools.is_empty() {
+            if s.commands.is_empty() { s.since } else { s.commands[0].1 }
+        } else {
+            s.last_delta_at ?? s.since
+        }
+        Option.Some(wait_since.elapsed().as_secs())
+    }
+    let elapsed_secs = elapsed?
+    if elapsed_secs < 6 { return Option.None }
+    .Some(format_wait_tip(elapsed_secs, width))
+}
+
+priv fn format_wait_tip(elapsed_secs: u64, width: u64) -> str needs { typo.Sys } {
+    let tip_count: u64 = if width >= 80 { 5 } else { 4 }
+    let idx = (elapsed_secs / 20) % tip_count
+    let raw: str = if idx < 4 { UNIVERSAL_WAIT_TIPS[idx].clone() } else { WIDE_WAIT_TIP }
+    let tip = typo.session_picker.clipped_ellipsis(raw, std.u64.saturating_sub(width, 5))
+    if no_color() {
+        "   > $tip"
+    } else {
+        "   ${typo.canvas.dim("↳ $tip")}"
+    }
+}
 
 /// Up to 3 compact rolling lines of the model's live reasoning stream, shown
 /// directly above the working line while the model is thinking and cleared as
 /// soon as thinking ends.
-pub fn live_thinking_rows(width: u64) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn live_thinking_rows(width: u64) -> Vec<str> needs { typo.Sys } {
+    if width < 24 || ASKING.load() > 0 { return [] }
+    INDICATOR.with { mut s =>
+        if !s.framed || !eligible(s) || !s.thinking || s.thought_tail.is_empty() { return [] }
+        format_live_thinking_rows(s.thought_tail, width)
+    }
+}
 
-pub fn dialog(open: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn format_live_thinking_rows(buf: str, width: u64) -> Vec<str> needs { typo.Sys } {
+    let max_lines: u64 = 3
+    let inner_width = std.num.max<u64>(std.u64.saturating_sub(width, 4), 16)
+    let wrapped: Vec<str> = []
+    for raw_line in typo.text.lines(buf) {
+        let collapsed = std.text.join(typo.text.words(raw_line), " ")
+        if collapsed.is_empty() { continue }
+        for part in typo.wrap.wrap_text_with_ansi(collapsed, inner_width) {
+            let trimmed = typo.text.trim(part)
+            if !trimmed.is_empty() { wrapped.push(trimmed) }
+        }
+    }
+    if wrapped.is_empty() { return [] }
+    let no_color = no_color()
+    let out: Vec<str> = []
+    for i in std.u64.saturating_sub(wrapped.len(), max_lines)..wrapped.len() {
+        let line = wrapped[i].clone()
+        out.push(if no_color { " | $line" } else { " ${typo.canvas.dim("│")} ${typo.canvas.dim(line)}" })
+    }
+    out
+}
+
+priv fn latest_thought_snippet(buf: str) -> Option<str> needs { typo.Sys } {
+    let lines = typo.text.lines(buf)
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = typo.text.trim(lines[i])
+        if char_count(line) >= 4 {
+            let collapsed = std.text.join(typo.text.words(line), " ")
+            if collapsed.is_empty() { return Option.None }
+            return .Some(typo.session_picker.clipped_ellipsis(collapsed, 44))
+        }
+    }
+    Option.None
+}
+
+priv fn fmt_est_tokens(tokens: u64) -> str {
+    if tokens >= 1000 {
+        let text = ""
+        std.text.push_f64_ties_even(mut text, tokens.to_f64() / 1000.0, 1)
+        "~${text}k tok"
+    } else {
+        "~$tokens tok"
+    }
+}
+
+priv fn format_stream_telemetry(s: State, elapsed: typo.rt.Duration) -> str needs { typo.Sys } {
+    let tokens: u64 = if s.stream_chars == 0 { 0 } else { std.num.max<u64>(s.stream_chars / 4, 1) }
+    if tokens == 0 {
+        if s.commands.is_empty() && elapsed.ns >= typo.rt.secs(10).ns { return "0 tok yet" }
+        return ""
+    }
+    let parts: Vec<str> = []
+    let tok_part = fmt_est_tokens(tokens)
+    if s.stream_started is .Some(started) {
+        let secs = started.elapsed().as_secs_f64()
+        if secs >= 2.0 && tokens >= 16 {
+            let rate = std.f64.round(tokens.to_f64() / secs).to_u64()
+            if rate > 0 { tok_part.push(" ($rate tok/s)") }
+        }
+    }
+    parts.push(tok_part)
+    let quiet_secs: u64 = if s.last_delta_at is .Some(t) { t.elapsed().as_secs() } else { 0 }
+    if quiet_secs >= 15 {
+        parts.push("quiet ${duration(typo.rt.secs(quiet_secs))}")
+    } else if s.thinking && !s.framed {
+        if latest_thought_snippet(s.thought_tail) is .Some(snippet) { parts.push("“$snippet”") }
+    }
+    std.text.join(parts, " · ")
+}
+
+pub fn dialog(open: bool) needs { typo.Sys } fails { typo.Error } {
+    INDICATOR.with { mut s =>
+        s.dialogs = if open { s.dialogs + 1 } else { std.u64.saturating_sub(s.dialogs, 1) }
+        INDICATOR_SIGNAL.notify()
+        if s.active { paint_stdout(mut s)? }
+    }?
+}
 
 /// Hand the console to the prompt editor for the duration of a turn. Streamed
 /// output is queued instead of written so the frame owner can place it above
 /// its own rows. Returns the bytes queued while the frame had no owner.
-pub fn framed(framed: bool) -> Vec<u8> needs { typo.Sys } { typo.todo() }
+pub fn framed(framed: bool) -> Vec<u8> needs { typo.Sys } {
+    INDICATOR.with { mut s =>
+        s.framed = framed
+        s.drawn = false
+        s.partial_line = false
+        s.since = typo.rt.Instant.now()
+        if !framed {
+            s.active_tools = []
+            s.reset_stream()
+        }
+        INDICATOR_SIGNAL.notify()
+        std.mem.replace(mut s.queued, [])
+    }
+}
 
 /// The working line for a frame owner, or `None` when the indicator is hidden.
-pub fn turn_line_frame() -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn turn_line_frame() -> Option<str> needs { typo.Sys } {
+    INDICATOR.with { mut s => if s.framed { turn_line(s) } else { Option.None } }
+}
 
-pub fn agents_running(agents: bool) needs { typo.Sys } { typo.todo() }
+pub fn agents_running(agents: bool) needs { typo.Sys } {
+    INDICATOR.with { mut s => s.agents = agents }
+}
 
-pub fn stop_key(key: str) needs { typo.Sys } { typo.todo() }
+pub fn stop_key(key: str) needs { typo.Sys } {
+    INDICATOR.with { mut s => s.stop_key = if key == "escape" { "Esc" } else { key.clone() } }
+}
 
-pub fn turn_interval() -> typo.rt.Duration needs { typo.Sys } { typo.todo() }
+pub fn turn_interval() -> typo.rt.Duration needs { typo.Sys } {
+    INDICATOR.with { mut s => interval(s) }
+}
 
-pub fn take_output() -> Vec<u8> needs { typo.Sys } { typo.todo() }
+pub fn take_output() -> Vec<u8> needs { typo.Sys } {
+    INDICATOR.with { mut s => std.mem.replace(mut s.queued, []) }
+}
 
-pub fn pending_output() -> bool needs { typo.Sys } { typo.todo() }
+pub fn pending_output() -> bool needs { typo.Sys } {
+    INDICATOR.with { mut s => !s.queued.is_empty() }
+}
 
 pub const ASKING: typo.rt.Counter = typo.world.WORKING_INDICATOR_ASKING
 
@@ -159,11 +858,41 @@ pub struct Asking {
 }
 
 /// Call before the question opens: the editor gets one frame to say so under it.
-pub fn Asking.start() -> typo.working_indicator.Asking needs { typo.Sys } { typo.todo() }
+pub fn Asking.start() -> typo.working_indicator.Asking needs { typo.Sys } {
+    let _ = ASKING.add(1)
+    let wait = std.num.min<u64>(turn_interval().ns, typo.rt.millis(120).ns)
+    typo.rt.sleep(typo.rt.Duration { ns: wait * 2 })
+    typo.working_indicator.Asking {}
+}
 
-pub fn Asking.dispose(mut this: typo.working_indicator.Asking) needs { typo.Sys } { typo.todo() }
+pub fn Asking.dispose(mut this: typo.working_indicator.Asking) needs { typo.Sys } {
+    let _ = ASKING.add(-1)
+}
 
-pub fn open_dialogs() -> u64 needs { typo.Sys } { typo.todo() }
+pub fn open_dialogs() -> u64 needs { typo.Sys } {
+    INDICATOR.with { mut s => s.dialogs }
+}
 
-pub fn output(bytes: Vec<u8>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
+pub fn output(bytes: Vec<u8>) needs { typo.Sys } fails { typo.Error } {
+    if bytes.is_empty() { return }
+    let newline = bytes[bytes.len() - 1] == 10
+    INDICATOR.with { mut s =>
+        if s.framed {
+            s.queued.append_cloned(bytes)
+            if s.active { s.partial_line = !newline }
+            INDICATOR_SIGNAL.notify()
+            return
+        }
+        let out = typo.rt.stdout()
+        clear(mut s, mut out)?
+        out.write_bytes(bytes)?
+        if s.active {
+            // The editor and streamed text share the cursor. A partially written
+            // line belongs to the renderer until it is terminated.
+            s.partial_line = !newline
+            INDICATOR_SIGNAL.notify()
+            paint(mut s, mut out)?
+        }
+        out.flush()?
+    }?
+}
