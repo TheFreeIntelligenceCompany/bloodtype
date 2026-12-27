@@ -9,6 +9,22 @@ pub const DEFAULT_SEQUENCE_TIMEOUT_MS: u64 = 50
 /// Pi `DEFAULT_ESCAPE_TIMEOUT_MS`.
 pub const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10
 
+priv const BRACKETED_PASTE_START: str = "\u{1b}[200~"
+priv const BRACKETED_PASTE_END: str = "\u{1b}[201~"
+priv const PASTE_TIMEOUT_MICROS: u64 = 1_500_000
+
+/// The test-only `SCAN_CALLS` counter: `scan_escape` calls made so far.
+priv fn scan_calls() -> typo.rt.Counter needs { typo.Sys } {
+    if (typo.rt.with_world { mut w => w.stdin_buffer_scan_calls }) is .Some(c) { return c }
+    let made = typo.rt.Counter.new(0)
+    typo.rt.with_world { mut w =>
+        if w.stdin_buffer_scan_calls is .Some(c) { c } else {
+            w.stdin_buffer_scan_calls = .Some(made)
+            made
+        }
+    }
+}
+
 /// Result of examining a prefix that starts with ESC.
 @derive(Copy, Eq, Show) pub enum Scan {
     /// A complete sequence occupies this many bytes of the prefix.
@@ -19,14 +35,213 @@ pub const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10
     NotEscape
 }
 
+/// Port of `isCompleteCsiSequence`.
+priv fn scan_csi(data: [u8]) -> typo.stdin_buffer.Scan {
+    if data.len() < 3 { return .Incomplete }
+    let payload = data[2..]
+    let last = payload[payload.len() - 1]
+    // Rxvt/SCO prefix a literal second bracket; it is not the final byte.
+    if last == '[' && (std.slice.all(payload) { b => b == '[' }) { return .Incomplete }
+    // `\x1b[2$`, `\x1b[7$`: rxvt shift-modified keys end with an intermediate
+    // byte before the final byte would otherwise be read.
+    if last == '$' {
+        let head = payload[0..payload.len() - 1]
+        return if head.len() > 0 && (std.slice.all(head) { b => std.text.is_ascii_digit(b) }) {
+            .Complete(data.len())
+        } else {
+            .Incomplete
+        }
+    }
+    if last < 0x40 || last > 0x7e { return .Incomplete }
+    if payload[0] == '<' {
+        if sgr_mouse_complete(payload) { return .Complete(data.len()) }
+        // Pi keeps an SGR mouse prefix buffered until the three numeric
+        // fields and the M/m terminator are all present.
+        return .Incomplete
+    }
+    .Complete(data.len())
+}
+
+/// Port of Pi's `^<\d+;\d+;\d+[Mm]$` SGR mouse check.
+priv fn sgr_mouse_complete(payload: [u8]) -> bool {
+    if payload.is_empty() || payload[0] != '<' { return false }
+    let last = payload[payload.len() - 1]
+    if last != 'M' && last != 'm' { return false }
+    let inner = payload[1..payload.len() - 1]
+    let fields: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= inner.len() {
+        if i == inner.len() || inner[i] == ';' {
+            fields += 1
+            if fields > 3 || i == start { return false }
+            for k in start..i {
+                if !std.text.is_ascii_digit(inner[k]) { return false }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    fields == 3
+}
+
+priv fn ends_esc_backslash(data: [u8]) -> bool {
+    data.len() >= 2 && data[data.len() - 2] == ESC && data[data.len() - 1] == '\\'
+}
+
+priv fn ends_bel(data: [u8]) -> bool {
+    data.len() >= 1 && data[data.len() - 1] == 0x07
+}
+
 /// Port of `isCompleteSequence`, returning the prefix length instead of a
 /// string status.
-pub fn scan_escape(data: Vec<u8>) -> typo.stdin_buffer.Scan needs { typo.Sys } { typo.todo() }
+pub fn scan_escape(data: Vec<u8>) -> typo.stdin_buffer.Scan needs { typo.Sys } {
+    let _ = scan_calls().add(1)
+    if data.is_empty() || data[0] != ESC { return .NotEscape }
+    if data.len() == 1 { return .Incomplete }
+    let after = data[1..]
+    match after[0] {
+        '[' => {
+            // Old-style mouse: ESC [ M + three bytes.
+            if after.len() >= 2 && after[1] == 'M' {
+                return if data.len() >= 6 { .Complete(6) } else { .Incomplete }
+            }
+            scan_csi(data)
+        }
+        ']' => {
+            if ends_esc_backslash(data) || ends_bel(data) { .Complete(data.len()) } else { .Incomplete }
+        }
+        'P' | '_' => {
+            if ends_esc_backslash(data) { .Complete(data.len()) } else { .Incomplete }
+        }
+        'O' => {
+            if after.len() >= 2 { .Complete(data.len()) } else { .Incomplete }
+        }
+        // Meta key: ESC plus one byte. All other unknown escape prefixes are
+        // complete at the same length; the decoder decides whether to ignore.
+        _ => .Complete(data.len())
+    }
+}
+
+/// Port of `parseUnmodifiedKittyPrintableCodepoint` — the regex
+/// `^\x1b\[(\d+)(?::\d*)?(?::\d+)?u$` written out as a scan of `:`-separated
+/// fields (the regex crate is not ported).
+priv fn kitty_printable_codepoint(sequence: str) -> Option<u32> {
+    if !sequence.starts_with("\u{1b}[") || !sequence.ends_with("u") { return .None }
+    let inner = sequence[2..sequence.len() - 1]
+    let spans: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= inner.len() {
+        if i == inner.len() || inner.byte(i) == ':' {
+            spans.push((start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    if spans.len() > 3 { return .None }
+    let (s0, e0) = spans[0]
+    if e0 == s0 || !digits_in(inner, s0, e0) { return .None }
+    if spans.len() >= 2 {
+        let (s1, e1) = spans[1]
+        if !digits_in(inner, s1, e1) { return .None }
+    }
+    if spans.len() == 3 {
+        let (s2, e2) = spans[2]
+        if e2 == s2 || !digits_in(inner, s2, e2) { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(inner[s0..e0])
+    match parsed {
+        .Some(v) => if v >= 32 && v <= 4294967295 { .Some(v.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn digits_in(s: str, from: u64, to: u64) -> bool {
+    for i in from..to { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// The next byte starts a sequence whose first byte is one of these.
+priv fn starts_sequence(b: u8) -> bool { b == '[' || b == ']' || b == 'O' || b == 'P' || b == '_' }
+
+/// Port of `extractCompleteSequences`.
+///
+/// `scanned` lets a caller that keeps the same buffer across chunks resume at
+/// the first prefix that was not already known to be incomplete. Without it,
+/// every appended byte rescans every prefix, which is quadratic for a long
+/// OSC/DCS/APC or paste that arrives in small chunks. The returned offset is
+/// where the unconsumed remainder starts.
+priv fn extract_complete_sequences(buffer: str, mut scanned: u64) -> (Vec<str>, u64) needs { typo.Sys } {
+    let sequences: Vec<str> = []
+    let position: u64 = 0
+    while position < buffer.len() {
+        let at_start = position == 0
+        let remaining = buffer[position..]
+        if remaining.len() > 0 && remaining.byte(0) == ESC {
+            let end: u64 = if at_start {
+                // `scanned` counts bytes that were already incomplete. The
+                // first untested prefix is the old length plus one byte, but a
+                // new chunk may start in the middle of a UTF-8 code point, so
+                // round up to a character boundary before slicing.
+                let e = std.num.clamp<u64>(scanned + 1, 1, remaining.len())
+                while e < remaining.len() && !std.text.is_char_boundary(remaining, e) { e += 1 }
+                e
+            } else {
+                1
+            }
+            loop {
+                if end > remaining.len() {
+                    scanned = remaining.len()
+                    return (move sequences, position)
+                }
+                if !std.text.is_char_boundary(remaining, end) { end += 1; continue() }
+                match scan_escape(std.bytes.of_str(remaining[0..end])) {
+                    .Complete(_) => {
+                        let candidate = remaining[0..end]
+                        if candidate == "\u{1b}\u{1b}" {
+                            // WezTerm Escape press + Kitty release can arrive as
+                            // ESC ESC [ ...; emit the first ESC and restart.
+                            if end < remaining.len() && starts_sequence(remaining.byte(end)) {
+                                sequences.push("\u{1b}")
+                                if at_start { scanned = 0 }
+                                position += 1
+                                break
+                            }
+                        }
+                        sequences.push(candidate.clone())
+                        if at_start { scanned = 0 }
+                        position += end
+                        break
+                    }
+                    .Incomplete => end += 1
+                    .NotEscape => {
+                        sequences.push(remaining[0..end].clone())
+                        if at_start { scanned = 0 }
+                        position += end
+                        break
+                    }
+                }
+            }
+            if end > remaining.len() {
+                scanned = remaining.len()
+                return (move sequences, position)
+            }
+        } else {
+            if at_start { scanned = 0 }
+            let character = std.text.decode_char(remaining, 0)
+            sequences.push(std.text.from_scalar(character.c))
+            position += character.len
+        }
+    }
+    scanned = 0
+    (move sequences, position)
+}
 
 /// Timeouts for [`StdinBuffer`], mirroring `StdinBufferOptions`.
 @derive(Copy, Show) pub struct Options {
-    timeout: Option<u64>
-    escape_timeout: Option<u64>
+    timeout: Option<u64> = Option.None
+    escape_timeout: Option<u64> = Option.None
 }
 
 /// An emission from the buffer, mirroring `data` and `paste` events.
@@ -53,41 +268,245 @@ pub struct StdinBuffer {
     pending_kitty_printable: Option<u32>
 }
 
-pub fn StdinBuffer.new(move options: typo.stdin_buffer.Options) -> typo.stdin_buffer.StdinBuffer needs { typo.Sys } { typo.todo() }
+pub fn StdinBuffer.new(move options: typo.stdin_buffer.Options) -> typo.stdin_buffer.StdinBuffer needs { typo.Sys } {
+    typo.stdin_buffer.StdinBuffer {
+        buffer: ""
+        scan_hint: 0
+        paste_start_scanned: 0
+        paste_scanned: 0
+        timeout_micros: (options.timeout ?? DEFAULT_SEQUENCE_TIMEOUT_MS) * 1000
+        escape_timeout_micros: (options.escape_timeout ?? DEFAULT_ESCAPE_TIMEOUT_MS) * 1000
+        deadline: Option.None
+        paste_mode: false
+        paste_buffer: ""
+        pending_kitty_printable: Option.None
+    }
+}
 
-pub fn StdinBuffer.get_buffer(this: typo.stdin_buffer.StdinBuffer) -> str { typo.todo() }
+pub fn StdinBuffer.get_buffer(this: typo.stdin_buffer.StdinBuffer) -> str { this.buffer.clone() }
 
 /// Earliest pending timeout, if a partial sequence is buffered.
-pub fn StdinBuffer.deadline(this: typo.stdin_buffer.StdinBuffer) -> Option<u64> { typo.todo() }
+pub fn StdinBuffer.deadline(this: typo.stdin_buffer.StdinBuffer) -> Option<u64> { this.deadline }
 
 /// Feed raw bytes, applying Pi's high-byte compatibility conversion.
-pub fn StdinBuffer.process_bytes(mut this: typo.stdin_buffer.StdinBuffer, data: Vec<u8>, now_micros: u64) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } { typo.todo() }
+pub fn StdinBuffer.process_bytes(mut this: typo.stdin_buffer.StdinBuffer, data: Vec<u8>, now_micros: u64) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } {
+    let text = if data.len() == 1 && data[0] > 127 {
+        let text = "\u{1b}"
+        std.text.push_scalar(mut text, (data[0] - 128).to_u32())
+        text
+    } else {
+        std.sys.decode_utf8_lossy(data)
+    }
+    this.process_str(text, now_micros)
+}
 
 /// Feed text, mirroring `process(data: string | Buffer)`.
-pub fn StdinBuffer.process_str(mut this: typo.stdin_buffer.StdinBuffer, data: str, now_micros: u64) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } { typo.todo() }
+pub fn StdinBuffer.process_str(mut this: typo.stdin_buffer.StdinBuffer, data: str, now_micros: u64) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } {
+    this.deadline = .None
+    let events: Vec<typo.stdin_buffer.Event> = []
+    if data.is_empty() && this.buffer.is_empty() {
+        events.push(.Data(""))
+        return move events
+    }
+    this.buffer.push(data)
+    if this.paste_mode {
+        this.paste_buffer.push(this.buffer)
+        this.buffer.clear()
+        this.scan_hint = 0
+        if this.find_paste_end() is .Some(end) {
+            this.finish_paste(end, now_micros, mut events)
+        } else {
+            // Some multiplexers drop the closing delimiter. Time out only after
+            // an idle interval, never in the middle of an arriving chunk.
+            this.deadline = .Some(now_micros + PASTE_TIMEOUT_MICROS)
+        }
+        return move events
+    }
+    if this.find_paste_start() is .Some(start) {
+        if start > 0 {
+            let before = this.buffer[0..start].clone()
+            let scanned: u64 = 0
+            let (sequences, _) = extract_complete_sequences(before, mut scanned)
+            for sequence in sequences { this.emit_data_sequence(sequence, mut events) }
+        }
+        this.pending_kitty_printable = .None
+        this.buffer = this.buffer[start + BRACKETED_PASTE_START.len()..].clone()
+        this.scan_hint = 0
+        this.paste_start_scanned = 0
+        this.paste_mode = true
+        this.paste_buffer = this.buffer.clone()
+        this.buffer.clear()
+        this.paste_scanned = 0
+        if this.find_paste_end() is .Some(end) {
+            this.finish_paste(end, now_micros, mut events)
+        } else {
+            this.deadline = .Some(now_micros + PASTE_TIMEOUT_MICROS)
+        }
+        return move events
+    }
+    let (sequences, remainder) = extract_complete_sequences(this.buffer, mut this.scan_hint)
+    if remainder > 0 {
+        this.buffer = this.buffer[remainder..].clone()
+        // The suffix was already searched for a paste opener as part of
+        // the full buffer. Resume just before its end to catch an opener
+        // split across this and the next chunk.
+        this.paste_start_scanned = if this.buffer.len() >= BRACKETED_PASTE_START.len() - 1 {
+            this.buffer.len() - (BRACKETED_PASTE_START.len() - 1)
+        } else {
+            0
+        }
+    }
+    for sequence in sequences { this.emit_data_sequence(sequence, mut events) }
+    if !this.buffer.is_empty() {
+        let timeout = if this.buffer == "\u{1b}" { this.escape_timeout_micros } else { this.timeout_micros }
+        this.deadline = .Some(now_micros + timeout)
+    }
+    move events
+}
+
+/// Find a paste opener without rescanning the accumulated prefix.
+priv fn StdinBuffer.find_paste_start(mut this: typo.stdin_buffer.StdinBuffer) -> Option<u64> {
+    let from = std.num.min<u64>(this.paste_start_scanned, this.buffer.len())
+    match find_marker(this.buffer, BRACKETED_PASTE_START, from) {
+        .Some(offset) => .Some(offset)
+        .None => {
+            this.paste_start_scanned = if this.buffer.len() >= BRACKETED_PASTE_START.len() - 1 {
+                this.buffer.len() - (BRACKETED_PASTE_START.len() - 1)
+            } else {
+                0
+            }
+            .None
+        }
+    }
+}
+
+/// Find the paste terminator without rescanning content already received.
+priv fn StdinBuffer.find_paste_end(mut this: typo.stdin_buffer.StdinBuffer) -> Option<u64> {
+    let from = std.num.min<u64>(this.paste_scanned, this.paste_buffer.len())
+    match find_marker(this.paste_buffer, BRACKETED_PASTE_END, from) {
+        .Some(offset) => .Some(offset)
+        .None => {
+            this.paste_scanned = if this.paste_buffer.len() >= BRACKETED_PASTE_END.len() - 1 {
+                this.paste_buffer.len() - (BRACKETED_PASTE_END.len() - 1)
+            } else {
+                0
+            }
+            .None
+        }
+    }
+}
+
+/// The first byte offset at or after `from` where `needle` starts.
+priv fn find_marker(s: str, needle: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn StdinBuffer.finish_paste(mut this: typo.stdin_buffer.StdinBuffer, end: u64, now_micros: u64, mut events: Vec<typo.stdin_buffer.Event>) needs { typo.Sys } {
+    let content = this.paste_buffer[0..end].clone()
+    let remaining = this.paste_buffer[end + BRACKETED_PASTE_END.len()..].clone()
+    this.paste_mode = false
+    this.paste_buffer.clear()
+    this.paste_scanned = 0
+    this.pending_kitty_printable = .None
+    events.push(.Paste(move content))
+    if !remaining.is_empty() {
+        events.append_move(this.process_str(remaining, now_micros))
+    }
+}
+
+priv fn StdinBuffer.emit_data_sequence(mut this: typo.stdin_buffer.StdinBuffer, sequence: str, mut events: Vec<typo.stdin_buffer.Event>) {
+    let raw_codepoint: Option<u32> = .None
+    let it = std.text.chars(sequence)
+    if it.next() is .Some(c) && it.next() is .None && c < 0x10000 {
+        raw_codepoint = .Some(c)
+    }
+    if raw_codepoint.is_some() && raw_codepoint == this.pending_kitty_printable {
+        this.pending_kitty_printable = .None
+        return
+    }
+    this.pending_kitty_printable = kitty_printable_codepoint(sequence)
+    events.push(.Data(sequence.clone()))
+}
 
 /// Perform a due timer flush. Mirrors the `setTimeout` callback, which
 /// flushes and then emits every flushed sequence through the data path.
-pub fn StdinBuffer.advance(mut this: typo.stdin_buffer.StdinBuffer, now_micros: u64) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } { typo.todo() }
+pub fn StdinBuffer.advance(mut this: typo.stdin_buffer.StdinBuffer, now_micros: u64) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } {
+    this.advance_with_flush(now_micros).1
+}
 
 /// Timer callback with the flushed sequences kept visible, so the suite
 /// adapter can record the same `flush` step that the TypeScript timer does.
-pub fn StdinBuffer.advance_with_flush(mut this: typo.stdin_buffer.StdinBuffer, now_micros: u64) -> (Option<Vec<str>>, Vec<typo.stdin_buffer.Event>) needs { typo.Sys } { typo.todo() }
+pub fn StdinBuffer.advance_with_flush(mut this: typo.stdin_buffer.StdinBuffer, now_micros: u64) -> (Option<Vec<str>>, Vec<typo.stdin_buffer.Event>) needs { typo.Sys } {
+    let due = this.deadline is .Some(deadline) && deadline <= now_micros
+    if !due { return (Option.None, []) }
+    if this.paste_mode { return (Option.Some([]), this.flush_pending()) }
+    let sequences = this.flush()
+    let events: Vec<typo.stdin_buffer.Event> = []
+    for sequence in sequences { this.emit_data_sequence(sequence, mut events) }
+    (Option.Some(move sequences), move events)
+}
 
 /// Port of `flush()`: return buffered data without emitting events.
-pub fn StdinBuffer.flush(mut this: typo.stdin_buffer.StdinBuffer) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn StdinBuffer.flush(mut this: typo.stdin_buffer.StdinBuffer) -> Vec<str> needs { typo.Sys } {
+    this.deadline = .None
+    if this.buffer.is_empty() { return [] }
+    let sequences: Vec<str> = [std.mem.take(mut this.buffer)]
+    this.scan_hint = 0
+    this.paste_start_scanned = 0
+    this.pending_kitty_printable = .None
+    move sequences
+}
 
 /// Flush due buffered bytes and emit them like the timer callback.
-pub fn StdinBuffer.flush_pending(mut this: typo.stdin_buffer.StdinBuffer) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } { typo.todo() }
+pub fn StdinBuffer.flush_pending(mut this: typo.stdin_buffer.StdinBuffer) -> Vec<typo.stdin_buffer.Event> needs { typo.Sys } {
+    if this.paste_mode {
+        this.deadline = .None
+        this.paste_mode = false
+        this.paste_scanned = 0
+        this.pending_kitty_printable = .None
+        return [Event.Paste(std.mem.take(mut this.paste_buffer))]
+    }
+    let sequences = this.flush()
+    let events: Vec<typo.stdin_buffer.Event> = []
+    for sequence in sequences { this.emit_data_sequence(sequence, mut events) }
+    move events
+}
 
 /// Port of `clear()`.
-pub fn StdinBuffer.clear(mut this: typo.stdin_buffer.StdinBuffer) { typo.todo() }
+pub fn StdinBuffer.clear(mut this: typo.stdin_buffer.StdinBuffer) {
+    this.deadline = .None
+    this.buffer.clear()
+    this.scan_hint = 0
+    this.paste_start_scanned = 0
+    this.paste_scanned = 0
+    this.paste_mode = false
+    this.paste_buffer.clear()
+    this.pending_kitty_printable = .None
+}
 
 /// Port of `destroy()`.
-pub fn StdinBuffer.destroy(mut this: typo.stdin_buffer.StdinBuffer) { typo.todo() }
+pub fn StdinBuffer.destroy(mut this: typo.stdin_buffer.StdinBuffer) { this.clear() }
 
 /// Port of `resolveEscapeTimeoutMs` (`packages/tui/src/terminal.ts`):
 /// `PI_TUI_ESC_TIMEOUT` wins when it parses as a finite positive number, an
 /// SSH session defaults to 100 ms, and everything else uses 10 ms.
-pub fn resolve_escape_timeout_ms(lookup: (str) -> Option<str> from { lookup }) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn resolve_escape_timeout_ms(lookup: (str) -> Option<str> from { lookup }) -> u64 needs { typo.Sys } {
+    if lookup("PI_TUI_ESC_TIMEOUT") is .Some(value) {
+        let configured = typo.js_number_text(value)
+        if std.f64.is_finite(configured) && configured > 0.0 {
+            // Node truncates fractional delays and schedules out-of-range
+            // timeouts on its next one-millisecond tick.
+            return if configured >= 1.0 && configured <= 2147483647.0 { configured.to_u64() } else { 1 }
+        }
+    }
+    if non_empty(lookup, "SSH_CONNECTION") || non_empty(lookup, "SSH_TTY") { 100 } else { DEFAULT_ESCAPE_TIMEOUT_MS }
+}
 
+priv fn non_empty(lookup: (str) -> Option<str> from { lookup }, name: str) -> bool {
+    match lookup(name) { .Some(value) => !value.is_empty(), .None => false }
+}
