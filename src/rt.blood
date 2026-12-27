@@ -30,6 +30,8 @@ pub shareable extern service Posix {
     fn setrlimit(resource: i32, limit: Rlimit) -> i32 = "setrlimit";
     fn mkdirat(dirfd: i32, path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
     fn unlinkat(dirfd: i32, path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn getpwuid_r(uid: u32, mut entry: Passwd, mut strings: [u8], mut found: PasswdFound) -> i32 = "getpwuid_r";
+    fn as_cstr(at: u64, empty: std.ffi.CStr) -> std.ffi.CStr = "strstr";
 }
 
 /// A failed name lookup in the words Rust's `std` uses: the system's `getaddrinfo` text.
@@ -45,6 +47,28 @@ pub fn dns_error(e: std.sys.DnsError) -> str needs { typo.rt.Posix } {
     let text = typo.rt.Posix.gai_strerror(code).to_str() ?? "unknown error"
     "failed to lookup address information: $text"
 }
+
+/// `struct passwd` as words: the home folder's pointer is word 6 on macOS and word 4 on Linux.
+@repr(C) pub struct Passwd { w0: u64 = 0, w1: u64 = 0, w2: u64 = 0, w3: u64 = 0, w4: u64 = 0, w5: u64 = 0, w6: u64 = 0, w7: u64 = 0, w8: u64 = 0 }
+/// The `struct passwd *` that `getpwuid_r` fills: zero when there is no such user.
+@repr(C) pub struct PasswdFound { entry: u64 = 0 }
+
+/// The home folder in this user's password entry: what Rust's `env::home_dir` answers without
+/// `HOME`.
+pub fn password_home() -> Option<str> needs { Posix } {
+    let entry = Passwd {}
+    let found = PasswdFound {}
+    let strings = Vec.filled<u8>(65536, 0)
+    defer keep(strings)
+    if Posix.getpwuid_r(Posix.getuid(), mut entry, mut strings, mut found) != 0 || found.entry == 0 { return .None }
+    let at = if std.os.linux() { entry.w4 } else { entry.w6 }
+    if at == 0 { return .None }
+    // `strstr(at, "")` is `at` itself, typed as the string it points to.
+    (try Posix.as_cstr(at, c"").to_str()).ok()
+}
+
+/// Holds a buffer C was given a pointer into until here.
+priv fn keep<T>(_value: T) {}
 
 /// `struct rlimit`.
 @repr(C) pub struct Rlimit { current: u64, max: u64 }
@@ -476,8 +500,20 @@ pub fn io_error(e: std.sys.IoError) -> typo.Error {
 @derive(Copy, Eq, Show) pub struct File { fd: i32 }
 
 pub fn File.open(path: str) -> File needs { std.sys.Fs } fails { typo.Error } { open(path, .Read)? }
+/// What Rust asks for a new file; the umask takes bits away. `std.sys.Fs.open` asks 0o644 and
+/// `std.sys.Fs.write` 0o600.
+priv const NEW_FILE: u32 = 0o666
+
+/// `fs::write`.
+pub fn write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, NEW_FILE)?
+    let written = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
 pub fn open(path: str, how: std.sys.OpenHow) -> File needs { std.sys.Fs } fails { typo.Error } {
-    try { File { fd: std.os.into_raw(std.sys.Fs.open(path, how)?) } } catch { std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path }) }
+    try { File { fd: std.os.into_raw(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, NEW_FILE)?) } } catch { std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path }) }
 }
 /// Reads once, up to `max` bytes; an empty answer is end of file.
 pub fn File.read(this: File, max: u64) -> Vec<u8> needs { std.os.Libc } fails { typo.Error } {
@@ -585,10 +621,14 @@ priv fn Reader.fill(mut this: Reader) needs { std.os.Libc, typo.rt.Rt, std.sys.C
 }
 /// The next bytes through `end`, or what is left at end of file; `None` once nothing is left.
 pub fn Reader.until(mut this: Reader, end: u8) -> Option<Vec<u8>> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
+    this.until_within(end, 1u64 << 62)?
+}
+/// `take(max).read_until`: a line longer than `max` comes back cut there, without reading on.
+pub fn Reader.until_within(mut this: Reader, end: u8, max: u64) -> Option<Vec<u8>> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
     let scanned: u64 = 0
     while true {
         let i = this.at + scanned
-        while i < this.buf.len() {
+        while i < this.buf.len() && i - this.at < max {
             if this.buf[i] == end {
                 let line = this.buf[this.at..i + 1].to_vec()
                 this.at = i + 1
@@ -597,6 +637,11 @@ pub fn Reader.until(mut this: Reader, end: u8) -> Option<Vec<u8>> needs { std.os
             i += 1
         }
         scanned = this.buf.len() - this.at
+        if scanned >= max {
+            let cut = this.buf[this.at..this.at + max].to_vec()
+            this.at += max
+            return .Some(cut)
+        }
         if this.ended {
             if scanned == 0 { return .None }
             let rest = this.buf[this.at..].to_vec()
