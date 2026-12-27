@@ -110,6 +110,9 @@ A `static` regex needs no cell: call `typo.rx.cached("...")` where it is used, a
 
 A thread body is a case of `typo.jobs.Job` (src/jobs.blood): add one case and one arm.
 
+`typo.crates.socket` is done: `Conn` and `WebSocket` are linear and one thread owns them at a time. `typo.edit.nfkc` has `nfkc`
+and `is_combining_mark`.
+
 ## Text
 
 `typo.text` (src/text.blood) has Rust's `trim`, `trim_start`, `trim_end`, `words` (`split_whitespace`), `lines`, `find`,
