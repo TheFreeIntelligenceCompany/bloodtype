@@ -2176,6 +2176,21 @@ priv struct Walk {
     scope: Vec<u64> = [],
     quiet: bool = false,
     depth: u64 = 0,
+    /// How many steps into the instance the walk is.
+    level: u64 = 0,
+    /// The `$ref` targets being validated, each with the level it was entered at.
+    refs: Vec<(u64, u64)> = [],
+}
+
+/// Whether the walk already follows a reference to `target` at this very instance: a cycle,
+/// which `jsonschema` counts as valid. Levels never fall along the stack.
+priv fn cycles(w: Walk, target: u64) -> bool {
+    let i = w.refs.len()
+    while i > 0 && w.refs[i - 1].1 == w.level {
+        if w.refs[i - 1].0 == target { return true }
+        i -= 1
+    }
+    false
 }
 
 pub fn Validator.is_valid(v: Validator, instance: typo.json.Value) -> bool {
@@ -2194,6 +2209,30 @@ priv fn Validator.valid(v: Validator, node: u64, x: typo.json.Value, mut w: Walk
     w.quiet = true
     let ok = v.run(node, x, "", mut w)
     w.quiet = quiet
+    ok
+}
+
+/// `run` and `valid` on a member, element or name of the current instance.
+priv fn Validator.run_child(v: Validator, node: u64, x: typo.json.Value, path: str, mut w: Walk) -> bool {
+    w.level += 1
+    let ok = v.run(node, x, path, mut w)
+    w.level -= 1
+    ok
+}
+
+priv fn Validator.valid_child(v: Validator, node: u64, x: typo.json.Value, mut w: Walk) -> bool {
+    w.level += 1
+    let ok = v.valid(node, x, mut w)
+    w.level -= 1
+    ok
+}
+
+/// `run` through `$ref`, `$dynamicRef` or `$recursiveRef`.
+priv fn Validator.follow(v: Validator, target: u64, x: typo.json.Value, path: str, mut w: Walk) -> bool {
+    if cycles(w, target) { return true }
+    w.refs.push((target, w.level))
+    let ok = v.run(target, x, path, mut w)
+    let _ = try w.refs.pop()
     ok
 }
 
@@ -2332,7 +2371,7 @@ priv fn Validator.run(v: Validator, n: u64, x: typo.json.Value, path: str, mut w
     let res = v.nodes[n].res
     let entered = w.scope.len() == 0 || w.scope[w.scope.len() - 1] != res
     if entered { w.scope.push(res) }
-    // ponytail: a reference cycle that never descends into the instance stops here and passes.
+    // Only an instance or schema nested past any `serde_json` accepts gets this deep.
     w.depth += 1
     let ok = true
     if w.depth <= 1000 {
@@ -2367,14 +2406,14 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
             }
             false
         }
-        .Ref(target) => v.run(target, x, path, mut w)
+        .Ref(target) => v.follow(target, x, path, mut w)
         .DynamicRef(target, anchor) => {
             let node = v.dynamic(target, anchor, w.scope)
-            v.run(node, x, path, mut w)
+            v.follow(node, x, path, mut w)
         }
         .RecursiveRef(target) => {
             let node = v.recursive(target, w.scope)
-            v.run(node, x, path, mut w)
+            v.follow(node, x, path, mut w)
         }
         .Type(types, draft4) => {
             if has_type(x, types, draft4) { return true }
@@ -2542,7 +2581,7 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
             for i in 0..props.len() {
                 if o.find(props[i].0.clone()) is .Some(j) {
                     let at = child(mut w, path, props[i].0.clone())
-                    if !v.run(props[i].1, o.values[j], at, mut w) { ok = false }
+                    if !v.run_child(props[i].1, o.values[j], at, mut w) { ok = false }
                 }
             }
             ok
@@ -2555,7 +2594,7 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
                 for member in members {
                     if patterns[i].0.is_match(std.bytes.of_str(member.0)) {
                         let at = child(mut w, path, member.0.clone())
-                        if !v.run(patterns[i].1, o.values[member.1], at, mut w) { ok = false }
+                        if !v.run_child(patterns[i].1, o.values[member.1], at, mut w) { ok = false }
                     }
                 }
             }
@@ -2573,17 +2612,17 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
                 let matched = false
                 if known.lookup(key.clone()) is .Some(node) {
                     matched = true
-                    if !v.run(node, o.values[member.1], at, mut w) { ok = false }
+                    if !v.run_child(node, o.values[member.1], at, mut w) { ok = false }
                 }
                 for i in 0..patterns.len() {
                     if patterns[i].0.is_match(std.bytes.of_str(key)) {
                         matched = true
-                        if !v.run(patterns[i].1, o.values[member.1], at, mut w) { ok = false }
+                        if !v.run_child(patterns[i].1, o.values[member.1], at, mut w) { ok = false }
                     }
                 }
                 if !matched {
                     if extra == NONE { unexpected.push(key) }
-                    else if !v.run(extra, o.values[member.1], at, mut w) { ok = false }
+                    else if !v.run_child(extra, o.values[member.1], at, mut w) { ok = false }
                 }
             }
             if unexpected.len() > 0 {
@@ -2598,7 +2637,7 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
             for member in sorted_members(o) {
                 let name = typo.json.Value.Str(member.0.clone())
                 let before = w.errs.len()
-                if !v.run(node, name, path, mut w) {
+                if !v.run_child(node, name, path, mut w) {
                     ok = false
                     // `PropertyNames` wraps the inner error: its kind is its own, its text the inner one.
                     for i in before..w.errs.len() { w.errs[i].kind = Kind.Other }
@@ -2619,7 +2658,7 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
             for i in 0..list.len() {
                 if i >= a.len() { break }
                 let at = child(mut w, path, "$i")
-                if !v.run(list[i], a[i], at, mut w) { ok = false }
+                if !v.run_child(list[i], a[i], at, mut w) { ok = false }
             }
             ok
         }
@@ -2660,7 +2699,7 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
         .Contains(node, low, high, _) => {
             let .Array(a) = x else { return true }
             let count: u64 = 0
-            for i in 0..a.len() { if v.valid(node, a[i], mut w) { count += 1 } }
+            for i in 0..a.len() { if v.valid_child(node, a[i], mut w) { count += 1 } }
             if low != NONE && count < low {
                 if !w.quiet { report(mut w, path, Kind.Other, "${show(x)} has less than ${low} ${plural(low, "item", "items")} valid under the given schema") }
                 return false
@@ -2711,7 +2750,7 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
             v.evaluated(n, x, mut seen, false, mut w)
             let unexpected: Vec<str> = []
             for member in sorted_members(o) {
-                if !seen[member.1] && !v.valid(node, o.values[member.1], mut w) { unexpected.push(member.0.clone()) }
+                if !seen[member.1] && !v.valid_child(node, o.values[member.1], mut w) { unexpected.push(member.0.clone()) }
             }
             if unexpected.len() == 0 { return true }
             if !w.quiet { report(mut w, path, Kind.Other, "Unevaluated properties are not allowed (${quoted_list(unexpected)} ${was(unexpected.len())} unexpected)") }
@@ -2723,7 +2762,7 @@ priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path
             v.evaluated(n, x, mut seen, false, mut w)
             let unexpected: Vec<str> = []
             for i in 0..a.len() {
-                if !seen[i] && !v.valid(node, a[i], mut w) { unexpected.push(show(a[i])) }
+                if !seen[i] && !v.valid_child(node, a[i], mut w) { unexpected.push(show(a[i])) }
             }
             if unexpected.len() == 0 { return true }
             if !w.quiet { report(mut w, path, Kind.Other, "Unevaluated items are not allowed (${quoted_list(unexpected)} ${was(unexpected.len())} unexpected)") }
@@ -2769,7 +2808,7 @@ priv fn Validator.elements(v: Validator, node: u64, a: Vec<typo.json.Value>, fro
     let ok = true
     for i in from..a.len() {
         let at = child(mut w, path, "$i")
-        if !v.run(node, a[i], at, mut w) {
+        if !v.run_child(node, a[i], at, mut w) {
             ok = false
             if w.quiet { break }
         }
@@ -2802,14 +2841,14 @@ priv fn Validator.evaluated(v: Validator, n: u64, x: typo.json.Value, mut seen: 
     w.depth += 1
     for k in 0..v.nodes[n].kws.len() {
         match v.nodes[n].kws[k] {
-            .Ref(target) => v.branch(target, x, mut seen, mut w)
+            .Ref(target) => v.referenced(target, x, mut seen, mut w)
             .DynamicRef(target, anchor) => {
                 let node = v.dynamic(target, anchor, w.scope)
-                v.branch(node, x, mut seen, mut w)
+                v.referenced(node, x, mut seen, mut w)
             }
             .RecursiveRef(target) => {
                 let node = v.recursive(target, w.scope)
-                v.branch(node, x, mut seen, mut w)
+                v.referenced(node, x, mut seen, mut w)
             }
             .Properties(props) => {
                 if x is .Object(o) { for i in 0..props.len() { if o.find(props[i].0.clone()) is .Some(j) { seen[j] = true } } }
@@ -2841,7 +2880,7 @@ priv fn Validator.evaluated(v: Validator, n: u64, x: typo.json.Value, mut seen: 
             }
             .Contains(node, _, _, counts) => {
                 if counts {
-                    if x is .Array(a) { for j in 0..a.len() { if v.valid(node, a[j], mut w) { seen[j] = true } } }
+                    if x is .Array(a) { for j in 0..a.len() { if v.valid_child(node, a[j], mut w) { seen[j] = true } } }
                 }
             }
             .AllOf(list) => for i in 0..list.len() { v.branch(list[i], x, mut seen, mut w) }
@@ -2877,18 +2916,25 @@ priv fn Validator.evaluated(v: Validator, n: u64, x: typo.json.Value, mut seen: 
             }
             .UnevaluatedProperties(node) => {
                 if inner {
-                    if x is .Object(o) { for j in 0..o.keys.len() { if !seen[j] && v.valid(node, o.values[j], mut w) { seen[j] = true } } }
+                    if x is .Object(o) { for j in 0..o.keys.len() { if !seen[j] && v.valid_child(node, o.values[j], mut w) { seen[j] = true } } }
                 }
             }
             .UnevaluatedItems(node) => {
                 if inner {
-                    if x is .Array(a) { for j in 0..a.len() { if !seen[j] && v.valid(node, a[j], mut w) { seen[j] = true } } }
+                    if x is .Array(a) { for j in 0..a.len() { if !seen[j] && v.valid_child(node, a[j], mut w) { seen[j] = true } } }
                 }
             }
             _ => ()
         }
     }
     w.depth -= 1
+}
+
+priv fn Validator.referenced(v: Validator, target: u64, x: typo.json.Value, mut seen: Vec<bool>, mut w: Walk) {
+    if cycles(w, target) { return }
+    w.refs.push((target, w.level))
+    v.branch(target, x, mut seen, mut w)
+    let _ = try w.refs.pop()
 }
 
 priv fn Validator.branch(v: Validator, node: u64, x: typo.json.Value, mut seen: Vec<bool>, mut w: Walk) {
