@@ -1,0 +1,224 @@
+namespace typo.hooks
+
+priv fn parsed(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(value) => move value
+        .Err(_) => typo.todo()
+    }
+}
+
+priv fn load(settings: str) -> Hooks needs { typo.Sys } { Hooks.load(parsed(settings), .None) }
+
+priv fn input(event: Event, move target: Option<str>, cwd: str) -> Input {
+    let fields = typo.json.object()
+    fields.put("tool_name", "bash")
+    Input { event, session_id: "s1", transcript_path: .None, cwd: cwd.clone(), project_dir: cwd.clone(), target, fields, cancel: .None }
+}
+
+/// `{hooks: {EVENT: [{hooks: [{command}]}]}}`
+priv fn one_hook(event: Event, command: str) -> typo.json.Value {
+    let hook = typo.json.object()
+    hook.put("command", command.clone())
+    let group = typo.json.object()
+    let list: Vec<typo.json.Value> = [hook]
+    group.put("hooks", typo.json.array(move list))
+    let events = typo.json.object()
+    let groups: Vec<typo.json.Value> = [group]
+    events.put(event.name(), typo.json.array(move groups))
+    let settings = typo.json.object()
+    settings.put("hooks", events)
+    settings
+}
+
+priv fn done(code: i32, stdout: str, stderr: str) -> Result<typo.proc.Captured, str> {
+    .Ok(typo.proc.Captured { code: .Some(code), stdout: stdout.clone(), stderr: stderr.clone(), truncated: false })
+}
+
+priv fn said(outcome: Outcome, what: str) -> bool {
+    for n in outcome.notices {
+        if n.contains(what) { return true }
+    }
+    false
+}
+
+priv fn aborted_run(event: Event) -> (Outcome, typo.rt.Duration) needs { typo.Sys } {
+    let settings = one_hook(event, "sleep 2")
+    let cancel = typo.provider.Cancellation { v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }), v1: typo.rt.Signal.new(), v2: Option.None }
+    scope {
+        let aborting = cancel.clone()
+        let abort = fork {
+            typo.rt.sleep(typo.rt.millis(200))
+            aborting.abort()
+        }
+        let call = input(event, .None, "/")
+        call.cancel = .Some(cancel.clone())
+        let started = typo.rt.Instant.now()
+        let outcome = Hooks.load(settings, .None).run(call)
+        abort.join()
+        (outcome, started.elapsed())
+    }
+}
+
+test "unknown_events_matchers_and_hook_types_are_reported_not_fatal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let hooks = load(r#"{"hooks":{"Nope":[{"hooks":[{"command":"x"}]}],
+            "PreToolUse":[{"matcher":"(","hooks":[{"command":"x"}]},
+                          {"hooks":[{"type":"prompt","command":"x"},{"command":"  "},{"command":"ok"}]}]}}"#)
+        assert hooks.has(.PreToolUse)
+        assert hooks.warnings.len() == 4
+        assert hooks.warnings[0].contains("unknown hook event `Nope`")
+    } }
+}
+
+test "settings_in_the_wrong_shape_are_reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (settings, said) in [
+            (r#"{"hooks":{"PreToolUse":{"hooks":[{"command":"x"}]}}}"#, "must be an array"),
+            (r#"{"hooks":{"UserPromptSubmit":[{"command":"exit 2"}]}}"#, "needs a `hooks` array"),
+            (r#"{"hooks":{"PreToolUse":[{"matcher":["bash"],"hooks":[{"command":"x"}]}]}}"#, "`matcher` must be a string"),
+            (r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":"x","timeout":"5"}]}]}}"#, "`timeout` must be a number"),
+        ]{
+            let warnings = load(settings).warnings
+            assert warnings.len() == 1 && warnings[0].contains(said)
+        }
+    } }
+}
+
+test "matchers_are_anchored_case_insensitive_regular_expressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert (try anchored("*")) is .Ok(.None)
+        assert (try anchored("")) is .Ok(.None)
+        let .Ok(.Some(m)) = try anchored("Edit|Write") else { assert false; return }
+        assert m.matches("edit") && m.matches("WRITE")
+        assert !m.matches("notebookedit") && !m.matches("editor")
+        let .Ok(.Some(mcp)) = try anchored("mcp__.*") else { assert false; return }
+        assert mcp.matches("mcp__echo__upper")
+    } }
+}
+
+test "a_bash_matcher_also_checks_background_commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let hooks = load(r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"command":"exit 2"}]}]}}"#)
+        let call = input(.PreToolUse, .Some("background_shell"), "/")
+        call.fields = parsed(r#"{"tool_name":"background_shell","tool_input":{"action":"start","command":"x"}}"#)
+        assert hooks.run(call).block.is_some()
+        call.fields = parsed(r#"{"tool_name":"background_shell","tool_input":{"action":"status"}}"#)
+        assert hooks.run(call).block.is_none()
+    } }
+}
+
+test "user_and_project_hooks_are_joined_and_described" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let user = parsed(r#"{"hooks":{"Stop":[{"hooks":[{"command":"a"}]}]}}"#)
+        let project = parsed(r#"{"hooks":{"Stop":[{"hooks":[{"command":"b","timeout":5}]}]}}"#)
+        let hooks = Hooks.load(user, .Some(project))
+        let lines = hooks.describe()
+        assert lines.len() == 2
+        assert lines[0].contains("(user, 60s)") && lines[1].contains("(project, 5s)")
+        assert Hooks.load(user, .None).describe().len() == 1
+    } }
+}
+
+test "exit_codes_and_json_replies_become_decisions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let blocked = interpret(.PreToolUse, "c", done(2, "", "not here\n"))
+        assert blocked.block == .Some("not here")
+        let warned = interpret(.PreToolUse, "c", done(1, "", "oops\nmore"))
+        assert warned.block.is_none() && warned.notices[0].contains("exited with 1: oops")
+        let denied = interpret(.PreToolUse, "c", done(0, r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"rm is off"}}"#, ""))
+        assert denied.permission == .Some(.Deny) && denied.block == .Some("rm is off")
+        let rewritten = interpret(.PreToolUse, "c", done(0, r#"{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"command":"ls"},"additionalContext":"hi"}}"#, ""))
+        assert rewritten.permission == .Some(.Allow)
+        let .Some(updated) = rewritten.updated_input else { assert false; return }
+        assert updated.at("command").is("ls")
+        assert rewritten.context.len() == 1 && rewritten.context[0] == "hi"
+        // Plain text is context for prompts and session start only.
+        let prompt = interpret(.UserPromptSubmit, "c", done(0, "branch: main\n", ""))
+        assert prompt.context.len() == 1 && prompt.context[0] == "branch: main"
+        assert interpret(.PostToolUse, "c", done(0, "chatter", "")).context.is_empty()
+    } }
+}
+
+test "the_strictest_permission_and_every_block_reason_win_when_hooks_disagree" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let merged = no_outcome()
+        let first = no_outcome()
+        first.permission = .Some(.Allow)
+        merge(mut merged, move first)
+        let second = no_outcome()
+        second.permission = .Some(.Deny)
+        second.block = .Some("a")
+        merge(mut merged, move second)
+        let third = no_outcome()
+        third.permission = .Some(.Ask)
+        third.block = .Some("b")
+        merge(mut merged, move third)
+        assert merged.permission == .Some(.Deny)
+        assert merged.block == .Some("a\nb")
+    } }
+}
+
+test "a_reply_over_the_output_limit_is_reported_and_does_not_let_the_action_through" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // A deny whose reason pushes the JSON past 1 MiB.
+        let deny = r#"printf '{"decision":"block","reason":"'; head -c 1100000 /dev/zero | tr '\\0' x; printf '"}'"#
+        let events: Vec<Event> = [.PreToolUse, .UserPromptSubmit]
+        for event in events {
+            let outcome = Hooks.load(one_hook(event, deny), .None).run(input(event, .None, "/"))
+            assert outcome.block is .Some(b) && b.contains("over 1 MiB")
+            assert outcome.context.is_empty()
+            assert said(outcome, "over 1 MiB")
+        }
+        let others: Vec<Event> = [.PostToolUse, .SessionStart, .Stop]
+        for event in others {
+            let outcome = Hooks.load(one_hook(event, deny), .None).run(input(event, .None, "/"))
+            assert outcome.block.is_none() && outcome.context.is_empty()
+            assert said(outcome, "over 1 MiB")
+        }
+        // Plain text is cut, not refused.
+        let cut = r#"head -c 1100000 /dev/zero | tr '\0' y"#
+        let outcome = Hooks.load(one_hook(.UserPromptSubmit, cut), .None).run(input(.UserPromptSubmit, .None, "/"))
+        assert outcome.block.is_none()
+        assert outcome.context[0].len() == MAX_OUTPUT
+        assert said(outcome, "over 1 MiB")
+    } }
+}
+
+test "an_abort_kills_running_hooks_blocks_what_they_guard_and_spares_session_end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (outcome, took) = aborted_run(.PreToolUse)
+        assert took < typo.rt.millis(1500) && outcome.block.is_some()
+        let (outcome, took) = aborted_run(.Stop)
+        assert took < typo.rt.millis(1500) && outcome.block.is_none()
+        let (outcome, took) = aborted_run(.SessionEnd)
+        assert took >= typo.rt.secs(2) && outcome == no_outcome()
+    } }
+}
+
+test "commands_run_in_parallel_get_json_on_stdin_and_are_matched_by_target" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-hooks-${typo.rt.Posix.getpid()}")
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let written = r#"{"hooks":{"PreToolUse":[
+            {"matcher":"bash","hooks":[{"command":"cat > @D@/stdin.json; echo ctx-$TYPO_HOOK_EVENT-$(basename \"$TYPO_PROJECT_DIR\")"}]},
+            {"matcher":"write","hooks":[{"command":"exit 2"}]},
+            {"matcher":"bash","hooks":[{"command":"sleep 5","timeout":0.2}]}
+        ]}}"#
+        let hooks = load(written.replace("@D@", dir))
+        let started = typo.rt.Instant.now()
+        let outcome = hooks.run(input(.PreToolUse, .Some("bash"), dir))
+        assert started.elapsed() < typo.rt.secs(3)
+        assert outcome.block.is_none()
+        assert said(outcome, "timed out")
+        let .Ok(written_in) = try std.sys.Fs.read(std.path.join(dir, "stdin.json")) else { assert false; return }
+        let seen = parsed(typo.rt.lossy(written_in))
+        assert seen.at("hook_event_name").is("PreToolUse")
+        assert seen.at("tool_name").is("bash")
+        assert seen.at("session_id").is("s1")
+        let blocked = hooks.run(input(.PreToolUse, .Some("write"), dir))
+        assert blocked.block.is_some()
+        assert hooks.run(input(.PreToolUse, .Some("read"), dir)) == no_outcome()
+        assert hooks.run(input(.Stop, .None, dir)) == no_outcome()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}

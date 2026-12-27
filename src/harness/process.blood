@@ -1,3 +1,5 @@
+/// Zero-`unsafe` process-group management, RAII `0600` temp files, secret-env
+/// scrubbing, and bounded CLI probing for external official harnesses.
 namespace typo.harness.process
 
 pub const TEMP_SEQ: typo.rt.Counter = typo.world.HARNESS_PROCESS_TEMP_SEQ
@@ -8,34 +10,148 @@ pub struct PrivateTempFile {
     path: str
 }
 
-pub fn PrivateTempFile.create(prefix: str, ext: str, contents: Vec<u8>) -> typo.harness.process.PrivateTempFile needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn PrivateTempFile.create(prefix: str, ext: str, contents: Vec<u8>) -> typo.harness.process.PrivateTempFile needs { typo.Sys } fails { typo.Error } {
+    let dir = typo.bus.runtime_root()?
+    let now = typo.session.millis()
+    let pid = typo.rt.Posix.getpid()
+    let seq = TEMP_SEQ.add(1)
+    let path = std.path.join(dir, "$prefix-$pid-$now-$seq.$ext")
+    let tmp = std.path.join(dir, ".$prefix-$pid-$now-$seq.tmp")
+    write_owner_only(tmp, contents)?
+    match try std.os.Libc.rename(tmp, path) {
+        .Ok(_) => {}
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    PrivateTempFile { path }
+}
 
-pub fn PrivateTempFile.path(this: typo.harness.process.PrivateTempFile) -> str { typo.todo() }
+priv fn write_owner_only(path: str, contents: Vec<u8>) needs { typo.Sys } fails { typo.Error } {
+    let flags = std.os.O_CREAT | std.os.O_TRUNC | std.os.O_WRONLY | std.os.O_CLOEXEC
+    let file = match try std.os.Libc.open(path, flags, 0o600u32) {
+        .Ok(fd) => typo.rt.File { fd }
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    defer file.close()
+    // The umask may have narrowed the mode `open` was given.
+    if (try std.os.fchmod(file.fd, 0o600u32)) is .Err(e) { fail typo.Error.os(e.code) }
+    file.write_all(contents)?
+}
 
-pub fn PrivateTempFile.dispose(mut this: typo.harness.process.PrivateTempFile) needs { typo.Sys } { typo.todo() }
+pub fn PrivateTempFile.path(this: typo.harness.process.PrivateTempFile) -> str { this.path.clone() }
+
+pub fn PrivateTempFile.dispose(mut this: typo.harness.process.PrivateTempFile) needs { typo.Sys } {
+    let _ = try std.os.Libc.unlink(this.path)
+}
 
 /// Remove Typo's private inherited API keys / custom-endpoint env vars before
 /// spawning a third-party official harness so Typo credentials never leak.
-pub fn scrub_typo_secrets(mut cmd: typo.rt.Command) { typo.todo() }
+pub fn scrub_typo_secrets(mut cmd: typo.rt.Command) {
+    for name in [
+        typo.subagent.ENV_SUBAGENT_API_KEY,
+        typo.subagent.ENV_SUBAGENT_CUSTOM_BASE_URL,
+        typo.subagent.ENV_SUBAGENT_CUSTOM_PROVIDER,
+        typo.subagent.ENV_SUBAGENT_CUSTOM_MODEL,
+        typo.subagent.ENV_SUBAGENT_CUSTOM_API,
+    ] {
+        cmd.env.push((name.clone(), Option.None))
+    }
+}
 
 /// Attach `typo mcp bus-bridge` environment variables to a command without
 /// placing any secret token into CLI argv.
-pub fn apply_bus_bridge_env(mut cmd: typo.rt.Command, ctx: typo.harness.HarnessLaunchContext) { typo.todo() }
+pub fn apply_bus_bridge_env(mut cmd: typo.rt.Command, ctx: typo.harness.HarnessLaunchContext) {
+    for (name, value) in [
+        (typo.bus.ENV_BUS_SOCKET.clone(), ctx.bus_socket.clone()),
+        (typo.bus.ENV_BUS_TOKEN.clone(), ctx.bus_token.clone()),
+        ("TYPO_SUBAGENT_ID", ctx.spec.id.clone()),
+        ("TYPO_SUBAGENT_HANDLE", ctx.spec.handle.clone()),
+        ("TYPO_SUBAGENT_ROLE", ctx.spec.role.clone()),
+        ("TYPO_SUBAGENT_DEPTH", "${ctx.spec.depth}"),
+        ("TYPO_SESSION_ID", ctx.session_id.clone()),
+        ("TYPO_HARNESS_NAME", ctx.harness_id.clone()),
+        ("TYPO_SUBAGENT_MODEL", ctx.spec.model.clone()),
+    ] {
+        cmd.env.push((name.clone(), .Some(value.clone())))
+    }
+}
 
 /// Isolate the spawned harness in its own Unix process group (`pgid == pid`)
 /// so aborting or timing out reaps the harness, its `typo mcp bus-bridge`, and
 /// any nested shell/tool children with zero orphans.
-pub fn configure_isolated_process_group(mut cmd: typo.rt.Command) { typo.todo() }
+pub fn configure_isolated_process_group(mut cmd: typo.rt.Command) { cmd.group = true }
+
+/// A process id `kill` can be given: 0 would name the caller's own group.
+priv fn raw_pid(pid: u32) -> Option<i32> {
+    if pid == 0 || pid > std.i32.MAX.to_u32() { .None } else { .Some(pid.to_i32()) }
+}
 
 /// Gracefully terminate an entire Unix process group (`SIGTERM` -> wait -> `SIGKILL`).
-pub fn terminate_process_group(pid: u32, grace: typo.rt.Duration) needs { typo.Sys } { typo.todo() }
+pub fn terminate_process_group(pid: u32, grace: typo.rt.Duration) needs { typo.Sys } {
+    let .Some(pgid) = raw_pid(pid) else { return }
+    let _ = typo.rt.kill_group(pgid, std.os.SIGTERM)
+    let _ = typo.rt.kill(pgid, std.os.SIGTERM)
+    // The group, not the leader: the leader may exit and be reaped while others ignore TERM.
+    let deadline = typo.rt.Instant.now().plus(grace)
+    while typo.rt.Instant.now() < deadline && group_alive(pgid, pid) {
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+    if group_alive(pgid, pid) {
+        let _ = typo.rt.kill_group(pgid, std.sys.SIGKILL)
+        let _ = typo.rt.kill(pgid, std.sys.SIGKILL)
+    }
+}
+
+priv fn group_alive(pgid: i32, pid: u32) -> bool needs { typo.Sys } {
+    typo.rt.kill_group(pgid, 0) || typo.bus.pid_alive(pid)
+}
 
 /// Reap a child process, escalating to process-group termination if it lingers.
 /// Returns how the child ended by itself, or `None` when it had to be stopped.
-pub fn reap_harness_child(mut child: typo.rt.Child, pid: u32) -> Option<typo.rt.ExitStatus> needs { typo.Sys } { typo.todo() }
+pub fn reap_harness_child(mut child: typo.rt.Child, pid: u32) -> Option<typo.rt.ExitStatus> needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(typo.rt.millis(600))
+    loop {
+        match try child.try_wait() {
+            .Ok(.Some(status)) => return .Some(status)
+            .Ok(.None) => {
+                if typo.rt.Instant.now() >= deadline {
+                    terminate_process_group(pid, typo.rt.millis(300))
+                    child.kill()
+                    let _ = try child.wait()
+                    return .None
+                }
+                typo.rt.sleep(typo.rt.millis(15))
+            }
+            .Err(_) => return (try child.wait()).ok()
+        }
+    }
+}
 
 /// The error for a harness that ended without saying that its answer was complete.
-pub fn unfinished(name: str, move status: Option<typo.rt.ExitStatus>, errors: str, partial: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn unfinished(name: str, move status: Option<typo.rt.ExitStatus>, errors: str, partial: str) -> str needs { typo.Sys } {
+    let shown: str = match status {
+        .Some(status) => status.display()
+        .None => "Typo had to stop it"
+    }
+    let message = "$name ended before finishing its answer ($shown). Run the task again, or check the program with `typo harnesses check`."
+    if !errors.is_empty() {
+        message.push("\nIts error output: $errors")
+    }
+    let count: u64 = 0
+    for _c in partial.chars() { count += 1 }
+    let skipped = std.u64.saturating_sub(count, 2000)
+    if !partial.is_empty() {
+        message.push("\nText so far: ")
+        let at: u64 = 0
+        for c in partial.chars() {
+            if at >= skipped { message.push_char(c) }
+            at += 1
+        }
+    }
+    message
+}
+
+/// How much of a harness's error output is kept, from the end.
+const ERROR_TAIL: u64 = 8192
 
 /// Reads a harness's error output to the last byte on its own thread, so that the harness never
 /// writes into a closed or full pipe, and keeps the end of it. The bytes need not be UTF-8.
@@ -43,9 +159,40 @@ pub struct ErrorOutput {
     tail: typo.world.CellVecU8
 }
 
-pub fn ErrorOutput.drain(move pipe: Option<typo.rt.File>) -> (typo.harness.process.ErrorOutput, Option<typo.rt.JoinHandle>) needs { typo.Sys } { typo.todo() }
+pub fn ErrorOutput.drain(move pipe: Option<typo.rt.File>) -> (typo.harness.process.ErrorOutput, Option<typo.rt.JoinHandle>) needs { typo.Sys } {
+    let tail = typo.world.CellVecU8.new([])
+    let thread: Option<typo.rt.JoinHandle> = match pipe {
+        .Some(pipe) => .Some(typo.rt.spawn(typo.jobs.Job.HarnessErrors(pipe, tail)))
+        .None => .None
+    }
+    (ErrorOutput { tail }, thread)
+}
 
-pub fn ErrorOutput.text(this: typo.harness.process.ErrorOutput) -> str needs { typo.Sys } { typo.todo() }
+/// The body of `ErrorOutput.drain`'s thread.
+pub fn keep_tail(pipe: typo.rt.File, kept: typo.world.CellVecU8) needs { typo.Sys } {
+    defer pipe.close()
+    loop {
+        let chunk: Vec<u8> = match try pipe.read(4096) {
+            .Ok(chunk) => move chunk
+            .Err(_) => break
+        }
+        if chunk.is_empty() { break }
+        kept.with { mut tail =>
+            tail.append_copy(chunk)
+            if tail.len() > ERROR_TAIL {
+                let over = tail.len() - ERROR_TAIL
+                tail = tail[over..].to_vec()
+            }
+        }
+    }
+}
+
+pub fn ErrorOutput.text(this: typo.harness.process.ErrorOutput) -> str needs { typo.Sys } {
+    typo.text.trim(typo.rt.lossy(this.tail.get()))
+}
+
+/// The longest output line read from a harness. A longer one is skipped.
+const LINE_LIMIT: u64 = 32 * 1024 * 1024
 
 /// The next line a harness wrote, whatever its bytes are. False when its output has ended.
 pub fn next_line(mut reader: typo.harness.process.Output<typo.rt.File>, mut line: str) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
@@ -55,10 +202,31 @@ pub fn next_line(mut reader: typo.harness.process.Output<typo.rt.File>, mut line
 pub struct Output<R> {
     pipe: R
     stopped: typo.rt.Flag
+    /// What was read and not yet taken as a line.
+    buf: Vec<u8> = []
+    at: u64 = 0
+}
+
+pub fn Output.new<R>(move pipe: R, stopped: typo.rt.Flag) -> typo.harness.process.Output<R> {
+    Output { pipe, stopped }
+}
+
+/// Reads once, up to `max` bytes; an empty answer is the end of the output.
+pub fn Output.read(this: typo.harness.process.Output<typo.rt.File>, max: u64) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    loop {
+        if this.stopped.load() { return [] }
+        if this.pipe.wait_readable(50_000_000) { return this.pipe.read(max)? }
+    }
 }
 
 /// Give the reader of a stopped harness a moment to take what is left, then end its output.
-pub fn stop_reading(done: typo.rt.Flag, stopped: typo.rt.Flag) needs { typo.Sys } { typo.todo() }
+pub fn stop_reading(done: typo.rt.Flag, stopped: typo.rt.Flag) needs { typo.Sys } {
+    let grace = typo.rt.Instant.now().plus(typo.rt.millis(500))
+    while !done.load() && typo.rt.Instant.now() < grace {
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+    stopped.store(true)
+}
 
 /// Stops a harness that is cancelled or out of time while the caller reads its output.
 pub struct Watchdog {
@@ -68,13 +236,55 @@ pub struct Watchdog {
     thread: Option<typo.rt.JoinHandle>
 }
 
-pub fn Watchdog.start(pid: u32, cancel: typo.provider.Cancellation, timeout: typo.rt.Duration) -> typo.harness.process.Watchdog needs { typo.Sys } { typo.todo() }
+/// What the watchdog's thread works with.
+pub struct Watch {
+    pid: u32
+    cancel: typo.provider.Cancellation
+    timeout: typo.rt.Duration
+    done: typo.rt.Flag
+    timed_out: typo.rt.Flag
+    stopped: typo.rt.Flag
+}
+
+pub fn Watchdog.start(pid: u32, cancel: typo.provider.Cancellation, timeout: typo.rt.Duration) -> typo.harness.process.Watchdog needs { typo.Sys } {
+    let done = typo.rt.Flag.new(false)
+    let timed_out = typo.rt.Flag.new(false)
+    let stopped = typo.rt.Flag.new(false)
+    let thread = typo.rt.spawn(typo.jobs.Job.HarnessWatchdog(Watch { pid, cancel: cancel.clone(), timeout, done, timed_out, stopped }))
+    Watchdog { done, timed_out, stopped, thread: .Some(thread) }
+}
+
+/// The body of the watchdog's thread.
+pub fn watch(move w: typo.harness.process.Watch) needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(w.timeout)
+    let lingering = Lingering { v0: Option.None }
+    while !w.done.load() {
+        if lingering.stop(w.pid) { break }
+        let expired = typo.rt.Instant.now() >= deadline
+        if w.cancel.aborted() || expired {
+            if expired { w.timed_out.store(true) }
+            terminate_process_group(w.pid, typo.rt.millis(1200))
+            break
+        }
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+    stop_reading(w.done, w.stopped)
+}
 
 /// The harness's output, which ends once the harness has been stopped.
-pub fn Watchdog.output<R>(this: typo.harness.process.Watchdog, move pipe: R) -> typo.harness.process.Output<R> needs { typo.Sys } { typo.todo() }
+pub fn Watchdog.output<R>(this: typo.harness.process.Watchdog, move pipe: R) -> typo.harness.process.Output<R> needs { typo.Sys } {
+    Output.new(pipe, this.stopped)
+}
 
 /// Call once the output has ended and before reaping. True when the time ran out.
-pub fn Watchdog.finish(mut this: typo.harness.process.Watchdog) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Watchdog.finish(mut this: typo.harness.process.Watchdog) -> bool needs { typo.Sys } {
+    this.done.store(true)
+    if this.thread is .Some(thread) {
+        this.thread = .None
+        thread.join()
+    }
+    this.timed_out.load()
+}
 
 /// Notices a harness that has exited while something it started still holds its output open: the
 /// read would otherwise last as long as that process does.
@@ -83,15 +293,44 @@ pub struct Lingering {
 }
 
 /// Kill what is left of the group a moment after its leader exits. True once done.
-pub fn Lingering.stop(mut this: typo.harness.process.Lingering, pid: u32) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Lingering.stop(mut this: typo.harness.process.Lingering, pid: u32) -> bool needs { typo.Sys } {
+    let .Some(leader) = raw_pid(pid) else { return false }
+    // This leaves the exit status for the caller to reap.
+    if (try std.sys.peek_child_exit(leader)) is .Ok(.Some(_)) {
+        let since = this.v0 ?? typo.rt.Instant.now()
+        this.v0 = .Some(since)
+        if since.elapsed() >= typo.rt.secs(1) {
+            kill_leftovers(pid)
+            return true
+        }
+    }
+    false
+}
+
+priv fn kill_leftovers(pid: u32) needs { typo.Sys } {
+    if raw_pid(pid) is .Some(group) { let _ = typo.rt.kill_group(group, std.sys.SIGKILL) }
+}
 
 /// Reap a harness whose output has ended, stop whatever it left behind, and let its error reader
 /// finish. A process that left the group can still hold the pipe, so the wait is bounded.
-pub fn finish_harness_child(mut child: typo.rt.Child, pid: u32, move stderr: Option<typo.rt.JoinHandle>) -> Option<typo.rt.ExitStatus> needs { typo.Sys } { typo.todo() }
+pub fn finish_harness_child(mut child: typo.rt.Child, pid: u32, move stderr: Option<typo.rt.JoinHandle>) -> Option<typo.rt.ExitStatus> needs { typo.Sys } {
+    let status = reap_harness_child(mut child, pid)
+    kill_leftovers(pid)
+    if stderr is .Some(thread) {
+        let deadline = typo.rt.Instant.now().plus(typo.rt.millis(500))
+        while !thread.is_finished() && typo.rt.Instant.now() < deadline {
+            typo.rt.sleep(typo.rt.millis(10))
+        }
+        if thread.is_finished() { thread.join() }
+    }
+    status
+}
 
 /// Write the task to the harness and close its input, from its own thread: a harness that is slow
 /// to read a large task must not hold up its own timeout and cancel.
-pub fn feed_stdin(move stdin: typo.rt.File, move text: str) needs { typo.Sys } { typo.todo() }
+pub fn feed_stdin(move stdin: typo.rt.File, move text: str) needs { typo.Sys } {
+    let _ = typo.rt.spawn(typo.jobs.Job.ProcStdin(stdin, move text))
+}
 
 /// Output of a bounded short CLI probe command (e.g. `<bin> --version` or `auth status`).
 @derive(Show) pub struct ProbeCommandOutput {
@@ -101,9 +340,93 @@ pub fn feed_stdin(move stdin: typo.rt.File, move text: str) needs { typo.Sys } {
     timed_out: bool
 }
 
-pub fn ProbeCommandOutput.success(this: typo.harness.process.ProbeCommandOutput) -> bool { typo.todo() }
+pub fn ProbeCommandOutput.success(this: typo.harness.process.ProbeCommandOutput) -> bool {
+    !this.timed_out && this.exit_code == Option.Some(0i32)
+}
+
+/// How much of each stream a probe keeps.
+const PROBE_LIMIT: u64 = 64 * 1024
+
+/// One of a probe's two output streams.
+priv struct Stream {
+    pipe: Option<typo.rt.File>
+    bytes: Vec<u8> = []
+}
+
+/// Takes what is there now, closing the stream at its end or at the limit.
+priv fn take_ready(mut s: Stream) needs { typo.Sys } {
+    if s.pipe is .Some(pipe) && pipe.wait_readable(0) {
+        let part: Vec<u8> = match try pipe.read(PROBE_LIMIT - s.bytes.len()) {
+            .Ok(part) => move part
+            .Err(_) => []
+        }
+        let ended = part.is_empty()
+        s.bytes.append_move(move part)
+        if ended || s.bytes.len() >= PROBE_LIMIT {
+            pipe.close()
+            s.pipe = .None
+        }
+    }
+}
 
 /// Run a short probe command with a strict timeout so hanging binaries or
 /// interactive auth prompts never stall `/provider` or `typo harnesses check`.
-pub fn run_bounded_probe(command: str, args: Vec<str>, timeout: typo.rt.Duration) -> typo.harness.process.ProbeCommandOutput needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_bounded_probe(command: str, args: Vec<str>, timeout: typo.rt.Duration) -> typo.harness.process.ProbeCommandOutput needs { typo.Sys } fails { typo.Error } {
+    let cmd = typo.rt.Command.new(command)
+    cmd.args = args.clone()
+    cmd.stdin = .Null
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+    configure_isolated_process_group(mut cmd)
 
+    let child = match try cmd.spawn() {
+        .Ok(child) => move child
+        .Err(e) => fail typo.Error.new("failed to spawn `$command`: ${e.message}")
+    }
+    let pid = child.pid.to_u32()
+
+    // Both are read while the command runs, so that it never waits on a full pipe.
+    let out = Stream { pipe: child.stdout }
+    let err = Stream { pipe: child.stderr }
+    child.stdout = .None
+    child.stderr = .None
+
+    let deadline = typo.rt.Instant.now().plus(timeout)
+    let timed_out = false
+    let exit_code: Option<i32> = loop {
+        take_ready(mut out)
+        take_ready(mut err)
+        match try child.try_wait() {
+            .Ok(.Some(status)) => break status.code()
+            .Ok(.None) => {
+                if typo.rt.Instant.now() >= deadline {
+                    timed_out = true
+                    terminate_process_group(pid, typo.rt.millis(200))
+                    child.kill()
+                    let _ = try child.wait()
+                    break Option.None
+                }
+                typo.rt.sleep(typo.rt.millis(15))
+            }
+            .Err(_) => break Option.None
+        }
+    }
+
+    // Whatever the command left running still holds its output open.
+    kill_leftovers(pid)
+    let grace = typo.rt.Instant.now().plus(typo.rt.millis(500))
+    while (out.pipe.is_some() || err.pipe.is_some()) && typo.rt.Instant.now() < grace {
+        take_ready(mut out)
+        take_ready(mut err)
+        typo.rt.sleep(typo.rt.millis(10))
+    }
+    if out.pipe is .Some(pipe) { pipe.close() }
+    if err.pipe is .Some(pipe) { pipe.close() }
+
+    ProbeCommandOutput {
+        exit_code,
+        stdout: typo.text.trim(typo.rt.lossy(out.bytes)),
+        stderr: typo.text.trim(typo.rt.lossy(err.bytes)),
+        timed_out,
+    }
+}
