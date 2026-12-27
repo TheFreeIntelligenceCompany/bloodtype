@@ -1,13 +1,136 @@
 namespace typo.input
 
+/// A device such as `/dev/zero` never ends, so no attachment is read past this.
+const ATTACHMENT_LIMIT: u64 = 64 * 1024 * 1024
+
 /// Assemble the initial turn in the order used by Pi's buildInitialMessage.
-pub fn prompts(stdin: str, file_text: str, move arguments: Vec<str>) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn prompts(stdin: str, file_text: str, move arguments: Vec<str>) -> Vec<str> needs { typo.Sys } {
+    let first = if arguments.is_empty() { "" } else { arguments[0].clone() }
+    let initial = "$stdin$file_text$first"
+    let turns: Vec<str> = []
+    if !initial.is_empty() { turns.push(initial) }
+    for i in 1..arguments.len() { turns.push(arguments[i].clone()) }
+    turns
+}
 
-pub fn attachments(files: Vec<str>) -> (str, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Reads at most one byte more than the limit. Not a whole-file read: a pipe has no size to check
+/// beforehand.
+priv fn read_limited(path: str) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let file = typo.rt.File.open(path)?
+    defer file.close()
+    let bytes: Vec<u8> = []
+    while bytes.len() < ATTACHMENT_LIMIT + 1 {
+        let part = file.read(std.num.min(ATTACHMENT_LIMIT + 1 - bytes.len(), 65536))?
+        if part.is_empty() { break }
+        bytes.append_move(move part)
+    }
+    bytes
+}
 
-pub fn prompt_parts(text: typo.json.Value, blocks: typo.json.Value) -> (str, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn image_block(move url: str) -> typo.json.Value {
+    let inner = typo.json.object()
+    inner.put("url", url)
+    let block = typo.json.object()
+    block.put("type", "image_url")
+    block.put("image_url", inner)
+    block
+}
 
-pub fn extension_prompt(content: typo.json.Value) -> (str, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn attachments(files: Vec<str>) -> (str, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    let images: Vec<typo.json.Value> = []
+    let text = ""
+    for name in files {
+        let path = typo.tools.read_path(".", name)?
+        let bytes = try { read_limited(path)? } catch {
+            typo.Error { message, kind } => fail typo.Error.new(
+                if kind == "NotFound" { "Error: File not found: $path" } else { "Error: Could not read file $path: $message" },
+            )
+        }
+        if bytes.len() > ATTACHMENT_LIMIT {
+            fail typo.Error.new("Error: $path is larger than ${ATTACHMENT_LIMIT >> 20} MiB and cannot be attached")
+        }
+        if bytes.is_empty() { continue }
+        if typo.image.mime(bytes) is .Some(mime) {
+            // Convert formats at ingestion. Apply the selected model's size limits
+            // once the prompt and its attachments reach the agent.
+            let image = typo.image.process(bytes, mime, typo.json.Value.Null, false)
+            if image.encoded is .Some(encoded) {
+                images.push(image_block("data:${image.mime};base64,$encoded"))
+            } else {
+                std.sys.Stdio.eprintln("Warning: $path was not attached. ${std.text.join(image.hints, " ")}")
+            }
+            text.push("<file name=\"$path\">${std.text.join(image.hints, "\n")}</file>\n")
+            continue
+        }
+        // Pi pastes any other file as text. A NUL byte marks one that is not text,
+        // and pasting it would fill the model's context with noise.
+        if bytes.contains(0u8) {
+            fail typo.Error.new("Error: $path is a binary file, and only text and PNG, JPEG, GIF, WebP or BMP images can be attached")
+        }
+        let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+        let content = typo.rt.lossy(bytes[start..bytes.len()].to_vec())
+        text.push("<file name=\"$path\">\n$content\n</file>\n")
+    }
+    (text, images)
+}
 
-pub fn normalize_prompt_images(mut prompt: str, mut images: Vec<typo.json.Value>, limits: typo.json.Value, resize: bool) needs { typo.Sys } { typo.todo() }
+pub fn prompt_parts(text: typo.json.Value, blocks: typo.json.Value) -> (str, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    let .Some(text) = text.as_str() else { fail typo.Error.new("Expected message text") }
+    let images: Vec<typo.json.Value> = []
+    for image in blocks.members() {
+        let .Some(mime) = image.at("mimeType").as_str() else { fail typo.Error.new("Missing image MIME type") }
+        let .Some(data) = image.at("data").as_str() else { fail typo.Error.new("Missing image data") }
+        images.push(image_block("data:$mime;base64,$data"))
+    }
+    (text.clone(), images)
+}
 
+pub fn extension_prompt(content: typo.json.Value) -> (str, Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    if content.as_str() is .Some(text) { return (text.clone(), []) }
+    if !content.is_array() { fail typo.Error.new("Expected user message text or content blocks") }
+    let text: Vec<str> = []
+    let images: Vec<typo.json.Value> = []
+    for part in content.members() {
+        let kind = part.at("type").as_str() ?? ""
+        if kind == "text" {
+            let .Some(line) = part.at("text").as_str() else { fail typo.Error.new("Expected message text") }
+            text.push(line.clone())
+        } else if kind == "image" {
+            images.push(part.to_owned())
+        } else {
+            fail typo.Error.new("Unsupported user message content block")
+        }
+    }
+    prompt_parts(typo.json.Value.Str(std.text.join(text, "\n")), typo.json.array(images))?
+}
+
+/// Processes one `image_url` block in place; false drops it.
+priv fn normalize_image(mut block: typo.json.Value, limits: typo.json.Value, resize: bool, mut hints: Vec<str>) -> bool needs { typo.Sys } {
+    let .Some(url) = block.at("image_url").at("url").as_str() else { return true }
+    if !url.starts_with("data:") { return true }
+    let rest = url[5..url.len()].clone()
+    let .Ok(at) = try rest.find(";base64,") else { return true }
+    let mime = rest[0..at].clone()
+    let data = rest[at + 8..rest.len()].clone()
+    let bytes = typo.image.decode_image_data(data)
+    let processed = typo.image.process(bytes, mime, limits, resize)
+    hints.append_cloned(processed.hints)
+    let .Some(encoded) = processed.encoded else { return false }
+    let changed = "data:${processed.mime};base64,$encoded"
+    block.edit("image_url") { mut image => image.put("url", changed.clone()) }
+    true
+}
+
+pub fn normalize_prompt_images(mut prompt: str, mut images: Vec<typo.json.Value>, limits: typo.json.Value, resize: bool) needs { typo.Sys } {
+    let hints: Vec<str> = []
+    let kept: Vec<typo.json.Value> = []
+    for block in images {
+        let block = block.clone()
+        if normalize_image(mut block, limits, resize, mut hints) { kept.push(block) }
+    }
+    images = kept
+    if !hints.is_empty() {
+        prompt.push("\n\n")
+        prompt.push(std.text.join(hints, "\n"))
+    }
+}

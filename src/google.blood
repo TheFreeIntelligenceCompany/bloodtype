@@ -1,14 +1,425 @@
+/// Gemini Developer API request and stream conversion, based on Pi 1.0 (MIT).
 namespace typo.google
 
-pub fn uses_api(model: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub const SERIAL: typo.rt.Counter = typo.world.GOOGLE_SERIAL
 
-pub fn vertex_endpoint(move base: Option<str>, model: str, move adc: Option<typo.vertex_auth.Credentials>) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn uses_api(model: typo.json.Value) -> bool needs { typo.Sys } {
+    model.at("api").is("google-generative-ai") || model.at("api").is("google-vertex")
+}
 
-pub fn endpoint(model: str) -> str needs { typo.Sys } { typo.todo() }
+/// The text `url::Url::parse` shows for an address it refuses.
+priv fn url_error(address: str) -> str {
+    let s = typo.text.trim(address)
+    let .Some(colon) = typo.text.find(s, ":") else { return "relative URL without a base" }
+    let scheme = s[..colon].clone()
+    let letters = !scheme.is_empty() && std.text.is_ascii_alpha(scheme.byte(0))
+    if !letters { return "relative URL without a base" }
+    for b in std.bytes.of_str(scheme) {
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return "relative URL without a base" }
+    }
+    let rest = s[colon + 1..].clone()
+    while rest.starts_with("/") || rest.starts_with("\\") { rest = rest[1..].clone() }
+    if rest.is_empty() || rest.starts_with("?") || rest.starts_with("#") || rest.starts_with(":") { return "empty host" }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let authority = rest[..end].clone()
+    if authority.starts_with("[") { return "invalid IPv6 address" }
+    if typo.text.rsplit_once(authority, ":") is .Some((_, port)) {
+        for b in std.bytes.of_str(port) { if !std.text.is_ascii_digit(b) { return "invalid port number" } }
+        let number: Option<u64> = try std.num.parse_u64(port)
+        if !port.is_empty() && (match number { .Some(n) => n > 65535, .None => true }) { return "invalid port number" }
+    }
+    "invalid domain character"
+}
 
-pub fn requires_id(id: str) -> bool needs { typo.Sys } { typo.todo() }
+/// `^v[0-9]+(?:beta[0-9]*)?$`
+priv fn is_version(s: str) -> bool {
+    if !s.starts_with("v") { return false }
+    let at: u64 = 1
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+    if at == 1 { return false }
+    if at == s.len() { return true }
+    if !s[at..].starts_with("beta") { return false }
+    at += 4
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+    at == s.len()
+}
 
-pub fn request(conn: typo.connection.Connection, history: typo.json.Value, definitions: typo.json.Value, options: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `path_segments_mut().push`: one segment, percent encoded, after a `/`.
+priv fn push_segment(mut path: str, segment: str) {
+    if segment == "." || segment == ".." { return }
+    if path.len() != 1 { path.push("/") }
+    for b in std.bytes.of_str(segment) {
+        if b == '\t' || b == '\n' || b == '\r' { continue }
+        let encode = b <= 32 || b >= 127 || b == '"' || b == '#' || b == '<' || b == '>' || b == '?' || b == '^' || b == '`' || b == '{' || b == '}' || b == '/' || b == '%' || b == '\\'
+        if encode { push_percent(mut path, b) } else { path.push(std.text.from_scalar(b.to_u32())) }
+    }
+}
+
+priv fn push_percent(mut s: str, b: u8) {
+    s.push("%")
+    let byte = b.to_u64()
+    s.push(std.text.from_scalar(std.enc.hex_digit_upper(byte / 16).to_u32()))
+    s.push(std.text.from_scalar(std.enc.hex_digit_upper(byte % 16).to_u32()))
+}
+
+pub fn vertex_endpoint(move base: Option<str>, model: str, move adc: Option<typo.vertex_auth.Credentials>) -> str needs { typo.Sys } fails { typo.Error } {
+    let custom = ""
+    if base is .Some(s) {
+        let s = typo.text.trim(s)
+        if !s.contains("{location}") { custom = s }
+    }
+    let default_url: str = "https://aiplatform.googleapis.com"
+    if custom.is_empty() && adc is .Some(creds) {
+        for b in std.bytes.of_str(creds.location) {
+            if !(std.text.is_ascii_alnum(b) || b == '-') { fail typo.Error.new("Invalid Vertex location") }
+        }
+        if creds.location != "global" { default_url = "https://${creds.location}-aiplatform.googleapis.com" }
+    }
+    let address: str = if custom.is_empty() { default_url.clone() } else { custom.clone() }
+    let url = match try std.url.parse(address) {
+        .Ok(url) => url.clone()
+        .Err(_) => fail typo.Error.new(url_error(address))
+    }
+    if !(url.scheme == "https" || url.scheme == "http") || url.host.is_empty() { fail typo.Error.new("Expected an HTTP(S) provider URL") }
+    if model.is_empty() || model.contains("..") || model.contains("?") || model.contains("&") {
+        fail typo.Error.new("Invalid Vertex model parameter")
+    }
+    let has_version = false
+    if url.path.starts_with("/") {
+        let rest: str = url.path[1..].clone()
+        for segment in rest.split("/") {
+            if is_version(segment) { has_version = true }
+        }
+    }
+    let resource: str = if model.starts_with("publishers/") || model.starts_with("projects/") || model.starts_with("models/") {
+        model.clone()
+    } else if typo.text.split_once(model, "/") is .Some((publisher, name)) {
+        "publishers/$publisher/models/$name"
+    } else {
+        "publishers/google/models/$model"
+    }
+    // `pop_if_empty`
+    let path: str = url.path.clone()
+    if path.len() > 1 && path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    if !has_version { push_segment(mut path, "v1") }
+    if custom.is_empty() && !resource.starts_with("projects/") && adc is .Some(creds) {
+        push_segment(mut path, "projects")
+        push_segment(mut path, creds.project)
+        push_segment(mut path, "locations")
+        push_segment(mut path, creds.location)
+    }
+    for segment in "$resource:streamGenerateContent".split("/") { push_segment(mut path, segment) }
+
+    let out: str = "${url.scheme}://"
+    if !url.userinfo.is_empty() { out.push("${url.userinfo}@") }
+    out.push(url.host)
+    if url.port is .Some(port) { out.push(":$port") }
+    out.push(path)
+    let query: str = url.query ?? ""
+    if !query.is_empty() { query.push("&") }
+    query.push("alt=sse")
+    out.push("?$query")
+    if url.fragment is .Some(fragment) { out.push("#$fragment") }
+    out
+}
+
+pub fn endpoint(model: str) -> str needs { typo.Sys } {
+    let path: str = "/models/"
+    let name: str = typo.text.strip_prefix(model, "models/") ?? model.clone()
+    for b in std.bytes.of_str(name) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' {
+            path.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            push_percent(mut path, b)
+        }
+    }
+    path.push(":streamGenerateContent?alt=sse")
+    path
+}
+
+priv fn gemini_major(id: str) -> Option<u32> {
+    let lower = std.text.ascii_lower_str(id)
+    let version = typo.text.strip_prefix(lower, "gemini-")?
+    let version: str = typo.text.strip_prefix(version, "live-") ?? version.clone()
+    let end: u64 = 0
+    while end < version.len() && std.text.is_ascii_digit(version.byte(end)) { end += 1 }
+    let number: Option<u64> = try std.num.parse_u64(version[..end])
+    match number {
+        .Some(n) => if n <= 4294967295 { .Some(n.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn requires_id(id: str) -> bool needs { typo.Sys } {
+    if id.starts_with("claude-") || id.starts_with("gpt-oss-") { return true }
+    match gemini_major(id) { .Some(v) => v >= 3, .None => false }
+}
+
+priv fn list(move item: typo.json.Value) -> typo.json.Value {
+    let items: Vec<typo.json.Value> = [move item]
+    typo.json.array(move items)
+}
+
+priv fn one(move item: typo.json.Value) -> Vec<typo.json.Value> { [move item] }
+
+priv fn object1<T: typo.json.ToJson>(key: str, move value: T) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put(key, move value)
+    o
+}
+
+priv fn content_parts(content: typo.json.Value) -> Vec<typo.json.Value> fails { typo.Error } {
+    if content.as_str() is .Some(text) { return [object1("text", text.clone())] }
+    let parts: Vec<typo.json.Value> = []
+    for p in content.members() {
+        if p.at("type").is("text") {
+            parts.push(object1("text", p.at("text").value()))
+        } else if p.at("type").is("image_url") {
+            let url: str = p.at("image_url").at("url").as_str() ?? ""
+            let .Some(rest) = typo.text.strip_prefix(url, "data:") else { fail typo.Error.new("Expected inline image") }
+            let .Some((mime, data)) = typo.text.split_once(rest, ";base64,") else { fail typo.Error.new("Expected inline image") }
+            let inline = typo.json.object()
+            inline.put("mimeType", mime.clone())
+            inline.put("data", data.clone())
+            parts.push(object1("inlineData", move inline))
+        }
+    }
+    parts
+}
+
+priv fn system_text(content: typo.json.Value) -> Option<str> {
+    if content.as_str() is .Some(s) && !s.is_empty() { return .Some(s.clone()) }
+    let texts: Vec<str> = []
+    for p in content.members() {
+        if !p.at("type").is("text") { continue }
+        if p.at("text").as_str() is .Some(s) && !s.is_empty() { texts.push(s.clone()) }
+    }
+    if texts.is_empty() { .None } else { .Some(std.text.join(texts, "\n\n")) }
+}
+
+/// Padded standard base64 with at least one character of data.
+priv fn is_signature(s: str) -> bool {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '=' { end -= 1 }
+    if end == 0 || s.len() % 4 != 0 || s.len() - end > 2 { return false }
+    for i in 0..end {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '/') { return false }
+    }
+    true
+}
+
+priv fn assistant_parts(msg: typo.json.Value, same: bool, model_id: str) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let blocks: typo.json.Value = msg.at("_sourceBlocks").at("blocks").value()
+    let parts: Vec<typo.json.Value> = []
+    for b in blocks.members() {
+        let part = typo.json.object()
+        let sig: str = ""
+        let kind: str = b.at("type").as_str() ?? ""
+        if kind == "thinking" && !(b.at("redacted").as_bool() ?? false) {
+            part.put("text", b.at("thinking").value())
+            if same { part.put("thought", true) }
+            sig = b.at("thinkingSignature").as_str() ?? ""
+        } else if kind == "text" {
+            part.put("text", b.at("text").value())
+            sig = b.at("textSignature").as_str() ?? ""
+        } else if kind == "toolCall" {
+            let call = typo.json.object()
+            call.put("name", b.at("name").value())
+            call.put("args", b.at("arguments").value())
+            if requires_id(model_id) { call.put("id", b.at("id").value()) }
+            part.put("functionCall", move call)
+            sig = b.at("thoughtSignature").as_str() ?? ""
+        } else {
+            continue
+        }
+        if same && is_signature(sig) { part.put("thoughtSignature", sig.clone()) }
+        let blank = match part.at("text").as_str() { .Some(s) => typo.text.trim(s).is_empty(), .None => false }
+        if blank && !part.has_key("thoughtSignature") { continue }
+        parts.push(move part)
+    }
+    if !blocks.is_array() { parts = content_parts(msg.at("content").value())? }
+    parts
+}
+
+/// `gemini-3(?:\.[0-9]+)?-(?:pro|flash)|gemma-?4`, anywhere in the id.
+priv fn uses_thinking_level(id: str) -> bool {
+    let id = std.text.ascii_lower_str(id)
+    if id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" { return true }
+    if id.contains("gemma4") || id.contains("gemma-4") { return true }
+    let from: u64 = 0
+    while (try id.find_from("gemini-3", from)).ok() is .Some(found) {
+        let at = found + 8
+        if at + 1 < id.len() && id.byte(at) == '.' && std.text.is_ascii_digit(id.byte(at + 1)) {
+            at += 2
+            while at < id.len() && std.text.is_ascii_digit(id.byte(at)) { at += 1 }
+        }
+        if id[at..].starts_with("-pro") || id[at..].starts_with("-flash") { return true }
+        from = found + 1
+    }
+    false
+}
+
+priv fn thinking(conn: typo.connection.Connection) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let id: str = conn.model.clone()
+    if conn.thinking == "off" { return object1("thinkingBudget", 0u64) }
+    let mapped: str = conn.descriptor.at("thinkingLevelMap").at(conn.thinking).as_str() ?? conn.thinking.clone()
+    let level = std.text.ascii_lower_str(mapped)
+    if !(level == "minimal" || level == "low" || level == "medium" || level == "high") {
+        fail typo.Error.new("Unsupported Google thinking level mapping for ${conn.provider}/${conn.model}: ${conn.thinking} -> $level")
+    }
+    let out = object1("includeThoughts", true)
+    if uses_thinking_level(id) {
+        out.put("thinkingLevel", std.text.ascii_upper_str(level))
+        return out
+    }
+    let budget: i64 = match conn.thinking_budgets.at(level).as_i64() {
+        .Some(n) => n
+        .None => {
+            if !id.contains("2.5-pro") && !id.contains("2.5-flash") {
+                -1
+            } else if level == "minimal" && !conn.descriptor.at("api").is("google-vertex") && id.contains("2.5-flash-lite") {
+                512
+            } else if level == "minimal" {
+                128
+            } else if level == "low" {
+                2048
+            } else if level == "medium" {
+                8192
+            } else if id.contains("2.5-pro") {
+                32768
+            } else {
+                24576
+            }
+        }
+    }
+    out.put("thinkingBudget", budget)
+    out
+}
+
+priv fn turn(role: str, move parts: Vec<typo.json.Value>) -> typo.json.Value {
+    let o = object1("role", role.clone())
+    o.put("parts", typo.json.array(move parts))
+    o
+}
+
+/// Images of tool results below Gemini 3 go in one turn after the last result.
+priv fn flush(mut contents: Vec<typo.json.Value>, mut shown: Vec<typo.json.Value>) {
+    if shown.is_empty() { return }
+    let parts: Vec<typo.json.Value> = [object1("text", "Tool result image:")]
+    parts.append_move(std.mem.replace(mut shown, []))
+    contents.push(turn("user", move parts))
+}
+
+priv fn answers_calls(message: typo.json.Value) -> bool {
+    if !message.at("role").is("user") { return false }
+    for p in message.at("parts").members() {
+        if p.has_key("functionResponse") { return true }
+    }
+    false
+}
+
+pub fn request(conn: typo.connection.Connection, history: typo.json.Value, definitions: typo.json.Value, options: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let contents: Vec<typo.json.Value> = []
+    let system: Vec<str> = []
+    let vision = false
+    for v in conn.descriptor.at("input").members() {
+        if v.is("image") { vision = true }
+    }
+    // Images of tool results below Gemini 3 go in one turn after the last
+    // result: the responses to one reply's calls must share a turn.
+    let shown: Vec<typo.json.Value> = []
+    for msg in history.members() {
+        let role: str = msg.at("role").as_str() ?? ""
+        if role != "tool" { flush(mut contents, mut shown) }
+        if role == "system" {
+            if system_text(msg.at("content").value()) is .Some(s) { system.push(s.clone()) }
+            continue
+        }
+        let parts: Vec<typo.json.Value> = if role == "assistant" {
+            let src: typo.json.Value = msg.at("_sourceBlocks").value()
+            let same = src.at("api").value() == conn.descriptor.at("api").value()
+                && src.at("provider").is(conn.provider)
+                && src.at("model").is(conn.model)
+            assistant_parts(msg.to_owned(), same, conn.model)?
+        } else {
+            content_parts(typo.provider.filter_images(msg.at("content").value(), vision, options.block_images, role == "tool"))?
+        }
+        if role == "tool" {
+            let images: Vec<typo.json.Value> = []
+            let texts: Vec<str> = []
+            for p in parts {
+                if p.has_key("inlineData") { images.push(p.clone()) }
+                if p.at("text").as_str() is .Some(s) { texts.push(s.clone()) }
+            }
+            let text = std.text.join(texts, "\n")
+            if text.is_empty() && !images.is_empty() { text = "(see attached image)" }
+            let response = object1("name", msg.at("name").value())
+            let is_error = msg.at("is_error").as_bool() ?? false
+            response.put("response", object1(if is_error { "error" } else { "output" }, move text))
+            if requires_id(conn.model) { response.put("id", msg.at("tool_call_id").value()) }
+            let newer = match gemini_major(conn.model) { .Some(v) => v >= 3, .None => true }
+            if !images.is_empty() && newer { response.put("parts", typo.json.array(std.mem.replace(mut images, []))) }
+            let part = object1("functionResponse", move response)
+            if !contents.is_empty() && answers_calls(contents[contents.len() - 1]) {
+                let last = contents.len() - 1
+                let pushed = false
+                contents[last].edit("parts") { mut p => pushed = p.push(part.clone()) }
+                if !pushed { fail typo.Error.new("Attempted to push to a non-array value") }
+            } else {
+                contents.push(turn("user", one(move part)))
+            }
+            shown.append_move(move images)
+        } else if !parts.is_empty() {
+            contents.push(turn(if role == "assistant" { "model" } else { "user" }, parts.clone()))
+        }
+    }
+    flush(mut contents, mut shown)
+    let body = object1("contents", typo.json.array(move contents))
+    body.put("generationConfig", object1("maxOutputTokens", options.output_limit))
+    if conn.descriptor.at("samplingParams").at("temperature").is_number() {
+        body.edit("generationConfig") { mut g => g.put("temperature", conn.descriptor.at("samplingParams").at("temperature").value()) }
+    }
+    if !system.is_empty() {
+        body.put("systemInstruction", turn("user", one(object1("text", std.text.join(system, "\n\n")))))
+    }
+    if conn.descriptor.at("reasoning").as_bool() ?? false {
+        let config = thinking(conn)?
+        body.edit("generationConfig") { mut g => g.put("thinkingConfig", config.clone()) }
+    }
+    if !definitions.is_empty() {
+        let supports_strict = match gemini_major(conn.model) { .Some(v) => v >= 3, .None => false }
+        let validated = false
+        let tools: Vec<typo.json.Value> = []
+        for definition in definitions.members() {
+            let (schema, strict) = typo.tools.strict_schema.tool_parameters(definition.to_owned(), supports_strict)?
+            validated = validated || strict
+            let tool = object1("name", definition.at("function").at("name").value())
+            tool.put("description", definition.at("function").at("description").value())
+            tool.put("parametersJsonSchema", schema.clone())
+            tools.push(move tool)
+        }
+        let choice: str = ""
+        if conn.operation_tool_choice is .Some(c) { choice = c.as_str() ?? "" }
+        let mode: str = if choice == "none" {
+            "NONE"
+        } else if choice == "any" {
+            "ANY"
+        } else if validated {
+            "VALIDATED"
+        } else if !choice.is_empty() {
+            "AUTO"
+        } else {
+            ""
+        }
+        if !mode.is_empty() {
+            body.put("toolConfig", object1("functionCallingConfig", object1("mode", move mode)))
+        }
+        body.put("tools", list(object1("functionDeclarations", typo.json.array(move tools))))
+    }
+    body
+}
 
 pub struct Response {
     blocks: Vec<typo.json.Value>
@@ -20,13 +431,148 @@ pub struct Response {
     usage: typo.json.Value
 }
 
-pub fn Response.default() -> typo.google.Response needs { typo.Sys } { typo.todo() }
+pub fn Response.default() -> typo.google.Response needs { typo.Sys } {
+    Response { blocks: [], active: Option.None, reason: "", stop: "pending", error_message: Option.None, id: typo.json.Value.Null, usage: typo.json.Value.Null }
+}
 
-pub fn Response.event(mut this: typo.google.Response, chunk: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Response.end_block(mut this: typo.google.Response, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if std.mem.replace(mut this.active, Option.None) is .Some(kind) {
+        let i = this.blocks.len() - 1
+        events.signed_content_end(kind, i, this.blocks[i])?
+    }
+}
 
-pub fn Response.apply(move this: typo.google.Response, mut message: typo.json.Value) needs { typo.Sys } { typo.todo() }
+priv fn Response.has_call(this: typo.google.Response, id: str) -> bool {
+    for b in this.blocks { if b.at("id").is(id) { return true } }
+    false
+}
 
-pub fn Response.stop_reason(this: typo.google.Response) -> str needs { typo.Sys } { typo.todo() }
+priv fn stream_event(kind: str, index: u64) -> typo.json.Value {
+    let e = object1("type", kind.clone())
+    e.put("contentIndex", index)
+    e
+}
 
-pub fn Response.finish(mut this: typo.google.Response, model: typo.json.Value, events: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Response.event(mut this: typo.google.Response, chunk: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if !chunk.at("error").is_null() { fail typo.Error.new(typo.stream.coded_message(chunk, "Google provider error")) }
+    if chunk.at("promptFeedback").at("blockReason").as_str() is .Some(reason) {
+        fail typo.Error.new("Google blocked this prompt ($reason). Change what you asked, or switch models with /model.")
+    }
+    if this.id.is_null() && !chunk.at("responseId").is_empty() { this.id = chunk.at("responseId").value() }
+    let candidate: typo.json.Value = chunk.at("candidates").idx(0).value()
+    for part in candidate.at("content").at("parts").members() {
+        if part.at("text").as_str() is .Some(text) {
+            let kind: str = if part.at("thought").as_bool() ?? false { "thinking" } else { "text" }
+            let changed = match this.active { .Some(k) => k != kind, .None => true }
+            if changed {
+                this.end_block(events)?
+                this.active = .Some(kind.clone())
+                let block = object1("type", kind.clone())
+                block.put(kind, "")
+                this.blocks.push(move block)
+                events.update(stream_event("${kind}_start", this.blocks.len() - 1))?
+            }
+            let i = this.blocks.len() - 1
+            let content: str = this.blocks[i].at(kind).as_str() ?? ""
+            content.push(text)
+            this.blocks[i].put(kind, move content)
+            if part.at("thoughtSignature").as_str() is .Some(s) && !s.is_empty() {
+                this.blocks[i].put(if kind == "text" { "textSignature" } else { "thinkingSignature" }, part.at("thoughtSignature").value())
+            }
+            let delta = stream_event("${kind}_delta", i)
+            delta.put("delta", text.clone())
+            events.update(move delta)?
+        }
+        let call: typo.json.Value = part.at("functionCall").value()
+        if call.is_object() {
+            this.end_block(events)?
+            let name: str = call.at("name").as_str() ?? ""
+            let id: str = call.at("id").as_str() ?? ""
+            if id.is_empty() || this.has_call(id) {
+                let now = typo.session.millis()
+                id = "${name}_${now}_${SERIAL.add(1)}"
+            }
+            let args: typo.json.Value = if call.at("args").is_null() { typo.json.object() } else { call.at("args").value() }
+            let i = this.blocks.len()
+            let block = object1("type", "toolCall")
+            block.put("id", id.clone())
+            block.put("name", name.clone())
+            block.put("arguments", args.clone())
+            if !part.at("thoughtSignature").is_empty() { block.put("thoughtSignature", part.at("thoughtSignature").value()) }
+            this.blocks.push(block.clone())
+            let start = stream_event("toolcall_start", i)
+            start.put("id", id.clone())
+            start.put("toolName", name.clone())
+            events.update(move start)?
+            events.native_tool_delta(i, args.dump()) { block.clone() }?
+            let end = stream_event("toolcall_end", i)
+            end.put("toolCall", move block)
+            events.update(move end)?
+        }
+    }
+    if candidate.at("finishReason").as_str() is .Some(reason) && !reason.is_empty() {
+        this.reason = reason.clone()
+        this.stop = match reason {
+            "STOP" => {
+                let called = false
+                for b in this.blocks { if b.at("type").is("toolCall") { called = true } }
+                if called { "tool_calls" } else { "stop" }
+            }
+            "MAX_TOKENS" => "length"
+            "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "SAFETY" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "IMAGE_OTHER" | "RECITATION" | "FINISH_REASON_UNSPECIFIED" | "OTHER" | "LANGUAGE" | "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" | "NO_IMAGE" => "error"
+            _ => fail typo.Error.new("Unhandled stop reason: $reason")
+        }
+    }
+    let usage: typo.json.Value = chunk.at("usageMetadata").value()
+    if usage.is_object() {
+        let cache = count(usage, "cachedContentTokenCount")
+        let reasoning = count(usage, "thoughtsTokenCount")
+        let u = object1("input", count(usage, "promptTokenCount") - cache)
+        u.put("output", count(usage, "candidatesTokenCount") + reasoning)
+        u.put("cacheRead", cache)
+        u.put("cacheWrite", 0u64)
+        u.put("reasoning", reasoning)
+        u.put("totalTokens", count(usage, "totalTokenCount"))
+        this.usage = move u
+        typo.session_message.price_usage(mut this.usage, model.at("cost").value())
+        events.set_usage(this.usage.clone())
+    }
+}
 
+priv fn count(usage: typo.json.Value, field: str) -> f64 { usage.at(field).as_f64() ?? 0.0 }
+
+pub fn Response.apply(move this: typo.google.Response, mut message: typo.json.Value) needs { typo.Sys } {
+    message.put("content", typo.json.array(this.blocks.clone()))
+    if !this.id.is_null() { message.put("responseId", this.id.clone()) }
+    if !this.reason.is_empty() { message.put("rawStopReason", this.reason.clone()) }
+    if !this.usage.is_null() { message.put("usage", this.usage.clone()) }
+    if this.error_message is .Some(error) { message.put("errorMessage", error.clone()) }
+}
+
+pub fn Response.stop_reason(this: typo.google.Response) -> str needs { typo.Sys } {
+    if this.stop == "tool_calls" { "toolUse" } else { this.stop.clone() }
+}
+
+pub fn Response.finish(mut this: typo.google.Response, model: typo.json.Value, events: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    this.end_block(events)?
+    let error: str = if this.stop == "pending" {
+        let provider: str = if model.at("api").is("google-vertex") { "Google Vertex" } else { "Google" }
+        "$provider stream ended without a finish reason"
+    } else if this.stop == "error" {
+        "Provider stopped with: ${this.reason}"
+    } else {
+        ""
+    }
+    if !error.is_empty() {
+        this.stop = "error"
+        this.error_message = .Some(error.clone())
+        fail typo.Error.new(error)
+    }
+    let message = object1("role", "assistant")
+    message.put("api", model.at("api").value())
+    message.put("provider", model.at("provider").value())
+    message.put("model", model.at("id").value())
+    message.put("content", typo.json.array(this.blocks.clone()))
+    let .Some(decoded) = typo.session_message.decode(message)? else { fail typo.Error.new("Missing Gemini assistant message") }
+    (decoded.clone(), this.stop.clone())
+}

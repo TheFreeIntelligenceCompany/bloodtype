@@ -1,42 +1,416 @@
+/// Recover tool argument previews when a provider stops in the middle of JSON.
 namespace typo.stream_json
 
 pub struct StreamingArguments {
-    source: str
-    parsed: typo.world.CellOptionTypoJsonValue
+    source: str = ""
+    /// Rust's `OnceCell`: empty until the source is parsed, then one value.
+    parsed: Vec<typo.json.Value> = []
 }
 
-pub fn StreamingArguments.append(mut this: typo.stream_json.StreamingArguments, delta: str) needs { typo.Sys } { typo.todo() }
-
-pub fn StreamingArguments.parsed(this: typo.stream_json.StreamingArguments) -> view typo.json.Value needs { typo.Sys } {
-    assert false
-    StreamingArguments.parsed(this)
+pub fn StreamingArguments.append(mut this: typo.stream_json.StreamingArguments, delta: str) needs { typo.Sys } {
+    if !delta.is_empty() {
+        typo.unicode.push_joined(mut this.source, delta)
+        this.parsed.clear()
+    }
 }
 
-pub fn StreamingArguments.into_parsed(move this: typo.stream_json.StreamingArguments) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn StreamingArguments.parsed(mut this: typo.stream_json.StreamingArguments) -> view typo.json.Value from { this } {
+    if this.parsed.is_empty() { this.parsed.push(parse(this.source)) }
+    this.parsed[0]
+}
 
-pub fn StreamingArguments.cut_off(this: typo.stream_json.StreamingArguments) -> bool needs { typo.Sys } { typo.todo() }
+pub fn StreamingArguments.into_parsed(move this: typo.stream_json.StreamingArguments) -> typo.json.Value {
+    match (try this.parsed.pop()).ok() {
+        .Some(value) => value
+        .None => parse(this.source)
+    }
+}
 
-pub fn StreamingArguments.release_source(mut this: typo.stream_json.StreamingArguments) needs { typo.Sys } { typo.todo() }
+pub fn StreamingArguments.cut_off(this: typo.stream_json.StreamingArguments) -> bool { typo.stream_json.cut_off(this.source) }
+
+pub fn StreamingArguments.release_source(mut this: typo.stream_json.StreamingArguments) {
+    if this.parsed.is_empty() { this.parsed.push(parse(this.source)) }
+    this.source = ""
+}
 
 /// Whether arguments still streaming in are worth parsing again. Parsing every small
 /// delta of a large call costs the square of its size, so past 4 KiB wait until they
 /// have grown by 1/64. Finished arguments are always parsed whole.
-pub fn preview_due(mut parsed_len: u64, len: u64) -> bool { typo.todo() }
+pub fn preview_due(mut parsed_len: u64, len: u64) -> bool {
+    let due = len < 4096 || len >= parsed_len + parsed_len / 64
+    if due { parsed_len = len }
+    due
+}
 
-pub fn parse_repaired(input: str) -> typo.json.Value needs { typo.Sys } fails { typo.rt.Opaque } { typo.todo() }
+pub fn parse_repaired(input: str) -> typo.json.Value fails { typo.Error } {
+    let error = match try typo.json.parse(input) {
+        .Ok(value) => { return value.clone() }
+        .Err(error) => error.clone()
+    }
+    // Everything special here is ASCII, so bytes outside it are copied as whole runs.
+    let repaired = ""
+    let in_string = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let c = input.byte(i)
+        if c == '"' {
+            in_string = !in_string
+            i += 1
+        } else if c == '\\' && in_string {
+            repaired.push(input[from..i + 1])
+            i += 1
+            if i < input.len() && escapable(input.byte(i)) {
+                repaired.push(input[i..i + 1])
+                i += 1
+            } else {
+                repaired.push("\\")
+            }
+            from = i
+        } else if c < 0x20 && in_string {
+            repaired.push(input[from..i])
+            repaired.push("\\u")
+            std.text.push_hex_u64(mut repaired, c.to_u64(), 4)
+            i += 1
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    repaired.push(input[from..input.len()])
+    if repaired == input { fail error.clone() }
+    typo.json.parse(repaired)?
+}
 
-pub fn parse(input: str) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+priv fn escapable(c: u8) -> bool {
+    c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't' || c == 'u'
+}
+
+pub fn parse(input: str) -> typo.json.Value {
+    let value = typo.json.Value.Null
+    match try typo.json.parse(input) {
+        .Ok(parsed) => value = parsed.clone()
+        .Err(_) => {
+            // Pi's fallback parser trims the entire incomplete document before parsing.
+            let parser = Parser { input: trim_document(input, false) }
+            let partial = parser.value(0)
+            if parser.malformed_string {
+                if (try parse_repaired(input)) is .Ok(repaired) { return repaired.clone() }
+            }
+            value = match move partial {
+                .Some(v) => if v.is_null() { typo.json.object() } else { v }
+                .None => typo.json.object()
+            }
+        }
+    }
+    normalize_numbers(mut value)
+    value
+}
 
 /// Whether the finished arguments of a tool call stop early or break off at a quote that
 /// was not escaped. `parse` still makes a value of them, for the preview; to run it would
 /// write half a file or run half a command.
-pub fn cut_off(input: str) -> bool needs { typo.Sys } { typo.todo() }
-
-pub struct Parser {
-    input: str
-    rest: str
-    malformed_string: bool
-    /// An object or list did not come to its closing bracket.
-    unclosed: bool
+pub fn cut_off(input: str) -> bool {
+    if trim_document(input, true).is_empty() || (try parse_repaired(input)).is_ok() { return false }
+    let parser = Parser { input: trim_document(input, true) }
+    // A quote left over after the value closed means a brace inside a string closed it early.
+    parser.value(0).is_none() || parser.unclosed || parser.input[parser.at..parser.input.len()].contains("\"")
 }
 
+/// Trims white space and byte order marks from both ends. U+0085 counts as white space only
+/// when `next_line` is set.
+priv fn trim_document(s: str, next_line: bool) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let cut = c == 0xfeff || (std.text.is_whitespace(d.c) && (next_line || c != 0x85))
+        if !cut {
+            if from == s.len() { from = at }
+            to = at + d.len
+        }
+        at += d.len
+    }
+    if from == s.len() { "" } else { s[from..to].clone() }
+}
+
+priv fn normalize_numbers(mut value: typo.json.Value) {
+    // `Value.edit_each` cannot take a recursive callback, so the content is taken out and put back.
+    if value.is_array() {
+        match std.mem.replace(mut value, typo.json.Value.Null) {
+            .Array(items) => {
+                for i in 0..items.len() { normalize_numbers(mut items[i]) }
+                value = typo.json.Value.Array(move items)
+            }
+            _ => {}
+        }
+    } else if value.is_object() {
+        match std.mem.replace(mut value, typo.json.Value.Null) {
+            .Object(object) => {
+                for i in 0..object.values.len() { normalize_numbers(mut object.values[i]) }
+                value = typo.json.Value.Object(move object)
+            }
+            _ => {}
+        }
+    } else if value.as_number() is .Some(number) {
+        if number.nan {
+            value = typo.json.Value.Null
+            return
+        }
+        let max_safe_integer: u64 = 9_007_199_254_740_991
+        let mantissa = number.mantissa
+        let exponent = number.exponent
+        if mantissa == 0 {
+            value = typo.json.of(0u64)
+        } else if exponent < -308 || exponent > 15 || mantissa > max_safe_integer / pow10(exponent) {
+            // Parse the exact decimal to get JavaScript's IEEE 754 rounding.
+            let sign = if number.positive { "" } else { "-" }
+            let rounded = std.num.parse_f64("$sign${mantissa}e$exponent") ?? 0.0 / 0.0
+            value = if std.f64.is_finite(rounded) { typo.json.of(rounded) } else { typo.json.Value.Null }
+        }
+    }
+}
+
+priv fn pow10(exponent: i64) -> u64 {
+    let p: u64 = 1
+    let i: i64 = 0
+    while i < exponent {
+        p *= 10
+        i += 1
+    }
+    p
+}
+
+pub struct Parser {
+    /// The trimmed document.
+    input: str
+    /// Where the rest of it starts.
+    at: u64 = 0
+    malformed_string: bool = false
+    /// An object or list did not come to its closing bracket.
+    unclosed: bool = false
+}
+
+priv fn skip_space(mut p: Parser) {
+    while p.at < p.input.len() {
+        let c = p.input.byte(p.at)
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { break }
+        p.at += 1
+    }
+}
+
+priv fn eat(mut p: Parser, prefix: u8) -> bool {
+    if p.at < p.input.len() && p.input.byte(p.at) == prefix {
+        p.at += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether the rest starts with `literal`.
+priv fn rest_starts_with(p: Parser, literal: str) -> bool {
+    let end = p.at + literal.len()
+    if end > p.input.len() { return false }
+    for i in 0..literal.len() { if p.input.byte(p.at + i) != literal.byte(i) { return false } }
+    true
+}
+
+priv fn Parser.value(mut this: Parser, depth: u64) -> Option<typo.json.Value> {
+    if depth > 128 { return .None }
+    skip_space(mut this)
+    if this.at >= this.input.len() { return .None }
+    let first = this.input.byte(this.at)
+    if first == '{' || first == '[' {
+        let object = eat(mut this, '{')
+        if !object { let _ = eat(mut this, '[') }
+        let value = if object { typo.json.object() } else { typo.json.Value.Array([]) }
+        let closed = false
+        while true {
+            skip_space(mut this)
+            if eat(mut this, if object { '}' } else { ']' }) {
+                closed = true
+                break
+            }
+            if object {
+                let .Some(key) = this.string() else { break }
+                skip_space(mut this)
+                if !eat(mut this, ':') { break }
+                let .Some(item) = this.value(depth + 1) else { break }
+                value.put(key, item.clone())
+            } else {
+                let .Some(item) = this.value(depth + 1) else { break }
+                let _ = value.push(item.clone())
+            }
+            skip_space(mut this)
+            let _ = eat(mut this, ',')
+        }
+        if !closed { this.unclosed = true }
+        return .Some(move value)
+    }
+    if first == '"' {
+        return match this.string() { .Some(s) => .Some(typo.json.of(s.clone())), .None => .None }
+    }
+    // JavaScript serializes non-finite numbers as null.
+    let literals: [(str, u64); 6] = [("null", 1), ("true", 1), ("false", 1), ("Infinity", 1), ("-Infinity", 2), ("NaN", 1)]
+    for index in 0..6u64 {
+        let (literal, min_prefix) = literals[index]
+        let left = this.input.len() - this.at
+        if rest_starts_with(this, literal) {
+            this.at += literal.len()
+            return .Some(literal_value(index))
+        }
+        if left >= min_prefix && literal.starts_with(this.input[this.at..this.input.len()]) {
+            this.at = this.input.len()
+            return .Some(literal_value(index))
+        }
+    }
+    let end = this.input.len()
+    if depth != 0 {
+        let i = this.at
+        while i < this.input.len() {
+            let c = this.input.byte(i)
+            if c == ',' || c == ']' || c == '}' {
+                end = i
+                break
+            }
+            i += 1
+        }
+    }
+    let start = this.at
+    this.at = end
+    if end == start { return .None }
+    if (try typo.json.parse(this.input[start..end])) is .Ok(v) { return .Some(v.clone()) }
+    // Pi recovers against the last exponent marker in the full buffer.
+    let i = this.input.len()
+    while i > 0 {
+        i -= 1
+        if this.input.byte(i) == 'e' {
+            if i < start { return .None }
+            return match try typo.json.parse(this.input[start..i]) { .Ok(v) => .Some(v.clone()), .Err(_) => .None }
+        }
+    }
+    .None
+}
+
+/// The value of the literal at `index` of the table in `Parser.value`.
+priv fn literal_value(index: u64) -> typo.json.Value {
+    match index {
+        0 => typo.json.Value.Null
+        1 => typo.json.of(true)
+        2 => typo.json.of(false)
+        _ => typo.json.Value.Number(typo.json.Number { nan: true })
+    }
+}
+
+/// `u16::from_str_radix(s, 16)`, which also takes a leading `+`.
+priv fn hex_u16(s: str) -> Option<u32> {
+    let digits = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if digits.is_empty() { return .None }
+    let out: u32 = 0
+    for i in 0..digits.len() {
+        let d = hex_digit(digits.byte(i))
+        if d > 15 { return .None }
+        out = out * 16 + d
+        if out > 0xffff { return .None }
+    }
+    .Some(out)
+}
+
+/// The value of a hex digit, or 16.
+priv fn hex_digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+    else { 16 }
+}
+
+priv fn push_code(mut text: str, code: u32) {
+    std.text.push_char(mut text, std.text.Char.check(code) ?? std.text.Char(0xfffd))
+}
+
+priv fn Parser.string(mut this: Parser) -> Option<str> {
+    if !eat(mut this, '"') { return .None }
+    let source = this.at
+    let text = ""
+    // The start of the run of plain bytes not yet copied.
+    let from = this.at
+    let len = this.input.len()
+    while this.at < len {
+        let c = this.input.byte(this.at)
+        if c == '"' {
+            text.push(this.input[from..this.at])
+            this.at += 1
+            return .Some(move text)
+        }
+        if c == '\\' {
+            text.push(this.input[from..this.at])
+            this.at += 1
+            from = this.at
+            if this.at >= len { break }
+            let escape = this.input.byte(this.at)
+            if escape == 'u' {
+                // `rest.get(1..5)`: four bytes after the `u`, ending on a character boundary.
+                if len - this.at < 5 || !this.input.is_char_boundary(this.at + 5) {
+                    for i in this.at + 1..len {
+                        if hex_digit(this.input.byte(i)) > 15 { return this.recover_malformed_string(source) }
+                    }
+                    return .Some(move text)
+                }
+                let .Some(high) = hex_u16(this.input[this.at + 1..this.at + 5]) else {
+                    return this.recover_malformed_string(source)
+                }
+                this.at += 5
+                if high >= 0xd800 && high <= 0xdbff {
+                    if len - this.at >= 6 && rest_starts_with(this, "\\u") && this.input.is_char_boundary(this.at + 6) {
+                        if hex_u16(this.input[this.at + 2..this.at + 6]) is .Some(low) && low >= 0xdc00 && low <= 0xdfff {
+                            this.at += 6
+                            from = this.at
+                            push_code(mut text, 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00)
+                            continue
+                        }
+                    }
+                }
+                push_code(mut text, high)
+                from = this.at
+            } else {
+                if escape == '"' || escape == '/' || escape == '\\' { text.push(this.input[this.at..this.at + 1]) }
+                else if escape == 'b' { text.push_byte(8) }
+                else if escape == 'f' { text.push_byte(12) }
+                else if escape == 'n' { text.push("\n") }
+                else if escape == 'r' { text.push("\r") }
+                else if escape == 't' { text.push("\t") }
+                else { return this.recover_malformed_string(source) }
+                this.at += 1
+                from = this.at
+            }
+            continue
+        }
+        if c < 0x20 { return this.recover_malformed_string(source) }
+        this.at += 1
+    }
+    text.push(this.input[from..this.at])
+    .Some(move text)
+}
+
+priv fn Parser.recover_malformed_string(mut this: Parser, source: u64) -> Option<str> {
+    this.malformed_string = true
+    let escaped = false
+    for i in source..this.input.len() {
+        let c = this.input.byte(i)
+        if c == '"' && !escaped { return .None }
+        escaped = c == '\\' && !escaped
+    }
+    // Pi's partial parser retries an unterminated string up to its last escape.
+    this.at = this.input.len()
+    let i = this.input.len()
+    while i > source {
+        i -= 1
+        if this.input.byte(i) == '\\' {
+            return match try typo.json.parse("\"${this.input[source..i]}\"") { .Ok(v) => v.as_str(), .Err(_) => .None }
+        }
+    }
+    .None
+}

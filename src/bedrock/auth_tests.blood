@@ -1,0 +1,91 @@
+namespace typo.bedrock.auth
+
+priv fn isolated() -> typo.json.Value {
+    let env = typo.json.object()
+    for key in ["HOME", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+        "AWS_BEDROCK_SKIP_AUTH", "AWS_BEDROCK_FORCE_HTTP1", "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI"] {
+        env.put(key, "")
+    }
+    env
+}
+
+priv fn endpoint_or(move base: Option<str>, model: str, env: typo.json.Value) -> str needs { typo.Sys } {
+    match try endpoint(base, model, env) {
+        .Ok(url) => url.clone()
+        .Err(e) => "error: ${e.message}"
+    }
+}
+
+priv fn transport_or(env: typo.json.Value, url: str, bearer: bool) -> str needs { typo.Sys } {
+    match try transport(env, url, bearer) {
+        .Ok(config) => config.clone()
+        .Err(e) => "error: ${e.message}"
+    }
+}
+
+test "routes_regional_fips_china_custom_and_arn_models" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let env = isolated()
+        let fips = "https://bedrock-runtime-fips.us-east-1.amazonaws.com"
+        assert endpoint_or(.Some(fips.clone()), "a:b", env) == "$fips/model/a%3Ab/converse-stream"
+        env.put("AWS_REGION", "cn-north-1")
+        assert endpoint_or(.Some(fips.clone()), "a", env) == "https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/a/converse-stream"
+        let arn = "arn:aws-us-gov:bedrock:us-gov-west-1:123456:inference-profile/a+b"
+        let url = endpoint_or(.Some("https://proxy.invalid/v1?test=yes"), arn, env)
+        assert url == "https://proxy.invalid/v1/model/arn%3Aaws-us-gov%3Abedrock%3Aus-gov-west-1%3A123456%3Ainference-profile%2Fa%2Bb/converse-stream?test=yes"
+        env.put("AWS_BEDROCK_SKIP_AUTH", "1")
+        assert transport_or(env, url, true).contains("aws:amz:us-gov-west-1:bedrock")
+        assert (try endpoint(.Some("file:///example"), "a", env)) is .Err(_)
+    } }
+}
+
+priv fn write_text(path: str, text: str) needs { typo.Sys } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_)
+}
+
+test "signing_respects_profile_precedence_bearer_and_skip_auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let nonce = (try std.sys.Random.bytes(16)).ok() ?? []
+        assert nonce.len() == 16
+        let name: str = "pi-bedrock-profile-"
+        for b in nonce { std.text.push_scalar(mut name, hex_scalar(b / 16))
+            std.text.push_scalar(mut name, hex_scalar(b % 16)) }
+        let dir = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", name)
+        assert (try std.sys.Fs.create_dir(dir)) is .Ok(_)
+        let env = isolated()
+        assert !configured(env)
+        let url = "https://proxy.invalid/model/a/converse-stream"
+        assert transport_or(env, url, true) == ""
+        env.put("AWS_ACCESS_KEY_ID", "ambient-id")
+        env.put("AWS_SECRET_ACCESS_KEY", "ambient-secret")
+        env.put("AWS_SESSION_TOKEN", "ambient-token")
+        assert configured(env)
+        let ambient = transport_or(env, url, false)
+        assert ambient.contains("user = \"ambient-id:ambient-secret\"")
+            && ambient.contains("X-Amz-Security-Token: ambient-token")
+        let credentials = std.path.join(dir, "credentials")
+        write_text(credentials, "[other]\naws_access_key_id=ignored\n[named]\naws_access_key_id=profile-id\naws_secret_access_key=profile-secret\naws_session_token=profile-token\n")
+        let config = std.path.join(dir, "config")
+        write_text(config, "[profile named]\nregion=eu-west-3\n")
+        env.put("AWS_SHARED_CREDENTIALS_FILE", credentials.clone())
+        env.put("AWS_CONFIG_FILE", config.clone())
+        env.put("AWS_PROFILE", "named")
+        let signed = transport_or(env, url, false)
+        assert signed.contains("aws:amz:eu-west-3:bedrock")
+            && signed.contains("user = \"profile-id:profile-secret\"")
+            && signed.contains("X-Amz-Security-Token: profile-token")
+            && !signed.contains("ambient")
+        env.put("AWS_BEDROCK_FORCE_HTTP1", "1")
+        assert transport_or(env, url, true) == "http1.1\n"
+        env.put("AWS_BEDROCK_SKIP_AUTH", "1")
+        let skipped = transport_or(env, url, true)
+        assert skipped.contains("dummy-access-key:dummy-secret-key")
+            && !skipped.contains("profile-secret")
+        assert (try std.sys.Fs.remove_tree(dir)) is .Ok(_)
+    } }
+}
+
+priv fn hex_scalar(n: u8) -> u32 { if n < 10 { '0' + n.to_u32() } else { 'a' + n.to_u32() - 10 } }

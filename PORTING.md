@@ -63,17 +63,79 @@ A body that is not ported yet is `{ typo.todo() }`, which traps. Port by replaci
 | `v["a"]["b"] = x` | `v.edit("a") { mut a => a.put("b", x) }` |
 | `for x in v.members()`, `v.entries()` | the same; each `x` is a borrowed value |
 
+## Crates
+
+| Rust crate | Blood |
+|---|---|
+| `base64` | `std.enc.base64_str`, `std.enc.base64_decode_vec` |
+| `sha2`, `sha1`, hmac | `std.crypto.sha256`, `std.crypto.sha1`, `std.crypto.hmac_sha256` |
+| `getrandom` | `std.sys.Random` |
+| `url`, `percent_encoding` | `std.url` |
+| `unicode_segmentation` graphemes | `std.text.next_grapheme`, `std.text.prev_grapheme` |
+| widths, wrapping | `typo.width`, `typo.wrap` |
+| `unicode_normalization`, `icu_*` | `typo.crates.unicode` |
+| `glob` | `typo.crates.glob` |
+| `jsonschema` | `typo.crates.schema` |
+| `yaml_rust` | `typo.crates.yaml` |
+| `pulldown_cmark` | `typo.crates.cmark` |
+| `similar` | `typo.edit.diff` |
+| `node_semver` | package `semver` |
+| `image` (`image_codec`) | package `image` |
+| `miniz_oxide`, `zstd` | `std.compress.deflate`, `std.compress.zstd` |
+| `tungstenite` + `rustls` | `typo.crates.socket` |
+| `regex`, `regex_lite` | `typo.rx` |
+| `rustix`, `signal_hook`, `popol` | `typo.rt.Posix`, `std.os.Libc`, `typo.rt.Signal` |
+
+`src/crates/` holds small ports of what Blood lacks. A module there that does not exist yet is being written:
+call it by the names in this file and list the call in the handoff.
+
 ## Tests
 
 Each test provides the system in its own body, because Blood wants it there:
 
     test "name" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() { ... } } }
 
-A test of pure code needs none of that. Built-in files are constants in `typo.assets`; shared statics are
-constants such as `typo.x.STATE`, whose first values `typo.world.statics` pushes.
+A test of pure code needs none of that. Built-in files are constants in `typo.assets`; the binary ones are
+base64, which `typo.assets.bytes` decodes.
+
+## Shared state
+
+`src/world.blood` is written by `tools/world.py`. Never edit it. A new shared type is one line in
+`tools/cells.txt` (`CellMyThing | typo.x.MyThing`, or `ChanMyThing | ...`). A new Rust `static` is one line in
+`tools/statics.txt` (`x.y.NAME | CellMyThing | <first value>`, handle `Flag`, `Counter` or `Signal` for those), then
+run `python3 tools/world.py` and write `pub const NAME: typo.world.CellMyThing = typo.world.X_Y_NAME` in the module.
+Where the first value needs the system, use an `Option` cell that starts as `Option.None` and fill it on first use.
+A `static` regex needs no cell: call `typo.rx.cached("...")` where it is used, and delete its TODO line.
+`thread_local!` values are plain cells too; say so in the handoff if two threads really used them separately.
+
+A thread body is a case of `typo.jobs.Job` (src/jobs.blood): add one case and one arm.
+
+`typo.crates.socket` is done: `Conn` and `WebSocket` are linear and one thread owns them at a time. `typo.edit.nfkc` has `nfkc`
+and `is_combining_mark`.
+
+## Text
+
+`typo.text` (src/text.blood) has Rust's `trim`, `trim_start`, `trim_end`, `words` (`split_whitespace`), `lines`, `find`,
+`split_once`, `rsplit_once`, `strip_prefix`, `strip_suffix` and `take_chars`, for Unicode and with `Option` results.
+Use it instead of writing these again.
 
 ## Traps
 
+- The version is `typo.VERSION`. A default provider reply is `typo.stream.Stream.default()`.
+- A stored callback is an enum of its known receivers with a `call`: see `typo.events.Callback`, `typo.agent.PermissionPrompter`,
+  `typo.bus.BusObserver`. A stored paint function is `typo.session_picker.HeadStyle`. Replace any `typo.rt.Callback` you meet the same way.
+- A Rust `static LazyLock<Regex>` is `typo.rx.cached("...")` (`cached_lite` for `regex_lite`). Libraries that are ready:
+  `typo.crates.{cmark, schema, glob, unicode, yaml, socket}`.
+- A server that watches signals spawns its own job, calls `typo.stop_on_signals` there and waits with `typo.await_signals`;
+  see `watch_signals` in src/acp_server.blood.
+
+- `std::env::current_exe` is `std.os.self_path()`.
+- `fs::canonicalize` is `typo.rt.canonicalize` and `env::current_dir` is `typo.rt.current_dir`. `Fs.resolve` also answers
+  for a path that does not exist.
+- A callback that `fails E` is refused (`undeclared_failure`) by a function that needs `std.tasks.Tasks`, so `typo.Sys`
+  leaves that service out. Start threads with `typo.rt.spawn`; the few functions that `scope` or `fork` name it themselves.
+- `std.sys.Fs.stat` and `Fs.exists` do not follow links. Rust's `metadata`, `is_dir`, `is_file` and `exists` do: use
+  `std.sys.Fs.stat_follow_os`.
 - `pub const`s hold no heap state. Zero-argument trailing closures are called `f() { ... }`.
 - A failing call takes a fallback directly: `call() ?? value`, not `(try call()) ?? value`.
 - Blood cannot edit an enum's content in place: `std.mem.replace` it out, change it, put it back.

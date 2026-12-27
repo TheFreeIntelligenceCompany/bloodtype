@@ -1,0 +1,273 @@
+namespace typo.freepi.spending
+
+priv fn model(id: str, access: str, section: str, unavailable: bool) -> typo.freepi.api.CatalogModel {
+    typo.freepi.api.CatalogModel {
+        id: id.clone(),
+        name: id.clone(),
+        display_name: .None,
+        section: .Some(section.clone()),
+        access: .Some(access.clone()),
+        tier: .None,
+        input_credits_per_mtok: .None,
+        output_credits_per_mtok: .None,
+        free: true,
+        note: .None,
+        unavailable,
+        vision: false,
+        usage_x: .None,
+        healthy: .None,
+        prompt_cache: .None,
+    }
+}
+
+priv fn parsed_error(code: str, move status: Option<u16>, move limit: Option<str>, move remaining: Option<i64>, message: str) -> typo.freepi.errors.ParsedFreePiError {
+    typo.freepi.errors.ParsedFreePiError {
+        status,
+        code: code.clone(),
+        message: message.clone(),
+        limit,
+        retry_after_seconds: .None,
+        remaining_credits_today: remaining,
+        lane: .None,
+        hourly_ceiling: .None,
+        server_wording: false,
+        reason: .None,
+        suggested_model: .None,
+    }
+}
+
+priv fn balances(move today: Option<i64>, move bonus: Option<i64>, move premium: Option<i64>) -> typo.freepi.spending.Balances {
+    typo.freepi.spending.Balances { remaining_credits_today: today, bonus_credits: bonus, premium_credits: premium }
+}
+
+priv fn empty_balances() -> typo.freepi.spending.Balances { balances(.None, .None, .None) }
+
+priv fn target(provider: str, id: str) -> Option<(str, str)> { .Some((provider.clone(), id.clone())) }
+
+priv fn refusal(suggested: str) -> typo.freepi.errors.ParsedFreePiError needs { typo.Sys } {
+    let body = r#"503: {"code":"no_serving_step","message":"no route","reason":"route_unavailable","suggested_model":""#
+    body.push(suggested)
+    body.push(r#""}"#)
+    let parsed = typo.freepi.errors.parse_provider_error(body)
+    assert parsed.is_some()
+    match move parsed { .Some(e) => e, .None => parsed_error("", .None, .None, .None, "") }
+}
+
+priv fn queue_line(queue: typo.world.CellRpcQueues, line: str, delivery: str) needs { typo.Sys } fails { typo.Error } {
+    queue.with { mut q =>
+        let images: Vec<typo.json.Value> = []
+        q.push_user((line.clone(), images), typo.json.of(delivery.clone()))?
+    }?
+}
+
+test "slash_prompts_and_queued_followups_cannot_skip_price_checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Rust runs this in a child process with a clean environment; each test here has its own world.
+        let root = std.test.TempDir.with_prefix("typo-spending-")?.keep()
+        typo.rt.with_world { mut w =>
+            let env: Map<str, str> = Map.new()
+            env.insert("HOME", root.clone())
+            env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+            env.insert("TYPO_AGENT_DIR", root.clone())
+            w.env = env
+        }
+        std.sys.Fs.create_dir(std.path.join(root, "prompts"))?
+        let file = std.path.join(root, "prompts/review.md")
+        let detail = std.text.repeat("detail ", 6000)
+        std.sys.write_text(file, "/Review $$1\n$detail")?
+        let args = typo.Args { offline: true, no_extensions: true }
+        let agent = typo.agent.Agent.load(args, .None)?
+        agent.set_interactive_prompt_available(true)
+        let entry = typo.freepi.catalog.fallback_model(typo.freepi.DEFAULT_BASE_URL, .None)
+        entry.put("freepiTier", "premium")
+        entry.put("freepiAccess", "premium_only")
+        let _ = entry.remove("freepiInputCreditsPerMtok")
+        agent.connection = .Some(typo.connection.Connection.catalog_model(entry, agent.prompt_resources.providers)?)
+        let sink = typo.events.Events.terminal(false, false, false)
+        let images: Vec<typo.json.Value> = []
+        let prepared = agent.prepare_interactive_prompt(("/review file", images), mut sink)?
+        assert prepared.is_some()
+        let expanded = ""
+        if prepared is .Some((text, _)) { expanded = text.clone() }
+        assert expanded.starts_with("/Review file")
+        assert input_tokens(agent, expanded) > input_tokens(agent, "/review file") + 10_000
+        let refused = try check(mut agent, mut expanded, sink)
+        assert refused is .Err(_)
+        if refused is .Err(e) { assert e.message.contains("credit rates") }
+        agent.args.offline = false
+        let queue = typo.world.CellRpcQueues.new(typo.rpc.Queues {
+            steer: std.VecDeque.new(),
+            follow: std.VecDeque.new(),
+            modes: typo.rpc.QueueModes { all_steer: false, all_follow: false },
+            next_turn_custom: [],
+            deferred_custom: [],
+        })
+        sink.queue = .Some(queue)
+        sink.set_editor_cursor("keep ", "typing")
+        queue_line(queue, "/review file", "steer")?
+        queue_line(queue, "then summarize", "followUp")?
+        assert agent.dequeue_checked(sink, false)?.is_empty()
+        assert sink.draft_handle().with { mut d => d.declined_prompts.clone() } == ["/review file"]
+        assert agent.dequeue_checked(sink, true)?.is_empty()
+        assert queue.with { mut q => q.restore() }.is_empty()
+        let declined = sink.draft_handle().with { mut d => d.declined_prompts.clone() }
+        assert declined == ["/review file", "then summarize"]
+        let before = sink.draft_handle().with { mut d => d.before.clone() }
+        let after = sink.draft_handle().with { mut d => d.after.clone() }
+        assert before == "keep " && after == "typing"
+
+        let connection = std.mem.replace(mut agent.connection, Option.None)
+        assert connection.is_some()
+        if move connection is .Some(c) {
+            c.descriptor.put("freepiTier", "free")
+            c.descriptor.put("freepiAccess", "free_unlimited")
+            agent.connection = .Some(c)
+        }
+        queue_line(queue, "/review file", "followUp")?
+        let accepted = agent.dequeue_checked(sink, true)?
+        assert accepted.len() == 1
+        let matched = false
+        if accepted.len() == 1 {
+            match accepted[0] {
+                .User((text, _)) => { matched = text == expanded }
+                _ => {}
+            }
+        }
+        assert matched
+        std.sys.Fs.remove_tree(root)?
+    } }
+}
+
+test "missing_access_metadata_is_not_an_unlimited_model" {
+    let accesses: Vec<Option<str>> = [.None, .Some("unrecognized")]
+    for access in accesses {
+        assert saved_decision(consent_key(access.clone(), true), empty_balances()) == SavedDecision.Unknown
+    }
+    assert saved_decision(consent_key(.Some("free_unlimited"), true), empty_balances()) == SavedDecision.NoPrompt
+}
+
+test "cached_free_list_needs_its_own_premium_credit_decision" {
+    assert consent_key(.Some("free"), true) == Option.Some("saved_free")
+    assert consent_key(.Some("free"), true) != consent_key(.Some("free"), false)
+    assert consent_key(.Some("free_unlimited"), true) == Option.None
+    assert consent_key(.Some("premium_only"), true) == Option.Some("premium_only")
+    let b = balances(.Some(3_000), .Some(20), .Some(800))
+    assert saved_decision(.Some("free"), b) == SavedDecision.NoPrompt
+    assert saved_decision(.Some("saved_free"), b) == SavedDecision.Ask { credits: 800 }
+    assert saved_decision(.Some("saved_free"), empty_balances()) == SavedDecision.Unknown
+}
+
+test "cached_catalog_preserves_pricing_for_turn_estimates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let paid = model("paid", "premium_only", "main", false)
+        paid.tier = .Some("premium")
+        paid.input_credits_per_mtok = .Some(20_000.0)
+        paid.output_credits_per_mtok = .Some(100_000.0)
+        let descriptor = typo.freepi.catalog.catalog_model_to_json(typo.freepi.PROVIDER_ID, typo.freepi.DEFAULT_BASE_URL, paid)
+        assert descriptor.at("freepiInputCreditsPerMtok").as_f64() == paid.input_credits_per_mtok
+        assert descriptor.at("freepiOutputCreditsPerMtok").as_f64() == paid.output_credits_per_mtok
+    } }
+}
+
+test "unknown_balances_cannot_silently_authorize_saved_credit_use" {
+    for access in ["premium_only", "free"] {
+        assert saved_decision(.Some(access.clone()), empty_balances()) != SavedDecision.NoPrompt
+    }
+    assert saved_decision(.Some("free"), balances(.Some(0), .None, .None)) != SavedDecision.NoPrompt
+    assert saved_decision(.Some("free"), balances(.Some(2), .None, .None)) == SavedDecision.NoPrompt
+    assert saved_decision(.Some("free_unlimited"), empty_balances()) == SavedDecision.NoPrompt
+}
+
+test "saved_credit_stake_uses_only_the_wallet_the_model_would_draw" {
+    let b = balances(.Some(0), .Some(900), .Some(700))
+    assert saved_credit_stake(.Some("free"), b) == 900
+    assert saved_credit_stake(.Some("premium_only"), b) == 700
+    assert saved_credit_stake(.Some("free_unlimited"), b) == 0
+    assert saved_credit_stake(.Some("unknown"), b) == 0
+    assert saved_credit_stake(.Some("free"), empty_balances()) == 0
+    assert saved_credit_stake(.Some("premium_only"), empty_balances()) == 0
+}
+
+test "daily_allowance_prevents_a_bonus_credit_prompt" {
+    assert saved_credit_stake(.Some("free"), balances(.Some(1), .Some(99), .None)) == 0
+    assert saved_credit_stake(.Some("free"), balances(.Some(-1), .Some(99), .None)) == 99
+}
+
+test "percentage_boundary_is_strict_absolute_floor_is_inclusive_and_zero_never_prompts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let rates = typo.freepi.spending.Rates { input_credits_per_mtok: 1_000_000.0, output_credits_per_mtok: 0.0 }
+        assert !is_big_turn(100, rates, 1_000)
+        assert is_big_turn(101, rates, 1_000)
+        assert is_big_turn(2_500, rates, 1_000_000)
+        assert !is_big_turn(10_000, rates, 0)
+    } }
+}
+
+test "declined_or_dismissed_saved_credit_prompt_returns_editor_action" {
+    assert saved_credit_answer(.Some(USE_THEM.clone())) == Action.Send
+    assert saved_credit_answer(.Some(ALWAYS_USE_THEM.clone())) == Action.Send
+    assert saved_credit_answer(.Some(NOT_NOW.clone())) == Action.Edit
+    assert saved_credit_answer(.None) == Action.Edit
+    assert saved_credit_answer(.Some("unexpected")) == Action.Edit
+}
+
+test "daily_exhaustion_can_fall_back_to_unlimited_but_not_daily_allowance" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let models: Vec<typo.freepi.api.CatalogModel> = [model("unlimited", "free_unlimited", "main", false), model("daily", "free", "main", false)]
+        let err = parsed_error("daily_cap", .Some(429), .None, .Some(0), "daily allowance used")
+        assert fallback_from(models, err, "daily") == target(typo.freepi.PROVIDER_ID, "unlimited")
+        assert fallback_from(models, err, "unlimited") == Option.None
+        assert fallback_from(models, err, typo.freepi.fusion.ID) == Option.None
+        assert compact_free_model(models, "daily") == target(typo.freepi.PROVIDER_ID, "unlimited")
+        assert compact_free_model(models, "unlimited") == target(typo.freepi.PROVIDER_ID, "daily")
+    } }
+}
+
+test "paid_refusal_uses_unlimited_first_then_daily_only_with_remaining_allowance" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let models: Vec<typo.freepi.api.CatalogModel> = [model("daily", "free", "main", false)]
+        let err = parsed_error("premium_allowance", .Some(402), .None, .Some(3), "premium credits required")
+        assert fallback_from(models, err, "premium") == target(typo.freepi.PROVIDER_ID, "daily")
+        let exhausted = parsed_error("insufficient_credits", .Some(402), .None, .Some(0), "credits required")
+        assert fallback_from(models, exhausted, "premium") == Option.None
+        let daily_cap = parsed_error("daily_cap", .Some(429), .None, .Some(3), "daily cap")
+        assert fallback_from(models, daily_cap, "premium") == Option.None
+    } }
+}
+
+test "fallback_classifies_structured_paid_refusals_and_rejects_account_walls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let models: Vec<typo.freepi.api.CatalogModel> = [model("unlimited", "free_unlimited", "main", false)]
+        let paid_text = parsed_error("unknown", .Some(403), .Some("free_spend_stop"), .None, "blocked")
+        assert fallback_from(models, paid_text, "premium") == target(typo.freepi.PROVIDER_ID, "unlimited")
+        let paid_message = parsed_error("unknown", .Some(429), .None, .None, "premium credits required")
+        assert fallback_from(models, paid_message, "premium") == target(typo.freepi.PROVIDER_ID, "unlimited")
+        for code in ["hourly_ceiling", "global_cap", "context_ceiling", "concurrent_session"] {
+            let blocked = parsed_error(code, .Some(429), .None, .None, "try later")
+            assert fallback_from(models, blocked, "premium") == Option.None
+        }
+    } }
+}
+
+test "a_model_without_a_route_offers_only_a_listed_free_suggestion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let models: Vec<typo.freepi.api.CatalogModel> = [model("spare", "free_unlimited", "main", false), model("paid", "premium_only", "main", false)]
+        assert fallback_from(models, refusal("spare"), "daily") == target(typo.freepi.PROVIDER_ID, "spare")
+        assert fallback_from(models, refusal("paid"), "daily") == Option.None
+    } }
+}
+
+test "fallback_skips_unavailable_private_and_current_groups_and_keeps_provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let models: Vec<typo.freepi.api.CatalogModel> = [
+            model("main-unlimited", "free_unlimited", "main", true),
+            model("private-unlimited", "free_unlimited", "private", false),
+            model("defense-unlimited", "free_unlimited", "defense", false),
+            model("daily", "free", "main", false),
+        ]
+        let daily = parsed_error("daily_cap", .Some(429), .None, .Some(0), "daily cap")
+        assert fallback_from(models, daily, "daily") == target(typo.freepi.DEFENSE_PROVIDER_ID, "defense-unlimited")
+        let paid = parsed_error("insufficient_credits", .Some(402), .None, .Some(5), "premium credits")
+        assert fallback_from(models, paid, "defense-unlimited") == target(typo.freepi.PROVIDER_ID, "daily")
+    } }
+}

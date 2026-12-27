@@ -1,13 +1,36 @@
+/// Agent-turn retry policy and provider error patterns from Pi 1.0 (MIT).
 namespace typo.retry
 
-// TODO static PERMANENT: typo.world.CellRxRegex
+const PERMANENT: str = r"(?i)GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota exceeded|billing|subscription_sharing_usage_limit_exceeded|context length|context window|too many input tokens|prompt is too long"
 
-// TODO static TRANSIENT: typo.world.CellRxRegex
+const TRANSIENT: str = r"(?i)overloaded|currently experiencing high demand|rate.?limit|too many requests|429|500|502|503|504|520|524|service.?unavailable|server.?error|internal.?error|provider.?returned.?error|exceeded request buffer limit while retrying upstream|network.?error|connection.?error|connection.?refused|connection.?lost|curl: \((?:5|6|7|16|18|28|35|52|55|56|92)\)|other side closed|fetch failed|getaddrinfo|ENOTFOUND|EAI_AGAIN|upstream.?connect|reset before headers|socket hang up|socket connection was closed|timed? out|timeout|terminated|websocket.?closed|websocket.?error|ended without|stream ended before message_stop|stream ended before a terminal response event|http2 request did not get a response|retry delay|you can retry your request|try your request again|please retry your request|ResourceExhausted|subscription_sharing_usage_unavailable|subscription_sharing_user_unavailable"
 
-// TODO static SLOW_DOWN: typo.world.CellRxRegex
+/// Tries when told to slow down while agents share one account's limit.
+const CROWD_RETRIES: u32 = 8
+
+const SLOW_DOWN: str = r"(?i)rate.?limit|too many requests|429"
+
+/// Whether `pattern`, one of the constants above, occurs in `text`.
+// ponytail: compiles on each call, on the error path only; use `typo.rx.cached` once it exists.
+priv fn found(pattern: str, text: str) -> bool {
+    match try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) {
+        .Ok(matcher) => regex.is_match(matcher, text)
+        .Err(_) => {
+            assert false
+            false
+        }
+    }
+}
 
 /// Whether trying again can help with this error.
-pub fn retryable(error: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn retryable(error: str) -> bool needs { typo.Sys } {
+    // A TIMP answer that broke off is repeated whatever the text says: its key prevents a second payment.
+    error.starts_with(typo.timp.BROKE_OFF)
+        || (!typo.freepi.errors.is_non_retryable_freepi_error(error)
+            && !error.starts_with(typo.timp.FINAL)
+            && !found(PERMANENT, error)
+            && found(TRANSIENT, error))
+}
 
 pub struct Retry {
     enabled: typo.resources.EnabledSetting
@@ -22,13 +45,41 @@ pub struct Retry {
     in_line: bool
 }
 
-pub fn Retry.load(effective: typo.json.Value, move enabled: typo.resources.EnabledSetting) -> typo.retry.Retry needs { typo.Sys } { typo.todo() }
+pub fn Retry.load(effective: typo.json.Value, move enabled: typo.resources.EnabledSetting) -> typo.retry.Retry needs { typo.Sys } {
+    Retry {
+        enabled: move enabled,
+        max: effective.at("maxRetries").as_u32() ?? 3,
+        base: effective.at("baseDelayMs").as_u64() ?? 2000,
+        cap: effective.at("maxAgentDelayMs").as_u64() ?? 60000,
+        crowd: effective.at("maxRetries").as_u32() ?? CROWD_RETRIES,
+        in_subagent: typo.rt.var(typo.subagent.ENV_SUBAGENT_DEPTH) is .Some(_),
+        agents_running: false,
+        in_line: false,
+    }
+}
 
 /// How many times a failed request is tried again.
-pub fn Retry.attempts(this: typo.retry.Retry) -> u32 { typo.todo() }
+pub fn Retry.attempts(this: typo.retry.Retry) -> u32 needs { typo.Sys } {
+    if this.enabled.get() { this.max } else { 0 }
+}
+
+priv fn crowded(this: Retry, error: str) -> bool needs { typo.Sys } {
+    (this.in_subagent || this.agents_running) && this.attempts() > 0 && found(SLOW_DOWN, error)
+}
 
 /// How many times a request that failed with this error is tried again.
-pub fn Retry.tries(this: typo.retry.Retry, error: str) -> u32 needs { typo.Sys } { typo.todo() }
+pub fn Retry.tries(this: typo.retry.Retry, error: str) -> u32 needs { typo.Sys } {
+    if crowded(this, error) { this.crowd } else { this.attempts() }
+}
 
-pub fn Retry.delay(this: typo.retry.Retry, completed: u32, error: str) -> Option<u64> needs { typo.Sys } { typo.todo() }
-
+pub fn Retry.delay(this: typo.retry.Retry, completed: u32, error: str) -> Option<u64> needs { typo.Sys } {
+    if completed >= this.tries(error) || !retryable(error) { return .None }
+    let doublings = if this.in_line && crowded(this, error) { 0u32 } else { completed }
+    let factor = if doublings < 64 { 1u64 << doublings.to_u64() } else { std.u64.MAX }
+    let delay = std.num.min<u64>(this.base.saturating_mul(factor), this.cap)
+    if !crowded(this, error) { return .Some(delay) }
+    // Spread over half to one and a half times the delay, so that they do not all return at once.
+    let random = (try std.sys.Random.bytes(2)).ok() ?? [0u8, 0u8]
+    let spread = random[0].to_u64() + random[1].to_u64() * 256
+    .Some(delay / 2 + delay.saturating_mul(spread) / 65535)
+}

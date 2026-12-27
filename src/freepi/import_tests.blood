@@ -1,0 +1,235 @@
+namespace typo.freepi.import
+
+priv fn temp_base(name: str) -> str needs { typo.Sys } {
+    let tmp = typo.rt.var("TMPDIR") ?? "/tmp"
+    std.path.join(tmp, "typo-$name-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } { assert (try std.sys.Fs.make_dir_all(path)).is_ok() }
+priv fn write(path: str, text: str) needs { std.sys.Fs } { assert (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok() }
+priv fn remove(path: str) needs { std.sys.Fs } { assert (try std.sys.Fs.remove_tree(path)).is_ok() }
+
+priv fn line(kind: str, id: str, cwd: str, move content: str) -> str {
+    let message = typo.json.object()
+    message.put("content", move content)
+    let o = typo.json.object()
+    o.put("type", kind.clone())
+    o.put("sessionId", id.clone())
+    o.put("cwd", cwd.clone())
+    o.put("message", move message)
+    "${o.dump()}\n"
+}
+
+priv fn history_home(name: str) -> (str, str, str) needs { typo.Sys } {
+    let base = temp_base("history-list-$name")
+    make_dir(std.path.join(base, "project"))
+    let project = canonical(std.path.join(base, "project")) ?? ""
+    assert !project.is_empty()
+    (base.clone(), std.path.join(base, "home"), project)
+}
+
+priv fn memory(raw: str) -> History { History.memory(std.bytes.of_str(raw)) }
+
+/// The `message` of each `message` entry, newest first.
+priv fn messages(path: str) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let out: Vec<typo.json.Value> = []
+    let loaded = try typo.session.Session.read_export(path.clone())
+    assert loaded is .Ok(_)
+    if loaded is .Ok(session) {
+        for e in session.branch_entries() {
+            if e.at("type").is("message") { out.push(e.at("message").value()) }
+        }
+    }
+    out
+}
+
+test "source_names_are_explicit" {
+    assert Source.parse("claude") == .Some(Source.Claude)
+    assert Source.parse("codex") == .Some(Source.Codex)
+    assert Source.parse("opencode") == .Some(Source.OpenCode)
+    assert Source.parse("all") == .None
+    assert Source.Claude.label() == "Claude Code"
+}
+
+test "parses_real_claude_jsonl_message_shape" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let raw = r#"{"type":"user","sessionId":"abc","cwd":"/project","message":{"content":[{"type":"text","text":"你好 — keep Unicode"}]}}"#
+        let history = memory(raw)
+        let done = try json_events(.Claude, mut history)
+        assert done is .Ok(_)
+        if done is .Ok(events) {
+            assert events.kept.len() == 1
+            assert events.kept.get(0) is .Some(e) && e.text == "你好 — keep Unicode"
+        }
+    } }
+}
+
+test "parses_real_codex_response_item_shape" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let raw = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#
+        let history = memory(raw)
+        let done = try json_events(.Codex, mut history)
+        assert done is .Ok(_)
+        if done is .Ok(events) {
+            assert events.kept.len() == 1
+            assert events.kept.get(0) is .Some(e) && e.role == "assistant"
+        }
+    } }
+}
+
+test "a_history_that_opens_with_a_large_record_is_still_listed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_base("import-large")
+        make_dir(dir)
+        let path = std.path.join(dir, "big.jsonl")
+        let big = ""
+        for _i in 0..400_000 { big.push("x") }
+        let first = line("user", "abc", "/project", big.clone())
+        let second = line("user", "abc", "/project", "hello")
+        write(path, "$first$second")
+        assert (try metadata(.Claude, path)) is .Ok((id, cwd)) && id == "abc" && cwd == "/project"
+        assert first_message(.Claude, path).starts_with("xxx")
+        remove(dir)
+    } }
+}
+
+test "redacts_common_credentials_before_truncating_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let text = "api_key= sk-ant-"
+        let secret = text.clone()
+        for _i in 0..32 { secret.push("A") }
+        let got = redact(secret)
+        assert !got.contains("sk-ant-")
+        assert got.contains("[REDACTED]")
+    } }
+}
+
+test "imports_a_real_claude_transcript_into_a_native_session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let base = temp_base("history-import")
+        let project = std.path.join(base, "project")
+        let sessions = std.path.join(base, "sessions")
+        make_dir(project)
+        let root = canonical(project) ?? ""
+        assert !root.is_empty()
+        let history = std.path.join(base, "history.jsonl")
+        let one = line("user", "source-id", root, "你好")
+        let two = typo.json.parse(r#"{"type":"assistant","sessionId":"source-id","cwd":"","message":{"content":[{"type":"text","text":"世界"}]}}"#) ?? typo.json.Value.Null
+        two.put("cwd", root.clone())
+        write(history, "$one${two.dump()}\n")
+        let reference = SessionRef {
+            source: .Claude,
+            path: history.clone(),
+            id: "source-id",
+            cwd: root.clone(),
+            modified: typo.rt.SystemTime.now(),
+            first: "",
+        }
+        let done = try import(reference, root, sessions)
+        assert done is .Ok(_)
+        if done is .Ok((session, left_out)) {
+            assert left_out == 0
+            assert (try std.sys.Fs.exists(session.path)).ok() == .Some(true)
+            let found = messages(session.path)
+            assert found.len() == 2
+            assert found[0].at("content").is("世界")
+            assert found[1].at("content").is("你好")
+        }
+        remove(base)
+    } }
+}
+
+test "a_long_history_keeps_its_newest_messages_and_counts_the_rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let raw = ""
+        for n in 0..MAX_EVENTS + 3 {
+            raw.push("{\"type\":\"user\",\"message\":{\"content\":\"question $n\"}}\n")
+        }
+        let history = memory(raw)
+        let done = try json_events(.Claude, mut history)
+        assert done is .Ok(_)
+        if done is .Ok(events) {
+            assert events.kept.len() == MAX_EVENTS && events.left_out == 3
+            assert events.kept.get(0) is .Some(first) && first.text == "question 3"
+            assert events.kept.get(MAX_EVENTS - 1) is .Some(last) && last.text == "question ${MAX_EVENTS + 2}"
+        }
+    } }
+}
+
+test "a_history_over_8_mb_is_listed_and_imported_to_its_end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (base, home, project) = history_home("large")
+        let dir = std.path.join(std.path.join(home, ".claude/projects"), claude_folder(project))
+        make_dir(dir)
+        let raw = line("user", "big", project, "first")
+        // Nine lines under the line limit, then one over it.
+        let long = ""
+        for _i in 0..MAX_LINE - 1_000 { long.push("x") }
+        for _i in 0..9 { raw.push(line("progress", "big", project, long.clone())) }
+        let over = ""
+        for _i in 0..MAX_LINE { over.push("y") }
+        raw.push(line("user", "big", project, over.clone()))
+        raw.push(line("assistant", "big", project, "last"))
+        write(std.path.join(dir, "big.jsonl"), raw)
+        let listed = try list(.Claude, project, home)
+        assert listed is .Ok(_)
+        if listed is .Ok(found) {
+            assert found.len() == 1
+            let done = try import(found[0], project, std.path.join(base, "sessions"))
+            assert done is .Ok(_)
+            if done is .Ok((session, _)) {
+                let found = messages(session.path)
+                assert found.len() == 2
+                assert found[0].dump().contains("last")
+            }
+        }
+        remove(base)
+    } }
+}
+
+test "lists_a_claude_transcript_whose_first_line_has_no_cwd" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (base, home, project) = history_home("claude")
+        let dir = std.path.join(std.path.join(home, ".claude/projects"), claude_folder(project))
+        make_dir(dir)
+        let first = r#"{"type":"last-prompt","sessionId":"source-id"}"#
+        let second = line("user", "source-id", project, "hi")
+        write(std.path.join(dir, "source-id.jsonl"), "$first\n$second")
+        let listed = try list(.Claude, project, home)
+        assert listed is .Ok(_)
+        if listed is .Ok(found) {
+            assert found.len() == 1
+            assert found[0].id == "source-id"
+            assert found[0].first == "hi"
+        }
+        remove(base)
+    } }
+}
+
+test "lists_a_codex_session_behind_hundreds_from_other_projects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (base, home, project) = history_home("codex")
+        let root = std.path.join(home, ".codex/sessions")
+        let day = std.path.join(root, "2026/12/23")
+        make_dir(day)
+        for n in 0..501u64 { write(std.path.join(root, "rollout-$n.jsonl"), meta("other", "/elsewhere")) }
+        write(std.path.join(day, "rollout-mine.jsonl"), meta("mine", project))
+        let listed = try list(.Codex, project, home)
+        assert listed is .Ok(_)
+        if listed is .Ok(found) {
+            assert found.len() == 1
+            assert found[0].id == "mine"
+        }
+        remove(base)
+    } }
+}
+
+priv fn meta(id: str, cwd: str) -> str {
+    let payload = typo.json.object()
+    payload.put("id", id.clone())
+    payload.put("cwd", cwd.clone())
+    let o = typo.json.object()
+    o.put("type", "session_meta")
+    o.put("payload", move payload)
+    "${o.dump()}\n"
+}

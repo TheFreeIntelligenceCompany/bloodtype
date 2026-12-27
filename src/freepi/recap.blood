@@ -1,5 +1,13 @@
 namespace typo.freepi.recap
 
+priv const REQUEST_TIMEOUT_SECS: u64 = 4
+priv const QUIT_WINDOW_SECS: u64 = 60
+priv const MAX_RESPONSE_BYTES: u64 = 49152
+priv const MAX_LINES: u64 = 7
+priv const MAX_BODY_LINES: u64 = 5
+priv const MAX_LINE_BYTES: u64 = 256
+priv const MAX_CARD_BYTES: u64 = 1024
+
 @derive(Eq, Show) pub struct Key {
     base: str
     user: str
@@ -25,21 +33,392 @@ pub struct Current {
     cancellation: Option<typo.provider.Cancellation>
 }
 
-// TODO static CURRENT: typo.world.CellOptionTypoWorldCellFreepiRecapCurrent
+pub const CURRENT: typo.world.CellOptionTypoWorldCellFreepiRecapCurrent = typo.world.FREEPI_RECAP_CURRENT
 
-pub const REQUEST_GATE: typo.world.CellOptionTypoWorldCell = typo.world.CellOptionTypoWorldCell { id: 1 }
+pub const REQUEST_GATE: typo.world.CellOptionTypoWorldCell = typo.world.FREEPI_RECAP_REQUEST_GATE
+
+/// The background threads of this module.
+pub enum Job {
+    Fetch(typo.freepi.recap.Key, str, u64)
+    Post(typo.freepi.recap.Key, str, u64, typo.freepi.recap.Event, bool)
+}
+
+pub fn run_job(move job: typo.freepi.recap.Job) needs { typo.Sys } {
+    match move job {
+        .Fetch(key, agent_dir, generation) => fetch_recap(key, agent_dir, generation)
+        .Post(key, agent_dir, generation, event, allow_shutdown) => post_event(key, agent_dir, generation, event, allow_shutdown)
+    }
+}
+
+priv fn spawn_job(move job: typo.freepi.recap.Job) needs { typo.Sys } {
+    let _ = typo.rt.spawn(typo.jobs.Job.FreepiRecap(move job))
+}
+
+priv fn event_name(event: typo.freepi.recap.Event) -> str {
+    match event {
+        .Shown => "shown"
+        .Dismissed => "dismissed"
+        .Quit => "quit"
+        .Launch => "launch"
+    }
+}
+
+priv fn new_current() -> typo.freepi.recap.Current {
+    typo.freepi.recap.Current {
+        key: Option.None,
+        agent_dir: Option.None,
+        generation: 0,
+        active: false,
+        lines: [],
+        shown_at: Option.None,
+        launched_at: Option.None,
+        dismissed: false,
+        cancellation: Option.None,
+    }
+}
+
+priv fn current() -> typo.world.CellFreepiRecapCurrent needs { typo.Sys } {
+    CURRENT.with { mut slot =>
+        match slot {
+            .Some(cell) => cell
+            .None => {
+                let cell = typo.world.CellFreepiRecapCurrent.new(new_current())
+                slot = .Some(cell)
+                cell
+            }
+        }
+    }
+}
+
+priv fn request_gate() -> typo.world.Cell needs { typo.Sys } {
+    REQUEST_GATE.with { mut slot =>
+        match slot {
+            .Some(cell) => cell
+            .None => {
+                let cell = typo.world.Cell.new(())
+                slot = .Some(cell)
+                cell
+            }
+        }
+    }
+}
+
+priv fn valid_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for b in std.bytes.of_str(value) {
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+priv fn valid_base(base: str) -> bool {
+    let .Ok(url) = try std.url.parse(base) else { return false }
+    (url.scheme == "http" || url.scheme == "https")
+        && !url.host.is_empty()
+        && url.username().is_empty()
+        && url.password().is_empty()
+        && url.query.is_none()
+        && url.fragment.is_none()
+}
+
+priv fn eligible(online: bool, kind: typo.freepi.credentials.TokenKind, move subject: Option<str>, user: str) -> bool {
+    let same = match subject { .Some(s) => s == user, .None => false }
+    online && kind == typo.freepi.credentials.TokenKind.User && valid_id(user) && same
+}
+
+priv fn next_generation(n: u64) -> u64 {
+    if n == std.u64.MAX { 1 } else { n + 1 }
+}
+
+priv fn abort_request(mut state: typo.freepi.recap.Current) needs { typo.Sys } {
+    if std.mem.replace(mut state.cancellation, Option.None) is .Some(cancel) { cancel.abort() }
+}
 
 /// Begin at most one background fetch for the verified user and Typo session.
-pub fn start(user_id: str, session_id: str) needs { typo.Sys } { typo.todo() }
+pub fn start(user_id: str, session_id: str) needs { typo.Sys } {
+    if !valid_id(user_id) || !valid_id(session_id) || !typo.process_env.model_network_enabled() {
+        shutdown(false)
+        return
+    }
+    let base = typo.freepi.base_url()
+    let found = try typo.resources.agent_dir()
+    let .Ok(agent_dir) = move found else {
+        shutdown(false)
+        return
+    }
+    if !valid_base(base) {
+        shutdown(false)
+        return
+    }
+    let key = Key { base, user: user_id.clone(), session: session_id.clone() }
+    let started: Option<(u64, bool)> = current().with { mut state =>
+        let same_key = match state.key { .Some(k) => k == key, .None => false }
+        let same_dir = match state.agent_dir { .Some(d) => d == agent_dir, .None => false }
+        if state.active && same_key && same_dir { Option.None } else {
+            abort_request(mut state)
+            let had_lines = !state.lines.is_empty()
+            state.generation = next_generation(state.generation)
+            state.key = .Some(key.clone())
+            state.agent_dir = .Some(agent_dir.clone())
+            state.active = true
+            state.lines.clear()
+            state.shown_at = Option.None
+            state.launched_at = Option.None
+            state.dismissed = false
+            Option.Some((state.generation, had_lines))
+        }
+    }
+    let .Some((generation, had_lines)) = started else { return }
+    if had_lines { typo.freepi.bump_ui_revision() }
+    spawn_job(Job.Fetch(key, agent_dir, generation))
+}
 
 /// Return the optional, sanitized lines for the active account/session.
-pub fn lines() -> Option<Vec<str>> needs { typo.Sys } { typo.todo() }
+pub fn lines() -> Option<Vec<str>> needs { typo.Sys } {
+    current().with { mut state =>
+        if state.active && !state.lines.is_empty() { Option.Some(state.lines.clone()) } else { Option.None }
+    }
+}
 
 /// Dismiss the visible card and report the event once.
-pub fn dismiss() needs { typo.Sys } { typo.todo() }
+pub fn dismiss() needs { typo.Sys } {
+    let taken: Option<(typo.freepi.recap.Key, str, u64)> = current().with { mut state =>
+        if !state.active || state.dismissed || state.shown_at.is_none() { Option.None } else {
+            match (state.key.clone(), state.agent_dir.clone()) {
+                (.Some(key), .Some(dir)) => {
+                    state.dismissed = true
+                    state.lines.clear()
+                    Option.Some((key, dir, state.generation))
+                }
+                _ => Option.None
+            }
+        }
+    }
+    let .Some((key, dir, generation)) = taken else { return }
+    typo.freepi.bump_ui_revision()
+    spawn_job(Job.Post(key.clone(), dir.clone(), generation, Event.Dismissed, false))
+}
+
+priv struct Stopped {
+    key: typo.freepi.recap.Key
+    dir: Option<str>
+    generation: u64
+    post_quit: bool
+    had_lines: bool
+}
+
+priv fn stop_current(mut state: typo.freepi.recap.Current, quit: bool) -> Option<Stopped> needs { typo.Sys } {
+    if !state.active {
+        if !quit {
+            abort_request(mut state)
+            state.generation = next_generation(state.generation)
+            state.key = Option.None
+            state.agent_dir = Option.None
+        }
+        return Option.None
+    }
+    let .Some(key) = state.key.clone() else { return Option.None }
+    let post_quit = quit && quit_event_due(state.shown_at, state.launched_at, typo.rt.Instant.now())
+    let had_lines = !state.lines.is_empty()
+    state.active = false
+    state.lines.clear()
+    state.dismissed = true
+    abort_request(mut state)
+    let generation = state.generation
+    let dir = state.agent_dir.clone()
+    if !post_quit {
+        state.key = Option.None
+        state.agent_dir = Option.None
+    }
+    .Some(Stopped { key, dir, generation, post_quit, had_lines })
+}
 
 /// Stop on logout/session switch. `quit` is true only for an actual CLI quit.
-pub fn shutdown(quit: bool) needs { typo.Sys } { typo.todo() }
+pub fn shutdown(quit: bool) needs { typo.Sys } {
+    let stopped: Option<Stopped> = current().with { mut state => stop_current(mut state, quit) }
+    let .Some(s) = move stopped else { return }
+    if s.had_lines { typo.freepi.bump_ui_revision() }
+    if s.post_quit && s.dir is .Some(dir) {
+        spawn_job(Job.Post(s.key.clone(), dir.clone(), s.generation, Event.Quit, true))
+    }
+}
+
+priv fn quit_event_due(move shown_at: Option<typo.rt.Instant>, move launched_at: Option<typo.rt.Instant>, now: typo.rt.Instant) -> bool {
+    let since: Option<typo.rt.Instant> = if shown_at.is_some() { shown_at } else { launched_at }
+    match since {
+        .Some(at) => now.ns >= at.ns && now.ns - at.ns <= typo.rt.secs(QUIT_WINDOW_SECS).ns
+        .None => false
+    }
+}
+
+priv fn clear(generation: u64) needs { typo.Sys } {
+    current().with { mut state =>
+        if state.generation == generation {
+            state.key = Option.None
+            state.agent_dir = Option.None
+            state.active = false
+            state.lines.clear()
+            state.cancellation = Option.None
+        }
+    }
+}
+
+priv fn is_current(state: typo.freepi.recap.Current, key: typo.freepi.recap.Key, generation: u64, allow_shutdown: bool) -> bool {
+    let same = match state.key { .Some(k) => k == key, .None => false }
+    state.generation == generation && same && (state.active || allow_shutdown)
+}
+
+priv fn matches_current(key: typo.freepi.recap.Key, generation: u64, allow_shutdown: bool) -> bool needs { typo.Sys } {
+    current().with { mut state => is_current(state, key, generation, allow_shutdown) }
+}
+
+priv fn token_for_user(agent_dir: str, key: typo.freepi.recap.Key) -> Option<str> needs { typo.Sys } {
+    if !typo.process_env.model_network_enabled() || !valid_base(key.base) { return .None }
+    let .Some(credential) = typo.freepi.credentials.load_credential(agent_dir, key.base) else { return .None }
+    let kind = typo.freepi.credentials.token_kind(credential.token)
+    let subject = typo.freepi.credentials.jwt_sub(credential.token)
+    if eligible(true, kind, subject.clone(), key.user) { .Some(credential.token.clone()) } else { .None }
+}
+
+priv fn mark_launched(generation: u64) -> Option<typo.freepi.recap.Event> needs { typo.Sys } {
+    current().with { mut state =>
+        if !state.active || state.generation != generation || state.launched_at.is_some() { Option.None } else {
+            state.launched_at = .Some(typo.rt.Instant.now())
+            Option.Some(Event.Launch)
+        }
+    }
+}
+
+priv fn mark_shown(generation: u64, lines: Vec<str>) -> Option<typo.freepi.recap.Event> needs { typo.Sys } {
+    current().with { mut state =>
+        if !state.active || state.generation != generation || state.dismissed { Option.None } else {
+            state.shown_at = .Some(typo.rt.Instant.now())
+            state.lines = lines.clone()
+            Option.Some(Event.Shown)
+        }
+    }
+}
+
+priv fn fetch_recap(key: typo.freepi.recap.Key, agent_dir: str, generation: u64) needs { typo.Sys } {
+    let answered = request(key, agent_dir, generation, "GET", "/me/year-recap", Option.None, false)
+    let .Some(response) = move answered else { return }
+    if response.status < 200 || response.status >= 300 || response.body.len() > MAX_RESPONSE_BYTES { return }
+    let .Some(parsed) = parse_response(response.body) else { return }
+    if !matches_current(key, generation, false) || token_for_user(agent_dir, key).is_none() { return }
+    let control = match parsed.variant { .Some(v) => v == Variant.Control, .None => false }
+    let event: Option<typo.freepi.recap.Event> = if control {
+        let marked = mark_launched(generation)
+        if marked.is_none() { return }
+        marked
+    } else if parsed.show && !parsed.lines.is_empty() {
+        let marked = mark_shown(generation, parsed.lines)
+        if marked.is_none() { return }
+        marked
+    } else {
+        Option.None
+    }
+    if event is .Some(event) {
+        if event == Event.Shown { typo.freepi.bump_ui_revision() }
+        post_event(key, agent_dir, generation, event, false)
+    }
+}
+
+priv fn post_event(key: typo.freepi.recap.Key, agent_dir: str, generation: u64, event: typo.freepi.recap.Event, allow_shutdown: bool) needs { typo.Sys } {
+    let _ = request(key, agent_dir, generation, "POST", "/me/year-recap/event", .Some(event_body(event, key.session)), allow_shutdown)
+    if allow_shutdown { clear(generation) }
+}
+
+priv fn request(key: typo.freepi.recap.Key, agent_dir: str, generation: u64, method: str, path: str, move body: Option<str>, allow_shutdown: bool) -> Option<typo.freepi.http.HttpResponse> needs { typo.Sys } {
+    request_gate().with { mut _held => gated_request(key, agent_dir, generation, method, path, body.clone(), allow_shutdown) }
+}
+
+priv fn gated_request(key: typo.freepi.recap.Key, agent_dir: str, generation: u64, method: str, path: str, move body: Option<str>, allow_shutdown: bool) -> Option<typo.freepi.http.HttpResponse> needs { typo.Sys } {
+    if !matches_current(key, generation, allow_shutdown) { return .None }
+    let .Some(token) = token_for_user(agent_dir, key) else { return .None }
+    if !matches_current(key, generation, allow_shutdown) { return .None }
+    let cancellation = typo.provider.Cancellation.r#with_timeout(typo.rt.secs(REQUEST_TIMEOUT_SECS))
+    let held = current().with { mut state =>
+        if !is_current(state, key, generation, allow_shutdown) { false } else {
+            state.cancellation = .Some(cancellation.clone())
+            true
+        }
+    }
+    if !held { return .None }
+    let base = key.base.clone()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    let request = typo.freepi.http.HttpRequest {
+        method: method.clone(),
+        url: "$base$path",
+        bearer: .Some(token),
+        headers: [("x-client-name", typo.freepi.CLIENT_NAME.clone())],
+        body,
+        timeout_secs: REQUEST_TIMEOUT_SECS,
+        follow_redirects: false,
+    }
+    let sent: Result<typo.freepi.http.HttpResponse, typo.Error> = try typo.freepi.http.send_cancellable(request) { => cancellation.aborted() }
+    current().with { mut state =>
+        if state.generation == generation { state.cancellation = Option.None }
+    }
+    match move sent {
+        .Ok(response) => .Some(response)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_response(body: str) -> Option<typo.freepi.recap.ParsedResponse> needs { typo.Sys } {
+    if body.len() > MAX_RESPONSE_BYTES { return .None }
+    let parsed = try typo.json.parse(body)
+    let .Ok(response) = move parsed else { return .None }
+    let .Some(show) = response.at("show").as_bool() else { return .None }
+    let variant: Option<typo.freepi.recap.Variant> = match response.at("variant").as_str() {
+        .Some(name) => {
+            if name == "control" { Option.Some(Variant.Control) }
+            else if name == "treatment" { Option.Some(Variant.Treatment) }
+            else { return .None }
+        }
+        .None => Option.None
+    }
+    let lines: Vec<str> = if show && response.at("card").is_object() { card_lines(response.at("card").value()) } else { [] }
+    .Some(ParsedResponse { show, variant, lines })
+}
+
+priv fn add_line(mut lines: Vec<str>, raw: str) needs { typo.Sys } {
+    let bytes: u64 = 0
+    for l in lines { bytes += l.len() }
+    if lines.len() == MAX_LINES || bytes >= MAX_CARD_BYTES { return }
+    let clean = typo.freepi.ads.redact_secrets(raw)
+    let clean = typo.interactive.strip_ansi_and_controls(clean, false)
+    let limit = std.num.min(MAX_LINE_BYTES, MAX_CARD_BYTES - bytes)
+    let end: u64 = 0
+    while end < clean.len() {
+        let next = end + 1
+        while next < clean.len() && !clean.is_char_boundary(next) { next += 1 }
+        if next > limit { break }
+        end = next
+    }
+    let line = typo.text.trim(clean[..end].clone())
+    if !line.is_empty() { lines.push(line) }
+}
+
+priv fn card_lines(card: typo.json.Value) -> Vec<str> needs { typo.Sys } {
+    let lines: Vec<str> = []
+    if card.at("title").as_str() is .Some(title) { add_line(mut lines, title) }
+    let seen: u64 = 0
+    for line in card.at("lines").members() {
+        if seen == MAX_BODY_LINES { break }
+        seen += 1
+        if line.as_str() is .Some(text) { add_line(mut lines, text) }
+    }
+    if card.at("dismiss_hint").as_str() is .Some(hint) { add_line(mut lines, hint) }
+    lines
+}
+
+priv fn event_body(event: typo.freepi.recap.Event, session_id: str) -> str {
+    let o = typo.json.object()
+    o.put("event", event_name(event))
+    o.put("session_id", session_id.clone())
+    o.dump()
+}
 
 pub struct ParsedResponse {
     show: bool

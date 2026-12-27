@@ -16,10 +16,16 @@ pub shareable extern service Posix {
     fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup";
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
+    /// Renames without replacing: `renamex_np` on macOS, `renameat2` on Linux.
+    fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+    fn renameat2(fromfd: i32, from: std.ffi.CStr, tofd: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access";
 }
 
 /// All shared state. One owner at a time holds it, for a few instructions.
 pub struct World {
+    /// The active theme's colours; see `typo.canvas`.
+    canvas: typo.canvas.CanvasTheme = typo.canvas.CanvasTheme {}
     tables: typo.world.Tables = typo.world.Tables {}
     flags: Vec<bool> = []
     counters: Vec<i64> = []
@@ -30,6 +36,13 @@ pub struct World {
     threads: Vec<ThreadState> = []
     env: Map<str, str> = Map.new()
     args: Vec<str> = []
+    /// `keyboard_protocol`'s process flag; created on first use.
+    keyboard_protocol_active: Option<typo.rt.Flag> = Option.None
+    /// `keyboard_protocol`'s shared protocol cell; created on first use.
+    keyboard_protocol_cell: Option<typo.world.CellWorldCellKeyboardProtocolKeyboardProtocol> = Option.None
+    /// `stdin_buffer`'s scan-call counter for tests; created on first use.
+    stdin_buffer_scan_calls: Option<typo.rt.Counter> = Option.None
+    rx: Map<str, typo.rx.Regex> = Map.new()
 }
 
 pub struct SignalState { epoch: u64 = 0, waiters: Vec<u64> = [] }
@@ -227,7 +240,9 @@ priv fn run_next() needs { typo.Sys } {
 
 /// Runs `body` as the main thread and every spawned job beside it, then ends the process with the
 /// code `body` returned, without waiting for jobs that still run.
-pub fn run_main(body: () -> u8 from { body }) needs { typo.Sys, std.sys.Env } {
+pub fn run_main(body: () -> u8 from { body }) needs { typo.Sys, std.sys.Env, std.tasks.Tasks } {
+    // Rust starts every program this way: a write to a closed pipe is an error, not a signal.
+    std.sys.Process.ignore_sigpipe()
     load_env()
     scope {
         let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -245,7 +260,9 @@ pub fn run_main(body: () -> u8 from { body }) needs { typo.Sys, std.sys.Env } {
 /// Runs a test's body with the same threads, and joins them all at the end. A test reads:
 /// `test "name" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() { ... } } }`
 @inline
-pub fn run_test(body: () -> () from { body }) needs { typo.Sys, std.sys.Env } {
+pub fn run_test(body: () -> () from { body }) needs { typo.Sys, std.sys.Env, std.tasks.Tasks } {
+    // Rust starts every program this way: a write to a closed pipe is an error, not a signal.
+    std.sys.Process.ignore_sigpipe()
     load_env()
     scope {
         let jobs = fork { dispatch() }
@@ -255,7 +272,7 @@ pub fn run_test(body: () -> () from { body }) needs { typo.Sys, std.sys.Env } {
     }
 }
 /// Gives each spawned job a thread until `stop`, then joins them.
-priv fn dispatch() needs { typo.Sys } {
+priv fn dispatch() needs { typo.Sys, std.tasks.Tasks } {
     scope {
         let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while Rt.ticket() { running.push_linear(fork { run_next() }) }
@@ -279,7 +296,19 @@ pub fn tickets() -> std.sync.Channel<u64> { std.sync.Channel.new<u64>(0) }
 // Environment
 
 /// Copies the process environment and arguments into the shared state, once, at the start.
-priv fn load_env() needs { Rt, std.sys.Env } {
+/// `std::fs::canonicalize`: the path without links, or an error when nothing stands there.
+pub fn canonicalize(path: str) -> str needs { std.os.Libc } fails { typo.Error } {
+    std.os.physical_path(path) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+/// `std::env::current_dir`.
+pub fn current_dir() -> str needs { std.os.Libc } fails { typo.Error } { canonicalize(".")? }
+
+priv fn load_env() needs { Rt, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let now = Instant.now()
+    typo.working_indicator.INDICATOR.with { mut s =>
+        s.next = now
+        s.since = now
+    }
     let env: Map<str, str> = Map.new()
     for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
     let args: Vec<str> = []
@@ -444,16 +473,35 @@ pub fn File.shutdown(this: File) needs { std.os.Libc } { let _ = try std.os.Libc
 
 @derive(Copy, Eq, Show) pub enum Source { Fd(i32), Memory }
 /// Rust's `BufReader` over a descriptor, or a reader over bytes already in memory.
-pub struct Reader { source: Source, buf: Vec<u8> = [], at: u64 = 0, ended: bool = false }
+pub struct Reader {
+    source: Source
+    buf: Vec<u8> = []
+    at: u64 = 0
+    ended: bool = false
+    /// A provider answer whose reads the idle timer follows (`Watch.reader`).
+    watched: Option<typo.provider.http_idle.Reader> = .None
+}
 pub fn File.reader(this: File) -> Reader { Reader { source: .Fd(this.fd) } }
 pub fn stdin() -> Reader { Reader { source: .Fd(0) } }
 pub fn Reader.of(move bytes: Vec<u8>) -> Reader { Reader { source: .Memory, buf: move bytes, ended: true } }
-priv fn Reader.fill(mut this: Reader) needs { std.os.Libc } fails { typo.Error } {
+priv fn Reader.fill(mut this: Reader) needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
     if this.ended { return }
     match this.source {
         .Memory => this.ended = true
         .Fd(fd) => {
-            let part = File { fd }.read(65536)?
+            let part = match std.mem.replace(mut this.watched, Option.None) {
+                .Some(w) => {
+                    let part = Vec.filled<u8>(65536, 0)
+                    let got = try w.read(mut part)
+                    this.watched = .Some(w)
+                    match move got {
+                        .Ok(n) => part.truncate(n)
+                        .Err(e) => fail e
+                    }
+                    part
+                }
+                .None => File { fd }.read(65536)?
+            }
             if part.is_empty() { this.ended = true }
             if this.at > 0 {
                 this.buf = this.buf[this.at..].to_vec()
@@ -464,7 +512,7 @@ priv fn Reader.fill(mut this: Reader) needs { std.os.Libc } fails { typo.Error }
     }
 }
 /// The next bytes through `end`, or what is left at end of file; `None` once nothing is left.
-pub fn Reader.until(mut this: Reader, end: u8) -> Option<Vec<u8>> needs { std.os.Libc } fails { typo.Error } {
+pub fn Reader.until(mut this: Reader, end: u8) -> Option<Vec<u8>> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
     let scanned: u64 = 0
     while true {
         let i = this.at + scanned
@@ -488,7 +536,7 @@ pub fn Reader.until(mut this: Reader, end: u8) -> Option<Vec<u8>> needs { std.os
     .None
 }
 /// The next line without its line ending; bytes that are not UTF-8 become U+FFFD.
-pub fn Reader.line(mut this: Reader) -> Option<str> needs { std.os.Libc } fails { typo.Error } {
+pub fn Reader.line(mut this: Reader) -> Option<str> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
     match this.until(10)? {
         .None => .None
         .Some(bytes) => {
@@ -499,7 +547,7 @@ pub fn Reader.line(mut this: Reader) -> Option<str> needs { std.os.Libc } fails 
     }
 }
 /// Exactly `n` bytes, or an `UnexpectedEof` error.
-pub fn Reader.exact(mut this: Reader, n: u64) -> Vec<u8> needs { std.os.Libc } fails { typo.Error } {
+pub fn Reader.exact(mut this: Reader, n: u64) -> Vec<u8> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
     while this.buf.len() - this.at < n {
         if this.ended { fail typo.Error.of("UnexpectedEof", "failed to fill whole buffer") }
         this.fill()?
@@ -508,7 +556,7 @@ pub fn Reader.exact(mut this: Reader, n: u64) -> Vec<u8> needs { std.os.Libc } f
     this.at += n
     out
 }
-pub fn Reader.rest(mut this: Reader) -> Vec<u8> needs { std.os.Libc } fails { typo.Error } {
+pub fn Reader.rest(mut this: Reader) -> Vec<u8> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
     while !this.ended { this.fill()? }
     let out = this.buf[this.at..].to_vec()
     this.at = this.buf.len()

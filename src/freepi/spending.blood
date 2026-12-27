@@ -1,5 +1,14 @@
 namespace typo.freepi.spending
 
+priv const SPEND_SETTING: str = "spendBonusCredits"
+priv const PER_MILLION: f64 = 1_000_000.0
+priv const OUTPUT_TOKENS: u64 = 1_000
+priv const BIG_TURN_PERCENT: u64 = 10
+priv const BIG_TURN_MIN_CREDITS: u64 = 2_500
+priv const COMPACT_OFFER_MIN_TOKENS: u64 = 20_000
+priv const SWITCH_MIN_TOKENS: u64 = 20_000
+priv const LONG_SESSION_THRESHOLDS: [u64; 3] = [150_000, 300_000, 500_000]
+
 pub const USE_THEM: str = "Use them"
 
 pub const NOT_NOW: str = "Not now"
@@ -31,11 +40,66 @@ pub const ALWAYS_USE_THEM: str = "Always use them (don't ask again)"
     Ask { credits: i64 }
 }
 
-pub fn saved_credit_stake(move access: Option<str>, move balances: typo.freepi.spending.Balances) -> i64 { typo.todo() }
+pub fn saved_credit_stake(move access: Option<str>, move balances: typo.freepi.spending.Balances) -> i64 {
+    let .Some(access) = access else { return 0 }
+    if access == "premium_only" || access == "saved_free" { return std.num.max(balances.premium_credits ?? 0, 0) }
+    if access == "free" && spent(balances.remaining_credits_today) { return std.num.max(balances.bonus_credits ?? 0, 0) }
+    0
+}
 
-pub fn estimate_turn_credits(input_tokens: u64, move rates: typo.freepi.spending.Rates) -> u64 needs { typo.Sys } { typo.todo() }
+priv fn spent(remaining: Option<i64>) -> bool { match remaining { .Some(n) => n <= 0, .None => false } }
 
-pub fn is_big_turn(input_tokens: u64, move rates: typo.freepi.spending.Rates, premium_balance: i64) -> bool needs { typo.Sys } { typo.todo() }
+priv fn saved_decision(move access: Option<str>, move balances: typo.freepi.spending.Balances) -> typo.freepi.spending.SavedDecision {
+    let missing = match access.clone() {
+        .Some(a) => if a == "unknown" { true }
+            else if a == "premium_only" || a == "saved_free" { balances.premium_credits.is_none() }
+            else if a == "free" {
+                match balances.remaining_credits_today {
+                    .Some(remaining) => remaining <= 0 && balances.bonus_credits.is_none()
+                    .None => true
+                }
+            }
+            else { false }
+        .None => false
+    }
+    if missing { return .Unknown }
+    let credits = saved_credit_stake(move access, move balances)
+    if credits > 0 { .Ask { credits } } else { .NoPrompt }
+}
+
+priv fn saved_credit_answer(move answer: Option<str>) -> typo.freepi.spending.Action {
+    match answer {
+        .Some(a) => if a == USE_THEM || a == ALWAYS_USE_THEM { .Send } else { .Edit }
+        .None => .Edit
+    }
+}
+
+priv fn usable_rates(rates: typo.freepi.spending.Rates) -> bool {
+    std.f64.is_finite(rates.input_credits_per_mtok)
+        && std.f64.is_finite(rates.output_credits_per_mtok)
+        && rates.input_credits_per_mtok >= 0.0
+        && rates.output_credits_per_mtok >= 0.0
+}
+
+pub fn estimate_turn_credits(input_tokens: u64, move rates: typo.freepi.spending.Rates) -> u64 needs { typo.Sys } {
+    if !usable_rates(rates) { return 0 }
+    let micro = input_tokens.to_f64() * rates.input_credits_per_mtok
+        + OUTPUT_TOKENS.to_f64() * rates.output_credits_per_mtok
+    if !std.f64.is_finite(micro) || micro >= std.u64.MAX.to_f64() * PER_MILLION { return std.u64.MAX }
+    std.f64.ceil(micro / PER_MILLION).to_u64()
+}
+
+priv fn turn_micro_credits(input_tokens: u64, rates: typo.freepi.spending.Rates) -> f64 {
+    std.f64.ceil(input_tokens.to_f64()) * rates.input_credits_per_mtok
+        + OUTPUT_TOKENS.to_f64() * rates.output_credits_per_mtok
+}
+
+pub fn is_big_turn(input_tokens: u64, move rates: typo.freepi.spending.Rates, premium_balance: i64) -> bool needs { typo.Sys } {
+    if premium_balance <= 0 || !usable_rates(rates) { return false }
+    let micro = turn_micro_credits(input_tokens, rates)
+    micro * 100.0 > premium_balance.to_f64() * BIG_TURN_PERCENT.to_f64() * PER_MILLION
+        || micro >= BIG_TURN_MIN_CREDITS.to_f64() * PER_MILLION
+}
 
 pub struct GuardState {
     accepted_saved: Set<str>
@@ -45,29 +109,592 @@ pub struct GuardState {
     warned_long_threshold: Map<str, u64>
 }
 
-// TODO static STATE: typo.world.CellOptionTypoWorldCellFreepiSpendingGuardState
+pub const STATE: typo.world.CellOptionTypoWorldCellFreepiSpendingGuardState = typo.world.FREEPI_SPENDING_STATE
 
-pub fn Balances.from_freepiapimeresponse(me: typo.freepi.api.MeResponse) -> typo.freepi.spending.Balances { typo.todo() }
+priv fn new_state() -> typo.freepi.spending.GuardState {
+    typo.freepi.spending.GuardState {
+        accepted_saved: Set.new(),
+        asked_big_turn: Map.new(),
+        last_sent_model: Map.new(),
+        notified_model_switch: Set.new(),
+        warned_long_threshold: Map.new(),
+    }
+}
+
+priv fn state_cell() -> typo.world.CellFreepiSpendingGuardState needs { typo.Sys } {
+    STATE.with { mut slot =>
+        match slot {
+            .Some(cell) => cell
+            .None => {
+                let cell = typo.world.CellFreepiSpendingGuardState.new(new_state())
+                slot = .Some(cell)
+                cell
+            }
+        }
+    }
+}
+
+priv fn read_auto() -> bool needs { typo.Sys } {
+    let .Ok(dir) = try typo.resources.agent_dir() else { return false }
+    let .Ok(settings) = try typo.resources.config(dir, "settings.json") else { return false }
+    settings.at(SPEND_SETTING).as_bool() ?? false
+}
+
+priv fn write_auto(enabled: bool) needs { typo.Sys } fails { typo.Error } {
+    let _ = typo.resources.update_global_settings { mut settings => settings.put(SPEND_SETTING, enabled) }?
+}
+
+/// FreePi balance fields used by the pre-send saved-credit and big-turn guards.
+priv fn current_balances() -> Option<typo.freepi.spending.Balances> needs { typo.Sys } {
+    let .Ok(dir) = try typo.resources.agent_dir() else { return .None }
+    let base = typo.freepi.base_url()
+    let credential = typo.freepi.credentials.load_credential(dir, base)?
+    let .Ok(me) = try typo.freepi.api.fetch_me(base, credential.token) else { return .None }
+    let balances = Balances.from_freepiapimeresponse(me)
+    if typo.freepi.publish_account(base, credential.token, move me) { .Some(balances) } else { .None }
+}
+
+pub fn Balances.from_freepiapimeresponse(me: typo.freepi.api.MeResponse) -> typo.freepi.spending.Balances {
+    typo.freepi.spending.Balances {
+        remaining_credits_today: me.remaining_credits_today,
+        bonus_credits: me.bonus_credits,
+        premium_credits: me.premium_credits,
+    }
+}
+
+priv fn catalog_models() -> Vec<typo.freepi.api.CatalogModel> needs { typo.Sys } {
+    typo.freepi.state().with { mut state =>
+        match state.latest_client_version {
+            .Some(version) => version.models.clone()
+            .None => []
+        }
+    }
+}
+
+priv fn section_is(model: typo.freepi.api.CatalogModel, name: str) -> bool {
+    match model.section { .Some(s) => s == name, .None => false }
+}
+
+priv fn access_is(model: typo.freepi.api.CatalogModel, name: str) -> bool {
+    match model.access { .Some(a) => a == name, .None => false }
+}
+
+priv fn unlimited(model: typo.freepi.api.CatalogModel) -> bool {
+    !section_is(model, "private")
+        && (access_is(model, "free_unlimited") || model.name.contains(typo.freepi.header.FREE_LABEL))
+}
+
+priv fn unlimited_candidates(models: Vec<typo.freepi.api.CatalogModel>) -> Vec<typo.freepi.api.CatalogModel> {
+    let out: Vec<typo.freepi.api.CatalogModel> = []
+    for model in models { if unlimited(model) && !section_is(model, "defense") { out.push(model.clone()) } }
+    for model in models { if unlimited(model) && section_is(model, "defense") { out.push(model.clone()) } }
+    out
+}
+
+priv fn allowance_candidates(models: Vec<typo.freepi.api.CatalogModel>) -> Vec<typo.freepi.api.CatalogModel> {
+    let out: Vec<typo.freepi.api.CatalogModel> = []
+    for model in models {
+        if access_is(model, "free") && !section_is(model, "defense") && !section_is(model, "private") {
+            out.push(model.clone())
+        }
+    }
+    out
+}
+
+priv fn healthy(model: typo.freepi.api.CatalogModel) -> bool {
+    !model.unavailable && model.healthy != Option.Some(false)
+}
+
+priv fn fallback_candidate(candidates: Vec<typo.freepi.api.CatalogModel>, current_id: str) -> Option<typo.freepi.api.CatalogModel> {
+    // Upstream avoids offering a model group if it already contains the active model,
+    // even when another row in that group is available.
+    for model in candidates { if model.id == current_id { return .None } }
+    for model in candidates { if healthy(model) { return .Some(model.clone()) } }
+    .None
+}
+
+priv fn model_target(model: typo.freepi.api.CatalogModel) -> (str, str) {
+    let provider = if section_is(model, "defense") { typo.freepi.DEFENSE_PROVIDER_ID } else { typo.freepi.PROVIDER_ID }
+    (provider.clone(), model.id.clone())
+}
+
+priv fn available_other(candidates: Vec<typo.freepi.api.CatalogModel>, current_id: str) -> Option<typo.freepi.api.CatalogModel> {
+    for model in candidates { if !model.unavailable && model.id != current_id { return .Some(model.clone()) } }
+    .None
+}
+
+priv fn account_or_global_block(code: str) -> bool {
+    match code {
+        "ads_required"
+        | "account_review"
+        | "region_unavailable"
+        | "concurrent_session"
+        | "concurrent"
+        | "guest_allowance"
+        | "guest_unavailable"
+        | "guest_login_required"
+        | "global_cap"
+        | "hourly_ceiling"
+        | "upstream_error"
+        | "upgrade_required"
+        | "unauthorized"
+        | "consent_required"
+        | "ip_blocked"
+        | "context_too_long"
+        | "context_too_long_for_fallback"
+        | "context_ceiling"
+        | "first_prompt_too_long"
+        | "payload_too_large"
+        | "bad_request" => true
+        _ => false
+    }
+}
+
+priv fn alphanumeric(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// `trim_matches(|ch| !ch.is_ascii_alphanumeric())`
+priv fn trim_punctuation(word: str) -> str {
+    let start: u64 = 0
+    let end = word.len()
+    // Every byte of a non-ASCII character is at least 0x80, so it is trimmed like the character.
+    while start < end && !alphanumeric(word.byte(start).to_u32()) { start += 1 }
+    while end > start && !alphanumeric(word.byte(end - 1).to_u32()) { end -= 1 }
+    word[start..end].clone()
+}
+
+priv fn paid_model_refusal(error: typo.freepi.errors.ParsedFreePiError) -> bool {
+    if account_or_global_block(error.code) { return false }
+    let paid_code = match error.code {
+        "model_requires_credits"
+        | "premium_allowance"
+        | "insufficient_credits"
+        | "credits_required"
+        | "premium_only"
+        | "premium_required"
+        | "insufficient_premium_credits"
+        | "reward_required" => true
+        _ => false
+    }
+    if paid_code { return true }
+    if error.status == Option.Some(402u16) { return true }
+    let refused = match error.status { .Some(s) => s == 403 || s == 409 || s == 429, .None => false }
+    if !refused { return false }
+    if error.limit is .Some(limit) {
+        if limit == "spend_breaker" || limit == "free_spend_stop" || limit == "free-credits-three-models" { return true }
+    }
+    let message = std.text.ascii_lower_str(error.message)
+    if message.contains("premium") || message.contains("credit_only") || message.contains("credits_only") { return true }
+    let words = [trim_punctuation(word) for word in typo.text.words(message)]
+    for i in 1..words.len() {
+        let first = words[i - 1].clone()
+        let second = words[i].clone()
+        let credit = second == "credit" || second == "credits"
+        if ((first == "require" || first == "requires") && credit) || (first == "insufficient" && credit) { return true }
+    }
+    false
+}
+
+priv fn daily_exhaustion_refusal(error: typo.freepi.errors.ParsedFreePiError) -> bool {
+    error.code == "daily_cap" || error.code == "rolling_cap" || error.code == "queue_wait" || error.code == "cap_hit"
+        || (error.code == "insufficient_credits"
+            && (error.remaining_credits_today == Option.Some(0i64)
+                || std.text.ascii_lower_str(error.message).contains("free allowance")))
+}
+
+priv fn free_offer_eligible(error: typo.freepi.errors.ParsedFreePiError) -> bool needs { typo.Sys } {
+    !account_or_global_block(error.code)
+        && (typo.freepi.errors.is_free_offer_code(error.code) || paid_model_refusal(error))
+}
 
 /// Select the available FreePi fallback for a structured refusal. The caller decides whether
 /// to show a choice or print a noninteractive `/model` hint; this function never sends a turn.
-pub fn fallback(error: typo.freepi.errors.ParsedFreePiError, current_id: str) -> Option<(str, str)> needs { typo.Sys } { typo.todo() }
+pub fn fallback(error: typo.freepi.errors.ParsedFreePiError, current_id: str) -> Option<(str, str)> needs { typo.Sys } {
+    let models = catalog_models()
+    fallback_from(models, error, current_id)
+}
+
+priv fn fallback_from(models: Vec<typo.freepi.api.CatalogModel>, error: typo.freepi.errors.ParsedFreePiError, current_id: str) -> Option<(str, str)> needs { typo.Sys } {
+    // No route for this model: take the server's suggestion when it is a free one.
+    if error.reason is .Some(reason) {
+        if reason == "route_unavailable" {
+            let id = error.suggested_model.clone()?
+            if id == current_id { return .None }
+            for model in unlimited_candidates(models) { if model.id == id && healthy(model) { return .Some(model_target(model)) } }
+            for model in allowance_candidates(models) { if model.id == id && healthy(model) { return .Some(model_target(model)) } }
+            return .None
+        }
+    }
+    if !free_offer_eligible(error) { return .None }
+    if current_id == typo.freepi.fusion.ID || current_id == typo.freepi.fusion.PICKER_ID { return .None }
+    if fallback_candidate(unlimited_candidates(models), current_id) is .Some(model) { return .Some(model_target(model)) }
+    if daily_exhaustion_refusal(error)
+        || !paid_model_refusal(error)
+        || error.remaining_credits_today == Option.Some(0i64)
+    {
+        return .None
+    }
+    let model = fallback_candidate(allowance_candidates(models), current_id)?
+    .Some(model_target(model))
+}
 
 /// Choose an available FreePi model for compaction, preferring free-unlimited models.
-pub fn compact_free_model(models: Vec<typo.freepi.api.CatalogModel>, current_id: str) -> Option<(str, str)> needs { typo.Sys } { typo.todo() }
+pub fn compact_free_model(models: Vec<typo.freepi.api.CatalogModel>, current_id: str) -> Option<(str, str)> needs { typo.Sys } {
+    let found: Option<typo.freepi.api.CatalogModel> = match available_other(unlimited_candidates(models), current_id) {
+        .Some(model) => .Some(model)
+        .None => available_other(allowance_candidates(models), current_id)
+    }
+    let model = found?
+    .Some(model_target(model))
+}
+
+priv fn session_id(agent: typo.agent.Agent) -> str {
+    if agent.session is .Some(session) {
+        if session.header.at("id").as_str() is .Some(id) { return id }
+    }
+    "memory-session"
+}
+
+priv fn input_tokens(agent: typo.agent.Agent, prompt: str) -> u64 needs { typo.Sys } {
+    let history = agent.history_tokens()
+    let units: u64 = 0
+    for c in prompt.chars() { units += if c >= 0x10000 { 2 } else { 1 } }
+    history.saturating_add((units + 3) / 4)
+}
+
+priv fn display_name(model: typo.freepi.api.CatalogModel) -> str {
+    match model.display_name { .Some(name) => name.clone(), .None => model.name.clone() }
+}
+
+priv fn model_access(models: Vec<typo.freepi.api.CatalogModel>, provider: str, id: str) -> Option<typo.freepi.api.CatalogModel> {
+    let id = id.clone()
+    if provider == typo.freepi.PROVIDER_ID {
+        if typo.freepi.catalog.alias_target(id) is .Some(target) { id = target }
+    }
+    for m in models {
+        let route = if section_is(m, "defense") { typo.freepi.DEFENSE_PROVIDER_ID }
+            else if section_is(m, "private") { typo.freepi.PRIVATE_PROVIDER_ID }
+            else { typo.freepi.PROVIDER_ID }
+        if m.id == id && route == provider { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn consent_key(move access: Option<str>, cached: bool) -> Option<str> {
+    let .Some(access) = access else { return .Some("unknown") }
+    match access {
+        // An old daily allowance price may have changed to premium. Permission
+        // to spend the daily overflow must not also cover this uncertainty.
+        "free" => if cached { .Some("saved_free") } else { .Some("free") }
+        "premium_only" => .Some("premium_only")
+        "free_unlimited" => .None
+        _ => .Some("unknown")
+    }
+}
+
+priv fn next_long_threshold(input_tokens: u64, previous: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    // The thresholds rise, so the last match is the largest.
+    for threshold in LONG_SESSION_THRESHOLDS {
+        if threshold > previous && input_tokens >= threshold { best = .Some(threshold) }
+    }
+    best
+}
+
+priv fn format_credits(n: i64) -> str needs { typo.Sys } { typo.freepi.credits.format_number(n) }
+
+priv fn capped_credits(n: u64) -> i64 {
+    let cap = std.i64.MAX.to_u64()
+    (if n < cap { n } else { cap }).to_i64()
+}
 
 /// Check one real interactive submission before it can spend saved or premium credits.
 /// The caller applies `Compact`/`Fresh` and restores the prompt on `Edit`.
-pub fn check(mut agent: typo.agent.Agent, mut prompt: str, sink: typo.events.Events) -> typo.freepi.spending.Action needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn check(mut agent: typo.agent.Agent, mut prompt: str, sink: typo.events.Events) -> typo.freepi.spending.Action needs { typo.Sys } fails { typo.Error } {
+    check_submission(mut agent, mut prompt, .Some(sink))?
+}
 
-pub fn check_queued(mut agent: typo.agent.Agent, mut prompt: str) -> typo.freepi.spending.Action needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn check_queued(mut agent: typo.agent.Agent, mut prompt: str) -> typo.freepi.spending.Action needs { typo.Sys } fails { typo.Error } {
+    check_submission(mut agent, mut prompt, .None)?
+}
+
+/// What the lock-held part of a check needs.
+priv struct Turn {
+    session: str
+    provider: str
+    model_id: str
+    name: str
+    access: Option<str>
+    premium: bool
+    queued: bool
+    rates: Option<typo.freepi.spending.Rates>
+    balances: Option<typo.freepi.spending.Balances>
+    context_tokens: u64
+}
+
+priv fn check_submission(mut agent: typo.agent.Agent, mut prompt: str, move sink: Option<view typo.events.Events>) -> typo.freepi.spending.Action needs { typo.Sys } fails { typo.Error } {
+    let queued = sink.is_none()
+    // The caller has already dispatched local slash commands. A template,
+    // literal slash prefix or image-only input can still make a paid request.
+    if !agent.interactive_prompt_available { return .Send }
+    let selected = agent.selected()?
+    let provider = selected.provider.clone()
+    let model_id = selected.model.clone()
+    if !typo.freepi.is_freepi_provider(provider) { return .Send }
+    let models = catalog_models()
+    let fusion = typo.freepi.fusion.is_model(provider, model_id)
+    if fusion && typo.freepi.fusion.premium_available() == Option.Some(false) {
+        fail typo.Error.new(typo.freepi.fusion.PREMIUM_REFUSAL.clone())
+    }
+    let live = model_access(models, provider, model_id)
+    let cached = live.is_none() || typo.freepi.catalog.using_cached_list()
+    let name = ""
+    let tier: Option<str> = .None
+    let access: Option<str> = .None
+    let input: Option<f64> = .None
+    let output: Option<f64> = .None
+    if live is .Some(model) {
+        name = display_name(model)
+        tier = model.tier.clone()
+        access = model.access.clone()
+        input = model.input_credits_per_mtok
+        output = model.output_credits_per_mtok
+    } else {
+        name = selected.descriptor.at("name").as_str() ?? model_id.clone()
+        tier = selected.descriptor.at("freepiTier").as_str()
+        access = selected.descriptor.at("freepiAccess").as_str()
+        input = selected.descriptor.at("freepiInputCreditsPerMtok").as_f64()
+        output = selected.descriptor.at("freepiOutputCreditsPerMtok").as_f64()
+    }
+    let premium = tier == Option.Some("premium")
+    if fusion || (premium && access.is_none()) { access = .Some("premium_only") }
+    let rates: Option<typo.freepi.spending.Rates> = .None
+    if input is .Some(i) {
+        if output is .Some(o) {
+            let found = typo.freepi.spending.Rates { input_credits_per_mtok: i, output_credits_per_mtok: o }
+            if usable_rates(found) { rates = .Some(found) }
+        }
+    }
+    if premium && rates.is_none() {
+        fail typo.Error.new("Could not verify the selected FreePi model's credit rates; nothing was sent.")
+    }
+    let session = session_id(agent)
+    let saved_key = consent_key(access.clone(), cached)
+    let auto = read_auto()
+    let accepted_saved = match saved_key.clone() {
+        .Some(key) => state_cell().with { mut state => state.accepted_saved.contains(key) }
+        .None => false
+    }
+    let spendable = match saved_key.clone() { .Some(key) => key != "unknown", .None => false }
+    let needs_balances = premium || (!auto && spendable && !accepted_saved)
+    let balances: Option<typo.freepi.spending.Balances> = if needs_balances { current_balances() } else { .None }
+    let saved: typo.freepi.spending.SavedDecision = if auto || accepted_saved { .NoPrompt }
+        else { saved_decision(saved_key.clone(), balances ?? typo.freepi.spending.Balances {
+            remaining_credits_today: .None, bonus_credits: .None, premium_credits: .None,
+        }) }
+    let premium_unknown = match balances { .Some(b) => b.premium_credits.is_none(), .None => true }
+    // An unavailable balance is different from a verified zero balance.
+    // Consent to this message must not waive subsequent checks.
+    if saved == SavedDecision.Unknown || (premium && premium_unknown) {
+        // This path authorizes only one send. Ask before the lookup and
+        // show the final estimate with the guide included before sending.
+        if sink is .Some(sink) {
+            if agent.guide_pending() {
+                let answer = typo.session_picker.ask_over_chat(
+                    "This message may use saved credits. Load the guide before deciding?",
+                    .None,
+                    ["Edit message", "Load guide"],
+                    0,
+                )?
+                if answer != Option.Some("Load guide") { return .Edit }
+                agent.expand_after_consent(mut prompt, sink)?
+            }
+        }
+        let estimate: Option<str> = .None
+        if rates is .Some(r) {
+            let credits = estimate_turn_credits(input_tokens(agent, prompt), r)
+            estimate = .Some("Estimated cost for this message is $credits credits.")
+        }
+        let title = if saved_key == Option.Some("unknown") {
+            "FreePi couldn't verify this model’s price. This message may use saved credits."
+        } else {
+            "FreePi couldn't check your balance. This message may use saved credits."
+        }
+        let answer = typo.session_picker.ask_over_chat(title, move estimate, ["Edit message", "Send once"], 0)?
+        return if answer == Option.Some("Send once") { Action.Send } else { Action.Edit }
+    }
+    if saved is .Ask { credits } {
+        let left = format_credits(credits)
+        let title = if saved_key == Option.Some("saved_free") {
+            "FreePi couldn't confirm current prices. This message may use premium credits ($left left). Use them?"
+        } else if access == Option.Some("free") {
+            "Today's free credits are used up. This message will use the credits you bought or were given ($left left). Use them?"
+        } else {
+            "$name uses premium credits, not the daily free credits ($left left). Use them?"
+        }
+        let answer = match try typo.session_picker.ask_over_chat(title, .None, [USE_THEM.clone(), NOT_NOW.clone(), ALWAYS_USE_THEM.clone()], 0) {
+            .Ok(answer) => answer
+            .Err(e) => fail typo.Error.new("Could not confirm credit use: ${e.message}")
+        }
+        if saved_credit_answer(answer.clone()) == Action.Edit { return .Edit }
+        if answer == Option.Some(ALWAYS_USE_THEM.clone()) {
+            if (try write_auto(true)) is .Err(_) {
+                fail typo.Error.new("Could not save the credit preference. Choose “Use them” to continue for this session.")
+            }
+        } else if saved_key is .Some(key) {
+            state_cell().with { mut state => let _ = state.accepted_saved.insert(key.clone()) }
+        }
+    }
+
+    // A declined saved-credit prompt must not contact the guide service
+    // or materialize its files. The large-turn check needs the full text.
+    if sink is .Some(sink) { agent.expand_after_consent(mut prompt, sink)? }
+    let context_tokens = input_tokens(agent, prompt)
+    let turn = Turn { session, provider, model_id, name, access, premium, queued, rates, balances, context_tokens }
+    state_cell().with { mut state => settle(mut state, turn, models) }
+}
+
+priv fn switch_text(name: str, context_tokens: u64) -> str {
+    let about = ((context_tokens + 999) / 1_000).saturating_mul(1_000)
+    "You switched to $name. This first message reloads the prompt cache and sends the whole conversation again (about $about tokens), so it uses more of today's credits than usual. /new starts fresh."
+}
+
+priv fn settle(mut state: typo.freepi.spending.GuardState, turn: Turn, models: Vec<typo.freepi.api.CatalogModel>) -> typo.freepi.spending.Action needs { typo.Sys } {
+    let session = turn.session.clone()
+    let model_id = turn.model_id.clone()
+    let context_tokens = turn.context_tokens
+    let after_switch = match state.last_sent_model.lookup(session) { .Some(last) => last != model_id, .None => false }
+    let threshold_before = state.warned_long_threshold.lookup(session) ?? 0
+    let long_threshold: Option<u64> = .None
+    if turn.access != Option.Some("free_unlimited") { long_threshold = next_long_threshold(context_tokens, threshold_before) }
+    let notice: Option<str> = .None
+    if long_threshold.is_some() {
+        let thousands = context_tokens.saturating_add(500) / 1_000
+        notice = .Some("Long session (about ${thousands}k tokens): each turn resends the full conversation history, which uses more credits per turn. Run /compact to summarize history or /new to start fresh.")
+    }
+    let switched = turn.access == Option.Some("free") && after_switch && context_tokens >= SWITCH_MIN_TOKENS
+    if !turn.premium {
+        let switch_notice: Option<str> = .None
+        if switched {
+            if state.notified_model_switch.insert((session.clone(), model_id.clone())) {
+                switch_notice = .Some(switch_text(turn.name, context_tokens))
+            }
+        } else {
+            switch_notice = notice
+        }
+        remember_sent(mut state, session, model_id, long_threshold)
+        return sent(move switch_notice)
+    }
+    // premium model rates were checked before prompting
+    let .Some(rates) = turn.rates else {
+        assert false
+        return .Edit
+    }
+    let balance: i64 = 0
+    if turn.balances is .Some(b) { balance = std.num.max(b.premium_credits ?? 0, 0) }
+    let current_key = (session.clone(), model_id.clone())
+    let estimate = estimate_turn_credits(context_tokens, rates)
+    let may_reask = match state.asked_big_turn.lookup(current_key) {
+        .Some(before) => estimate >= before.saturating_mul(2)
+        .None => true
+    }
+    let switch_resend = after_switch && context_tokens >= SWITCH_MIN_TOKENS && balance > 0
+    let ask = balance > 0 && may_reask && (is_big_turn(context_tokens, rates, balance) || switch_resend)
+    if ask {
+        let credits = format_credits(capped_credits(estimate))
+        let title = ""
+        if switch_resend {
+            title = "You switched to ${turn.name}. This first message reloads the prompt cache and sends the whole conversation again: about $credits credits. Send it?"
+        } else {
+            let percent = estimate.saturating_mul(100) / balance.to_u64()
+            title = "This message will use about $credits credits ($percent% of your premium balance). Send it?"
+        }
+        let can_compact = !turn.queued
+            && turn.provider != typo.freepi.PRIVATE_PROVIDER_ID
+            && context_tokens >= COMPACT_OFFER_MIN_TOKENS
+            && compact_free_model(models, model_id).is_some()
+        let options: Vec<str> = if turn.queued {
+            ["Send it", "Cancel"]
+        } else if can_compact {
+            ["Compact with free model first", "Send it", "Start fresh with /new", "Cancel"]
+        } else {
+            ["Send it", "Start fresh with /new", "Cancel"]
+        }
+        let choice: Option<str> = match try typo.session_picker.ask_over_chat(title, notice.clone(), options, if can_compact { 1 } else { 0 }) {
+            .Ok(choice) => choice
+            .Err(_) => Option.None
+        }
+        let .Some(choice) = choice else { return .Edit }
+        if choice == "Compact with free model first" && can_compact { return .Compact }
+        if choice == "Send it" {
+            state.asked_big_turn.insert(move current_key, estimate)
+            remember_sent(mut state, session, model_id, long_threshold)
+            return .Send
+        }
+        if choice == "Start fresh with /new" && !turn.queued { return .Fresh }
+        return .Edit
+    }
+    let switch_notice: Option<str> = .None
+    if switched {
+        if state.notified_model_switch.insert((session.clone(), model_id.clone())) {
+            switch_notice = .Some(switch_text(turn.name, context_tokens))
+        }
+    } else {
+        switch_notice = notice
+    }
+    remember_sent(mut state, session, model_id, long_threshold)
+    sent(move switch_notice)
+}
+
+priv fn remember_sent(mut state: typo.freepi.spending.GuardState, session: str, model_id: str, move long_threshold: Option<u64>) {
+    if long_threshold is .Some(threshold) { state.warned_long_threshold.insert(session.clone(), threshold) }
+    state.last_sent_model.insert(session.clone(), model_id.clone())
+}
+
+priv fn sent(move notice: Option<str>) -> typo.freepi.spending.Action {
+    match notice { .Some(text) => .SendWithNotice(text), .None => .Send }
+}
 
 /// Read or update the persisted `/spend-bonus-credits` preference.
-pub fn command(arg: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn command(arg: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let arg = std.text.ascii_lower_str(typo.text.trim(arg))
+    let auto: Option<bool> = .None
+    if arg == "auto" || arg == "on" { auto = .Some(true) }
+    else if arg == "ask" || arg == "off" { auto = .Some(false) }
+    else if arg != "" { return "Usage: /spend-bonus-credits ask|off|auto|on" }
+    let enabled = false
+    if auto is .Some(value) {
+        enabled = value
+    } else {
+        let current = read_auto()
+        let selection = typo.session_picker.ask_over_chat(
+            "Spend the credits you bought or were given:",
+            .None,
+            [
+                if current { "Ask before a message uses them" } else { "Ask before a message uses them (current)" },
+                if current { "Use them without asking (current)" } else { "Use them without asking" },
+            ],
+            0,
+        )?
+        let .Some(selection) = selection else { return "" }
+        enabled = selection.starts_with("Use them without asking")
+    }
+    write_auto(enabled)?
+    if enabled {
+        "Saved credits will be used without asking."
+    } else {
+        state_cell().with { mut state => state.accepted_saved = Set.new() }
+        "You will be asked before a message uses your saved credits."
+    }
+}
 
 /// A new account has its own balance, model history and large-turn thresholds.
-pub fn reset_account() needs { typo.Sys } { typo.todo() }
+pub fn reset_account() needs { typo.Sys } {
+    state_cell().with { mut state => state = new_state() }
+}
 
 /// A different session must ask again, even when the account stays the same.
-pub fn reset_saved_credit_consent() needs { typo.Sys } { typo.todo() }
-
+pub fn reset_saved_credit_consent() needs { typo.Sys } {
+    state_cell().with { mut state => state.accepted_saved = Set.new() }
+}

@@ -1,6 +1,17 @@
 namespace typo.shell
 
-pub fn output_file(kind: str) -> (str, typo.rt.File) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const MAX_BYTES: u64 = 51200
+priv const MAX_LINES: u64 = 2000
+
+pub fn output_file(kind: str) -> (str, typo.rt.File) needs { typo.Sys } fails { typo.Error } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(12)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    let tmp = typo.rt.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(tmp, "typo-$kind-${std.enc.hex_str(bytes)}.log")
+    let fd: i32 = try {
+        std.os.into_raw(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?)
+    } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+    (path, typo.rt.File { fd })
+}
 
 pub enum AnsiState {
     Text
@@ -11,7 +22,312 @@ pub enum AnsiState {
     OscEscape
 }
 
-pub fn capture(mut pipe: typo.rt.Reader, move tool_name: Option<str>, callback: (str) -> () from { callback }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn text_char(mut out: str, c: u32) -> typo.shell.AnsiState {
+    if c == 27 { return .Start }
+    if c == 155 { return .Csi }
+    if c == 9 || c == 10 || (c > 31 && !(c >= 65529 && c <= 65531)) { std.text.push_scalar(mut out, c) }
+    .Text
+}
+
+/// Whether `c` ends a two or three character escape.
+priv fn ends_escape(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'P') || (c >= 'R' && c <= 'T') || c == 'Z' || c == 'c' ||
+        (c >= 'f' && c <= 'n') || (c >= 'q' && c <= 'u') || c == 'y' || c == '=' || c == '>' || c == '<' || c == '~'
+}
+
+priv fn step(move state: typo.shell.AnsiState, mut out: str, c: u32) -> typo.shell.AnsiState {
+    match state {
+        .Text => text_char(mut out, c)
+        .Start => {
+            if c == '[' { .Csi }
+            else if c == ']' { .Osc }
+            else if c == '(' || c == ')' { .Charset(c) }
+            else if ends_escape(c) { .Text }
+            else { text_char(mut out, c) }
+        }
+        .Charset(prefix) => {
+            if ends_escape(c) { .Text } else {
+                std.text.push_scalar(mut out, prefix)
+                text_char(mut out, c)
+            }
+        }
+        .Csi => if c >= '@' && c <= '~' { .Text } else { .Csi }
+        .Osc => osc_step(false, mut out, c)
+        .OscEscape => osc_step(true, mut out, c)
+    }
+}
+
+priv fn osc_step(escaped: bool, mut out: str, c: u32) -> typo.shell.AnsiState {
+    if c == 7 || c == 156 || (escaped && c == '\\') { .Text }
+    // A title or link never spans lines. An unfinished one must not take the rest.
+    else if c == 10 { text_char(mut out, 10u32) }
+    else if c == 27 { .OscEscape }
+    else { .Osc }
+}
+
+pub fn AnsiState.strip(mut this: typo.shell.AnsiState, input: str) -> str {
+    let out = ""
+    for c in input.chars() {
+        let state = std.mem.replace(mut this, typo.shell.AnsiState.Text)
+        this = step(move state, mut out, c)
+    }
+    out
+}
+
+/// The valid UTF-8 prefix of `bytes` from `from`, and the length of the bad sequence after it:
+/// 0 when there is none or the input ends inside a character (Rust's `error_len() == None`).
+priv fn utf8_error(bytes: Vec<u8>, from: u64) -> (u64, u64) {
+    let i = from
+    let len = bytes.len()
+    while i < len {
+        let b = bytes[i]
+        if b < 128 {
+            i += 1
+            continue
+        }
+        let width: u64 = if b >= 194 && b <= 223 { 2 } else if b >= 224 && b <= 239 { 3 } else if b >= 240 && b <= 244 { 4 } else { 0 }
+        if width == 0 { return (i - from, 1) }
+        let low: u8 = if b == 224 { 160 } else if b == 240 { 144 } else { 128 }
+        let high: u8 = if b == 237 { 159 } else if b == 244 { 143 } else { 191 }
+        for k in 1..width {
+            if i + k >= len { return (i - from, 0) }
+            let next = bytes[i + k]
+            if next < (if k == 1 { low } else { 128 }) || next > (if k == 1 { high } else { 191 }) { return (i - from, k) }
+        }
+        i += width
+    }
+    (i - from, 0)
+}
+
+/// The state of one output capture, fed one read at a time.
+priv struct Capture {
+    tool_name: Option<str>
+    tail: Vec<u8> = []
+    carry: Vec<u8> = []
+    escapes: typo.shell.AnsiState = typo.shell.AnsiState.Text
+    // The full-output log is a convenience: failing to create or write it (no space,
+    // no temporary directory) drops the log, never the command or its output.
+    log: Option<(str, typo.rt.File)> = .None
+    log_failed: bool = false
+    newlines: u64 = 0
+    total_bytes: u64 = 0
+    raw_bytes: u64 = 0
+    raw_prefix: Vec<u8> = []
+    last_line_bytes: u64 = 0
+    ended_with_newline: bool = false
+    initial: bool = true
+}
+
+/// Takes one read's bytes (none at the end of the stream). True when it added text.
+priv fn feed(mut s: Capture, chunk: Vec<u8>, callback: (str) -> () from { callback }) -> bool needs { typo.Sys } {
+    let tool = s.tool_name.is_some()
+    let len = chunk.len()
+    s.raw_bytes += len
+    s.carry.append_cloned(chunk)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < s.carry.len() {
+        let (valid, bad) = utf8_error(s.carry, at)
+        out.append_cloned(s.carry[at..at + valid].to_vec())
+        at += valid
+        if at == s.carry.len() { break }
+        if bad > 0 {
+            replacement(mut out)
+            at += bad
+        } else if len == 0 {
+            // The model tool flushes its decoder at EOF. User Bash only decodes chunks.
+            if tool { replacement(mut out) }
+            at = s.carry.len()
+        } else {
+            break
+        }
+    }
+    s.carry = s.carry[at..].to_vec()
+    let decoded = typo.rt.lossy(out)
+    if s.initial && !decoded.is_empty() {
+        s.initial = false
+        if decoded.starts_with("\u{feff}") { decoded = decoded[3..].clone() }
+    }
+    let text: str = if tool { decoded } else { s.escapes.strip(decoded) }
+    if tool && s.log.is_none() && !s.log_failed { s.raw_prefix.append_cloned(chunk) }
+    if tool {
+        if !append(mut s.log, chunk) { s.log_failed = true }
+    }
+    if !text.is_empty() || (!tool && len > 0) { callback(text) }
+    if !text.is_empty() {
+        s.total_bytes += text.len()
+        s.newlines += count_newlines(std.bytes.of_str(text))
+        // A final newline ends the last line; it does not start an empty one.
+        let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+        let after: Option<u64> = .None
+        let i = end
+        while i > 0 {
+            if text.byte(i - 1) == 10 {
+                after = .Some(end - i)
+                break
+            }
+            i -= 1
+        }
+        s.last_line_bytes = match after {
+            .Some(n) => n
+            .None => if s.ended_with_newline { end } else { s.last_line_bytes + end }
+        }
+        s.ended_with_newline = text.ends_with("\n")
+    }
+    let lines = s.newlines + (if s.ended_with_newline { 0 } else { 1 })
+    // User shell commands spill by raw size, but truncate only the sanitized output.
+    if s.log.is_none() && !s.log_failed && (s.total_bytes > MAX_BYTES || lines > MAX_LINES || (!tool && s.raw_bytes > MAX_BYTES)) {
+        let kind = s.tool_name ?? "bash"
+        s.log = (try output_file(kind)).ok()
+        let ok = if tool { append(mut s.log, s.raw_prefix) } else { append(mut s.log, s.tail) }
+        s.log_failed = !ok || s.log.is_none()
+        s.raw_prefix = []
+    }
+    if !text.is_empty() {
+        let bytes = std.bytes.of_str(text)
+        if !tool {
+            if !append(mut s.log, bytes) { s.log_failed = true }
+        }
+        s.tail.append_move(move bytes)
+        // Keep the byte before the window and an optional trailing newline.
+        if s.tail.len() > MAX_BYTES + 2 { s.tail = s.tail[s.tail.len() - MAX_BYTES - 2..].to_vec() }
+    }
+    !text.is_empty()
+}
+
+priv fn replacement(mut out: Vec<u8>) {
+    out.push(239)
+    out.push(191)
+    out.push(189)
+}
+
+priv fn count_newlines(bytes: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for b in bytes { if b == 10 { n += 1 } }
+    n
+}
+
+priv fn close_log(mut s: Capture) needs { typo.rt.Posix } {
+    if s.log is .Some(entry) { entry.1.close() }
+}
+
+/// Reads what a finished or running command printed: the buffered bytes first, then the descriptor.
+priv fn read_some(mut pipe: typo.rt.Reader, mut buffer: Vec<u8>) -> u64 needs { std.os.Libc } fails { typo.Error } {
+    if pipe.at < pipe.buf.len() {
+        let n = std.num.min<u64>(buffer.len(), pipe.buf.len() - pipe.at)
+        for i in 0..n { buffer[i] = pipe.buf[pipe.at + i] }
+        pipe.at += n
+        return n
+    }
+    if pipe.ended { return 0 }
+    match pipe.source {
+        .Memory => 0
+        .Fd(fd) => {
+            while true {
+                match try std.os.Libc.read(fd, mut buffer) {
+                    .Ok(n) => { return n.to_u64() }
+                    .Err(e) => if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+                }
+            }
+            0
+        }
+    }
+}
+
+pub fn capture(mut pipe: typo.rt.Reader, move tool_name: Option<str>, callback: (str) -> () from { callback }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    capture_with_snapshots(mut pipe, 8192, move tool_name, callback, false, { move _v => {} })?
+}
+
+priv fn capture_with_snapshots(mut pipe: typo.rt.Reader, chunk: u64, move tool_name: Option<str>, callback: (str) -> () from { callback }, wanted: bool, snapshots: (move typo.json.Value) -> () from { snapshots }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let s = Capture { tool_name }
+    defer close_log(mut s)
+    let buffer = Vec.filled<u8>(chunk, 0)
+    while true {
+        let len = read_some(mut pipe, mut buffer)?
+        let added = feed(mut s, buffer[..len].to_vec(), callback)
+        if added && wanted { snapshots(snapshot(s)) }
+        if len == 0 { break }
+    }
+    snapshot(s)
+}
+
+/// Add to the full-output log, if there is one. False, and no log any more, when
+/// the write fails: a log that misses output must not be offered as the full one.
+priv fn append(mut log: Option<(str, typo.rt.File)>, bytes: Vec<u8>) -> bool needs { typo.Sys } {
+    let ok = if log is .Some(entry) { (try entry.1.write_all(bytes)).is_ok() } else { true }
+    if ok { return true }
+    if log is .Some(entry) {
+        let _ = try std.sys.Fs.remove(entry.0)
+        entry.1.close()
+    }
+    log = .None
+    false
+}
+
+priv fn snapshot(s: Capture) -> typo.json.Value {
+    let tool = s.tool_name.is_some()
+    let total_lines = s.newlines + (if s.ended_with_newline { 0 } else { 1 })
+    let truncated = s.total_bytes > MAX_BYTES || total_lines > MAX_LINES
+    let partial = false
+    let start: u64 = 0
+    let end = s.tail.len()
+    if truncated {
+        if end > 0 && s.tail[end - 1] == 10 { end -= 1 }
+        start = if end > MAX_BYTES { end - MAX_BYTES } else { 0 }
+        if start > 0 && s.tail[start - 1] != 10 {
+            let pos: Option<u64> = .None
+            for i in start..end {
+                if s.tail[i] == 10 {
+                    pos = .Some(i)
+                    break
+                }
+            }
+            match pos {
+                .Some(i) => start = i + 1
+                .None => {
+                    partial = true
+                    while start < end && (s.tail[start] & 192) == 128 { start += 1 }
+                }
+            }
+        }
+        let seen: u64 = 0
+        let i = end
+        while i > 0 {
+            i -= 1
+            if s.tail[i] == 10 {
+                seen += 1
+                if seen == MAX_LINES {
+                    if i + 1 > start { start = i + 1 }
+                    break
+                }
+            }
+        }
+    }
+    let content = typo.rt.lossy(s.tail[start..end].to_vec())
+    let result = typo.json.object()
+    result.put("output", content.clone())
+    result.put("truncated", truncated)
+    if s.log is .Some(entry) { result.put("fullOutputPath", entry.0.clone()) }
+    if tool && truncated {
+        let output_lines = count_newlines(std.bytes.of_str(content)) + 1
+        let output_bytes = content.len()
+        let t = typo.json.object()
+        t.put("content", move content)
+        t.put("truncated", true)
+        t.put("truncatedBy", if output_lines == MAX_LINES || (output_lines == total_lines && !partial) { "lines" } else { "bytes" })
+        t.put("totalLines", total_lines)
+        t.put("totalBytes", s.total_bytes)
+        t.put("outputLines", output_lines)
+        t.put("outputBytes", output_bytes)
+        t.put("lastLinePartial", partial)
+        t.put("firstLineExceedsLimit", false)
+        t.put("maxLines", MAX_LINES)
+        t.put("maxBytes", MAX_BYTES)
+        result.put("truncation", move t)
+        result.put("lastLineBytes", s.last_line_bytes)
+    }
+    result
+}
 
 pub struct Settings {
     cwd: str
@@ -24,38 +340,593 @@ pub struct Settings {
     session_env: Vec<(str, Option<str>)>
 }
 
+/// `Settings::default()`.
+pub fn Settings.new() -> typo.shell.Settings {
+    Settings { cwd: "", shell: .None, prefix: .None, tool_timeout: .None, shared_session: false, deny: [], session_env: [] }
+}
+
+/// For tests of this and other modules.
+pub fn test_settings(move cwd: str, move shell: Option<str>, move prefix: Option<str>, move session_env: Vec<(str, Option<str>)>) -> typo.shell.Settings {
+    Settings { cwd, shell, prefix, tool_timeout: .None, shared_session: false, deny: [], session_env }
+}
+
+/// For tests of this and other modules.
+pub fn internal_env_test_settings() -> typo.shell.Settings needs { typo.Sys } {
+    let s = Settings.new()
+    s.cwd = current_dir()
+    s.shell = .Some("/bin/bash")
+    s.session_env = [
+        ("TYPO_BUS_SOCKET", .Some("synthetic-socket")),
+        ("TYPO_BUS_TOKEN", .Some("synthetic-bus-token")),
+        ("TYPO_SUBAGENT_API_KEY", .Some("synthetic-provider-key")),
+        ("TYPO_SUBAGENT_DETACHED", .Some("1")),
+        ("TYPO_SUBAGENT_RESULT_FILE", .Some("synthetic-result-path")),
+        ("TYPO_TEST_ORDINARY", .Some("visible")),
+    ]
+    s
+}
+
+priv fn current_dir() -> str needs { typo.Sys } {
+    (try std.sys.Fs.resolve(".")).ok() ?? "."
+}
+
 pub const INTERNAL_ENV_PROBE_SCRIPT: str = "\n    test -z \"$${TYPO_BUS_SOCKET+x}$${TYPO_BUS_TOKEN+x}$${TYPO_SUBAGENT_API_KEY+x}$${TYPO_SUBAGENT_DETACHED+x}$${TYPO_SUBAGENT_RESULT_FILE+x}\" &&\n        printf 'ordinary=%s\\n' \"$$TYPO_TEST_ORDINARY\"\n"
 
-pub fn Settings.shell_path(this: typo.shell.Settings) -> Option<str> { typo.todo() }
+pub fn Settings.shell_path(this: typo.shell.Settings) -> Option<str> { this.shell.clone() }
 
-pub fn Settings.prefixed(this: typo.shell.Settings, script: str) -> str { typo.todo() }
+pub fn Settings.prefixed(this: typo.shell.Settings, script: str) -> str {
+    match this.prefix {
+        .Some(prefix) => "$prefix\n$script"
+        .None => script.clone()
+    }
+}
 
-pub fn Settings.load(resources: typo.resources.Resources) -> typo.shell.Settings needs { typo.Sys } { typo.todo() }
+priv fn non_empty(move value: Option<str>) -> Option<str> {
+    if value is .Some(s) && !s.is_empty() { .Some(s.clone()) } else { .None }
+}
 
-pub fn Settings.executable(this: typo.shell.Settings) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Settings.load(resources: typo.resources.Resources) -> typo.shell.Settings needs { typo.Sys } {
+    let shell = non_empty(resources.setting("shellPath").as_str())
+    let prefix = non_empty(resources.setting("shellCommandPrefix").as_str())
+    let tool_timeout = resources.setting("shellToolTimeoutSeconds").as_f64()
+    Settings { cwd: resources.cwd.clone(), shell, prefix, tool_timeout, shared_session: false, deny: [], session_env: [] }
+}
 
-pub fn run(settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation, on_chunk: (str) -> () from { on_chunk }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `Path::exists`: follows links, so a dangling one does not exist.
+priv fn path_exists(path: str) -> bool needs { typo.Sys } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
 
-pub fn shell_exited(mut child: typo.rt.Child) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Settings.executable(this: typo.shell.Settings) -> str needs { typo.Sys } fails { typo.Error } {
+    if this.shell is .Some(shell) {
+        let shell = typo.path_input.normalize(shell)?
+        if !path_exists(shell) { fail typo.Error.new("Custom shell path not found: $shell") }
+        return shell
+    }
+    if path_exists("/bin/bash") { return "/bin/bash" }
+    let query = typo.process_env.command("which")
+    query.args.push("bash")
+    first_shell_lookup_result(move query) ?? "sh"
+}
+
+priv fn git_bash_candidates(move program_files: Option<str>, move program_files_x86: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for directory in [program_files, program_files_x86] {
+        if directory is .Some(d) && !d.is_empty() { out.push("$d\\Git\\bin\\bash.exe") }
+    }
+    out
+}
+
+priv fn first_shell_lookup_result(move query: typo.rt.Command) -> Option<str> needs { typo.Sys } {
+    let .Some(stdout) = (try typo.connection.bounded_command(move query, typo.rt.secs(5))).ok() else { return .None }
+    let lines = stdout.lines()
+    if lines.is_empty() { .None } else { .Some(lines[0].clone()) }
+}
+
+priv fn is_legacy_wsl_bash(path: str) -> bool {
+    let path = std.text.ascii_lower_str(path.replace("\\", "/"))
+    let .Some(colon) = (try path.find(":")).ok() else { return false }
+    let rest = path[colon + 1..].clone()
+    colon == 1 && path.byte(0) >= 97 && path.byte(0) <= 122 &&
+        (rest == "/windows/system32/bash.exe" || rest == "/windows/sysnative/bash.exe")
+}
+
+priv fn find_powershell() -> str fails { typo.Error } {
+    fail typo.Error.new("The powershell tool is only available on Windows.")
+}
+
+priv fn powershell_command(executable: str, script: str) -> typo.rt.Command needs { typo.Sys } {
+    let cmd = typo.process_env.command(executable.clone())
+    cmd.args.append_move(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"])
+    cmd.args.push("try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n$script")
+    cmd
+}
+
+pub fn run(settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation, on_chunk: (str) -> () from { on_chunk }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    run_command(settings, script, move timeout, cancel, on_chunk, .None, false, { move _v => {} })?
+}
+
+/// Test-only entry point for the local BashOperations surface.  It uses the
+/// same raw-output capture path as the model-facing bash tool, so session
+/// environment overrides and exit codes match local operations.
+pub fn run_local(settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation, on_chunk: (str) -> () from { on_chunk }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    run_command(settings, script, move timeout, cancel, on_chunk, .Some("bash"), false, { move _v => {} })?
+}
+
+pub fn shell_exited(mut child: typo.rt.Child) -> bool needs { typo.Sys } fails { typo.Error } {
+    let info = std.sys.WaitSigInfo.zero()
+    let options = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
+    match try std.sys.ProcSys.waitid(std.sys.P_PID, child.pid.to_u32(), mut info, options) {
+        // macOS also reports a child that is only stopped; waiting for that one never ends.
+        .Ok(_) => info.signo != 0 && info.code != CLD_STOPPED
+        .Err(e) => {
+            if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+            false
+        }
+    }
+}
+
+priv const CLD_STOPPED: i32 = 5
+priv const SIGTTIN: i32 = 21
+priv const SIGTTOU: i32 = 22
 
 pub const WANTED_TERMINAL: str = "The command was stopped because it asked for input in the terminal, which only you can give. Run it in another terminal, or use an option that does not ask."
 
 /// Whether the system paused the command because it read a password or an answer straight from
 /// the terminal. It would wait for ever: the terminal is Typo's.
-pub fn wants_terminal(child: typo.rt.Child) -> bool needs { typo.Sys } { typo.todo() }
+pub fn wants_terminal(child: typo.rt.Child) -> bool needs { typo.Sys } {
+    let info = std.sys.WaitSigInfo.zero()
+    let stopped: i32 = if std.os.linux() { 2 } else { 8 }
+    let options = stopped | std.sys.WNOHANG | std.sys.WNOWAIT
+    if (try std.sys.ProcSys.waitid(std.sys.P_PID, child.pid.to_u32(), mut info, options)).is_err() { return false }
+    // `si_status` sits after `si_pid` and `si_uid`; Linux pads before them.
+    let signal = if std.os.linux() { info.word6 } else { info.word5 }
+    info.signo != 0 && info.code == CLD_STOPPED && (signal == SIGTTIN || signal == SIGTTOU)
+}
 
-pub fn shell_exit_code(move status: typo.rt.ExitStatus) -> i64 needs { typo.Sys } { typo.todo() }
+pub fn shell_exit_code(move status: typo.rt.ExitStatus) -> i64 needs { typo.Sys } {
+    match status {
+        .Code(code) => code.to_i64()
+        .Signal(signal) => 128 + signal.to_i64()
+    }
+}
 
 /// Remove Typo credentials and detached state from ordinary shell children.
-pub fn scrub_internal_shell_env(mut cmd: typo.rt.Command) needs { typo.Sys } { typo.todo() }
+pub fn scrub_internal_shell_env(mut cmd: typo.rt.Command) needs { typo.Sys } {
+    scrub_internal_env(mut cmd)
+    // These spend the TIMP wallet or read its answers.
+    for key in ["TIMP_BUYER_PRIVATE_KEY", "TIMP_READER_PRIVATE_KEY", "TIMP_PROXY_TOKEN", "TIMP_API_KEY"] {
+        cmd.env.push((key.clone(), .None))
+    }
+}
 
 /// Remove what Typo passes only between its own processes.
-pub fn scrub_internal_env(mut cmd: typo.rt.Command) { typo.todo() }
+pub fn scrub_internal_env(mut cmd: typo.rt.Command) {
+    for key in [
+        typo.bus.ENV_BUS_SOCKET,
+        typo.bus.ENV_BUS_TOKEN,
+        typo.subagent.ENV_SUBAGENT_API_KEY,
+        typo.subagent.ask.ENV_SUBAGENT_ASK,
+        typo.subagent.ENV_SUBAGENT_ALLOW_EDITS,
+        "TYPO_SUBAGENT_DETACHED",
+        "TYPO_SUBAGENT_CONVERSATIONS",
+        "TYPO_SUBAGENT_RESULT_FILE",
+    ] {
+        cmd.env.push((key.clone(), .None))
+    }
+}
+
+priv fn prepend_agent_bin(bin_dir: str, inherited: str) -> Option<str> {
+    for entry in inherited.split(":") {
+        if entry == bin_dir { return .None }
+    }
+    let path = bin_dir.clone()
+    if !inherited.is_empty() {
+        path.push(":")
+        path.push(inherited)
+    }
+    .Some(path)
+}
+
+/// The folder of the running binary.
+priv fn exe_dir() -> Option<str> needs { typo.Sys } {
+    let exe = (try std.os.self_path()).ok()?
+    (try std.path.parent(exe)).ok()
+}
 
 /// `PATH` for tool commands, foreground and background alike.
-pub fn tool_path() -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn tool_path() -> str needs { typo.Sys } fails { typo.Error } {
+    let bin_dir = std.path.join(typo.resources.agent_dir()?, "bin")
+    let inherited = typo.rt.var("PATH") ?? ""
+    let path = prepend_agent_bin(bin_dir, inherited) ?? inherited.clone()
+    // Built-in prompts (/dream, the typo skill) tell the model to run `typo …`;
+    // put this binary's folder last so that works when typo isn't installed on
+    // PATH, without shadowing anything the user's PATH already provides.
+    if exe_dir() is .Some(dir) {
+        let found = false
+        for part in path.split(":") { if part == dir { found = true } }
+        if !found && !dir.contains(":") {
+            path.push(":")
+            path.push(dir)
+        }
+    }
+    path
+}
 
-pub fn tool(powershell: bool, settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// One command's output as it arrives, and the live updates made from it.
+priv struct Pump {
+    pipe: typo.shell.output_pipe.DrainingPipe
+    capture: Capture
+    buffer: Vec<u8>
+    report: bool
+    done: bool = false
+    error: Option<typo.Error> = .None
+    latest: typo.json.Value = typo.json.Value.Null
+    dirty: bool = false
+    last_update: Option<typo.rt.Instant> = .None
+}
 
-pub fn tool_with_output_updates(powershell: bool, settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation, update: (move typo.json.Value) -> () from { update }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Takes what the pipe holds now, for at most one poll interval, then reports.
+priv fn pump(mut p: Pump, on_chunk: (str) -> () from { on_chunk }, update: (move typo.json.Value) -> () from { update }) needs { typo.Sys } {
+    let until = typo.rt.Instant.now().plus(typo.rt.millis(10))
+    while !p.done {
+        match try p.pipe.try_read(mut p.buffer) {
+            .Err(e) => {
+                p.error = .Some(e.clone())
+                p.done = true
+            }
+            .Ok(got) => {
+                let .Some(n) = got else { break }
+                let added = feed(mut p.capture, p.buffer[..n].to_vec(), on_chunk)
+                if added && p.report {
+                    p.latest = snapshot(p.capture)
+                    p.dirty = true
+                }
+                if n == 0 { p.done = true }
+                report(mut p, false, update)
+                if typo.rt.Instant.now().ns >= until.ns { break }
+            }
+        }
+    }
+    report(mut p, false, update)
+}
 
+/// Sends the newest snapshot, at most ten times a second; `closing` sends it regardless.
+priv fn report(mut p: Pump, closing: bool, update: (move typo.json.Value) -> () from { update }) needs { typo.Sys } {
+    if !p.dirty { return }
+    if !closing && p.last_update is .Some(last) && last.elapsed().ns < 100_000_000 { return }
+    let details = typo.json.object()
+    if p.latest.at("truncation").is_object() { details.put("truncation", p.latest.at("truncation").value()) }
+    if p.latest.at("fullOutputPath").is_string() { details.put("fullOutputPath", p.latest.at("fullOutputPath").value()) }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", p.latest.at("output").value())
+    let value = typo.json.object()
+    let blocks: Vec<typo.json.Value> = [move block]
+    value.put("content", typo.json.array(move blocks))
+    value.put("details", move details)
+    update(move value)
+    p.last_update = .Some(typo.rt.Instant.now())
+    p.dirty = false
+}
+
+priv fn cancelled_result() -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("output", "")
+    o.put("cancelled", true)
+    o.put("truncated", false)
+    o
+}
+
+priv fn dispose_input(mut input: Option<typo.terminal.BashInput>) needs { typo.Sys } {
+    if input is .Some(_) {
+        let taken = std.mem.replace(mut input, Option.None)
+        if move taken is .Some(i) { i.dispose() }
+    }
+}
+
+/// Polls the editor's input while a user command runs; true when it has just interrupted it.
+priv fn editor_interrupted(mut input: Option<typo.terminal.BashInput>, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } {
+    if input.is_none() { return false }
+    let taken = std.mem.replace(mut input, Option.None)
+    if move taken is .Some(i) {
+        let previously_aborted = cancel.aborted()
+        let interrupted = match try i.poll(cancel) {
+            .Ok(hit) => hit && !previously_aborted
+            .Err(_) => {
+                cancel.abort()
+                false
+            }
+        }
+        input = .Some(move i)
+        return interrupted
+    }
+    false
+}
+
+priv fn run_command(settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation, on_chunk: (str) -> () from { on_chunk }, move tool_name: Option<str>, report_updates: bool, update: (move typo.json.Value) -> () from { update }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let max_timeout_ms: f64 = 2147483647.0
+    let limit: Option<(f64, typo.rt.Duration)> = .None
+    if timeout is .Some(seconds) {
+        if !std.f64.is_finite(seconds) || seconds <= 0.0 { fail typo.Error.new("Invalid timeout: must be a finite number of seconds") }
+        let milliseconds = seconds * 1000.0
+        if milliseconds > max_timeout_ms {
+            let most = ""
+            std.text.push_f64_shortest_compact(mut most, max_timeout_ms / 1000.0)
+            fail typo.Error.new("Invalid timeout: maximum is $most seconds")
+        }
+        limit = .Some((seconds, typo.rt.millis((if milliseconds > 1.0 { milliseconds } else { 1.0 }).to_u64())))
+    }
+    if cancel.aborted() { return cancelled_result() }
+    let tool = tool_name.is_some()
+    let powershell = if tool_name is .Some(name) { name == "powershell" } else { false }
+    let cmd: typo.rt.Command = if powershell {
+        let executable = find_powershell()?
+        let cmd = powershell_command(executable, script)
+        cmd.stdin = .Null
+        cmd
+    } else {
+        let executable = settings.executable()?
+        let cmd = typo.process_env.command(move executable)
+        cmd.args.push("-c")
+        cmd.args.push(settings.prefixed(script))
+        cmd.stdin = .Null
+        cmd
+    }
+    if tool {
+        // Nobody can type in an editor that git opens for the model: keep the prepared text instead.
+        cmd.env.push(("GIT_EDITOR", .Some("true")))
+        for (key, value) in settings.session_env { cmd.env.push((key.clone(), value.clone())) }
+    }
+    scrub_internal_shell_env(mut cmd)
+    if !settings.cwd.is_empty() {
+        if !path_exists(settings.cwd) {
+            let shell = if powershell { "PowerShell" } else { "bash" }
+            fail typo.Error.new("Working directory does not exist: ${settings.cwd}\nCannot execute $shell commands.")
+        }
+        cmd.cwd = .Some(settings.cwd.clone())
+    }
+    cmd.env.push(("PATH", .Some(tool_path()?)))
+    let (read_end, writer) = typo.rt.pipe()?
+    defer read_end.close()
+    let drain = typo.shell.output_pipe.OutputDrain.new()
+    defer drain.stop()
+    let opened = try drain.reader(read_end)
+    let reader = match move opened {
+        .Ok(reader) => reader
+        .Err(e) => {
+            writer.close()
+            fail e.clone()
+        }
+    }
+    cmd.stdout = .Fd(writer.fd)
+    cmd.stderr = .Fd(writer.fd)
+    cmd.group = true
+    let bash_input: Option<typo.terminal.BashInput> = .None
+    defer dispose_input(mut bash_input)
+    if !tool {
+        let active = try typo.terminal.BashInput.active()
+        match move active {
+            .Ok(input) => bash_input = move input
+            .Err(e) => {
+                writer.close()
+                fail e.clone()
+            }
+        }
+    }
+    if cancel.aborted() {
+        writer.close()
+        return cancelled_result()
+    }
+    let spawned = try cmd.spawn()
+    writer.close()
+    let child: typo.rt.Child = match move spawned {
+        .Ok(child) => child
+        .Err(e) => fail e.clone()
+    }
+    let p = Pump { pipe: move reader, capture: Capture { tool_name: tool_name.clone() }, buffer: Vec.filled<u8>(8192, 0), report: report_updates }
+    defer close_log(mut p.capture)
+    let start = typo.rt.Instant.now()
+    let exited = false
+    let status = typo.rt.ExitStatus.Code(0)
+    let stopped: Option<str> = .None
+    while true {
+        pump(mut p, on_chunk, update)
+        if !exited && shell_exited(mut child)? {
+            drain.exited()
+            exited = true
+        }
+        // Once the shell and its output finish, queued keys belong to the editor.
+        if exited && p.done && !cancel.aborted() {
+            status = child.wait()?
+            break
+        }
+        let editor_interrupt = editor_interrupted(mut bash_input, cancel)
+        let cancelled = cancel.aborted()
+        // An interactive interrupt can arrive while polling a shell that has just exited.
+        if editor_interrupt && !exited && shell_exited(mut child)? {
+            drain.exited()
+            exited = true
+        }
+        if exited && p.done && (!cancelled || editor_interrupt) {
+            status = child.wait()?
+            break
+        }
+        let wait: u64 = 10_000_000
+        let timed_out: Option<f64> = .None
+        if limit is .Some(entry) {
+            let remaining = entry.1.minus(start.elapsed())
+            if remaining.ns == 0 { timed_out = .Some(entry.0) }
+            wait = std.num.min<u64>(wait, remaining.ns)
+        }
+        if cancelled {
+            stopped = .Some("Command aborted")
+        } else if timed_out is .Some(seconds) {
+            let text = ""
+            std.text.push_f64_shortest_compact(mut text, seconds)
+            stopped = .Some("Command timed out after $text seconds")
+        } else if !exited && wants_terminal(child) {
+            stopped = .Some(WANTED_TERMINAL.clone())
+        }
+        if stopped.is_some() {
+            let _ = typo.rt.kill_group(child.pid, std.sys.SIGKILL)
+            child.kill()
+            status = child.wait()?
+            drain.stop()
+            break
+        }
+        if p.done { typo.rt.sleep(typo.rt.Duration { ns: wait }) } else { p.pipe.wait(wait) }
+    }
+    while !p.done {
+        pump(mut p, on_chunk, update)
+        if !p.done { p.pipe.wait(10_000_000) }
+    }
+    report(mut p, true, update)
+    if p.error is .Some(e) { fail e.clone() }
+    let result = snapshot(p.capture)
+    let cancelled = cancel.aborted()
+    result.put("cancelled", cancelled)
+    if !cancelled { result.put("exitCode", shell_exit_code(move status)) }
+    if stopped is .Some(reason) && !cancelled {
+        let output = if tool { display_tool_output(result, "") } else { result.at("output").as_str() ?? "" }
+        fail typo.Error.new("$output\n\n$reason".trim())
+    }
+    result
+}
+
+priv fn size(bytes: u64) -> str {
+    if bytes < 1024 { "${bytes}B" }
+    else if bytes < 1048576 { "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1024.0, 1)}KB" }
+    else { "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1048576.0, 1)}MB" }
+}
+
+priv fn display_tool_output(result: typo.json.Value, empty: str) -> str {
+    let text: str = match result.at("output").as_str() {
+        .Some(s) => if s.is_empty() { empty.clone() } else { s.clone() }
+        .None => empty.clone()
+    }
+    if result.at("truncation").at("totalLines").as_u64() is .Some(end) {
+        let path = match result.at("fullOutputPath").as_str() {
+            .Some(path) => ". Full output: $path"
+            .None => ""
+        }
+        if result.at("truncation").at("lastLinePartial").as_bool() == Option.Some(true) {
+            let shown = size(result.at("truncation").at("outputBytes").as_u64() ?? 0)
+            let whole = size(result.at("lastLineBytes").as_u64() ?? 0)
+            text.push("\n\n[Showing last $shown of line $end (line is $whole)$path]")
+        } else {
+            let first = end + 1 - (result.at("truncation").at("outputLines").as_u64() ?? 0)
+            let limit = if result.at("truncation").at("truncatedBy").is("bytes") { " (50.0KB limit)" } else { "" }
+            text.push("\n\n[Showing lines $first-$end of $end$limit$path]")
+        }
+    }
+    text
+}
+
+priv fn require_exit_code(result: typo.json.Value, text: str) -> i64 fails { typo.Error } {
+    let .Some(code) = result.at("exitCode").as_i64() else { fail typo.Error.new("$text\n\nCommand terminated without an exit code") }
+    code
+}
+
+priv fn decode_bytes(bytes: Vec<u8>) -> str {
+    let from: u64 = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { 3 } else { 0 }
+    typo.rt.lossy(bytes[from..].to_vec())
+}
+
+priv fn structured_output(result: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(path) = result.at("fullOutputPath").as_str() else {
+        // Truncated with no path: the log could not be written.
+        let o = typo.json.object()
+        o.put("output", result.at("output").value())
+        o.put("truncated", result.at("truncated").value())
+        return o
+    }
+    try {
+        read_structured(path)?
+    } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+
+priv fn read_structured(path: str) -> typo.json.Value needs { typo.Sys } fails { std.sys.IoError } {
+    let limit: u64 = 1048576
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let len = std.sys.Fs.size(file)?
+    let o = typo.json.object()
+    if len <= limit {
+        let bytes = std.sys.Fs.read_exact_at(file, 0, len)?
+        o.put("output", decode_bytes(bytes))
+        o.put("truncated", false)
+        return o
+    }
+    let head = std.sys.Fs.read_exact_at(file, 0, limit / 2)?
+    // A streaming decoder holds back a partial UTF-8 character at the cut.
+    let boundary = head.len()
+    let at = boundary - 1
+    while at > 0 && (head[at] & 192) == 128 && boundary - at < 4 { at -= 1 }
+    let (valid, bad) = utf8_error(head, at)
+    if at + valid < head.len() && bad == 0 { boundary = at }
+    let tail = std.sys.Fs.read_exact_at(file, len - limit / 2, limit / 2)?
+    let start: u64 = 0
+    while start < tail.len() && (tail[start] & 192) == 128 { start += 1 }
+    let text = "${decode_bytes(head[..boundary].to_vec())}\n\n[... ${len - limit} bytes omitted ...]\n\n${decode_bytes(tail[start..].to_vec())}"
+    o.put("output", move text)
+    o.put("truncated", true)
+    o.put("full_output_path", path.clone())
+    o
+}
+
+pub fn tool(powershell: bool, settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    tool_with_output_updates(powershell, settings, script, move timeout, cancel, { move _v => {} })?
+}
+
+pub fn tool_with_output_updates(powershell: bool, settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation, update: (move typo.json.Value) -> () from { update }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    // A timeout or abort error carries the command's output to the model, past the redaction
+    // that successful results get.
+    match try run_tool(powershell, settings, script, move timeout, cancel, update) {
+        .Ok(value) => value.clone()
+        .Err(error) => match typo.secret_command.redact(error.message) {
+            .Some(redacted) => fail typo.Error.new(redacted.clone())
+            .None => fail error.clone()
+        }
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { typo.Sys } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+priv fn run_tool(powershell: bool, settings: typo.shell.Settings, script: str, move timeout: Option<f64>, cancel: typo.provider.Cancellation, update: (move typo.json.Value) -> () from { update }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let started = typo.rt.Instant.now()
+    let seconds_allowed = if timeout.is_some() { timeout } else { settings.tool_timeout }
+    let result = run_command(settings, script, move seconds_allowed, cancel, { _s => {} }, .Some(if powershell { "powershell" } else { "bash" }), true, update)?
+    if result.at("cancelled").as_bool() == Option.Some(true) {
+        fail typo.Error.new("${display_tool_output(result, "")}\n\nCommand aborted".trim())
+    }
+    // The command may have removed its own log, as `rm /tmp/*.log` does. Its output is still held.
+    if result.at("fullOutputPath").as_str() is .Some(path) && !is_file(path) {
+        let _ = result.remove("fullOutputPath")
+    }
+    let text = display_tool_output(result, "(no output)")
+    let code = require_exit_code(result, text)?
+    let seconds = std.f64.round(started.elapsed().as_secs_f64() * 10.0) / 10.0
+    let structured = structured_output(result)?
+    structured.put("exit_code", code)
+    structured.put("wall_time_seconds", seconds)
+    if code != 0 { text.push("\n\nCommand exited with code $code") }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", move text)
+    let response = typo.json.object()
+    let blocks: Vec<typo.json.Value> = [move block]
+    response.put("content", typo.json.array(move blocks))
+    response.put("structuredContent", move structured)
+    if code != 0 { response.put("isError", true) }
+    if result.at("truncation").is_object() {
+        let details = typo.json.object()
+        details.put("truncation", result.at("truncation").value())
+        if result.has_key("fullOutputPath") { details.put("fullOutputPath", result.at("fullOutputPath").value()) }
+        response.put("details", move details)
+    }
+    response
+}

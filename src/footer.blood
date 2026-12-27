@@ -9,6 +9,7 @@ pub struct Totals {
     /// TIMP answers of unknown cost.
     timp_unknown: i64
 }
+pub fn Totals.default() -> typo.footer.Totals { typo.footer.Totals { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0.0, timp_unknown: 0 } }
 
 /// What this turn added since the footer was built; the session is not readable while it runs.
 pub struct Live {
@@ -21,10 +22,58 @@ pub struct Live {
     timp_charge: Option<u64>
 }
 
-// TODO static LIVE: typo.world.CellWorldCellFooterLive
+pub const LIVE: typo.world.CellFooterLive = typo.world.FOOTER_LIVE
 
 /// Keep the footer's cost and context current while a turn runs.
-pub fn observe(event: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn observe(event: typo.json.Value) needs { typo.Sys } {
+    if event.at("type").is("entry_appended") && event.at("entry").at("type").is("usage") {
+        let usage = event.at("entry").at("usage").value()
+        LIVE.with { mut live => add_usage(mut live.totals, usage) }
+    }
+    let message = event.at("message").value()
+    if !event.at("type").is("message_end") || !message.at("usage").is_object() { return }
+    let usage = message.at("usage").value()
+    LIVE.with { mut live =>
+        add_usage(mut live.totals, usage)
+        if message.at("role").is("assistant") {
+            live.model_cost += usage.at("cost").at("total").as_f64() ?? 0.0
+            live.cache_hit = cache_hit(usage)
+            if usage.at("timpCharge").as_u64() is .Some(charge) { live.timp_charge = .Some(charge) }
+            if usage.at("totalTokens").as_u64() is .Some(n) && n > 0 { live.context = .Some(n) }
+        }
+    }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+priv fn saturating_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn add_usage(mut totals: typo.footer.Totals, usage: typo.json.Value) needs { typo.Sys } {
+    totals.input = saturating_add(totals.input, usage.at("input").as_u64() ?? 0)
+    totals.output = saturating_add(totals.output, usage.at("output").as_u64() ?? 0)
+    totals.cache_read = saturating_add(totals.cache_read, usage.at("cacheRead").as_u64() ?? 0)
+    totals.cache_write = saturating_add(totals.cache_write, usage.at("cacheWrite").as_u64() ?? 0)
+    totals.cost += usage.at("cost").at("total").as_f64() ?? 0.0
+    totals.timp_unknown += typo.timp.unknown(usage)
+}
+
+priv fn merge_totals(mut totals: typo.footer.Totals, other: typo.footer.Totals) {
+    totals.input = saturating_add(totals.input, other.input)
+    totals.output = saturating_add(totals.output, other.output)
+    totals.cache_read = saturating_add(totals.cache_read, other.cache_read)
+    totals.cache_write = saturating_add(totals.cache_write, other.cache_write)
+    totals.cost += other.cost
+    totals.timp_unknown += other.timp_unknown
+}
+
+priv fn cache_hit(usage: typo.json.Value) -> Option<f64> {
+    let read = usage.at("cacheRead").as_u64() ?? 0
+    let prompt = saturating_add(saturating_add(usage.at("input").as_u64() ?? 0, read), usage.at("cacheWrite").as_u64() ?? 0)
+    if prompt > 0 { .Some(read.to_f64() / prompt.to_f64() * 100.0) } else { .None }
+}
+
+priv fn new_live() -> typo.footer.Live {
+    Live { totals: typo.footer.Totals.default(), model_cost: 0.0, context: Option.None, cache_hit: Option.None, timp_charge: Option.None }
+}
 
 pub struct Model {
     provider: str
@@ -51,12 +100,72 @@ pub struct GitPaths {
     Unknown
 }
 
+priv fn paid(model: typo.json.Value) -> bool {
+    (model.at("cost").at("input").as_f64() ?? 0.0) > 0.0 || (model.at("cost").at("output").as_f64() ?? 0.0) > 0.0
+}
+
+priv fn price_of(descriptor: typo.json.Value, provider: str, id: str) -> typo.footer.Price needs { typo.Sys } {
+    if typo.freepi.is_freepi_provider(provider) {
+        // FreePi counts credits, which have their own place in the footer.
+        return .Free
+    }
+    if paid(descriptor) { return .Paid }
+    let unknown = false
+    if typo.catalog.provider(provider) is .Some(models) {
+        let any = false
+        models.for_each { _, m => if paid(m) { any = true } }
+        unknown = !models.contains(id.clone()) && any
+    }
+    if unknown && !id.ends_with(":free") { .Unknown } else { .Free }
+}
+
 /// Whether nothing says what `model` (`provider/id`) costs, though its provider charges.
-pub fn price_unknown(model: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn price_unknown(model: str) -> bool needs { typo.Sys } {
+    if typo.text.split_once(model, "/") is .Some(parts) {
+        price_of(typo.json.Value.Null, parts.0, parts.1) == typo.footer.Price.Unknown
+    } else {
+        false
+    }
+}
+
+priv fn to_micro(dollars: f64) -> u64 {
+    let n = std.f64.round(dollars * 1e6)
+    if std.f64.is_nan(n) || n <= 0.0 { 0 } else if n >= 1.8446744073709552e19 { std.u64.MAX } else { std.f64.to_u64(n) }
+}
+
+/// `Answer $0.000412 · Total $0.001 + 1 unknown · Balance $4.98 + $0.02 deposited USDC`
+priv fn timp_stats(move answer: Option<u64>, total: f64, unknown: i64, move balance: Option<typo.timp_proxy.Balance>, problem: bool) -> str needs { typo.Sys } {
+    let parts: Vec<str> = []
+    if answer is .Some(a) { parts.push("Answer $$${typo.timp.format_usdc(a)}") }
+    let extra = if unknown > 0 { " + $unknown unknown" } else { "" }
+    parts.push("Total $$${typo.timp.format_usdc(to_micro(total))}$extra")
+    if balance is .Some(b) {
+        let locked = if b.locked > 0 { " + $$${typo.timp.format_usdc(b.locked)} deposited" } else { "" }
+        parts.push("Balance $$${typo.timp.format_usdc(b.free)}$locked")
+    }
+    let text = "${std.text.join(parts, " · ")} USDC"
+    if problem { text.push(" · not ready, see /timp") }
+    text
+}
 
 /// Why a spending limit cannot apply to this model, and whether a charge could still be
 /// reported for it (a router with no listed price). `None` when it is billed per token.
-pub fn not_billed(connection: typo.connection.Connection, registry: typo.catalog.ProviderRegistrations) -> Option<(str, bool)> needs { typo.Sys } { typo.todo() }
+pub fn not_billed(connection: typo.connection.Connection, registry: typo.catalog.ProviderRegistrations) -> Option<(str, bool)> needs { typo.Sys } {
+    let provider = connection.provider.clone()
+    let id = clean(connection.model)
+    if typo.freepi.is_freepi_provider(provider) {
+        return .Some(("FreePi models are not billed per token", false))
+    }
+    if typo.claude_code.r#is(provider) && typo.claude_code.billed() { return .None }
+    if using_subscription(provider, registry) {
+        return .Some(("$id is used through a subscription", false))
+    }
+    match price_of(connection.descriptor, provider, connection.model) {
+        .Paid => .None
+        .Unknown => .Some(("Typo does not know the price of $id", true))
+        .Free => .Some(("$id costs nothing per token", true))
+    }
+}
 
 pub struct Footer {
     cwd: str
@@ -100,36 +209,1012 @@ pub struct Footer {
     shown: (u64, u64, i64, Option<typo.timp_proxy.Balance>, bool, Option<str>)
 }
 
+/// One footer field as plain text. Directory, branch, session, model and task
+/// names come from outside, so none may carry terminal commands.
+priv fn clean(text: str) -> str needs { typo.Sys } { typo.interactive.strip_ansi_and_controls(text, false) }
+
+priv fn nonempty_env(name: str) -> Option<str> needs { typo.Sys } {
+    let .Some(value) = typo.rt.var(name) else { return .None }
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+/// The components of a lexical `path.resolve` below the root: the path made
+/// absolute with `.` and `..` removed, without consulting the filesystem.
+/// Node's `path.resolve` does not canonicalize symlinks, and the footer must
+/// preserve the user's path spelling.
+priv fn resolved_parts(path: str) -> Vec<str> needs { typo.Sys } {
+    let absolute = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let base = match try typo.rt.current_dir() {
+            .Ok(d) => d.clone()
+            .Err(_) => "/"
+        }
+        "$base/$path"
+    }
+    let parts: Vec<str> = []
+    for part in absolute.split("/") {
+        if part == ".." {
+            let _ = try parts.pop()
+        } else if !part.is_empty() && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    parts
+}
+
+priv fn resolve(path: str) -> str needs { typo.Sys } { "/${std.text.join(resolved_parts(path), "/")}" }
+
 /// Pi's `formatCwdForFooter`: only paths inside the home directory are
 /// abbreviated, so a sibling such as `/home/user2` keeps its absolute form.
-pub fn format_cwd(cwd: str, move home: Option<str>) -> str needs { typo.Sys } { typo.todo() }
+pub fn format_cwd(cwd: str, move home: Option<str>) -> str needs { typo.Sys } {
+    let .Some(home) = home else { return cwd.clone() }
+    if home.is_empty() { return cwd.clone() }
+    let parts = resolved_parts(cwd)
+    let home_parts = resolved_parts(home)
+    if home_parts.len() > parts.len() { return cwd.clone() }
+    for i in 0..home_parts.len() {
+        if parts[i] != home_parts[i] { return cwd.clone() }
+    }
+    let relative: Vec<str> = [parts[i].clone() for i in home_parts.len()..parts.len()]
+    if relative.is_empty() { "~" } else { "~/${std.text.join(relative, "/")}" }
+}
 
-pub fn using_subscription(provider: str, registry: typo.catalog.ProviderRegistrations) -> bool needs { typo.Sys } { typo.todo() }
+/// `metadata`: follows links.
+priv fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(s) => .Some(s.clone())
+        .Err(_) => .None
+    }
+}
 
-pub fn Footer.from_agent(agent: typo.agent.Agent) -> typo.footer.Footer needs { typo.Sys } { typo.todo() }
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text(path)
+    got
+}
 
-pub fn Footer.is_freepi(this: typo.footer.Footer) -> bool needs { typo.Sys } { typo.todo() }
+priv fn child(directory: str, name: str) -> str {
+    if directory.ends_with("/") { "$directory$name" } else { "$directory/$name" }
+}
 
-pub fn Footer.watches_branch(this: typo.footer.Footer) -> bool { typo.todo() }
+priv fn find_git_paths(cwd: str) -> Option<typo.footer.GitPaths> needs { typo.Sys } {
+    let directory = resolve(cwd)
+    loop {
+        let marker = child(directory, ".git")
+        if stat(marker) is .Some(metadata) {
+            let head = if metadata.kind == std.sys.FileKind.File {
+                let content = typo.text.trim(read_text(marker)?)
+                let pointer = typo.text.trim(typo.text.strip_prefix(content, "gitdir: ")?)
+                let git_dir = resolve(if pointer.starts_with("/") { pointer.clone() } else { child(directory, pointer) })
+                child(git_dir, "HEAD")
+            } else if metadata.kind == std.sys.FileKind.Dir {
+                child(marker, "HEAD")
+            } else {
+                return .None
+            }
+            if stat(head).is_none() { return .None }
+            return .Some(GitPaths { repo: directory.clone(), head })
+        }
+        if directory == "/" { return .None }
+        let parts = resolved_parts(directory)
+        let _ = try parts.pop()
+        directory = "/${std.text.join(parts, "/")}"
+    }
+}
+
+priv fn symbolic_ref(repo: str) -> Option<str> needs { typo.Sys } {
+    let command = typo.rt.Command.new("git")
+    command.args = ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"]
+    command.cwd = .Some(repo.clone())
+    command.stdin = .Null
+    command.stdout = .Piped
+    command.stderr = .Null
+    match try command.output() {
+        .Ok(output) => {
+            if !output.status.success() { return .None }
+            let branch = typo.text.trim(typo.rt.lossy(output.stdout))
+            if branch.is_empty() { .None } else { .Some(branch) }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn read_branch(paths: Option<typo.footer.GitPaths>) -> Option<str> needs { typo.Sys } {
+    let .Some(paths) = paths else { return .None }
+    let content = read_text(paths.head)?
+    if typo.text.strip_prefix(typo.text.trim(content), "ref: refs/heads/") is .Some(branch) {
+        if branch == ".invalid" {
+            return .Some(symbolic_ref(paths.repo) ?? "detached")
+        }
+        return .Some(branch.clone())
+    }
+    .Some("detached")
+}
+
+priv fn load_git(cwd: str) -> typo.footer.Git needs { typo.Sys } {
+    let paths = find_git_paths(cwd)
+    let branch = read_branch(paths)
+    Git { paths, branch }
+}
+
+/// Re-read HEAD. Returns true when the displayed branch changed.
+priv fn refresh_git(mut git: typo.footer.Git) -> bool needs { typo.Sys } {
+    let next = read_branch(git.paths)
+    if next == git.branch { return false }
+    git.branch = move next
+    true
+}
+
+priv fn model_of(descriptor: typo.json.Value, provider: str, id: str, move thinking: Option<str>) -> typo.footer.Model {
+    Model {
+        provider: provider.clone(),
+        id: id.clone(),
+        reasoning: descriptor.at("reasoning").as_bool() ?? false,
+        thinking,
+    }
+}
+
+pub fn using_subscription(provider: str, registry: typo.catalog.ProviderRegistrations) -> bool needs { typo.Sys } {
+    if provider == "kimi-coding" || provider == typo.claude_code.PROVIDER { return true }
+    let dir = match try typo.resources.agent_dir() {
+        .Ok(d) => d.clone()
+        .Err(_) => return false
+    }
+    let auth = match try typo.resources.usable_auth_config(dir) {
+        .Ok(a) => a.clone()
+        .Err(_) => return false
+    }
+    typo.connection.stored_kind(auth.at(provider).value()) == typo.connection.StoredKind.OAuth
+        && registry.supports_subscription(provider)
+}
+
+/// Add a reply's cost to the selected model or to everything else.
+priv fn attribute(usage: typo.json.Value, move provider: Option<str>, move model_id: Option<str>, selected_provider: str, selected_model: str, selected: bool, mut model_cost: f64, mut other_model_cost: f64) {
+    let c = usage.at("cost").at("total").as_f64() ?? 0.0
+    if c == 0.0 { return }
+    let same = if provider is .Some(p) && model_id is .Some(m) { selected && p == selected_provider && m == selected_model } else { false }
+    if same { model_cost += c } else { other_model_cost += c }
+}
+
+pub fn Footer.from_agent(agent: typo.agent.Agent) -> typo.footer.Footer needs { typo.Sys } {
+    LIVE.set(new_live())
+    let cwd = agent.settings.shell.cwd.clone()
+    let selected_provider = ""
+    let selected_model = ""
+    let has_connection = false
+    if agent.connection is .Some(c) {
+        selected_provider = c.provider.clone()
+        selected_model = c.model.clone()
+        has_connection = true
+    }
+    let totals = typo.footer.Totals.default()
+    let model_cost = 0.0
+    let other_model_cost = 0.0
+    let latest_cache_hit: Option<f64> = .None
+    let timp_charge: Option<u64> = .None
+    if agent.session is .Some(session) {
+        for entry in session.transcript {
+            let message = entry.at("message").value()
+            let kind = entry.at("type").as_str() ?? ""
+            let role = message.at("role").as_str() ?? ""
+            if kind == "usage" {
+                let usage = entry.at("usage").value()
+                add_usage(mut totals, usage)
+                attribute(usage, entry.at("provider").as_str(), entry.at("model").as_str(), selected_provider, selected_model, has_connection, mut model_cost, mut other_model_cost)
+            } else if kind == "message" && role == "assistant" {
+                let usage = message.at("usage").value()
+                add_usage(mut totals, usage)
+                attribute(usage, message.at("provider").as_str(), message.at("model").as_str(), selected_provider, selected_model, has_connection, mut model_cost, mut other_model_cost)
+                latest_cache_hit = cache_hit(usage)
+                if usage.at("timpCharge").as_u64() is .Some(charge) { timp_charge = .Some(charge) }
+            } else if kind == "message" && role == "toolResult" {
+                if message.at("usage").is_object() {
+                    let usage = message.at("usage").value()
+                    add_usage(mut totals, usage)
+                    attribute(usage, message.at("provider").as_str(), message.at("model").as_str(), selected_provider, selected_model, has_connection, mut model_cost, mut other_model_cost)
+                }
+            } else if kind == "branch_summary" || kind == "compaction" {
+                if entry.at("usage").is_object() {
+                    let usage = entry.at("usage").value()
+                    add_usage(mut totals, usage)
+                    attribute(usage, entry.at("provider").as_str(), entry.at("model").as_str(), selected_provider, selected_model, has_connection, mut model_cost, mut other_model_cost)
+                }
+            }
+        }
+    }
+
+    if agent.connection is .Some(connection) && connection.provider == typo.timp.ID
+        && !typo.resources.offline(agent.args.offline) {
+        typo.timp_proxy.warm(connection)
+    }
+    let branch: Vec<typo.json.Value> = []
+    if agent.session is .Some(session) { branch = session.branch_entries() }
+    let selected: Option<typo.footer.Model> = .None
+    let routed: Option<typo.footer.Model> = .None
+    let descriptor = typo.json.Value.Null
+    let price = typo.footer.Price.Free
+    if agent.connection is .Some(connection) {
+        selected = .Some(model_of(connection.descriptor, connection.provider, connection.model, .Some(connection.thinking.clone())))
+        if typo.context.routed_model(connection.descriptor, branch.clone(), agent.prompt_resources.providers) is .Some(physical) {
+            let physical_provider = physical.at("provider").as_str() ?? ""
+            let physical_id = physical.at("id").as_str() ?? ""
+            let thinking: Option<str> = .None
+            for entry in branch {
+                if entry.at("message").at("role").is("assistant")
+                    && entry.at("message").at("provider").is(physical_provider)
+                    && entry.at("message").at("model").is(physical_id) {
+                    thinking = entry.at("message").at("thinkingLevel").as_str()
+                    break
+                }
+            }
+            routed = .Some(Model {
+                provider: move physical_provider,
+                id: move physical_id,
+                reasoning: physical.at("reasoning").as_bool() ?? false,
+                thinking: move thinking,
+            })
+        }
+        descriptor = connection.descriptor.clone()
+    }
+    let limits: Option<typo.json.Value> = .None
+    if routed is .Some(r) {
+        limits = match try typo.catalog.physical_model(r.provider, r.id, agent.prompt_resources.providers) {
+            .Ok(found) => found.clone()
+            .Err(_) => .None
+        }
+    }
+    if limits.is_none() && has_connection { limits = .Some(descriptor.clone()) }
+    let context_window: u64 = 0
+    if limits is .Some(m) {
+        context_window = m.at("loadedContext").as_u64() ?? (m.at("contextWindow").as_u64() ?? 0)
+    }
+    let context_available = false
+    let context_percent: Option<f64> = .None
+    if context_window > 0 && agent.session is .Some(session) {
+        let usage = typo.context.session_usage(session.transcript, context_window)
+        context_available = true
+        context_percent = usage.at("percent").as_f64()
+    }
+
+    let active_api = descriptor.at("api").as_str() ?? ""
+    let active_service_tier: Option<str> = .None
+    if agent.settings.service_tier is .Some(tier) {
+        let allowed = match active_api {
+            "openai-responses" | "openai-codex-responses" => tier == "fast" || tier == "ultrafast" || tier == "priority" || tier == "flex"
+            "anthropic-messages" => tier == "fast" || tier == "ultrafast" || tier == "priority"
+            _ => false
+        }
+        if allowed { active_service_tier = .Some(tier.clone()) }
+    }
+
+    let subscription = if selected is .Some(m) { using_subscription(m.provider, agent.prompt_resources.providers) } else { false }
+    if agent.connection is .Some(c) { price = price_of(c.descriptor, c.provider, c.model) }
+    let session_name: Option<str> = .None
+    let planning = false
+    if agent.session is .Some(session) {
+        session_name = session.name()
+        planning = typo.builtin_files.planning(session.branch_entries())
+    }
+    let home = nonempty_env("HOME")
+    if home.is_none() { home = nonempty_env("USERPROFILE") }
+    let coordinator_profile: Option<str> = .None
+    if agent.active_coordinator is .Some(c) { coordinator_profile = .Some(c.name.clone()) }
+    let active_agent: Option<str> = .None
+    if agent.active_agent is .Some(m) { active_agent = .Some(m.name.clone()) }
+    // Broken rules refuse every tool, whatever the mode says.
+    let permission_mode: Option<str> = .None
+    if agent.permissions.broken.is_some() {
+        permission_mode = .Some("tools blocked")
+    } else if agent.permissions.mode != typo.permissions.PermissionMode.Unrestricted {
+        permission_mode = .Some(agent.permissions.mode.name())
+    }
+    let footer = Footer {
+        cwd: cwd.clone(),
+        home: move home,
+        git: load_git(cwd),
+        session_name: move session_name,
+        totals: move totals,
+        model_cost,
+        other_model_cost,
+        timp_charge: move timp_charge,
+        latest_cache_hit: move latest_cache_hit,
+        context_available,
+        context_percent: move context_percent,
+        context_window,
+        auto_compact: !agent.freehand.enabled && agent.settings.auto_compaction.get(),
+        subscription,
+        price,
+        model: move selected,
+        routed: move routed,
+        provider_count: agent.footer_provider_count,
+        service_tier: move active_service_tier,
+        coordinator_profile: move coordinator_profile,
+        permission_mode: move permission_mode,
+        unprompted: agent.permissions.broken.is_none()
+            && agent.permissions.mode == typo.permissions.PermissionMode.Unrestricted,
+        planning,
+        freehand: agent.freehand.enabled,
+        active_agent: move active_agent,
+        subagents: .Some(agent.subagents.clone()),
+        status_line: agent.settings.status_line.clone(),
+        custom: [],
+        live: true,
+        shown: (0, 0, 0, Option.None, false, Option.None),
+    }
+    footer.shown = spent_key(footer)
+    update_status_line(mut footer, agent)
+    footer
+}
+
+/// Tell the status line command what changed; it runs in the background and its output
+/// appears on the next refresh.
+priv fn update_status_line(mut this: typo.footer.Footer, agent: typo.agent.Agent) needs { typo.Sys } {
+    let .Some(status) = this.status_line.clone() else { return }
+    let id = ""
+    let transcript_path: Option<str> = .None
+    if agent.session is .Some(session) {
+        id = session.header.at("id").as_str() ?? ""
+        transcript_path = .Some(session.path.clone())
+    }
+    let provider: Option<str> = .None
+    let model: Option<str> = .None
+    if this.model is .Some(m) {
+        provider = .Some(m.provider.clone())
+        model = .Some(m.id.clone())
+    }
+    let info = typo.status_line.Info {
+        session_id: move id,
+        transcript_path: move transcript_path,
+        cwd: this.cwd.clone(),
+        provider: move provider,
+        model: move model,
+        branch: this.git.branch.clone(),
+        input_tokens: this.totals.input,
+        output_tokens: this.totals.output,
+        cache_read_tokens: this.totals.cache_read,
+        cache_write_tokens: this.totals.cache_write,
+        cost_usd: this.totals.cost,
+        context_percent: this.context_percent.clone(),
+        context_window: this.context_window,
+        permission_mode: agent.permissions.mode.as_str(),
+    }
+    let lines = status.clone()
+    status.update(info.to_json(), this.cwd)
+    this.custom = lines.lines()
+}
+
+pub fn Footer.is_freepi(this: typo.footer.Footer) -> bool needs { typo.Sys } {
+    if this.model is .Some(m) { typo.freepi.is_freepi_provider(m.provider) } else { false }
+}
+
+pub fn Footer.watches_branch(this: typo.footer.Footer) -> bool {
+    this.live || this.git.paths.is_some() || this.status_line.is_some()
+}
 
 /// Re-read the git HEAD file and pick up fresh status line output. Custom footer watchers
 /// live in the extension host; this keeps the built-in footer live when no host is loaded.
-pub fn Footer.refresh_branch(mut this: typo.footer.Footer) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Footer.refresh_branch(mut this: typo.footer.Footer) -> bool needs { typo.Sys } {
+    let changed = refresh_git(mut this.git)
+    // The rows are kept between frames, so say when the running turn has spent more.
+    let spent = spent_key(this)
+    if this.shown.0 != spent.0 || this.shown.1 != spent.1 || this.shown.2 != spent.2 || this.shown.3 != spent.3
+        || this.shown.4 != spent.4 || this.shown.5 != spent.5 { changed = true }
+    this.shown = move spent
+    if this.status_line is .Some(status) {
+        let lines = status.lines()
+        if lines != this.custom {
+            this.custom = move lines
+            changed = true
+        }
+    }
+    changed
+}
 
-pub fn Footer.set_thinking(mut this: typo.footer.Footer, level: str) needs { typo.Sys } { typo.todo() }
+priv fn is_timp(this: typo.footer.Footer) -> bool {
+    if this.model is .Some(m) { m.provider == typo.timp.ID } else { false }
+}
+
+/// How much of the subscription in use is used up.
+priv fn plan(this: typo.footer.Footer, resets: bool) -> Option<str> needs { typo.Sys } {
+    if !this.subscription { return .None }
+    let .Some(model) = this.model else { return .None }
+    typo.plan_usage.footer(model.provider, resets)
+}
+
+priv fn spent_key(this: typo.footer.Footer) -> (u64, u64, i64, Option<typo.timp_proxy.Balance>, bool, Option<str>) needs { typo.Sys } {
+    let pair = spent(this)
+    let totals = pair.1.clone()
+    let balance: Option<typo.timp_proxy.Balance> = .None
+    let problem = false
+    if is_timp(this) {
+        balance = typo.timp_proxy.balance()
+        problem = typo.timp_proxy.problem().is_some()
+    }
+    (totals.input + totals.output + totals.cache_read, std.f64.to_bits(totals.cost), totals.timp_unknown, move balance, problem, plan(this, true))
+}
+
+pub fn Footer.set_thinking(mut this: typo.footer.Footer, level: str) needs { typo.Sys } {
+    if std.mem.replace(mut this.model, Option.None) is .Some(m) {
+        let model = m.clone()
+        model.thinking = .Some(level.clone())
+        this.model = .Some(move model)
+    }
+}
 
 /// The total the footer shows.
-pub fn Footer.cost(this: typo.footer.Footer) -> f64 needs { typo.Sys } { typo.todo() }
+pub fn Footer.cost(this: typo.footer.Footer) -> f64 needs { typo.Sys } { spent(this).1.cost }
 
-pub fn Footer.render(this: typo.footer.Footer, width: u64, theme: typo.interactive.markdown.Markdown, move status: Option<str>) -> Vec<str> needs { typo.Sys } { typo.todo() }
+/// This turn so far, and the session's totals with it and with running agents.
+priv fn spent(this: typo.footer.Footer) -> (typo.footer.Live, typo.footer.Totals) needs { typo.Sys } {
+    let live = if this.live { LIVE.get() } else { new_live() }
+    let totals = this.totals.clone()
+    merge_totals(mut totals, live.totals)
+    if this.subagents is .Some(s) && s.uncounted_usage(false) is .Some(usage) {
+        add_usage(mut totals, usage)
+    }
+    (move live, move totals)
+}
+
+priv fn width_of(text: str) -> u64 needs { typo.Sys } { typo.width.visible_width(text) }
+
+priv fn painted(theme: typo.interactive.markdown.Markdown, color: str, text: str) -> str needs { typo.Sys } {
+    if text.is_empty() { "" } else { theme.paint(color, "$text ") }
+}
+
+priv fn freepi_meter() -> Option<str> needs { typo.Sys } {
+    typo.freepi.state().with { mut st =>
+        if st.latest_me is .Some(me) { typo.freepi.credits.format_meter_status(me) } else { Option.None }
+    }
+}
+
+pub fn Footer.render(this: typo.footer.Footer, width: u64, theme: typo.interactive.markdown.Markdown, move status: Option<str>) -> Vec<str> needs { typo.Sys } {
+    let pwd_path = clean(format_cwd(this.cwd, this.home.clone()))
+    // A long path loses its start, so the folder, branch and name stay readable.
+    let after: u64 = 0
+    if this.git.branch is .Some(b) { after += width_of(clean(b)) + 3 }
+    if this.session_name is .Some(n) { after += width_of(clean(n)) + 3 }
+    if saturating_sub(width, after) >= 12 {
+        pwd_path = typo.session_picker.tail_ellipsis(pwd_path, width - after)
+    }
+    let pwd_styled = theme.paint("muted", pwd_path)
+    if this.git.branch is .Some(branch) {
+        pwd_styled.push(theme.paint("accent", " (${clean(branch)})"))
+    }
+    if this.session_name is .Some(name) {
+        pwd_styled.push(theme.paint("dim", " • ${clean(name)}"))
+    }
+
+    let pair = spent(this)
+    let live = pair.0.clone()
+    let totals = pair.1.clone()
+    let context_percent = this.context_percent.clone()
+    if live.context is .Some(used) && this.context_window > 0 {
+        context_percent = .Some(used.to_f64() / this.context_window.to_f64() * 100.0)
+    }
+    let stats: Vec<str> = []
+    if totals.input > 0 { stats.push("↑${typo.usage.format_tokens(totals.input)}") }
+    if totals.output > 0 { stats.push("↓${typo.usage.format_tokens(totals.output)}") }
+    if totals.cache_read > 0 { stats.push("R${typo.usage.format_tokens(totals.cache_read)}") }
+    if totals.cache_write > 0 { stats.push("W${typo.usage.format_tokens(totals.cache_write)}") }
+    if totals.cache_read > 0 || totals.cache_write > 0 {
+        let rate = live.cache_hit.clone()
+        if rate.is_none() { rate = this.latest_cache_hit.clone() }
+        if rate is .Some(r) { stats.push("CH${std.text.fmt_f64_fixed_ties_even(r, 1)}%") }
+    }
+    let current_cost = this.model_cost + live.model_cost
+    let has_other_cost = this.other_model_cost > 1e-9
+    let claude = if this.model is .Some(m) { m.provider == typo.claude_code.PROVIDER } else { false }
+    if is_timp(this) {
+        let charge = live.timp_charge.clone()
+        if charge.is_none() { charge = this.timp_charge.clone() }
+        stats.push(timp_stats(
+            move charge,
+            totals.cost,
+            totals.timp_unknown,
+            typo.timp_proxy.balance(),
+            typo.timp_proxy.problem().is_some(),
+        ))
+    } else if claude {
+        let paid_by = typo.claude_code.paid_by().0.clone()
+        if has_other_cost {
+            stats.push("$paid_by (${typo.usage.money(totals.cost)} session)")
+        } else {
+            if totals.cost != 0.0 { stats.push(typo.usage.money(totals.cost)) }
+            stats.push(move paid_by)
+        }
+    } else if has_other_cost {
+        let session_label = "(${typo.usage.money(totals.cost)} session)"
+        if this.price == typo.footer.Price.Free && current_cost == 0.0 {
+            stats.push("free $session_label")
+        } else if this.price == typo.footer.Price.Unknown && current_cost == 0.0 && !this.subscription {
+            stats.push("cost unknown $session_label")
+        } else if this.subscription {
+            if current_cost == 0.0 {
+                stats.push("sub $session_label")
+            } else {
+                stats.push("${typo.usage.money(current_cost)} (sub) $session_label")
+            }
+        } else {
+            stats.push("${typo.usage.money(current_cost)} $session_label")
+        }
+    } else if this.price == typo.footer.Price.Unknown && totals.cost == 0.0 && !this.subscription {
+        stats.push("cost unknown")
+    } else if totals.cost != 0.0 || this.subscription || this.price == typo.footer.Price.Paid {
+        let suffix = if this.subscription { " (sub)" } else { "" }
+        stats.push("${typo.usage.money(totals.cost)}$suffix")
+    }
+
+    let percent_value = context_percent ?? 0.0
+    let percent = if this.context_available && context_percent.is_none() {
+        "?"
+    } else {
+        std.text.fmt_f64_fixed_ties_even(percent_value, 1)
+    }
+    let auto = if this.auto_compact { " (auto-compact)" } else { "" }
+    let context = if percent == "?" {
+        "?/${typo.usage.format_tokens(this.context_window)}$auto"
+    } else {
+        "$percent%/${typo.usage.format_tokens(this.context_window)}$auto"
+    }
+    let context_styled = if percent_value > 90.0 {
+        theme.paint("error", context)
+    } else if percent_value > 70.0 {
+        theme.paint("warning", context)
+    } else {
+        ""
+    }
+    let all_stats = std.text.join(stats, " ")
+    let cost_stat = ""
+    if totals.cost != 0.0 && !stats.is_empty() { cost_stat = stats[stats.len() - 1].clone() }
+    if plan(this, true) is .Some(used) {
+        let tail = if this.context_window > 0 { " ·" } else { "" }
+        stats.push("· $used$tail")
+    }
+    let left = ""
+    if context_styled.is_empty() {
+        // With no model there is no context to fill.
+        if this.context_window > 0 { stats.push(context.clone()) }
+        left = theme.paint("dim", std.text.join(stats, " "))
+    } else if stats.is_empty() {
+        left = context_styled.clone()
+    } else {
+        left = "${theme.paint("dim", std.text.join(stats, " "))} $context_styled"
+    }
+    if this.is_freepi() && freepi_meter() is .Some(meter) {
+        left.push(theme.paint("dim", " · $meter"))
+    }
+    // What changes how Typo acts: "ask me first", "planning", or both.
+    let mode_words: Vec<str> = []
+    if this.permission_mode is .Some(m) { mode_words.push(std.text.lower(m)) }
+    if this.planning { mode_words.push("planning") }
+    let modes = std.text.join(mode_words, " ")
+    let has_modes = !mode_words.is_empty()
+    if has_modes {
+        // First on the line: truncation cuts from the end.
+        left = "${theme.paint("warning", modes)} $left"
+    }
+    let left_width = width_of(left)
+    // When both do not fit, which model answers matters more than token counts.
+    // `accounts/fireworks/models/kimi` keeps its last part when the whole does not fit.
+    let label = "no model"
+    let thinking = ""
+    if this.model is .Some(m) {
+        label = clean(m.id)
+        if typo.text.rsplit_once(label, "/") is .Some(parts) && left_width + 2 + width_of(label) > width {
+            label = parts.1.clone()
+        }
+        // The thinking level goes where the model goes: token counts make room for both,
+        // at every width alike.
+        if m.reasoning {
+            let level = "off"
+            if m.thinking is .Some(t) { level = t.clone() }
+            let level = clean(level)
+            thinking = if level == "off" { " • thinking off" } else { " • $level" }
+        }
+    }
+    // What Typo may do without asking is said at every width, before token counts.
+    let run_freely = "run freely"
+    let unprompted: u64 = if this.unprompted { run_freely.len() + 1 } else { 0 }
+    let label_width = width_of(label)
+    let model_width = label_width + width_of(thinking)
+    let planning: u64 = if this.planning { "planning ".len() } else { 0 }
+    if this.unprompted && unprompted + planning + 2 + model_width > width {
+        // What Typo may do outranks the level.
+        thinking = ""
+        model_width = label_width
+    }
+    if unprompted + left_width + 2 + model_width > width {
+        let tone = if percent_value > 90.0 { "error" } else if percent_value > 70.0 { "warning" } else { "dim" }
+        let mode = ""
+        // Without room for both, that Typo runs without asking matters more than the plan.
+        if has_modes && (!this.unprompted || unprompted + planning + 2 + model_width <= width) {
+            mode = theme.paint("warning", "$modes ")
+        }
+        let plan_text = ""
+        if plan(this, false) is .Some(used) { plan_text = painted(theme, "dim", "$all_stats · $used") }
+        let all = painted(theme, "dim", all_stats)
+        let cost = painted(theme, "dim", cost_stat)
+        // Claude Code keeps its own context, so there is none to show.
+        let shown_context = if this.context_window > 0 { context.clone() } else { "" }
+        let end = shown_context.len()
+        while !auto.is_empty() && end >= auto.len() && shown_context[end - auto.len()..end] == auto { end -= auto.len() }
+        let bare = shown_context[0..end].clone()
+        let shorter: Vec<(str, str)> = []
+        if !plan_text.is_empty() { shorter.push((plan_text.clone(), bare.clone())) }
+        shorter.push((all.clone(), bare.clone()))
+        shorter.push((cost.clone(), shown_context.clone()))
+        shorter.push((cost.clone(), bare.clone()))
+        shorter.push(("", shown_context.clone()))
+        shorter.push(("", bare.clone()))
+        if this.planning || this.unprompted {
+            // The words for what Typo may do come before any count.
+            shorter.push(("", ""))
+        }
+        let found = false
+        for room in [unprompted, 0] {
+            if found || (room == 0 && left_width + 2 + model_width <= width) { break }
+            for candidate in shorter {
+                let short = "$mode${candidate.0}${theme.paint(tone, candidate.1)}"
+                let short_width = width_of(short)
+                if room + short_width + 2 + model_width <= width {
+                    left = move short
+                    left_width = short_width
+                    found = true
+                    break
+                }
+            }
+        }
+    }
+    if this.unprompted && unprompted + left_width + 2 + model_width <= width {
+        left = "${theme.paint("muted", run_freely)} $left"
+        left_width += unprompted
+    }
+    if left_width > width {
+        left = truncate(left, width, theme.paint("dim", "..."))
+        left_width = width_of(left)
+    }
+
+    let right = "$label$thinking"
+    if this.routed is .Some(routed) {
+        right.push(" → ${clean(routed.id)}")
+        if routed.reasoning && routed.thinking is .Some(level) {
+            right.push(" • ${clean(level)}")
+        }
+    }
+    if this.service_tier is .Some(tier) {
+        match tier {
+            "ultrafast" => right.push(" • ⚡⚡ ultrafast")
+            "fast" => right.push(" • ⚡ fast")
+            "priority" => right.push(" • ⚡ priority")
+            "flex" => right.push(" • flex")
+            _ => {}
+        }
+    }
+    if this.freehand { right.push(" • freehand") }
+    if this.coordinator_profile is .Some(coord) { right.push(" • coord:$coord") }
+    if this.active_agent is .Some(agent_name) { right.push(" • agent:${clean(agent_name)}") }
+    if this.provider_count > 1 && this.model is .Some(m) {
+        let candidate = "(${clean(m.provider)}) $right"
+        let wanted = width_of(candidate)
+        if left_width + 2 + wanted <= width {
+            right = move candidate
+        } else if !auto.is_empty() && typo.catalog.provider(m.provider).is_none() {
+            // Servers people add often share a model name: which one answers outranks the note.
+            let short = left.clone()
+            if typo.text.find(left, auto) is .Some(at) { short = "${left[0..at]}${left[at + auto.len()..]}" }
+            let short_width = width_of(short)
+            if short_width < left_width && short_width + 2 + wanted <= width {
+                left = move short
+                left_width = short_width
+                right = move candidate
+            }
+        }
+    }
+
+    let right_width = width_of(right)
+    let stats_line = if left_width + 2 + right_width <= width {
+        let padding = width - left_width - right_width
+        "$left${std.text.repeat(" ", padding)}$right"
+    } else {
+        let available = saturating_sub(width, left_width + 2)
+        // Whole parts go first; a few letters of a model name say nothing.
+        if available >= 8 {
+            let thinking_w = width_of(thinking)
+            let truncated = if available >= thinking_w + 8 {
+                "${truncate(label, available - thinking_w, "…")}$thinking"
+            } else {
+                truncate(label, available, "…")
+            }
+            let truncated_width = width_of(truncated)
+            "$left${std.text.repeat(" ", saturating_sub(width, left_width + truncated_width))}$truncated"
+        } else {
+            left.clone()
+        }
+    }
+    let tail = stats_line[left.len()..].clone()
+    let right_styled = if this.model.is_some() {
+        theme.paint("accent", tail)
+    } else {
+        theme.paint("warning", tail)
+    }
+    let stats_line = "$left$right_styled"
+
+    let pwd = truncate(pwd_styled, width, theme.paint("dim", "..."))
+    let lines: Vec<str> = [move pwd, move stats_line]
+    if this.is_freepi() && freepi_meter() is .Some(meter) {
+        let styled = theme.paint("dim", meter)
+        lines.push(truncate(styled, width, theme.paint("dim", "...")))
+    }
+    if background_tasks_line(this, theme) is .Some(bg_line) {
+        lines.push(truncate(bg_line, width, theme.paint("dim", "...")))
+    }
+    if this.is_freepi() && typo.freepi.shield.enabled() {
+        let badge = theme.paint("accent", "◆ Secret Shield on")
+        lines.push(truncate(badge, width, theme.paint("dim", "...")))
+    }
+    if status is .Some(text) {
+        let shown = typo.interactive.transcript.renderer_text(text)
+        lines.push(truncate(shown, width, theme.paint("dim", "...")))
+    }
+    for line in this.custom {
+        lines.push(truncate(line, width, theme.paint("dim", "...")))
+    }
+    lines
+}
+
+/// Render a dedicated Claude-Code-style status row under the input bar
+/// whenever background shells or background subagents are actively running.
+priv fn background_tasks_line(this: typo.footer.Footer, theme: typo.interactive.markdown.Markdown) -> Option<str> needs { typo.Sys } {
+    let running_shells = typo.background_shells.manager().list()
+    running_shells.retain { s => s.status.is_running() }
+    let running_subagents: u64 = 0
+    if this.subagents is .Some(mgr) { running_subagents = mgr.working_count() }
+
+    if running_shells.is_empty() && running_subagents == 0 { return .None }
+
+    let parts: Vec<str> = []
+    if !running_shells.is_empty() {
+        let raw = if !typo.text.trim(running_shells[0].label).is_empty() {
+            running_shells[0].label.clone()
+        } else {
+            running_shells[0].command.clone()
+        }
+        let label = typo.text.trim(clean(raw))
+        let short_cmd = typo.text.take_chars(label, 36)
+        if short_cmd.len() < label.len() { short_cmd.push("…") }
+        // No age: the footer is not redrawn while Typo waits, so it would freeze.
+        // The key comes before the command, which a narrow terminal cuts.
+        if running_shells.len() == 1 {
+            parts.push("1 background command · /shells · $short_cmd")
+        } else {
+            parts.push("${running_shells.len()} background commands · /shells · latest: $short_cmd")
+        }
+    }
+    if running_subagents > 0 {
+        let noun = if running_subagents == 1 { "agent" } else { "agents" }
+        parts.push("$running_subagents $noun working · /panel")
+    }
+
+    let dot = theme.paint("accent", "●")
+    let body = theme.paint("accent", std.text.join(parts, "  │  "))
+    .Some("$dot $body")
+}
 
 /// Render the footer inset by `padding_x` columns on both the left and right
 /// edges so it aligns vertically with the padded input editor and transcript.
-pub fn Footer.render_padded(this: typo.footer.Footer, width: u64, padding_x: u64, theme: typo.interactive.markdown.Markdown, move status: Option<str>) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Footer.render_padded(this: typo.footer.Footer, width: u64, padding_x: u64, theme: typo.interactive.markdown.Markdown, move status: Option<str>) -> Vec<str> needs { typo.Sys } {
+    let half = saturating_sub(width, 1) / 2
+    let pad = if padding_x < half { padding_x } else { half }
+    if pad == 0 { return this.render(width, theme, move status) }
+    let narrowed = saturating_sub(width, pad * 2)
+    let inner = if narrowed > 1 { narrowed } else { 1 }
+    let margin = std.text.repeat(" ", pad)
+    ["$margin$line$margin" for line in this.render(inner, theme, move status)]
+}
 
 /// ANSI-aware `truncateToWidth` from `packages/tui/src/utils.ts`. Footer
 /// content is plain or truecolor-styled, but status text can carry arbitrary
 /// extension ANSI, so escapes never count toward the limit and are closed
 /// before the ellipsis.
-pub fn truncate(text: str, width: u64, ellipsis: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn truncate(text: str, width: u64, ellipsis: str) -> str needs { typo.Sys } {
+    if width == 0 { return "" }
+    if text.is_empty() { return "" }
+    let ellipsis_width = width_of(ellipsis)
+    if ellipsis_width >= width {
+        if width_of(text) <= width { return text.clone() }
+        let clipped = truncate_fragment(ellipsis, width)
+        if clipped.1 == 0 { return "" }
+        return finalize("", clipped.0)
+    }
+    let target = width - ellipsis_width
+    if printable_ascii(text) {
+        if text.len() <= width { return text.clone() }
+        return finalize(text[0..target].clone(), ellipsis)
+    }
 
+    let result = ""
+    let pending = ""
+    let visible: u64 = 0
+    let kept: u64 = 0
+    let contiguous = true
+    let overflowed = false
+    let index: u64 = 0
+    while index < text.len() {
+        let length = ansi_at(text, index)
+        if length > 0 {
+            pending.push(text[index..index + length].clone())
+            index += length
+            continue
+        }
+        if text.byte(index) == 9 {
+            if contiguous && kept + 3 <= target {
+                result.push(pending)
+                pending = ""
+                result.push("\t")
+                kept += 3
+            } else {
+                contiguous = false
+                pending = ""
+            }
+            visible += 3
+            if visible > width {
+                overflowed = true
+                break
+            }
+            index += 1
+            continue
+        }
+        let end = fragment_end(text, index)
+        let fragment = text[index..end].clone()
+        let at: u64 = 0
+        while at < fragment.len() {
+            let next = std.text.next_grapheme(fragment, at)
+            let grapheme = fragment[at..next].clone()
+            at = next
+            let size = typo.width.grapheme_width(grapheme)
+            if contiguous && kept + size <= target {
+                result.push(pending)
+                pending = ""
+                result.push(grapheme)
+                kept += size
+            } else {
+                contiguous = false
+                pending = ""
+            }
+            visible += size
+            if visible > width {
+                overflowed = true
+                break
+            }
+        }
+        if overflowed { break }
+        index = end
+    }
+    if !overflowed { return text.clone() }
+    finalize(result, ellipsis)
+}
+
+priv fn printable_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b > 0x7e { return false }
+    }
+    true
+}
+
+/// Where the run of text that starts at `index` ends: the next tab or escape.
+priv fn fragment_end(text: str, index: u64) -> u64 {
+    let end = index
+    while end < text.len() && text.byte(end) != 9 && ansi_at(text, end) == 0 {
+        end += 1
+        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    }
+    end
+}
+
+priv fn finalize(prefix: str, ellipsis: str) -> str {
+    let hyperlink_close = active_osc8_close(prefix)
+    if ellipsis.is_empty() {
+        "$prefix$hyperlink_close\x1b[0m"
+    } else {
+        "$prefix$hyperlink_close\x1b[0m$ellipsis\x1b[0m"
+    }
+}
+
+/// Close an unterminated OSC 8 hyperlink before the truncation reset, using the
+/// same BEL/ST terminator as the link that was kept.
+priv fn active_osc8_close(prefix: str) -> str {
+    if !prefix.contains("\x1b]8;") { return "" }
+    // 0: none open, 1: BEL, 2: ST.
+    let active: u64 = 0
+    let index: u64 = 0
+    while index < prefix.len() {
+        let length = ansi_at(prefix, index)
+        if length > 0 {
+            let code = prefix[index..index + length].clone()
+            if typo.text.strip_prefix(code, "\x1b]8;") is .Some(rest) {
+                let terminator: u64 = if rest.ends_with("\x07") { 1 } else if rest.ends_with("\x1b\\") { 2 } else { 0 }
+                if terminator > 0 {
+                    let body = rest[0..rest.len() - terminator].clone()
+                    if typo.text.split_once(body, ";") is .Some(parts) {
+                        active = if parts.1.is_empty() { 0 } else { terminator }
+                    }
+                }
+            }
+            index += length
+        } else {
+            index += 1
+            while index < prefix.len() && !prefix.is_char_boundary(index) { index += 1 }
+        }
+    }
+    if active == 1 { "\x1b]8;;\x07" } else if active == 2 { "\x1b]8;;\x1b\\" } else { "" }
+}
+
+priv fn truncate_fragment(text: str, width: u64) -> (str, u64) needs { typo.Sys } {
+    if width == 0 || text.is_empty() { return ("", 0) }
+    if printable_ascii(text) {
+        let end = if text.len() < width { text.len() } else { width }
+        return (text[0..end].clone(), end)
+    }
+    let result = ""
+    let pending = ""
+    let kept: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        let length = ansi_at(text, index)
+        if length > 0 {
+            pending.push(text[index..index + length].clone())
+            index += length
+            continue
+        }
+        if text.byte(index) == 9 {
+            if kept + 3 > width { break }
+            result.push(pending)
+            pending = ""
+            result.push("\t")
+            kept += 3
+            index += 1
+            continue
+        }
+        let end = fragment_end(text, index)
+        let fragment = text[index..end].clone()
+        let at: u64 = 0
+        while at < fragment.len() {
+            let next = std.text.next_grapheme(fragment, at)
+            let grapheme = fragment[at..next].clone()
+            at = next
+            let size = typo.width.grapheme_width(grapheme)
+            if kept + size > width { return (result.clone(), kept) }
+            result.push(pending)
+            pending = ""
+            result.push(grapheme)
+            kept += size
+        }
+        index = end
+    }
+    (move result, kept)
+}
+
+/// Length of a Pi-recognized ANSI/OSC/APC sequence starting at `pos`, or 0.
+priv fn ansi_at(text: str, pos: u64) -> u64 {
+    if pos + 1 >= text.len() || text.byte(pos) != 0x1b { return 0 }
+    let kind = text.byte(pos + 1)
+    let end = pos + 2
+    if kind == 91 {
+        // `[`: ends at m, G, K, H or J.
+        while end < text.len() {
+            let byte = text.byte(end)
+            end += 1
+            if byte == 109 || byte == 71 || byte == 75 || byte == 72 || byte == 74 { return end - pos }
+        }
+    } else if kind == 93 || kind == 95 {
+        // `]` or `_`: ends at BEL or ST.
+        while end < text.len() {
+            let byte = text.byte(end)
+            if byte == 0x07 { return end + 1 - pos }
+            if byte == 0x1b && end + 1 < text.len() && text.byte(end + 1) == 92 { return end + 2 - pos }
+            end += 1
+        }
+    }
+    0
+}

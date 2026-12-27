@@ -1,8 +1,111 @@
 namespace typo.catalog.prices
 
 /// Fill in the prices kept earlier.
-pub fn restore(store: typo.json.Value, mut config: typo.json.Value) needs { typo.Sys } { typo.todo() }
+/// Where they are kept in `models-store.json`. No provider can have this name.
+priv const KEY: str = "typo:prices"
+priv const URL: str = "https://models.dev/api.json"
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn their_name(provider: str) -> str {
+    match provider {
+        "fireworks" => "fireworks-ai"
+        "together" => "togetherai"
+        "vercel-ai-gateway" => "vercel"
+        _ => provider.clone()
+    }
+}
+
+/// Whether neither the user, the built-in catalog nor Pi's says what `model` costs.
+priv fn missing(provider: str, id: str, model: typo.json.Value, store: typo.json.Value) -> bool needs { typo.Sys } {
+    if !model.at("cost").is_null() || !typo.footer.price_unknown("$provider/$id") { return false }
+    for m in store.at(provider).at("models").members() {
+        if m.at("id").is(id) && !m.at("cost").is_null() { return false }
+    }
+    true
+}
+
+/// `(provider, id)` of configured models whose price nothing says.
+priv fn unpriced(config: typo.json.Value, store: typo.json.Value) -> Vec<(str, str)> needs { typo.Sys } {
+    let found: Vec<(str, str)> = []
+    for (provider, cfg) in config.at("providers").entries() {
+        for model in cfg.at("models").members() {
+            let .Some(id) = model.at("id").as_str() else { continue }
+            if missing(provider, id, model, store) { found.push((provider.clone(), id.clone())) }
+        }
+    }
+    found
+}
+
+priv fn read_price(cost: typo.json.Value, key: str) -> Option<f64> {
+    let .Some(n) = cost.at(key).as_f64() else { return .None }
+    if !std.f64.is_finite(n) || !(n >= 0.0) { return .None }
+    .Some(n)
+}
+
+/// Typo's form of a models.dev price, or None when it has none.
+priv fn price(list: typo.json.Value, provider: str, id: str) -> Option<typo.json.Value> {
+    let cost = list.at(their_name(provider)).at("models").at(id).at("cost").value()
+    let .Some(input) = read_price(cost, "input") else { return .None }
+    let .Some(output) = read_price(cost, "output") else { return .None }
+    let o = typo.json.object()
+    o.put("input", input)
+    o.put("output", output)
+    o.put("cacheRead", read_price(cost, "cache_read") ?? 0.0)
+    o.put("cacheWrite", read_price(cost, "cache_write") ?? 0.0)
+    .Some(o)
+}
+
+priv fn restore_model(mut model: typo.json.Value, provider: str, known: typo.json.Value, store: typo.json.Value) needs { typo.Sys } {
+    let .Some(id) = model.at("id").as_str() else { return }
+    let name = "$provider/$id"
+    // A catalog that lists it by now knows better than this copy.
+    if known.at(name).is_object() && missing(provider, id, model, store) {
+        model.put("cost", known.at(name).value())
+    }
+}
+
+/// Fill in the prices kept earlier.
+pub fn restore(store: typo.json.Value, mut config: typo.json.Value) needs { typo.Sys } {
+    let known = store.at(KEY).at("models").value()
+    if !known.is_object() { return }
+    let providers = config.at("providers").keys()
+    config.edit("providers") { mut all =>
+        for provider in providers {
+            all.edit(provider) { mut cfg =>
+                cfg.edit("models") { mut models =>
+                    if models.is_array() {
+                        models.edit_each { mut model => restore_model(mut model, provider, known, store) }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Look up the missing prices. A model that is still not listed is asked for again tomorrow.
-pub fn refresh(dir: str, config: typo.json.Value, now: u64, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn refresh(dir: str, config: typo.json.Value, now: u64, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let store = typo.resources.config(dir, "models-store.json")?
+    let missing = unpriced(config, store)
+    let kept = store.at(KEY).value()
+    let fresh = if kept.at("checkedAt").as_u64() is .Some(at) { (if now > at { now - at } else { 0 }) < DAY_MS } else { false }
+    let all_asked = true
+    for (provider, id) in missing {
+        if !kept.at("models").has_key("$provider/$id") { all_asked = false }
+    }
+    if missing.is_empty() || cancel.aborted() || (fresh && all_asked) { return }
+    let (status, _, body) = typo.catalog.remote_http.transfer(URL, Option.None, cancel)?
+    if status != 200 { fail typo.Error.new("The price list could not be read: $status") }
+    let list = typo.json.parse(typo.rt.utf8(body)?)?
+    let models = typo.json.object()
+    for (provider, id) in missing {
+        models.put("$provider/$id", price(list, provider, id) ?? typo.json.Value.Null)
+    }
+    let _ = typo.catalog.remote_http.update_store(dir) { mut store =>
+        let entry = typo.json.object()
+        entry.put("checkedAt", now)
+        entry.put("models", models.clone())
+        store.put(KEY, move entry)
+        true
+    }?
+}
 

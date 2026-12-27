@@ -1,4 +1,143 @@
+/// Import credentials from the configuration formats that predate auth.json.
 namespace typo.legacy_auth
 
-pub fn migrate() -> Vec<str> needs { typo.Sys } { typo.todo() }
+priv fn read(path: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail typo.rt.io_error(std.sys.IoError { kind, path: at })
+        std.Malformed => fail typo.Error.of("InvalidData", "stream did not contain valid UTF-8")
+    }
+    typo.json.parse(if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() })?
+}
 
+priv fn entries(value: typo.json.Value) -> Vec<(str, typo.json.Value)> {
+    let out: Vec<(str, typo.json.Value)> = []
+    // JavaScript's `Object.entries` treats a string as indexable code units.
+    if value.as_str() is .Some(text) {
+        let index: u64 = 0
+        for c in text.chars() {
+            // Half of a surrogate pair is not a character, so each half reads as U+FFFD.
+            let units: u64 = if c >= 0x10000 { 2 } else { 1 }
+            for _ in 0..units {
+                let unit = ""
+                std.text.push_char(mut unit, std.text.Char.check(if units == 2 { 0xfffd } else { c }) ?? std.text.Char(0xfffd))
+                out.push(("$index", typo.json.of(move unit)))
+                index += 1
+            }
+        }
+        return out
+    }
+    if value.is_array() {
+        let items = value.members()
+        for index in 0..items.len() { out.push(("$index", items[index].to_owned())) }
+        return out
+    }
+    for (key, member) in value.entries() { out.push((key.clone(), member.to_owned())) }
+    out
+}
+
+/// JavaScript enumerates canonical array-index keys first, in ascending order.
+priv fn array_index(key: str) -> Option<u32> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.starts_with("0")) { return .None }
+    for i in 0..key.len() { if key.byte(i) < '0' || key.byte(i) > '9' { return .None } }
+    let index = std.num.parse_u64(key) ?? 4294967295
+    if index < 4294967295 { .Some(index.to_u32()) } else { .None }
+}
+
+priv fn js_object(move entries: Vec<(str, typo.json.Value)>) -> typo.json.Value {
+    let indices: Vec<(u32, u64)> = []
+    let rest: Vec<u64> = []
+    for index in 0..entries.len() {
+        match array_index(entries[index].0) {
+            .Some(key) => indices.push((key, index))
+            .None => rest.push(index)
+        }
+    }
+    indices.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let object = typo.json.object()
+    for (_, i) in indices { object.put(entries[i].0, entries[i].1.clone()) }
+    for i in rest { object.put(entries[i].0, entries[i].1.clone()) }
+    object
+}
+
+priv fn exists(path: str) -> bool needs { typo.Sys } { std.sys.Fs.exists(path) ?? false }
+
+priv fn keyed(value: typo.json.Value) -> bool { value.is_object() || value.is_array() }
+
+pub fn migrate() -> Vec<str> needs { typo.Sys } {
+    let .Ok(agent) = try typo.resources.agent_dir() else { return [] }
+    let auth_path = std.path.join(agent, "auth.json")
+    let oauth_path = std.path.join(agent, "oauth.json")
+    let settings_path = std.path.join(agent, "settings.json")
+    let has_keys = match try read(settings_path) {
+        .Ok(settings) => keyed(settings.at("apiKeys").value())
+        .Err(_) => false
+    }
+    if exists(auth_path) || (!exists(oauth_path) && !has_keys) { return [] }
+
+    let oauth: Option<typo.json.Value> = .None
+    let api_keys: Option<typo.json.Value> = .None
+    let providers: Vec<str> = []
+    // `auth.insert` fails in Rust when auth.json does not hold an object; nothing is published then.
+    let wrong_type = false
+    let result = try typo.resources.update_json_if(agent, "auth.json", { => typo.json.object() }, { auth =>
+        if exists(auth_path) { return false }
+        if (try read(oauth_path)) is .Ok(found) && !found.is_null() { oauth = .Some(found.clone()) }
+        if oauth is .Some(records) {
+            for (provider, record) in entries(records) {
+                // `{type: "oauth", ...record}`; JSON enumerates index keys first.
+                let fields: Vec<(str, typo.json.Value)> = [("type", typo.json.of("oauth"))]
+                for (key, value) in entries(record) { fields.push((key.clone(), value.clone())) }
+                if !auth.is_object() {
+                    wrong_type = true
+                    return false
+                }
+                auth.put(provider, js_object(move fields))
+                providers.push(provider.clone())
+            }
+        }
+        if (try read(settings_path)) is .Ok(found) {
+            let settings = found.clone()
+            let keys = settings.remove("apiKeys")
+            if keyed(keys) { api_keys = .Some(move keys) }
+        }
+        if api_keys is .Some(keys) {
+            for (provider, key) in entries(keys) {
+                if key.is_string() && !auth.has_key(provider) {
+                    if !auth.is_object() {
+                        wrong_type = true
+                        return false
+                    }
+                    let record = typo.json.object()
+                    record.put("type", "api_key")
+                    record.put("key", key.clone())
+                    auth.put(provider, move record)
+                    providers.push(provider.clone())
+                }
+            }
+        }
+        if !providers.is_empty() {
+            let current: Vec<(str, typo.json.Value)> = []
+            for (key, value) in auth.entries() { current.push((key.clone(), value.to_owned())) }
+            auth = js_object(move current)
+        }
+        !providers.is_empty()
+    })
+    // Publish auth.json before removing any credentials from the old locations.
+    if result.is_err() || wrong_type { return [] }
+    if oauth is .Some(imported) {
+        if (try read(oauth_path)) is .Ok(current) && current == imported {
+            let _ = try std.sys.Fs.rename(oauth_path, std.path.join(agent, "oauth.json.migrated"))
+        }
+    }
+    if api_keys is .Some(keys) {
+        // A settings file that cannot be read gives `Null`, whose keys differ, so nothing is written.
+        let _ = try typo.resources.update_json_if(agent, "settings.json", { => match try read(settings_path) { .Ok(v) => v.clone(), .Err(_) => typo.json.Value.Null } }, { settings =>
+            if settings.at("apiKeys").value() != keys { return false }
+            let _ = settings.remove("apiKeys")
+            true
+        })
+    }
+    providers
+}

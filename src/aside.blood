@@ -1,6 +1,38 @@
 namespace typo.aside
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 20
+const MIN_INTERVAL_SECS: u64 = 10
+const MAX_INTERVAL_SECS: u64 = 120
+priv const MAX_QA_HISTORY: u64 = 6
+
+/// Fast/cheap model name substrings preferred when auto-selecting an Aside model.
+priv const CHEAP_MODEL_HINTS: [str; 10] = [
+    "haiku",
+    "flash-lite",
+    "flash",
+    "mini",
+    "nano",
+    "small",
+    "fast",
+    "deepseek-chat",
+    "llama-3.1-8b",
+    "qwen-2.5-7b",
+]
+
+/// The background threads of this module.
+pub enum Thread {
+    Narrator(typo.aside.AsideManager, typo.aside.AsideRuntimeContext, typo.rt.Flag)
+    Status(typo.aside.AsideManager, typo.aside.AsideRuntimeContext)
+    Ask(typo.aside.AsideManager, typo.aside.AsideRuntimeContext, str)
+}
+
+pub fn run_thread(move thread: typo.aside.Thread) needs { typo.Sys } {
+    match move thread {
+        .Narrator(mgr, ctx, done) => mgr.narrate_turn(ctx, done)
+        .Status(mgr, ctx) => mgr.run_narration_once(ctx, Option.None)
+        .Ask(mgr, ctx, question) => mgr.answer(ctx, question)
+    }
+}
 
 @derive(Show) pub struct AsideConfig {
     enabled: bool
@@ -8,9 +40,27 @@ pub const DEFAULT_INTERVAL_SECS: u64 = 20
     interval_secs: u64
 }
 
-pub fn AsideConfig.default() -> typo.aside.AsideConfig { typo.todo() }
+pub fn AsideConfig.default() -> typo.aside.AsideConfig {
+    typo.aside.AsideConfig { enabled: false, model: Option.None, interval_secs: DEFAULT_INTERVAL_SECS }
+}
 
-pub fn AsideConfig.from_settings(settings: typo.json.Value) -> typo.aside.AsideConfig needs { typo.Sys } { typo.todo() }
+pub fn AsideConfig.from_settings(settings: typo.json.Value) -> typo.aside.AsideConfig needs { typo.Sys } {
+    let enabled = settings.at("asideEnabled").as_bool() ?? false
+    let model: Option<(str, str)> = match settings.at("asideModel").as_str() {
+        .Some(raw) => {
+            let value = typo.text.trim(raw)
+            if value.is_empty() { .None } else {
+                match typo.text.split_once(value, "/") {
+                    .Some((p, m)) => .Some((typo.text.trim(p), typo.text.trim(m)))
+                    .None => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let interval_secs = std.num.clamp(settings.at("asideIntervalSecs").as_u64() ?? DEFAULT_INTERVAL_SECS, MIN_INTERVAL_SECS, MAX_INTERVAL_SECS)
+    typo.aside.AsideConfig { enabled, model, interval_secs }
+}
 
 /// Live snapshot of what the main agent is doing right now.
 @derive(Show) pub struct AsideContextSnapshot {
@@ -25,7 +75,18 @@ pub fn AsideConfig.from_settings(settings: typo.json.Value) -> typo.aside.AsideC
     changed_files: str
 }
 
-pub fn AsideContextSnapshot.format_for_prompt(this: typo.aside.AsideContextSnapshot) -> str needs { typo.Sys } { typo.todo() }
+pub fn AsideContextSnapshot.format_for_prompt(this: typo.aside.AsideContextSnapshot) -> str needs { typo.Sys } {
+    let out = ""
+    if !this.main_model.is_empty() { out.push("Main model: ${this.main_model}\n") }
+    if !this.working_status.is_empty() { out.push("Current status: ${this.working_status}\n") }
+    if !this.token_summary.is_empty() { out.push("Tokens: ${this.token_summary}\n") }
+    if !this.goal_summary.is_empty() { out.push("Active goal: ${this.goal_summary}\n") }
+    if !this.todos_summary.is_empty() { out.push("Todos:\n${this.todos_summary}\n") }
+    if !this.subagents_summary.is_empty() { out.push("Subagents:\n${this.subagents_summary}\n") }
+    if !this.changed_files.is_empty() { out.push("Git changed files:\n${this.changed_files}\n") }
+    if !this.recent_activity.is_empty() { out.push("Recent transcript activity:\n${this.recent_activity}\n") }
+    out
+}
 
 /// Shared source handles that allow background Aside threads to inspect the
 /// live session without locking or interrupting the main agent worker.
@@ -42,7 +103,66 @@ pub struct AsideRuntimeContext {
     main_model_label: str
 }
 
-pub fn AsideRuntimeContext.capture_snapshot(this: typo.aside.AsideRuntimeContext) -> typo.aside.AsideContextSnapshot needs { typo.Sys } { typo.todo() }
+pub fn AsideRuntimeContext.capture_snapshot(this: typo.aside.AsideRuntimeContext) -> typo.aside.AsideContextSnapshot needs { typo.Sys } {
+    let working_status = typo.working_indicator.current_phase_summary() ?? "Idle"
+
+    let goal_summary = this.goal.with { mut goal =>
+        match goal {
+            .Some(g) => "${truncate_chars(g.objective, 160)} (step ${g.continuations_used + 1}/${g.max_continuations})"
+            .None => ""
+        }
+    }
+    let todos_summary = this.todos.with { mut todos =>
+        let rows: Vec<str> = []
+        for item in todos.items {
+            if rows.len() == 12 { break }
+            rows.push("- [${item.status.as_str()}] ${item.title}")
+        }
+        std.text.join(rows, "\n")
+    }
+
+    let rows: Vec<str> = []
+    for r in this.subagents.live_panel_records() {
+        if rows.len() == 8 { break }
+        let tool = match r.active_tool {
+            .Some(t) => " · $t"
+            .None => ""
+        }
+        let status = match r.status {
+            .Queued => "Queued"
+            .Running => "Running"
+            .Completed => "Completed"
+            .Failed => "Failed"
+            .Aborted => "Aborted"
+        }
+        rows.push("- ${r.handle} (${r.role}, $status, ${r.usage.total_tokens} tok)$tool")
+    }
+    let subagents_summary = std.text.join(rows, "\n")
+
+    let (recent_activity, token_summary, main_model) = match this.live_session {
+        .Some(active) => active.with { mut run =>
+            let model_desc = run.model_description()
+            let model_label = "${model_desc.at("provider").as_str() ?? ""}/${model_desc.at("id").as_str() ?? ""}"
+            let (activity, tokens) = run.journal.writer.with { mut session => summarize_transcript_entries(session.transcript) }
+            (activity, tokens, model_label)
+        }
+        .None => (this.idle_transcript_tail.clone(), this.idle_token_summary.clone(), this.main_model_label.clone())
+    }
+
+    let changed_files = capture_git_status(this.cwd)
+
+    typo.aside.AsideContextSnapshot {
+        cwd: this.cwd.clone(),
+        working_status,
+        main_model,
+        goal_summary,
+        todos_summary,
+        subagents_summary,
+        token_summary,
+        recent_activity,
+        changed_files,
+    }
+}
 
 @derive(Show) pub struct AsideEntry {
     text: str
@@ -66,46 +186,543 @@ pub struct AsideManager {
     wake: typo.rt.Signal
 }
 
-pub fn AsideManager.new(move config: typo.aside.AsideConfig) -> typo.aside.AsideManager needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.new(move config: typo.aside.AsideConfig) -> typo.aside.AsideManager needs { typo.Sys } {
+    let state = typo.world.CellAsideAsideState.new(typo.aside.AsideState {
+        config: move config,
+        latest_narration: Option.None,
+        latest_qa: Option.None,
+        qa_history: [],
+        in_flight: 0,
+        busy_label: Option.None,
+        last_error: Option.None,
+    })
+    typo.aside.AsideManager { state, dirty: typo.rt.Flag.new(false), wake: typo.rt.Signal.new() }
+}
 
-pub fn AsideManager.config(this: typo.aside.AsideManager) -> typo.aside.AsideConfig needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.config(this: typo.aside.AsideManager) -> typo.aside.AsideConfig needs { typo.Sys } { this.state.with { mut st => st.config.clone() } }
 
-pub fn AsideManager.is_enabled(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.is_enabled(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { this.state.with { mut st => st.config.enabled } }
 
-pub fn AsideManager.set_enabled(this: typo.aside.AsideManager, enabled: bool) needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.set_enabled(this: typo.aside.AsideManager, enabled: bool) needs { typo.Sys } {
+    this.state.with { mut st =>
+        st.config.enabled = enabled
+        if !enabled { st.last_error = Option.None }
+        this.dirty.store(true)
+        this.wake.notify()
+    }
+}
 
-pub fn AsideManager.set_model(this: typo.aside.AsideManager, move model: Option<(str, str)>) needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.set_model(this: typo.aside.AsideManager, move model: Option<(str, str)>) needs { typo.Sys } {
+    this.state.with { mut st =>
+        st.config.model = model.clone()
+        this.dirty.store(true)
+    }
+}
 
-pub fn AsideManager.set_interval_secs(this: typo.aside.AsideManager, secs: u64) needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.set_interval_secs(this: typo.aside.AsideManager, secs: u64) needs { typo.Sys } {
+    this.state.with { mut st =>
+        st.config.interval_secs = std.num.clamp(secs, MIN_INTERVAL_SECS, MAX_INTERVAL_SECS)
+        this.dirty.store(true)
+        this.wake.notify()
+    }
+}
 
-pub fn AsideManager.clear(this: typo.aside.AsideManager) needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.clear(this: typo.aside.AsideManager) needs { typo.Sys } {
+    this.state.with { mut st =>
+        st.latest_narration = Option.None
+        st.latest_qa = Option.None
+        st.qa_history.clear()
+        st.last_error = Option.None
+        this.dirty.store(true)
+    }
+}
 
-pub fn AsideManager.take_dirty(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.take_dirty(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { this.dirty.swap(false) }
 
-pub fn AsideManager.is_busy(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.is_busy(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { this.state.with { mut st => st.in_flight > 0 } }
 
-pub fn AsideManager.has_visible_content(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.has_visible_content(this: typo.aside.AsideManager) -> bool needs { typo.Sys } { this.state.with { mut st => st.visible() } }
 
 /// Spawn a detached background narrator thread for the duration of one turn.
 /// Exits cleanly as soon as `done` becomes `true` without blocking turn completion.
-pub fn AsideManager.spawn_turn_narrator(move this: typo.aside.AsideManager, move ctx: typo.aside.AsideRuntimeContext, move done: typo.rt.Flag) needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.spawn_turn_narrator(this: typo.aside.AsideManager, move ctx: typo.aside.AsideRuntimeContext, move done: typo.rt.Flag) needs { typo.Sys } {
+    let _ = typo.rt.spawn(typo.jobs.Job.Aside(typo.aside.Thread.Narrator(this.clone(), move ctx, done)))
+}
 
 /// Trigger an immediate status narration on a background thread.
-pub fn AsideManager.narrate_async(move this: typo.aside.AsideManager, move ctx: typo.aside.AsideRuntimeContext) needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.narrate_async(this: typo.aside.AsideManager, move ctx: typo.aside.AsideRuntimeContext) needs { typo.Sys } {
+    let _ = typo.rt.spawn(typo.jobs.Job.Aside(typo.aside.Thread.Status(this.clone(), move ctx)))
+}
 
 /// Ask the Aside model a question on a background thread without
 /// interrupting the main agent.
-pub fn AsideManager.ask_async(move this: typo.aside.AsideManager, move ctx: typo.aside.AsideRuntimeContext, move question: str) needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.ask_async(this: typo.aside.AsideManager, move ctx: typo.aside.AsideRuntimeContext, move question: str) needs { typo.Sys } {
+    let q = typo.interactive.strip_ansi_and_controls(typo.text.trim(question), false)
+    if q.is_empty() { return }
+    this.state.with { mut st =>
+        st.in_flight += 1
+        st.busy_label = .Some("Answering: ${truncate_chars(q, 48)}")
+        st.last_error = Option.None
+        st.latest_qa = .Some((q.clone(), "Thinking...", "", typo.rt.Instant.now()))
+    }
+    this.dirty.store(true)
+    let _ = typo.rt.spawn(typo.jobs.Job.Aside(typo.aside.Thread.Ask(this.clone(), move ctx, q)))
+}
 
 /// Notify any waiting narrator thread that the turn finished.
-pub fn AsideManager.notify_turn_end(this: typo.aside.AsideManager) { typo.todo() }
+pub fn AsideManager.notify_turn_end(this: typo.aside.AsideManager) needs { typo.Sys } { this.wake.notify() }
 
 /// Render the compact Aside panel lines to place above the prompt box.
-pub fn AsideManager.render_panel_lines(this: typo.aside.AsideManager, width: u64) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn AsideManager.render_panel_lines(this: typo.aside.AsideManager, width: u64) -> Vec<str> needs { typo.Sys } {
+    this.state.with { mut st =>
+        let lines: Vec<str> = []
+        if st.visible() && width >= 24 {
+            let inner_w = std.num.max(std.u64.saturating_sub(width, 4), 16)
+            let tag: Option<str> = match st.latest_qa {
+                .Some((_, _, m, _)) => if m.is_empty() { .None } else { .Some(m.clone()) }
+                .None => .None
+            }
+            let model_tag = match move tag {
+                .Some(m) => m
+                .None => match st.latest_narration {
+                    .Some(e) => e.model.clone()
+                    .None => match st.config.model {
+                        .Some((_, m)) => m.clone()
+                        .None => "auto"
+                    }
+                }
+            }
+            let age_tag = if st.in_flight > 0 {
+                let busy = match st.busy_label {
+                    .Some(label) => label.clone()
+                    .None => "updating..."
+                }
+                " · $busy"
+            } else {
+                match st.latest_narration {
+                    .Some(n) => " · ${n.updated_at.elapsed().as_secs()}s ago"
+                    .None => ""
+                }
+            }
+
+            let raw_title = " Aside ($model_tag$age_tag) · ? <q> to ask "
+            let title = typo.session_picker.clipped_ellipsis(raw_title, std.u64.saturating_sub(width, 3))
+            let top_fill = std.u64.saturating_sub(width, typo.width.visible_width(title) + 3)
+            lines.push(typo.canvas.border_accent("╭─$title${std.text.repeat("─", top_fill)}╮"))
+
+            match st.latest_narration {
+                .Some(nar) => push_wrapped(mut lines, nar.text, inner_w, .Plain, 2)
+                .None => if st.config.enabled && st.in_flight == 0 && st.latest_qa.is_none() {
+                    push_wrapped(mut lines, "Listening — live updates will stream here during active turns.", inner_w, .Muted, 1)
+                }
+            }
+
+            if st.latest_qa is .Some((q, a, _, _)) {
+                push_wrapped(mut lines, "Q: $q", inner_w, .Accent, 1)
+                push_wrapped(mut lines, "A: $a", inner_w, .Plain, 3)
+            }
+
+            if st.last_error is .Some(err) {
+                push_wrapped(mut lines, "Aside error: $err", inner_w, .Warning, 1)
+            }
+
+            lines.push(typo.canvas.border_accent("╰${std.text.repeat("─", std.u64.saturating_sub(width, 2))}╯"))
+        }
+        lines
+    }
+}
+
+priv fn AsideState.visible(this: typo.aside.AsideState) -> bool {
+    this.config.enabled || this.in_flight > 0 || this.latest_qa.is_some() || this.latest_narration.is_some() || this.last_error.is_some()
+}
+
+priv fn AsideManager.narrate_turn(this: typo.aside.AsideManager, ctx: typo.aside.AsideRuntimeContext, done: typo.rt.Flag) needs { typo.Sys } {
+    // First check happens quickly (8-12s) so long thinking pauses
+    // immediately show a reassuring status update.
+    let initial_wait = typo.rt.secs(std.num.max(std.num.min(this.config().interval_secs, 12), 6))
+    if !wait_or_done(this, done, initial_wait) { return }
+    while !done.load() {
+        let cfg = this.config()
+        if cfg.enabled { this.run_narration_once(ctx, .Some(done)) }
+        let wait = typo.rt.secs(cfg.interval_secs)
+        if !wait_or_done(this, done, wait) { break }
+    }
+}
+
+priv fn AsideManager.answer(this: typo.aside.AsideManager, ctx: typo.aside.AsideRuntimeContext, q: str) needs { typo.Sys } {
+    let outcome = try this.run_question(ctx, q)
+    this.state.with { mut st =>
+        st.in_flight = std.u64.saturating_sub(st.in_flight, 1)
+        if st.in_flight == 0 { st.busy_label = Option.None }
+        match outcome {
+            .Ok((answer, model_label)) => {
+                st.last_error = Option.None
+                st.latest_qa = .Some((q.clone(), answer.clone(), model_label.clone(), typo.rt.Instant.now()))
+                st.qa_history.push((q.clone(), answer.clone()))
+                if st.qa_history.len() > MAX_QA_HISTORY {
+                    let excess = st.qa_history.len() - MAX_QA_HISTORY
+                    st.qa_history = st.qa_history.slice(excess, st.qa_history.len())
+                }
+            }
+            .Err(err) => {
+                st.last_error = .Some(typo.interactive.strip_ansi_and_controls(err.display(), false))
+                let pending = match st.latest_qa {
+                    .Some((cur_q, cur_a, _, _)) => cur_q == q && cur_a == "Thinking..."
+                    .None => false
+                }
+                if pending { st.latest_qa = Option.None }
+            }
+        }
+        this.dirty.store(true)
+    }
+}
+
+priv fn AsideManager.run_narration_once(this: typo.aside.AsideManager, ctx: typo.aside.AsideRuntimeContext, done: Option<typo.rt.Flag>) needs { typo.Sys } {
+    if done is .Some(d) && d.load() { return }
+    let busy = this.state.with { mut st =>
+        if st.in_flight > 0 { true } else {
+            st.in_flight += 1
+            st.busy_label = .Some("Summarizing progress...")
+            false
+        }
+    }
+    if busy { return }
+    this.dirty.store(true)
+
+    let cfg = this.config()
+    let snapshot = ctx.capture_snapshot()
+    let result = try narrate(cfg, ctx, snapshot)
+
+    this.state.with { mut st =>
+        st.in_flight = std.u64.saturating_sub(st.in_flight, 1)
+        if st.in_flight == 0 { st.busy_label = Option.None }
+        match result {
+            .Ok((text, model)) => {
+                st.last_error = Option.None
+                st.latest_narration = .Some(typo.aside.AsideEntry { text: text.clone(), model: model.clone(), updated_at: typo.rt.Instant.now() })
+            }
+            .Err(err) => {
+                st.last_error = .Some(typo.interactive.strip_ansi_and_controls(err.display(), false))
+            }
+        }
+        this.dirty.store(true)
+    }
+}
+
+priv fn narrate(cfg: typo.aside.AsideConfig, ctx: typo.aside.AsideRuntimeContext, snapshot: typo.aside.AsideContextSnapshot) -> (str, str) needs { typo.Sys } fails { typo.Error } {
+    let conn = resolve_aside_connection(cfg, ctx)?
+    let model_label = short_model_label(conn)
+    let system = "You are a concise, calm progress narrator watching an AI coding agent work in a terminal. Give a 1-2 sentence plain-English update on what the agent is currently doing, what files/tests changed recently, and whether it looks healthy or stalled. Keep it under 220 characters. No markdown formatting or bullet lists."
+    let user_msg = "Summarize what the main coding agent is currently doing based on this live telemetry:\n\n${snapshot.format_for_prompt()}"
+    let text = run_one_shot(conn, system, user_msg, 180)?
+    let clean = typo.interactive.strip_ansi_and_controls(collapse_whitespace(text), false)
+    (clean, model_label)
+}
+
+priv fn AsideManager.run_question(this: typo.aside.AsideManager, ctx: typo.aside.AsideRuntimeContext, question: str) -> (str, str) needs { typo.Sys } fails { typo.Error } {
+    let cfg = this.config()
+    let conn = resolve_aside_connection(cfg, ctx)?
+    let model_label = short_model_label(conn)
+    let snapshot = ctx.capture_snapshot()
+    let history = this.state.with { mut st => st.qa_history.clone() }
+
+    let system = "You are the 'Aside' companion assistant in Typo. The user is asking a side question while the main coding agent works in the background. Answer directly, accurately, and concisely (2-4 sentences max, plain text) using the live telemetry below. Do not claim to have edited files or interrupted the main agent."
+    let user_msg = "Live telemetry of the main coding agent:\n${snapshot.format_for_prompt()}\n"
+    if !history.is_empty() {
+        user_msg.push("\nPrevious Aside Q&A:\n")
+        for (pq, pa) in history { user_msg.push("Q: $pq\nA: $pa\n") }
+    }
+    user_msg.push("\nUser's side question: $question")
+
+    let answer = run_one_shot(conn, system, user_msg, 400)?
+    let clean = typo.interactive.strip_ansi_and_controls(collapse_whitespace(answer), false)
+    (clean, model_label)
+}
+
+@derive(Copy) priv enum Style {
+    Plain
+    Muted
+    Accent
+    Warning
+}
+
+priv fn push_wrapped(mut lines: Vec<str>, text: str, inner_w: u64, style: Style, max_rows: u64) needs { typo.Sys } {
+    let safe = typo.interactive.strip_ansi_and_controls(text, false)
+    let rows: u64 = 0
+    for chunk in wrap_plain(safe, inner_w) {
+        if rows == max_rows { break }
+        rows += 1
+        let clipped = typo.session_picker.clipped_ellipsis(chunk, inner_w)
+        let pad = std.u64.saturating_sub(inner_w, typo.width.visible_width(clipped))
+        let styled = match style {
+            .Plain => clipped.clone()
+            .Muted => typo.canvas.muted(clipped)
+            .Accent => typo.canvas.accent(clipped)
+            .Warning => typo.canvas.warning(clipped)
+        }
+        lines.push("${typo.canvas.border_accent("│")} $styled${std.text.repeat(" ", pad)} ${typo.canvas.border_accent("│")}")
+    }
+}
+
+priv fn wait_or_done(mgr: typo.aside.AsideManager, done: typo.rt.Flag, dur: typo.rt.Duration) -> bool needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(dur)
+    while true {
+        // The epoch is read before the check, so a notify in between is not lost.
+        let seen = mgr.wake.epoch()
+        if done.load() { break }
+        let rem = deadline.since(typo.rt.Instant.now())
+        if rem.ns == 0 { return true }
+        if !mgr.wake.wait(seen, rem.ns) { return !done.load() }
+    }
+    false
+}
 
 /// Resolve the configured small/cheap Aside model, or auto-pick a fast model
 /// from the user's authenticated catalog, falling back to the session connection.
-pub fn resolve_aside_connection(cfg: typo.aside.AsideConfig, ctx: typo.aside.AsideRuntimeContext) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn resolve_aside_connection(cfg: typo.aside.AsideConfig, ctx: typo.aside.AsideRuntimeContext) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } {
+    if (try typo.catalog.available(ctx.providers)) is .Ok(models) {
+        if cfg.model is .Some((p, m)) {
+            for entry in models {
+                let same = (entry.at("provider").as_str() is .Some(ep) && std.text.eq_ignore_ascii_case(ep, p)) && (entry.at("id").as_str() is .Some(em) && std.text.eq_ignore_ascii_case(em, m))
+                if same {
+                    if (try typo.connection.Connection.catalog_model(entry, ctx.providers)) is .Ok(conn) { return conn }
+                    break
+                }
+            }
+        }
 
-pub fn summarize_transcript_entries(transcript: Vec<typo.json.Value>) -> (str, str) needs { typo.Sys } { typo.todo() }
+        // Auto-pick a cheap/fast model, preferring the active provider first.
+        let active_provider: Option<str> = match ctx.fallback_connection {
+            .Some(c) => .Some(c.provider.clone())
+            .None => .None
+        }
+        for hint in CHEAP_MODEL_HINTS {
+            if active_provider is .Some(ap) {
+                for entry in models {
+                    if entry.at("provider").is(ap) && has_hint(entry, hint) {
+                        if (try typo.connection.Connection.catalog_model(entry, ctx.providers)) is .Ok(conn) { return conn }
+                        break
+                    }
+                }
+            }
+        }
+        for hint in CHEAP_MODEL_HINTS {
+            for entry in models {
+                if has_hint(entry, hint) {
+                    if (try typo.connection.Connection.catalog_model(entry, ctx.providers)) is .Ok(conn) { return conn }
+                    break
+                }
+            }
+        }
+    }
+    match ctx.fallback_connection {
+        .Some(conn) => conn.clone()
+        .None => fail typo.Error.new("No authenticated model available for Aside. Run /aside model or /setup.")
+    }
+}
+
+priv fn has_hint(entry: typo.json.Value, hint: str) -> bool {
+    match entry.at("id").as_str() {
+        .Some(id) => std.text.ascii_lower_str(id).contains(hint)
+        .None => false
+    }
+}
+
+priv fn short_model_label(conn: typo.connection.Connection) -> str {
+    match typo.text.rsplit_once(conn.model, "/") {
+        .Some((_, last)) => last
+        .None => conn.model.clone()
+    }
+}
+
+priv fn run_one_shot(conn: typo.connection.Connection, system: str, user_prompt: str, output_limit: u64) -> str needs { typo.Sys } fails { typo.Error } {
+    let first = typo.json.object()
+    first.put("role", "system")
+    first.put("content", system.clone())
+    let second = typo.json.object()
+    second.put("role", "user")
+    second.put("content", user_prompt.clone())
+    let pair: Vec<typo.json.Value> = [first, second]
+    let messages = typo.json.array(move pair)
+    let defs = typo.json.Value.Array([])
+    let options = typo.provider.RequestOptions {
+        message_start: Option.None,
+        observer: Option.None,
+        output_limit,
+        block_images: true,
+        cache_retention: .Some("none"),
+        cache_session: Option.None,
+        sdk_hooks: Option.None,
+        request_metadata: Option.None,
+    }
+    let stream = typo.stream.Stream.default()
+    let sink = typo.events.Events.new(false)
+    let (reply, _) = typo.provider.complete(conn, messages, defs, options, mut stream, sink)?
+    let text = extract_reply_text(reply)
+    if typo.text.trim(text).is_empty() { fail typo.Error.new("Aside model returned an empty response.") }
+    text
+}
+
+priv fn extract_reply_text(reply: typo.json.Value) -> str {
+    if reply.at("content").as_str() is .Some(s) { return s }
+    let out = ""
+    if reply.at("content").is_array() {
+        for block in reply.at("content").members() {
+            if block.at("type").is("text") {
+                if block.at("text").as_str() is .Some(t) {
+                    if !out.is_empty() { out.push(" ") }
+                    out.push(t)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn summarize_transcript_entries(transcript: Vec<typo.json.Value>) -> (str, str) needs { typo.Sys } {
+    let input_tok: u64 = 0
+    let output_tok: u64 = 0
+    let cache_read: u64 = 0
+    let items: Vec<str> = []
+
+    for entry in transcript {
+        if !entry.at("type").is("message") { continue }
+        let usage = entry.at("message").at("usage")
+        if usage.is_object() {
+            input_tok = std.u64.saturating_add(input_tok, usage.at("input").as_u64() ?? 0)
+            output_tok = std.u64.saturating_add(output_tok, usage.at("output").as_u64() ?? 0)
+            cache_read = std.u64.saturating_add(cache_read, usage.at("cacheRead").as_u64() ?? 0)
+        }
+    }
+
+    for i in std.u64.saturating_sub(transcript.len(), 24)..transcript.len() {
+        let entry = transcript[i].at("message")
+        if !transcript[i].at("type").is("message") { continue }
+        let role = entry.at("role").as_str() ?? ""
+        if role == "user" {
+            let t = extract_content_preview(entry.at("content"), 120)
+            if !t.is_empty() { items.push("user: $t") }
+        } else if role == "assistant" {
+            let parts: Vec<str> = []
+            if entry.at("content").is_array() {
+                for b in entry.at("content").members() {
+                    let kind = b.at("type").as_str() ?? ""
+                    if kind == "toolCall" {
+                        let name = b.at("name").as_str() ?? "tool"
+                        let arguments = b.at("arguments")
+                        let target = arguments.at("path").as_str() ?? (arguments.at("command").as_str() ?? (arguments.at("agent").as_str() ?? ""))
+                        if target.is_empty() {
+                            parts.push("call $name")
+                        } else {
+                            parts.push("call $name(${truncate_chars(target, 60)})")
+                        }
+                    } else if kind == "text" {
+                        if b.at("text").as_str() is .Some(t) {
+                            let clean = collapse_whitespace(t)
+                            if !clean.is_empty() { parts.push(truncate_chars(clean, 120)) }
+                        }
+                    }
+                }
+            } else {
+                let t = extract_content_preview(entry.at("content"), 120)
+                if !t.is_empty() { parts.push(t) }
+            }
+            if !parts.is_empty() { items.push("assistant: ${std.text.join(parts, "; ")}") }
+        } else if role == "toolResult" {
+            let name = entry.at("toolName").as_str() ?? "tool"
+            let err = if entry.at("isError").as_bool() ?? false { " [ERROR]" } else { "" }
+            let preview = extract_content_preview(entry.at("content"), 90)
+            items.push("tool $name$err: $preview")
+        }
+    }
+
+    if items.len() > 14 { items = items.slice(items.len() - 14, items.len()) }
+    let token_summary = "in=${fmt_tok(input_tok)}, out=${fmt_tok(output_tok)}, cache_read=${fmt_tok(cache_read)}"
+    (std.text.join(items, "\n"), token_summary)
+}
+
+priv fn extract_content_preview(content: typo.json.Ref, max_chars: u64) -> str {
+    if content.as_str() is .Some(s) { return truncate_chars(collapse_whitespace(s), max_chars) }
+    if content.is_array() {
+        let buf = ""
+        for b in content.members() {
+            if b.at("text").as_str() is .Some(t) {
+                if !buf.is_empty() { buf.push(" ") }
+                buf.push(t)
+            }
+        }
+        return truncate_chars(collapse_whitespace(buf), max_chars)
+    }
+    ""
+}
+
+priv fn capture_git_status(cwd: str) -> str needs { typo.Sys } {
+    let git = typo.rt.Command.new("git")
+    git.args = ["status", "--short"]
+    git.cwd = .Some(cwd.clone())
+    git.stdin = .Null
+    git.stderr = .Null
+    let .Ok(out) = try git.output() else { return "" }
+    if !out.status.success() { return "" }
+    let lines = typo.text.lines(typo.rt.lossy(out.stdout))
+    if lines.len() > 20 { lines = lines.slice(0, 20) }
+    if lines.is_empty() { "clean working tree" } else { std.text.join(lines, "\n") }
+}
+
+priv fn fmt_tok(n: u64) -> str {
+    let out = ""
+    if n >= 1_000_000 {
+        std.text.push_f64_ties_even(mut out, n.to_f64() / 1_000_000.0, 1)
+        out.push("M")
+    } else if n >= 1_000 {
+        std.text.push_f64_ties_even(mut out, n.to_f64() / 1_000.0, 1)
+        out.push("k")
+    } else {
+        out.push_u64(n)
+    }
+    out
+}
+
+priv fn collapse_whitespace(s: str) -> str { std.text.join(typo.text.words(s), " ") }
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let out = typo.text.take_chars(s, max_chars)
+    if out.len() < s.len() { out.push("…") }
+    out
+}
+
+priv fn wrap_plain(text: str, width: u64) -> Vec<str> needs { typo.Sys } {
+    let lines: Vec<str> = []
+    if width == 0 { return lines }
+    let cur = ""
+    let cur_w: u64 = 0
+    for word in typo.text.words(text) {
+        let w = typo.width.visible_width(word)
+        if cur_w == 0 {
+            if w <= width {
+                cur.push(word)
+                cur_w = w
+            } else {
+                lines.push(typo.session_picker.clipped_ellipsis(word, width))
+                cur_w = 0
+            }
+        } else if cur_w + 1 + w <= width {
+            cur.push(" ")
+            cur.push(word)
+            cur_w += 1 + w
+        } else {
+            lines.push(std.mem.replace(mut cur, ""))
+            if w <= width {
+                cur.push(word)
+                cur_w = w
+            } else {
+                lines.push(typo.session_picker.clipped_ellipsis(word, width))
+                cur_w = 0
+            }
+        }
+    }
+    if !cur.is_empty() { lines.push(cur) }
+    if lines.is_empty() { lines.push("") }
+    lines
+}
 

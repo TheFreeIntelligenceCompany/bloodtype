@@ -1,0 +1,133 @@
+namespace typo.freepi.dream.background
+
+/// A temporary folder with a project, its agent directory and one proposal for them.
+priv fn temp_root() -> str needs { typo.Sys } fails { typo.Error, std.sys.IoError } {
+    let path = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-dream-${typo.rt.Posix.getpid()}-${typo.rt.Instant.now().ns}")
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn remove_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn proposal(root: str) -> (typo.freepi.dream.background.Binding, typo.freepi.dream.background.PendingProposal, str) needs { typo.Sys } fails { typo.Error, std.sys.IoError } {
+    let project = std.path.join(root, "project")
+    let agent = std.path.join(root, "agent")
+    std.sys.Fs.make_dir_all(project)?
+    std.sys.Fs.make_dir_all(agent)?
+    let snapshot = typo.freepi.dream.tree.Snapshot.read(project, agent)?
+    let raw = r##"{"keepBase":false,"summary":"Record a repeated workflow correction.","changes":[{"scope":"project","path":"AGENTS.md","action":"add","summary":"Record the workflow correction.","reason":"The user repeated this correction in recent sessions."}],"edits":[{"scope":"project","path":"AGENTS.md","action":"write","content":"# Project instructions\n"}]}"##
+    let plan = snapshot.propose(typo.json.parse(raw)?.dump())?
+    let binding = Binding {
+        cwd: project.clone(),
+        session_id: "test-session",
+        provider: "free-pi",
+        model: "model",
+        base: "https://freepi.ai",
+        credential_fingerprint: .None,
+    }
+    let pending = PendingProposal {
+        binding: binding.clone(),
+        plan: move plan,
+        agent_dir: agent,
+        dry_run: false,
+        session_count: 1,
+    }
+    (binding, move pending, std.path.join(project, "AGENTS.md"))
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+test "controller_stages_worker_result_until_local_apply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let ran: Option<()> = try {
+            let root = temp_root()?
+            defer remove_tree(root)
+            let (binding, pending, file) = proposal(root)?
+            let release = typo.world.Chan.new()
+            let done = typo.world.ChanFreepiDreamCompletion.new()
+            let handle = typo.rt.spawn(typo.jobs.Job.FreepiDream(DreamJob.Held(release, move pending, done)))
+            let cancel = new_cancellation()
+            state().with { mut st => st.jobs.insert(binding.key(), Job { binding: binding.clone(), cancel: cancel.clone(), handle, done }) }
+            assert status(binding) == Option.Some("running")
+            assert active()
+            assert !ready()
+            let key = binding.key()
+            assert state().with { mut st => (try can_start(st, key)).is_err() }
+            let _ = release.send(())
+            let deadline = typo.rt.Instant.now().plus(typo.rt.secs(2))
+            while status(binding) != Option.Some("ready") && typo.rt.Instant.now() < deadline { typo.rt.sleep(typo.rt.millis(1)) }
+            assert status(binding) == Option.Some("ready")
+            assert ready()
+            assert !exists(file)
+            let collected = take_completed(binding)
+            assert collected is .Some(.Ok(_))
+            if move collected is .Some(.Ok(found)) { hold(move found)? }
+            assert status(binding) == Option.Some("pending")
+            assert !active()
+            assert !ready()
+            let taken = take_pending(binding)
+            assert taken is .Some(_)
+            if move taken is .Some(found) { let _ = found.apply()? }
+            assert std.sys.Fs.read_text(file)? == "# Project instructions\n"
+        }
+        assert ran is .Some(_)
+    } }
+}
+
+test "controller_rejects_duplicate_pending_proposals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let ran: Option<()> = try {
+            let root = temp_root()?
+            defer remove_tree(root)
+            let (binding, pending, file) = proposal(root)?
+            hold(move pending)?
+            let (_, duplicate, _) = proposal(root)?
+            assert (try hold(move duplicate)) is .Err(_)
+            assert status(binding) == Option.Some("pending")
+            assert !exists(file)
+            assert discard(binding)
+            assert !exists(file)
+        }
+        assert ran is .Some(_)
+    } }
+}
+
+test "controller_drops_pending_proposal_after_session_identity_changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let ran: Option<()> = try {
+            let root = temp_root()?
+            defer remove_tree(root)
+            let (binding, pending, file) = proposal(root)?
+            hold(move pending)?
+            let changed = binding.clone()
+            changed.session_id = "new-session"
+            invalidate_stale(changed)
+            assert status(changed) == Option.None
+            assert !exists(file)
+        }
+        assert ran is .Some(_)
+    } }
+}
+
+test "controller_cancellation_removes_and_reaps_worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let ran: Option<()> = try {
+            let root = temp_root()?
+            defer remove_tree(root)
+            let (binding, _pending, file) = proposal(root)?
+            let cancellation = new_cancellation()
+            let worker_cancel = cancellation.clone()
+            let started = typo.world.Chan.new()
+            let observed = typo.world.ChanBool.new()
+            let done = typo.world.ChanFreepiDreamCompletion.new()
+            let handle = typo.rt.spawn(typo.jobs.Job.FreepiDream(DreamJob.Watch(move worker_cancel, started, observed, done)))
+            state().with { mut st => st.jobs.insert(binding.key(), Job { binding: binding.clone(), cancel: cancellation.clone(), handle, done }) }
+            assert started.recv_timeout(1_000_000_000) is .Ok(_)
+            assert cancel(binding)
+            assert observed.recv_timeout(1_000_000_000) is .Ok(true)
+            assert status(binding) == Option.None
+            assert !exists(file)
+        }
+        assert ran is .Some(_)
+    } }
+}

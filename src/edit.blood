@@ -1,3 +1,4 @@
+/// Match all edits against one snapshot and replace only the text they name.
 namespace typo.edit
 
 pub struct Edit {
@@ -11,11 +12,500 @@ pub struct Match {
     new: str
 }
 
+priv fn lf(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Unicode's `White_Space`, which Rust's `char::is_whitespace` tests.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Whitespace that fuzzy matching ignores at the end of a line.
+priv fn ignored_at_line_end(c: u32) -> bool { (is_space(c) && c != 0x85) || c == 0xFEFF }
+
+priv fn trim_line_end(line: str) -> str {
+    let end: u64 = 0
+    for (at, c) in std.text.char_indices(line) {
+        if !ignored_at_line_end(c) { end = at + std.text.decode_char(line, at).len }
+    }
+    line[0..end].clone()
+}
+
+priv fn fuzzy(s: str) -> str {
+    let normalized = typo.edit.nfkc.nfkc(s)
+    let out = ""
+    let first = true
+    for line in normalized.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        for c in trim_line_end(line).chars() { out.push_scalar(plain(c)) }
+    }
+    out
+}
+
+/// What fuzzy matching reads an NFKC character as.
+priv fn plain(c: u32) -> u32 {
+    if c >= 0x2018 && c <= 0x201B { return 39 }
+    if c >= 0x201C && c <= 0x201F { return 34 }
+    if (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { return 45 }
+    c
+}
+
+/// The length of the first character of `s`, with what NFKC would join to it.
+priv fn first_segment(s: str) -> u64 {
+    for (at, c) in std.text.char_indices(s) {
+        if at == 0 || typo.edit.nfkc.is_combining_mark(c) { continue }
+        let next = at + std.text.decode_char(s, at).len
+        let alone = ""
+        alone.push_scalar(c)
+        if typo.edit.nfkc.nfkc(s[0..next].clone()) != "${typo.edit.nfkc.nfkc(s[0..at].clone())}${typo.edit.nfkc.nfkc(alone)}" { continue }
+        return at
+    }
+    s.len()
+}
+
+/// The byte of `original` that byte `at` of `fuzzy(original)` stands for. At a line end,
+/// `after_blanks` picks the side of the whitespace normalizing dropped. None inside a character
+/// that normalizes to several (a ligature, `\u{bd}`), which cannot be split.
+priv fn original_offset(original: str, at: u64, after_blanks: bool) -> Option<u64> {
+    let start: u64 = 0
+    let seen: u64 = 0
+    for line in original.split("\n") {
+        let length = fuzzy(line).len()
+        if at <= seen + length {
+            let want = at - seen
+            if want == length && after_blanks { return .Some(start + line.len()) }
+            let offset: u64 = 0
+            let passed: u64 = 0
+            while passed < want && offset < line.len() {
+                let next = offset + first_segment(line[offset..])
+                let segment = typo.edit.nfkc.nfkc(line[offset..next].clone())
+                for c in segment.chars() { passed += utf8_len(plain(c)) }
+                offset = next
+            }
+            return if passed == want { .Some(start + offset) } else { .None }
+        }
+        start += line.len() + 1
+        seen += length + 1
+    }
+    .None
+}
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// Whether byte `at` of `text` lies between a letter and a combining mark that belongs to it.
+priv fn splits_character(text: str, at: u64) -> bool {
+    at < text.len() && typo.edit.nfkc.is_combining_mark(std.text.decode_char(text, at).c)
+        && at > 0 && text.byte(at - 1) != '\n'
+}
+
+priv fn whole_characters(text: str, at: u64, length: u64) -> bool {
+    !splits_character(text, at) && !splits_character(text, at + length)
+}
+
+/// Every place `old` occurs in `base` as written, overlapping ones included.
+priv fn exact_matches(base: str, old: str) -> Vec<u64> {
+    let step = if old.is_empty() { 1u64 } else { std.text.decode_char(old, 0).len }
+    let from: u64 = 0
+    let found: Vec<u64> = []
+    while from <= base.len() && base.is_char_boundary(from) {
+        let .Some(at) = (try std.text.find_from(base, old, from)).ok() else { break }
+        from = at + step
+        if whole_characters(base, at, old.len()) { found.push(at) }
+    }
+    found
+}
+
+/// Where the normalized `old` text occurs in `base`, overlapping places included, with the length
+/// matched there. If normalizing dropped whitespace from the end of `old`, only occurrences that end
+/// a line count: `foo ` must not match `foobar`. Whitespace after the last line break of `old` is
+/// indentation: the next line must start with it, unless that line is blank or missing.
+/// `most` stops the search early, where Rust stops pulling from its iterator.
+priv fn fuzzy_matches(base: str, old: str, most: u64) -> Vec<(u64, u64)> {
+    let needle = fuzzy(old)
+    let parts = old.split("\n")
+    let last_line = parts[parts.len() - 1].clone()
+    let whole_line = !needle.is_empty() && !needle.ends_with("\n") && last_ignored(typo.edit.nfkc.nfkc(last_line))
+    let indent = ""
+    let blank = true
+    for c in last_line.chars() { if !ignored_at_line_end(c) { blank = false } }
+    if needle.ends_with("\n") && blank {
+        for c in typo.edit.nfkc.nfkc(last_line).chars() { indent.push_scalar(plain(c)) }
+    }
+    let length = needle.len()
+    let from: u64 = 0
+    let found: Vec<(u64, u64)> = []
+    // Whitespace alone normalizes to nothing, which is everywhere.
+    while !needle.is_empty() && from <= base.len() && found.len() < most {
+        let .Some(at) = (try std.text.find_from(base, needle, from)).ok() else { break }
+        let end = at + length
+        from = at + std.text.decode_char(base, at).len
+        let ends_line = !whole_line || end == base.len() || base.byte(end) == '\n'
+        let matched: Option<u64> = .Some(length)
+        if !(indent.is_empty() || end == base.len() || base.byte(end) == '\n') {
+            matched = if base[end..].starts_with(indent) { .Some(length + indent.len()) } else { .None }
+        }
+        if matched is .Some(n) && ends_line && whole_characters(base, at, n) { found.push((at, n)) }
+    }
+    found
+}
+
+/// Whether the last character of `s` is whitespace fuzzy matching ignores at a line end.
+priv fn last_ignored(s: str) -> bool {
+    let last = false
+    for c in s.chars() { last = ignored_at_line_end(c) }
+    last
+}
+
+/// The line ending of each terminated line of `s`, in the order `lf` turns them into `\n`.
+priv fn line_endings(s: str) -> Vec<str> {
+    let endings: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '\r' && at + 1 < s.len() && s.byte(at + 1) == '\n' {
+            endings.push("\r\n")
+            at += 2
+            continue
+        }
+        if b == '\r' { endings.push("\r") }
+        if b == '\n' { endings.push("\n") }
+        at += 1
+    }
+    endings
+}
+
+/// `split_inclusive('\n')`.
+priv fn lines_with_ends(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let end = if (try std.text.find_from(s, "\n", from)).ok() is .Some(at) { at + 1 } else { s.len() }
+        out.push(s[from..end].clone())
+        from = end
+    }
+    out
+}
+
+/// Turn the edited LF text back into the file's line endings. Unchanged lines keep the ending
+/// each had in `original`; new and changed lines get the detected one.
+priv fn restore_line_endings(original: str, old: str, new: str) -> str {
+    let endings = line_endings(original)
+    let detected = if (try std.text.find(original, "\n")).ok() is .Some(at) {
+        if at > 0 && original.byte(at - 1) == '\r' { "\r\n" } else { "\n" }
+    } else if endings.is_empty() {
+        "\n"
+    } else {
+        endings[0].clone()
+    }
+    let same = true
+    for ending in endings { if ending != detected { same = false } }
+    if same { return if detected == "\n" { new.clone() } else { new.replace("\n", detected) } }
+    let old_lines = lines_with_ends(old)
+    let new_lines = lines_with_ends(new)
+    let result = ""
+    for operation in typo.edit.diff.line_operations(old_lines, new_lines) {
+        for offset in 0..operation.new_len {
+            let whole = new_lines[operation.new_index + offset].clone()
+            if !whole.ends_with("\n") {
+                result.push(whole)
+                continue
+            }
+            let line = whole[0..whole.len() - 1].clone()
+            let ending = if operation.tag == .Equal { endings[operation.old_index + offset].clone() } else { detected.clone() }
+            // An empty line ending in LF right after a lone CR would merge into one CRLF.
+            if line.is_empty() && ending == "\n" && result.ends_with("\r") { ending = "\r" }
+            result.push(line)
+            result.push(ending)
+        }
+    }
+    result
+}
+
+priv fn pair(v: typo.json.Value) -> Option<Edit> {
+    let .Some(old) = v.at("oldText").as_str() else { return .None }
+    let .Some(new) = v.at("newText").as_str() else { return .None }
+    .Some(Edit { old: lf(old), new: lf(new) })
+}
+
+priv fn arguments(args: typo.json.Value) -> Vec<Edit> fails { typo.Error } {
+    let edits: Vec<Edit> = []
+    for v in args.at("edits").members() {
+        match pair(v) {
+            .Some(edit) => edits.push(move edit)
+            .None => fail typo.Error.new("Each edit must supply oldText and newText strings")
+        }
+    }
+    if edits.is_empty() {
+        fail typo.Error.new("Edit tool input is invalid. edits must contain at least one replacement.")
+    }
+    edits
+}
+
+priv fn apply(original: str, edits: Vec<Edit>, path: str) -> str fails { typo.Error } {
+    let single = edits.len() == 1
+    for index in 0..edits.len() {
+        if edits[index].old.is_empty() {
+            let label = if single { "oldText" } else { "edits[$index].oldText" }
+            fail typo.Error.new("$label must not be empty in $path.")
+        }
+    }
+    let normalized = fuzzy(original)
+    // Matches in the file as written decide; the normalized text is only the fallback.
+    let written: Vec<Vec<u64>> = []
+    for e in edits { written.push(exact_matches(original, e.old)) }
+    let fuzzy_needed = false
+    for i in 0..edits.len() {
+        if written[i].is_empty() && !fuzzy_matches(normalized, edits[i].old, 1).is_empty() {
+            fuzzy_needed = true
+            break
+        }
+    }
+    let matches: Vec<Match> = []
+    for i in 0..edits.len() {
+        let old = edits[i].old.clone()
+        let needle = fuzzy(old)
+        let found_count = written[i].len()
+        let missing = if single {
+            "Could not find the exact text in $path. The old text must match exactly including all whitespace and newlines."
+        } else {
+            "Could not find edits[$i] in $path. The oldText must match exactly including all whitespace and newlines."
+        }
+        // Whitespace alone is matched only as written.
+        if needle.is_empty() && found_count == 0 { fail typo.Error.new(missing) }
+        // Where the edit applies in the normalized text, when it is not there as written.
+        let near: Option<(u64, u64)> = .None
+        if found_count == 0 && fuzzy_needed {
+            let exact = exact_matches(normalized, old)
+            if !exact.is_empty() {
+                near = .Some((exact[0], old.len()))
+            } else {
+                let close = fuzzy_matches(normalized, old, 1)
+                if !close.is_empty() { near = .Some(close[0]) }
+            }
+        }
+        let count: u64 = 1
+        if found_count > 1 {
+            count = found_count
+        } else if !(found_count == 1 && (!fuzzy_needed || needle.is_empty())) {
+            count = fuzzy_matches(normalized, old, std.u64.MAX).len()
+            if fuzzy_needed { count = std.num.max<u64>(count, exact_matches(normalized, old).len()) }
+        }
+        // Several places as written is ambiguous even where the normalized text has none.
+        if count > 1 {
+            fail typo.Error.new(if single {
+                "Found $count occurrences of the text in $path. The text must be unique. Please provide more context to make it unique."
+            } else {
+                "Found $count occurrences of edits[$i] in $path. Each oldText must be unique. Please provide more context to make it unique."
+            })
+        }
+        let span: Option<(u64, u64)> = .None
+        if found_count == 1 {
+            span = .Some((written[i][0], written[i][0] + old.len()))
+        } else if near is .Some((at, length)) {
+            // Whitespace at a line end goes with the match only when `oldText` names it.
+            if original_offset(original, at, old.starts_with("\n")) is .Some(start) {
+                let named = !old.ends_with("\n") && last_ignored(typo.edit.nfkc.nfkc(old))
+                if original_offset(original, at + length, named) is .Some(end) { span = .Some((start, end)) }
+            }
+        }
+        match span {
+            .Some(s) => matches.push(Match { span: s, index: i, new: edits[i].new.clone() })
+            .None => fail typo.Error.new(missing)
+        }
+    }
+    // A stable sort by where each match starts.
+    for i in 1..matches.len() {
+        let j = i
+        while j > 0 && matches[j - 1].span.0 > matches[j].span.0 {
+            matches.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    for i in 1..matches.len() {
+        if matches[i - 1].span.1 > matches[i].span.0 {
+            fail typo.Error.new("edits[${matches[i - 1].index}] and edits[${matches[i].index}] overlap in $path. Merge them into one edit or target disjoint regions.")
+        }
+    }
+    let result = ""
+    let cursor: u64 = 0
+    for edit in matches {
+        result.push(original[cursor..edit.span.0])
+        result.push(edit.new)
+        cursor = edit.span.1
+    }
+    result.push(original[cursor..])
+    if result == original {
+        fail typo.Error.new(if single {
+            "No changes made to $path. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        } else {
+            "No changes made to $path. The replacements produced identical content."
+        })
+    }
+    result
+}
+
+priv fn details(path: str, old: str, new: str) -> typo.json.Value {
+    let old_lines = lines_with_ends(old)
+    let new_lines = lines_with_ends(new)
+    let operations = typo.edit.diff.line_operations(old_lines, new_lines)
+    let width = "${std.num.max<u64>(old.split("\n").len(), new.split("\n").len())}".len()
+    let marker = " ${std.text.repeat(" ", width)} ..."
+    let display: Vec<str> = []
+    let patch = "--- $path\n+++ $path\n"
+    let first: Option<u64> = .None
+    let previous_end: u64 = 0
+    for group in typo.edit.diff.group_diff_ops(move operations, 4) {
+        let first_op = group[0]
+        let last_op = group[group.len() - 1]
+        let old_start = first_op.old_index
+        let new_start = first_op.new_index
+        let old_end = last_op.old_index + last_op.old_len
+        let new_end = last_op.new_index + last_op.new_len
+        let old_count = old_end - old_start
+        let new_count = new_end - new_start
+        let old_from = old_start + (if old_count > 0 { 1u64 } else { 0 })
+        let new_from = new_start + (if new_count > 0 { 1u64 } else { 0 })
+        patch.push("@@ -$old_from,$old_count +$new_from,$new_count @@\n")
+        if old_start > previous_end { display.push(marker.clone()) }
+        let next_new = new_start + 1
+        for op in group {
+            let inserted = op.tag == .Insert
+            let sign = if inserted { "+" } else if op.tag == .Delete { "-" } else { " " }
+            for i in 0..(if inserted { op.new_len } else { op.old_len }) {
+                let index = (if inserted { op.new_index } else { op.old_index }) + i
+                let value = if inserted { new_lines[index].clone() } else { old_lines[index].clone() }
+                if sign != " " && first is .None { first = .Some(next_new) }
+                if sign != "-" { next_new += 1 }
+                let number = "${index + 1}"
+                let shown = if value.ends_with("\n") { value[0..value.len() - 1].clone() } else { value.clone() }
+                display.push("$sign${std.text.repeat(" ", width.saturating_sub(number.len()))}$number $shown")
+                patch.push(sign)
+                patch.push(value)
+                if !value.ends_with("\n") { patch.push("\n\\ No newline at end of file\n") }
+            }
+        }
+        previous_end = old_end
+    }
+    if previous_end < old_lines.len() { display.push(marker) }
+    let info = typo.json.object()
+    info.put("diff", std.text.join(display, "\n"))
+    info.put("patch", patch)
+    match first {
+        .Some(line) => info.put("firstChangedLine", line)
+        .None => info.put("firstChangedLine", typo.json.Value.Null)
+    }
+    info
+}
+
+/// `str::lines`.
+priv fn lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines_with_ends(s) {
+        if !line.ends_with("\n") {
+            out.push(line.clone())
+            continue
+        }
+        let end = line.len() - 1
+        if end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+        out.push(line[0..end].clone())
+    }
+    out
+}
+
 /// A replaced file as the approval shows it: `- ` removed, `+ ` added and a few
 /// unchanged lines around them. None when no line differs.
-pub fn removed_and_added(old: str, new: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn removed_and_added(old: str, new: str) -> Option<str> needs { typo.Sys } {
+    let old = lines(old)
+    let new = lines(new)
+    let groups = typo.edit.diff.group_diff_ops(typo.edit.diff.line_operations(old, new), 3)
+    let changed = false
+    for group in groups { for op in group { if op.tag != .Equal { changed = true } } }
+    if !changed { return .None }
+    let shown: Vec<str> = []
+    let end: u64 = 0
+    for group in groups {
+        if group[0].old_index > end { shown.push("  ...") }
+        for op in group {
+            let inserted = op.tag == .Insert
+            let sign = if inserted { "+" } else if op.tag == .Delete { "-" } else { " " }
+            for i in 0..(if inserted { op.new_len } else { op.old_len }) {
+                let value = if inserted { new[op.new_index + i].clone() } else { old[op.old_index + i].clone() }
+                shown.push("$sign $value")
+            }
+        }
+        end = group[group.len() - 1].old_index + group[group.len() - 1].old_len
+    }
+    if end < old.len() { shown.push("  ...") }
+    .Some(std.text.join(shown, "\n"))
+}
 
-// TODO const MAX_BYTES: u64 = 100 * 1024 * 1024
+/// The largest file read into memory to be edited; diffing takes several times its size.
+pub const MAX_BYTES: u64 = 100 * 1024 * 1024
 
-pub fn execute(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, move reservation: Option<typo.file_mutation.Reservation>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
+pub fn execute(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, move reservation: Option<typo.file_mutation.Reservation>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(path) = args.at("path").as_str() else { fail typo.Error.new("Expected string field path") }
+    let edits = arguments(args)?
+    let target = typo.tools.resolve_path(cwd, path)?
+    let held = match move reservation {
+        .Some(r) => move r
+        .None => typo.file_mutation.reserve(target)?
+    }
+    defer held.dispose()
+    held.wait()
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    typo.tools.check_file_access(target, true) catch {
+        typo.Error { message, kind } => fail typo.tools.edit_access_error(typo.Error { message, kind }, path)
+    }
+    if (try std.sys.Fs.stat(target)) is .Ok(st) && st.kind == std.sys.FileKind.Dir {
+        fail typo.tools.fs_error(typo.Error.os(std.os.EISDIR), "read", .None)
+    }
+    let opened = typo.file_mutation.open_readable(.ReadWrite, target) catch {
+        typo.Error { message, kind } => fail typo.tools.fs_error(typo.Error { message, kind }, "open", .Some(target.clone()))
+    }
+    let .Some(file) = opened else {
+        fail typo.Error.new("Could not edit file: $path. It is not a regular file (a pipe or device).")
+    }
+    defer file.close()
+    // The permission check approved a path; it may have been swapped for a link to a credential
+    // file since. Check what was actually opened.
+    if typo.permissions.is_credential_handle(file, (try typo.resources.agent_dir()).ok()) {
+        fail typo.Error.new("Blocked by hard safety floor: direct access to a credential file")
+    }
+    let stat = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(file.fd, mut stat) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    if std.sys.stat_size(stat).to_u64() > MAX_BYTES {
+        fail typo.Error.new("Could not edit file: $path. It is larger than 100 MiB. Use bash (sed or a short script) to change it.")
+    }
+    typo.file_mutation.lock(file, path, cancel)?
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    let raw = file.read_all() catch {
+        typo.Error { message, kind } => fail typo.tools.fs_error(typo.Error { message, kind }, "read", .None)
+    }
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    // Writing back a lossy decoding would replace every unrecognised byte in the file.
+    let text = typo.rt.utf8(raw) catch {
+        typo.Error { .. } => fail typo.Error.new("Could not edit file: $path. The file is not valid UTF-8 text.")
+    }
+    let bom = ""
+    if text.starts_with("\u{FEFF}") {
+        bom = "\u{FEFF}"
+        text = text[bom.len()..].clone()
+    }
+    let old = lf(text)
+    let new = apply(old, edits, path)?
+    let content = restore_line_endings(text, old, new)
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    typo.file_mutation.write_contents(mut file, std.bytes.of_str(bom), std.bytes.of_str(content), true)?
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    let details = details(path, old, new)
+    let message = typo.json.object()
+    message.put("type", "text")
+    message.put("text", "Successfully replaced ${edits.len()} block(s) in $path.")
+    let result = typo.json.object()
+    let parts: Vec<typo.json.Value> = []
+    parts.push(move message)
+    result.put("content", typo.json.array(move parts))
+    result.put("details", move details)
+    result
+}

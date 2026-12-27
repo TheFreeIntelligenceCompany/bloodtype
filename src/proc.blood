@@ -1,7 +1,12 @@
 namespace typo.proc
 
 /// `sh -c` (`cmd /C` on Windows), in its own process group so a timeout can stop all of it.
-pub fn shell(command: str) -> typo.rt.Command needs { typo.Sys } { typo.todo() }
+pub fn shell(command: str) -> typo.rt.Command needs { typo.Sys } {
+    let cmd = typo.rt.Command.new("sh")
+    cmd.args = ["-c", command.clone()]
+    cmd.group = true
+    cmd
+}
 
 pub struct Captured {
     code: Option<i32>
@@ -11,27 +16,148 @@ pub struct Captured {
     truncated: bool
 }
 
-/// Kill the command's whole process group and reap it.
-pub fn kill_group(mut child: typo.rt.Child) needs { typo.Sys } { typo.todo() }
+/// A private (0600), unpredictably named file, as for shell output logs.
+priv fn scratch() -> typo.rt.File needs { typo.Sys } fails { typo.Error } {
+    let (path, file) = typo.shell.output_file("proc")?
+    // Unlinked at once where the platform allows it; the open handle keeps working.
+    let _ = try std.os.Libc.unlink(path)
+    file
+}
 
-pub const RUNNING: typo.world.CellVecU32 = typo.world.CellVecU32 { id: 0 }
+/// The first `limit` bytes of `file` as text, and whether it holds more.
+priv fn read_back(file: typo.rt.File, limit: u64) -> (str, bool) needs { typo.Sys } {
+    let bytes: Vec<u8> = []
+    let wanted = std.u64.saturating_add(limit, 1)
+    while bytes.len() < wanted {
+        let buf = Vec.filled<u8>(std.num.min(wanted - bytes.len(), 65536), 0)
+        let n = (try std.os.Libc.pread(file.fd, mut buf, bytes.len().to_i64())).ok() ?? 0
+        if n <= 0 { break }
+        buf.truncate(n.to_u64())
+        bytes.append_move(move buf)
+    }
+    let more = bytes.len() > limit
+    if more { bytes.truncate(limit) }
+    (typo.rt.lossy(bytes), more)
+}
+
+/// Kill the command's whole process group and reap it.
+pub fn kill_group(mut child: typo.rt.Child) needs { typo.Sys } {
+    let _ = typo.rt.kill_group(child.pid, std.sys.SIGKILL)
+    child.kill()
+    let _ = try child.wait()
+}
+
+pub const RUNNING: typo.world.CellVecU32 = typo.world.PROC_RUNNING
 
 /// List or unlist a long-running program that leads its own process group, so that a forced exit
 /// ends it too.
-pub fn listed(id: u32, on: bool) needs { typo.Sys } { typo.todo() }
+pub fn listed(id: u32, on: bool) needs { typo.Sys } {
+    RUNNING.with { mut pids =>
+        pids.retain { listed => listed != id }
+        if on { pids.push(id) }
+    }
+}
 
 /// For a forced exit only: kill the process group of every command still being waited
 /// for, which would otherwise outlive this process. The list stays locked, so nothing
 /// else starts or is reaped before the exit.
-pub fn kill_running() needs { typo.Sys } { typo.todo() }
+pub fn kill_running() needs { typo.Sys } {
+    let pids = RUNNING.take_forever()
+    for id in pids {
+        if id > 0 && id <= std.i32.MAX.to_u32() { let _ = typo.rt.kill_group(id.to_i32(), std.sys.SIGKILL) }
+    }
+}
 
 /// Run `cmd` with `stdin`, at most `timeout`, keeping the first `limit` bytes of each output.
 /// A command that runs out of time is killed and reported as an error.
-pub fn capture(move cmd: typo.rt.Command, stdin: str, timeout: typo.rt.Duration, limit: u64) -> typo.proc.Captured needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn capture(move cmd: typo.rt.Command, stdin: str, timeout: typo.rt.Duration, limit: u64) -> typo.proc.Captured needs { typo.Sys } fails { typo.Error } {
+    capture_cancellable(cmd, stdin, timeout, limit, Option.None)?
+}
+
+/// Writes a command's standard input on its own thread (`typo.jobs.Job.ProcStdin`).
+pub fn feed(pipe: typo.rt.File, data: str) needs { typo.Sys } {
+    let _ = try pipe.write_str(data)
+    pipe.close()
+}
+
+priv enum Step { Done(typo.rt.ExitStatus), Wait, Failed(str) }
 
 /// `capture`, also killing the command when `cancel` is aborted.
-pub fn capture_cancellable(move cmd: typo.rt.Command, stdin: str, timeout: typo.rt.Duration, limit: u64, move cancel: Option<typo.provider.Cancellation>) -> typo.proc.Captured needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn capture_cancellable(move cmd: typo.rt.Command, stdin: str, timeout: typo.rt.Duration, limit: u64, move cancel: Option<typo.provider.Cancellation>) -> typo.proc.Captured needs { typo.Sys } fails { typo.Error } {
+    let out = try { scratch()? } catch { typo.Error { message, kind } => fail typo.Error.new("no scratch file: $message") }
+    defer out.close()
+    let err = try { scratch()? } catch { typo.Error { message, kind } => fail typo.Error.new("no scratch file: $message") }
+    defer err.close()
+    cmd.stdin = .Piped
+    cmd.stdout = .Fd(out.fd)
+    cmd.stderr = .Fd(err.fd)
+    // Listed under the same lock, so a forced exit cannot miss it.
+    let started = RUNNING.with { mut pids =>
+        let child = try cmd.spawn()
+        if child is .Ok(k) { pids.push(k.pid.to_u32()) }
+        child
+    }
+    let child = match move started {
+        .Ok(child) => child
+        .Err(error) => fail typo.Error.new("could not start: ${error.message}")
+    }
+    let id = child.pid.to_u32()
+    if child.stdin is .Some(pipe) {
+        child.stdin = .None
+        // A command that never reads its input must not stall the caller.
+        let _ = typo.rt.spawn(typo.jobs.Job.ProcStdin(pipe, stdin.clone()))
+    }
+    // A timeout too large to add to the clock simply never fires.
+    let deadline = std.u64.saturating_add(typo.rt.Instant.now().ns, timeout.ns)
+    let status = loop {
+        // Held while reaping: a PID that is listed is still this command's.
+        let step = RUNNING.with { mut pids => check(mut pids, mut child, id, deadline, timeout, cancel) }
+        match step {
+            .Done(status) => break status
+            .Wait => typo.rt.sleep(typo.rt.millis(10))
+            .Failed(message) => fail typo.Error.new(message.clone())
+        }
+    }
+    let (stdout, truncated) = read_back(out, limit)
+    let (stderr, _) = read_back(err, limit)
+    typo.proc.Captured { code: status.code(), stdout, stderr, truncated }
+}
+
+/// One look at a running command, made with `RUNNING` locked.
+priv fn check(mut pids: Vec<u32>, mut child: typo.rt.Child, id: u32, deadline: u64, timeout: typo.rt.Duration, cancel: Option<typo.provider.Cancellation>) -> Step needs { typo.Sys } {
+    let failed = ""
+    match try child.try_wait() {
+        .Ok(.Some(status)) => {
+            pids.retain { listed => listed != id }
+            return .Done(status)
+        }
+        .Ok(.None) => {
+            if cancel is .Some(c) && c.aborted() {
+                failed = "was cancelled"
+            } else if typo.rt.Instant.now().ns >= deadline {
+                failed = "timed out after ${seconds(timeout)}s"
+            } else {
+                return .Wait
+            }
+        }
+        .Err(error) => {
+            pids.retain { listed => listed != id }
+            return .Failed("could not wait: ${error.message}")
+        }
+    }
+    kill_group(mut child)
+    pids.retain { listed => listed != id }
+    .Failed(failed)
+}
+
+/// `{}` of `as_secs_f64`: a whole number has no `.0`.
+priv fn seconds(timeout: typo.rt.Duration) -> str {
+    let text = "${timeout.as_secs_f64()}"
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
 
 /// A user-supplied number of seconds as a timeout: positive, and no more than a day.
-pub fn timeout_from_seconds(seconds: f64) -> Option<typo.rt.Duration> needs { typo.Sys } { typo.todo() }
+pub fn timeout_from_seconds(seconds: f64) -> Option<typo.rt.Duration> needs { typo.Sys } {
+    if std.f64.is_finite(seconds) && seconds > 0.0 { .Some(typo.rt.secs_f64(std.f64.min(seconds, 86_400.0))) } else { .None }
+}
 

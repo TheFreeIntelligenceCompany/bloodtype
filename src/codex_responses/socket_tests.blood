@@ -1,0 +1,346 @@
+namespace typo.codex_responses.socket
+
+priv const TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 3_000_000_000 }
+
+/// `Cancellation::default()`.
+priv fn no_cancel() -> typo.provider.Cancellation needs { typo.Sys } {
+    typo.provider.Cancellation {
+        v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+        v1: typo.rt.Signal.new(),
+        v2: Option.None,
+    }
+}
+
+priv linear struct Pair { client: typo.codex_responses.socket.Socket, server: typo.rt.File }
+
+priv fn upgraded() -> typo.codex_responses.socket.Pair needs { typo.Sys } fails { typo.Error } {
+    let made = try std.os.unix_pair()
+    match move made {
+        .Err(e) => fail typo.Error.os(e.code)
+        .Ok((left, right)) => {
+            let server = typo.rt.File { fd: std.os.into_raw(move right) }
+            let client = Socket.from_upgraded(typo.rt.File { fd: std.os.into_raw(move left) })?
+            Pair { client, server }
+        }
+    }
+}
+
+priv fn failure(mut client: typo.codex_responses.socket.Socket, timeout: typo.rt.Duration, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } {
+    match try client.next_text(timeout, cancel) {
+        .Ok(text) => "read $text"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "a_reply_cut_by_the_server_is_tried_again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // A close frame with code 1011, and a connection that just ends.
+        let close: Vec<u8> = [0x88, 2, 0x03, 0xf3]
+        for bytes in [close, []] {
+            let made = try upgraded()
+            assert made is .Ok(_)
+            if move made is .Ok(pair) {
+                let Pair { client, server } = pair
+                assert (try server.write_all(bytes.clone())) is .Ok(_)
+                assert (try std.os.Libc.shutdown(server.fd, std.os.SHUT_WR)) is .Ok(_)
+                let error = failure(mut client, TIMEOUT, no_cancel())
+                assert typo.retry.retryable(error)
+                client.dispose()
+                server.close()
+            }
+        }
+    } }
+}
+
+/// Reads exactly `n` bytes, or what came before the peer stopped for `TIMEOUT`.
+priv fn take(file: typo.rt.File, n: u64) -> Vec<u8> needs { typo.Sys } {
+    let got: Vec<u8> = []
+    while got.len() < n {
+        if !file.wait_readable(TIMEOUT.ns) { break }
+        let more = file.read(n - got.len()) ?? []
+        if more.is_empty() { break }
+        got.append_move(move more)
+    }
+    got
+}
+
+test "idle_ping_keeps_the_socket_reusable_and_receives_a_pong" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let listening = try std.os.tcp_listen(0x7f000001, 0, 4)
+        assert listening is .Ok(_)
+        if move listening is .Ok(listener) {
+            let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+            let dialled = try typo.crates.socket.Conn.connect("127.0.0.1", port, Option.Some(typo.rt.Instant.now().plus(TIMEOUT)), typo.crates.socket.Cancel.Never, false)
+            assert dialled is .Ok(_)
+            if move dialled is .Ok(conn) {
+                let observer = conn.file
+                let accepted = try std.os.accept(listener)
+                assert accepted is .Ok(_)
+                if move accepted is .Ok(fd) {
+                    assert (try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)) is .Ok(_)
+                    let server = typo.rt.File { fd: std.os.into_raw(move fd) }
+                    let socket = Socket { ws: typo.crates.socket.WebSocket.from_conn(move conn, typo.crates.socket.Config {}), timeout: TIMEOUT }
+                    let ping: Vec<u8> = [0x89, 1, 42]
+                    assert (try server.write_all(ping)) is .Ok(_)
+                    assert observer.wait_readable(TIMEOUT.ns)
+                    assert socket.reusable()
+                    let pong = take(server, 7)
+                    assert pong.len() == 7 && pong[0] == 0x8a && pong[1] == 0x81 && (pong[6] ^ pong[2]) == 42
+                    let close: Vec<u8> = [0x88, 0]
+                    assert (try server.write_all(close)) is .Ok(_)
+                    assert observer.wait_readable(TIMEOUT.ns)
+                    assert !socket.reusable()
+                    socket.dispose()
+                    server.close()
+                } else {
+                    conn.dispose()
+                }
+            }
+            typo.rt.File { fd: std.os.into_raw(move listener) }.close()
+        }
+    } }
+}
+
+/// The peer of `tls_exchange`: TLS (twice behind a proxy), then the WebSocket server's side. It
+/// exits with 1 when an assertion fails or the client gives up.
+priv const SERVER: str = r#"
+import base64, hashlib, os, socket, ssl, sys, tempfile
+
+use_proxy = sys.argv[1] == 'proxy'
+ROOT = 'tests/fixtures/websocket/'
+
+def pem(kind, name):
+    body = base64.encodebytes(open(ROOT + name, 'rb').read()).decode()
+    return '-----BEGIN %s-----\n%s-----END %s-----\n' % (kind, body, kind)
+
+def context():
+    f = tempfile.NamedTemporaryFile('w', delete=False)
+    f.write(pem('CERTIFICATE', 'server.der') + pem('PRIVATE KEY', 'test-key.der'))
+    f.close()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f.name)
+    os.unlink(f.name)
+    return ctx
+
+class Raw:
+    def __init__(self, s): self.s = s
+    def recv(self): return self.s.recv(65536)
+    def send(self, b): self.s.sendall(b)
+
+class Tls:
+    def __init__(self, below, ctx):
+        self.below = below
+        self.inp, self.out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.obj = ctx.wrap_bio(self.inp, self.out, server_side=True)
+        self.run(self.obj.do_handshake)
+    def push(self):
+        b = self.out.read()
+        if b: self.below.send(b)
+    def run(self, f):
+        while True:
+            try:
+                r = f()
+                self.push()
+                return r
+            except ssl.SSLWantReadError:
+                self.push()
+                b = self.below.recv()
+                if not b: raise EOFError()
+                self.inp.write(b)
+            except ssl.SSLError:
+                self.push()
+                raise
+    def recv(self): return self.run(lambda: self.obj.read(65536))
+    def send(self, b): self.run(lambda: self.obj.write(b))
+
+buf = b''
+def need(io, n):
+    global buf
+    while len(buf) < n:
+        b = io.recv()
+        if not b: raise EOFError()
+        buf += b
+
+def head(io):
+    global buf
+    while b'\r\n\r\n' not in buf:
+        need(io, len(buf) + 1)
+    h, buf = buf.split(b'\r\n\r\n', 1)
+    return h + b'\r\n\r\n'
+
+def read_frame(io):
+    global buf
+    need(io, 6)
+    first, n = buf[0], buf[1] & 127
+    assert buf[1] & 128 and n < 126
+    need(io, 6 + n)
+    mask = buf[2:6]
+    body = bytes(x ^ mask[i & 3] for i, x in enumerate(buf[6:6+n]))
+    buf = buf[6+n:]
+    return first, body
+
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen(1)
+print(listener.getsockname()[1], flush=True)
+listener.settimeout(20)
+conn, _ = listener.accept()
+conn.settimeout(3)
+io = Raw(conn)
+if use_proxy:
+    io = Tls(io, context())
+    req = head(io)
+    assert req == b'CONNECT ws.fixture.test:443 HTTP/1.1\r\nHost: ws.fixture.test:443\r\nProxy-Authorization: Basic dTpwQA==\r\n\r\n', req
+    assert buf == b''
+    io.send(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+io = Tls(io, context())
+lines = head(io).decode().split('\r\n')
+headers = {l.split(':', 1)[0].lower(): l.split(':', 1)[1].strip() for l in lines[1:] if l}
+assert headers['authorization'] == 'Bearer fixture'
+assert headers['host'] == 'ws.fixture.test'
+assert 'proxy-authorization' not in headers
+assert lines[0].split(' ')[1] == '/stream?session=test'
+accept = base64.b64encode(hashlib.sha1((headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+io.send(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n' % accept).encode())
+assert read_frame(io) == (0x81, b'client')
+io.send(b'\x89\x02\x01\x02')
+io.send(b'\x81\x06server')
+assert read_frame(io) == (0x8a, b'\x01\x02')
+assert read_frame(io)[0] == 0x88
+"#
+
+priv struct Peer { child: typo.rt.Child, port: u16 }
+
+priv fn peer(mode: str) -> typo.codex_responses.socket.Peer needs { typo.Sys } fails { typo.Error } {
+    let python = if std.sys.Fs.exists("/opt/homebrew/bin/python3") ?? false { "/opt/homebrew/bin/python3" } else { "python3" }
+    let command = typo.rt.Command.new(python)
+    command.args = ["-c", SERVER.clone(), mode.clone()]
+    command.stdout = .Piped
+    command.stderr = .Null
+    let child = command.spawn()?
+    let pipe = child.stdout ?? typo.rt.File { fd: -1 }
+    let out = pipe.reader()
+    let line = out.line()? ?? ""
+    let number: Option<u64> = (try std.num.parse_u64(line.trim())).ok()
+    let .Some(port) = number else { fail typo.Error.new("no port: $line") }
+    Peer { child, port: port.to_u16() }
+}
+
+/// `peer.join().unwrap()`: whether every check of the peer passed.
+priv fn join(mut peer: typo.codex_responses.socket.Peer) -> bool needs { typo.Sys } {
+    match try peer.child.wait() {
+        .Ok(status) => status.success()
+        .Err(_) => false
+    }
+}
+
+priv fn roots() -> typo.crates.socket.Trust needs { typo.Sys } {
+    let der = std.sys.Fs.read("tests/fixtures/websocket/root.der") ?? []
+    typo.crates.socket.Trust.Pem(std.bytes.of_str("-----BEGIN CERTIFICATE-----\n${std.enc.base64_str(der, .Standard)}\n-----END CERTIFICATE-----\n"))
+}
+
+/// The system's roots do not hold the fixture's root.
+priv fn trust(trust_root: bool) -> typo.crates.socket.Trust needs { typo.Sys } {
+    if trust_root { roots() } else { typo.crates.socket.Trust.System }
+}
+
+priv linear enum Upgraded {
+    Ready(typo.codex_responses.socket.Socket)
+    Refused(str)
+}
+
+priv fn tls_exchange(name: str, trust_root: bool, use_proxy: bool, port: u16) -> typo.codex_responses.socket.Upgraded needs { typo.Sys } fails { typo.Error } {
+    let opening = request("wss://ws.fixture.test/stream?session=test", [("authorization", "Bearer fixture"), ("host", "spoofed.test")])?
+    let conn = typo.crates.socket.Conn.connect("127.0.0.1", port, Option.Some(typo.rt.Instant.now().plus(TIMEOUT)), typo.crates.socket.Cancel.Never, false)?
+    if use_proxy {
+        let tunnelled: Result<(), typo.Error> = try {
+            conn.secure("ws.fixture.test", trust(trust_root))?
+            let proxy = try std.url.parse("https://u:p%40@ws.fixture.test")
+            assert proxy is .Ok(_)
+            if proxy is .Ok(via) { typo.codex_responses.socket.proxy.tunnel(mut conn, via, "ws.fixture.test", 443)? }
+        }
+        if tunnelled is .Err(e) {
+            conn.dispose()
+            fail e
+        }
+    }
+    let tls: Option<(typo.crates.socket.Trust, str)> = .Some((trust(trust_root), name.clone()))
+    match try Socket.upgrade(opening, move conn, move tls, TIMEOUT) {
+        .Ok(link) => Upgraded.Ready(link)
+        .Err(e) => Upgraded.Refused(e.message.clone())
+    }
+}
+
+test "secure_upgrade_exchanges_text_and_control_frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for use_proxy in [false, true] {
+            let started = try peer(if use_proxy { "proxy" } else { "plain" })
+            assert started is .Ok(_)
+            if move started is .Ok(server) {
+                let result = try tls_exchange("ws.fixture.test", true, use_proxy, server.port)
+                assert result is .Ok(_)
+                if move result is .Ok(upgraded) {
+                    match move upgraded {
+                        .Ready(client) => {
+                            let cancel = no_cancel()
+                            assert (try client.send_text("client", cancel)) is .Ok(_)
+                            assert (try client.next_text(TIMEOUT, cancel)) is .Ok(text) && text == "server"
+                            client.dispose()
+                        }
+                        .Refused(why) => assert why == ""
+                    }
+                }
+                assert join(mut server)
+            }
+        }
+    } }
+}
+
+test "rejects_untrusted_certificates_and_wrong_hostnames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (name, trusted, reason) in [("ws.fixture.test", false, "UnknownIssuer"), ("wrong.test", true, "not valid for name")] {
+            let started = try peer("plain")
+            assert started is .Ok(_)
+            if move started is .Ok(server) {
+                let result = try tls_exchange(name, trusted, false, server.port)
+                assert result is .Ok(_)
+                if move result is .Ok(upgraded) {
+                    match move upgraded {
+                        .Ready(client) => {
+                            client.dispose()
+                            assert name == ""
+                        }
+                        .Refused(err) => assert err.contains(reason)
+                    }
+                }
+                assert !join(mut server)
+            }
+        }
+    } }
+}
+
+test "idle_socket_observes_deadlines_and_abort" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try upgraded()
+        assert made is .Ok(_)
+        if move made is .Ok(pair) {
+            let Pair { client, server } = pair
+            let cancel = no_cancel()
+            assert failure(mut client, typo.rt.millis(50), cancel).contains("timed out")
+            let state = cancel.v0
+            let signal = cancel.v1
+            scope {
+                let abort = fork {
+                    typo.rt.sleep(typo.rt.millis(50))
+                    typo.provider.Cancellation { v0: state, v1: signal, v2: Option.None }.abort()
+                }
+                let start = typo.rt.Instant.now()
+                assert failure(mut client, TIMEOUT, cancel).contains("aborted")
+                assert start.elapsed().ns < 2_000_000_000
+                std.tasks.Task.join_ok(move abort)
+            }
+            client.dispose()
+            server.close()
+        }
+    } }
+}

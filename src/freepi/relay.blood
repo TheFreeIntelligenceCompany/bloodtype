@@ -1,5 +1,12 @@
 namespace typo.freepi.relay
 
+priv const MAX_FRAME: u64 = 65536
+priv const MAX_PROMPT: u64 = 8192
+priv const MAX_CHAT: u64 = 2048
+priv const MAX_ASSISTANT: u64 = 4096
+/// The bound of each of Rust's two `sync_channel`s.
+priv const QUEUE: u64 = 64
+
 @derive(Copy, Eq, Show) pub enum RelayMode {
     Hive
     Remote
@@ -40,40 +47,538 @@ pub struct RelayClient {
     settled: typo.rt.Flag
 }
 
-pub fn RelayClient.connect(move mode: typo.freepi.relay.RelayMode, origin: str, token: str, session_id: str, title: str) -> typo.freepi.relay.RelayClient needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The relay thread's inputs.
+pub struct Job {
+    mode: typo.freepi.relay.RelayMode
+    url: str
+    credential_origin: str
+    token: str
+    session: str
+    title: str
+    commands: typo.world.ChanFreepiRelayCommand
+    events: typo.world.ChanFreepiRelayRelayEvent
+    ready: typo.rt.Flag
+    finished: typo.rt.Flag
+    generation: typo.rt.Counter
+    settled: typo.rt.Flag
+}
 
-pub fn RelayClient.ready(this: typo.freepi.relay.RelayClient) -> bool needs { typo.Sys } { typo.todo() }
+pub fn run_job(move job: typo.freepi.relay.Job) needs { typo.Sys } { relay_worker(job) }
 
-pub fn RelayClient.generation(this: typo.freepi.relay.RelayClient) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.connect(move mode: typo.freepi.relay.RelayMode, origin: str, token: str, session_id: str, title: str) -> typo.freepi.relay.RelayClient needs { typo.Sys } fails { typo.Error } {
+    if token.is_empty() || token.len() > 4096 || session_id.is_empty() || session_id.len() > 64 {
+        fail typo.Error.new("invalid relay credentials or session")
+    }
+    let parsed = try std.url.parse(origin)
+    let .Ok(origin) = move parsed else { fail typo.Error.new("invalid relay origin") }
+    if origin.scheme != "https"
+        || origin.host.is_empty()
+        || !origin.username().is_empty()
+        || !origin.password().is_empty()
+        || origin.query.is_some()
+        || origin.fragment.is_some()
+    {
+        fail typo.Error.new("relay requires a clean HTTPS origin")
+    }
+    let credential_origin = origin.href()
+    let path = match mode { .Hive => "/hive/ws", .Remote => "/remote/ws" }
+    let authority = origin.host.clone()
+    if origin.port is .Some(port) { authority.push(":$port") }
+    let tx = typo.world.ChanFreepiRelayCommand.new()
+    let rx = typo.world.ChanFreepiRelayRelayEvent.new()
+    let ready = typo.rt.Flag.new(false)
+    let finished = typo.rt.Flag.new(false)
+    let generation = typo.rt.Counter.new(0)
+    let settled = typo.rt.Flag.new(true)
+    let job = Job {
+        mode,
+        url: "wss://$authority$path",
+        credential_origin,
+        token: token.clone(),
+        session: session_id.clone(),
+        title: typo.text.take_chars(title, 80),
+        commands: tx,
+        events: rx,
+        ready,
+        finished,
+        generation,
+        settled,
+    }
+    let worker = typo.rt.spawn(typo.jobs.Job.FreepiRelay(move job))
+    RelayClient { tx, rx, worker: .Some(worker), ready, mode, finished, generation, settled }
+}
 
-pub fn RelayClient.finished(this: typo.freepi.relay.RelayClient) -> bool needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.ready(this: typo.freepi.relay.RelayClient) -> bool needs { typo.Sys } { this.ready.load() }
 
-pub fn RelayClient.drain(this: typo.freepi.relay.RelayClient) -> Vec<typo.freepi.relay.RelayEvent> needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.generation(this: typo.freepi.relay.RelayClient) -> u64 needs { typo.Sys } { this.generation.load().to_u64() }
+
+pub fn RelayClient.finished(this: typo.freepi.relay.RelayClient) -> bool needs { typo.Sys } { this.finished.load() }
+
+pub fn RelayClient.drain(this: typo.freepi.relay.RelayClient) -> Vec<typo.freepi.relay.RelayEvent> needs { typo.Sys } {
+    let out: Vec<typo.freepi.relay.RelayEvent> = []
+    while true {
+        match move this.rx.try_recv() {
+            .Ok(event) => out.push(move event)
+            .Err(_) => break
+        }
+    }
+    out
+}
 
 /// Guest control requires an explicit local host decision.
-pub fn RelayClient.grant_control(this: typo.freepi.relay.RelayClient, request_id: str, revision: i64, granted: bool) { typo.todo() }
+pub fn RelayClient.grant_control(this: typo.freepi.relay.RelayClient, request_id: str, revision: i64, granted: bool) needs { typo.Sys } {
+    let o = frame("control_result")
+    o.put("request_id", request_id.clone())
+    o.put("revision", revision)
+    o.put("granted", granted)
+    this.send(move o)
+}
 
 /// Resolve a guest prompt only after the local idle/consent check.
-pub fn RelayClient.set_busy(this: typo.freepi.relay.RelayClient, settled: bool) needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.set_busy(this: typo.freepi.relay.RelayClient, settled: bool) needs { typo.Sys } {
+    this.settled.store(settled)
+    let o = frame("busy")
+    o.put("settled", settled)
+    this.send(move o)
+}
 
-pub fn RelayClient.end_room(this: typo.freepi.relay.RelayClient) { typo.todo() }
+pub fn RelayClient.end_room(this: typo.freepi.relay.RelayClient) needs { typo.Sys } { this.send(frame("end")) }
 
-pub fn RelayClient.take_control(this: typo.freepi.relay.RelayClient, revision: i64) { typo.todo() }
+pub fn RelayClient.take_control(this: typo.freepi.relay.RelayClient, revision: i64) needs { typo.Sys } {
+    let o = frame("set_driver")
+    o.put("driver", "host")
+    o.put("revision", revision)
+    this.send(move o)
+}
 
-pub fn RelayClient.kick(this: typo.freepi.relay.RelayClient, provider_id: str) needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.kick(this: typo.freepi.relay.RelayClient, provider_id: str) needs { typo.Sys } {
+    if provider_id.len() <= 64 {
+        let o = frame("kick")
+        o.put("provider_id", provider_id.clone())
+        this.send(move o)
+    }
+}
 
-pub fn RelayClient.prompt_result(this: typo.freepi.relay.RelayClient, id: str, revision: i64, accepted: bool, reason: str) { typo.todo() }
+pub fn RelayClient.prompt_result(this: typo.freepi.relay.RelayClient, id: str, revision: i64, accepted: bool, reason: str) needs { typo.Sys } {
+    let o = frame("prompt_result")
+    o.put("prompt_id", id.clone())
+    if this.mode == RelayMode.Hive { o.put("revision", revision) }
+    o.put("accepted", accepted)
+    o.put("reason", reason.clone())
+    this.send(move o)
+}
 
 /// Only safe, already-redacted transcript entries may be mirrored.
-pub fn RelayClient.mirror_prompt(this: typo.freepi.relay.RelayClient, text: str) needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.mirror_prompt(this: typo.freepi.relay.RelayClient, text: str) needs { typo.Sys } {
+    if char_count(text) <= MAX_PROMPT {
+        let entry = typo.json.object()
+        entry.put("kind", "prompt")
+        entry.put("text", text.clone())
+        this.entry(move entry)
+    }
+}
 
-pub fn RelayClient.mirror_assistant(this: typo.freepi.relay.RelayClient, text: str) needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.mirror_assistant(this: typo.freepi.relay.RelayClient, text: str) needs { typo.Sys } {
+    for part in assistant_parts(text) {
+        let entry = typo.json.object()
+        entry.put("kind", "assistant")
+        entry.put("text", part.clone())
+        this.entry(move entry)
+    }
+}
 
-pub fn RelayClient.mirror_tool_outcome(this: typo.freepi.relay.RelayClient, name: str, is_error: bool) needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.mirror_tool_outcome(this: typo.freepi.relay.RelayClient, name: str, is_error: bool) needs { typo.Sys } {
+    if name.len() <= 128 {
+        let entry = typo.json.object()
+        entry.put("kind", "tool")
+        entry.put("name", name.clone())
+        entry.put("is_error", is_error)
+        this.entry(move entry)
+    }
+}
 
-pub fn RelayClient.mirror_settled(this: typo.freepi.relay.RelayClient) { typo.todo() }
+pub fn RelayClient.mirror_settled(this: typo.freepi.relay.RelayClient) needs { typo.Sys } {
+    let entry = typo.json.object()
+    entry.put("kind", "settled")
+    this.entry(move entry)
+}
 
-pub fn RelayClient.stop(mut this: typo.freepi.relay.RelayClient) needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.stop(mut this: typo.freepi.relay.RelayClient) needs { typo.Sys } {
+    let _ = send_command(this.tx, Command.Close)
+    reap_bounded(std.mem.replace(mut this.worker, Option.None))
+}
 
-pub fn RelayClient.dispose(mut this: typo.freepi.relay.RelayClient) needs { typo.Sys } { typo.todo() }
+pub fn RelayClient.dispose(mut this: typo.freepi.relay.RelayClient) needs { typo.Sys } {
+    let _ = send_command(this.tx, Command.Close)
+    this.tx.close()
+    reap_bounded(std.mem.replace(mut this.worker, Option.None))
+}
 
+priv fn frame(kind: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", kind.clone())
+    o
+}
+
+priv fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// The first 16 chunks of `MAX_ASSISTANT` characters.
+priv fn assistant_parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let held: u64 = 0
+    for c in text.chars() {
+        at += std.text.from_scalar(c).len()
+        held += 1
+        if held == MAX_ASSISTANT {
+            parts.push(text[from..at].clone())
+            from = at
+            held = 0
+            if parts.len() == 16 { return parts }
+        }
+    }
+    if held > 0 { parts.push(text[from..at].clone()) }
+    parts
+}
+
+priv fn RelayClient.entry(this: typo.freepi.relay.RelayClient, move entry: typo.json.Value) needs { typo.Sys } {
+    let o = frame("entry")
+    o.put("entry", move entry)
+    this.send(move o)
+}
+
+priv fn RelayClient.send(this: typo.freepi.relay.RelayClient, move v: typo.json.Value) needs { typo.Sys } {
+    if this.ready() { let _ = send_command(this.tx, Command.Send(move v)) }
+}
+
+/// `try_send` on a bounded channel: dropped when the queue is full.
+priv fn send_command(tx: typo.world.ChanFreepiRelayCommand, move command: typo.freepi.relay.Command) -> bool needs { typo.Sys } {
+    let queued = typo.rt.with_world { mut w => w.tables.chan_freepi_relay_command[tx.id].items.len() }
+    queued < QUEUE && tx.send(move command)
+}
+
+priv fn send_event(events: typo.world.ChanFreepiRelayRelayEvent, move event: typo.freepi.relay.RelayEvent) needs { typo.Sys } {
+    let queued = typo.rt.with_world { mut w => w.tables.chan_freepi_relay_relay_event[events.id].items.len() }
+    if queued < QUEUE { let _ = events.send(move event) }
+}
+
+priv fn reap_bounded(move worker: Option<typo.rt.JoinHandle>) needs { typo.Sys } {
+    let .Some(worker) = worker else { return }
+    let deadline = typo.rt.Instant.now().plus(typo.rt.millis(500))
+    while !worker.is_finished() && typo.rt.Instant.now().ns < deadline.ns { typo.rt.sleep(typo.rt.millis(10)) }
+    if worker.is_finished() { worker.join() }
+    // DNS lookup is platform blocking. If it outlives this bound, detach instead
+    // of hanging the terminal while waiting for a resolver we cannot cancel.
+}
+
+priv fn close_requested(commands: typo.world.ChanFreepiRelayCommand) -> bool needs { typo.Sys } {
+    while true {
+        match move commands.try_recv() {
+            .Ok(command) => { if command is .Close { return true } }
+            .Err(e) => { return e == typo.rt.TryRecv.Disconnected }
+        }
+    }
+    false
+}
+
+priv fn send_text(mut ws: typo.crates.socket.WebSocket, value: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let sent = try ws.send(typo.crates.socket.Message.Text(value.dump()))
+    if sent is .Err(e) { fail e.to_error() }
+}
+
+/// Seconds to wait before each reconnection of a remote session.
+priv fn delays() -> Vec<u64> { [1, 2, 5, 15, 30] }
+
+/// Waits out a retry delay; false when the client closed meanwhile.
+priv fn wait_to_retry(commands: typo.world.ChanFreepiRelayCommand, seconds: u64) -> bool needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(seconds))
+    while typo.rt.Instant.now().ns < deadline.ns {
+        let left = deadline.since(typo.rt.Instant.now())
+        match move commands.recv_timeout(std.num.min(left.ns, 100_000_000u64)) {
+            .Ok(command) => { if command is .Close { return false } }
+            .Err(e) => { if e == typo.rt.TryRecv.Disconnected { return false } }
+        }
+    }
+    !close_requested(commands)
+}
+
+priv fn relay_worker(job: typo.freepi.relay.Job) needs { typo.Sys } {
+    let retry: u64 = 0
+    while true {
+        let retryable = false
+        if close_requested(job.commands) {
+            job.finished.store(true)
+            return
+        }
+        let run: Result<(), typo.Error> = try connect_and_talk(job, mut retryable)
+        job.ready.store(false)
+        if retryable && job.mode == RelayMode.Remote && retry < delays().len() {
+            let _ = job.generation.add(1)
+            send_event(job.events, RelayEvent.Disconnected)
+            if !wait_to_retry(job.commands, delays()[retry]) {
+                job.finished.store(true)
+                return
+            }
+            // Retry only while the same stored, origin-bound credential remains
+            // current. Never reuse a captured JWT after login/logout or refresh.
+            if !credential_is_current(job.credential_origin, job.token) {
+                job.finished.store(true)
+                send_event(job.events, RelayEvent.Error)
+                return
+            }
+            retry += 1
+            continue
+        }
+        job.finished.store(true)
+        if run.is_err() || retryable { send_event(job.events, RelayEvent.Error) }
+        return
+    }
+}
+
+priv fn connect_and_talk(job: typo.freepi.relay.Job, mut retryable: bool) needs { typo.Sys } fails { typo.Error } {
+    let parsed = try std.url.parse(job.url)
+    let .Ok(parsed) = move parsed else { fail typo.Error.new("invalid websocket url") }
+    if parsed.host.is_empty() { fail typo.Error.new("missing host") }
+    let host: str = if parsed.host.starts_with("[") { parsed.host[1..parsed.host.len() - 1].clone() } else { parsed.host.clone() }
+    let port: u16 = parsed.port ?? 443u16
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(10))
+    let dialled = try typo.crates.socket.Conn.connect(host, port, .Some(deadline), typo.crates.socket.Cancel.Never, true)
+    let conn = match move dialled {
+        .Ok(conn) => conn
+        .Err(e) => {
+            retryable = true
+            fail e
+        }
+    }
+    conn.set_operation(Option.None, typo.crates.socket.Cancel.Never)
+    conn.set_read_timeout(.Some(typo.rt.secs(10)))
+    conn.set_write_timeout(.Some(typo.rt.secs(10)))
+    if close_requested(job.commands) {
+        conn.dispose()
+        return
+    }
+    let secured: Result<(), typo.Error> = try conn.secure(host, typo.crates.socket.Trust.System)
+    if secured is .Err(e) {
+        conn.dispose()
+        fail e
+    }
+    let opening = try typo.crates.socket.Request.new(job.url)
+    let request = match move opening {
+        .Ok(request) => request
+        .Err(e) => {
+            conn.dispose()
+            fail e.to_error()
+        }
+    }
+    let config = typo.crates.socket.Config { max_message_size: MAX_FRAME, max_frame_size: MAX_FRAME, max_write_buffer_size: 256 * 1024 }
+    match move try typo.crates.socket.WebSocket.client(move conn, request, move config) {
+        .Ok(ws) => {
+            let done: Result<(), typo.Error> = try talk(mut ws, job, mut retryable)
+            ws.dispose()
+            if done is .Err(e) { fail e }
+        }
+        .Err(e) => {
+            if e is .Http { status } { retryable = retry_http_status(status) }
+            if e is .Io { .. } { retryable = true }
+            fail e.to_error()
+        }
+    }
+}
+
+priv fn talk(mut ws: typo.crates.socket.WebSocket, job: typo.freepi.relay.Job, mut retryable: bool) needs { typo.Sys } fails { typo.Error } {
+    if close_requested(job.commands) {
+        let _ = try ws.close(Option.None)
+        return
+    }
+    ws.conn.set_read_timeout(.Some(typo.rt.millis(100)))
+    let auth = frame("auth")
+    auth.put("token", job.token.clone())
+    let sent: Result<(), typo.Error> = try send_text(mut ws, auth)
+    if sent is .Err(e) {
+        retryable = true
+        fail e
+    }
+    if job.mode == RelayMode.Remote {
+        let hello = frame("hello")
+        hello.put("session_id", job.session.clone())
+        hello.put("title", job.title.clone())
+        let sent: Result<(), typo.Error> = try send_text(mut ws, hello)
+        if sent is .Err(e) {
+            retryable = true
+            fail e
+        }
+    }
+    let last_activity = typo.rt.Instant.now()
+    while true {
+        match move job.commands.try_recv() {
+            .Ok(command) => match move command {
+                .Close => {
+                    let _ = try ws.close(Option.None)
+                    break
+                }
+                .Send(v) => send_text(mut ws, v)?
+            }
+            .Err(e) => { if e == typo.rt.TryRecv.Disconnected { break } }
+        }
+        match move try ws.read() {
+            .Ok(message) => match move message {
+                .Text(t) => {
+                    last_activity = typo.rt.Instant.now()
+                    if t.len() > MAX_FRAME { break }
+                    if parse_event(job.mode, t) is .Some(e) {
+                        match e {
+                            .Ready { .. } => job.ready.store(true)
+                            .Room { .. } => job.ready.store(true)
+                            .HiveState { .. } => job.ready.store(true)
+                            .Closed { .. } => job.ready.store(false)
+                            .Error => job.ready.store(false)
+                            _ => {}
+                        }
+                        let restart = match e {
+                            .Closed { reason } => job.mode == RelayMode.Remote && reason == "shutdown"
+                            _ => false
+                        }
+                        let ends = match e { .Closed { .. } => true, .Error => true, _ => false }
+                        let terminal = ends && !restart
+                        if restart { retryable = true }
+                        let joined = match e { .Ready { .. } => true, .Room { .. } => true, _ => false }
+                        if joined && !job.settled.load() {
+                            let busy = frame("busy")
+                            busy.put("settled", false)
+                            let _ = try send_text(mut ws, busy)
+                        }
+                        send_event(job.events, e.clone())
+                        if restart || terminal { break }
+                    }
+                }
+                .Ping(p) => {
+                    last_activity = typo.rt.Instant.now()
+                    let _ = try ws.send(typo.crates.socket.Message.Pong(p.clone()))
+                }
+                .Close(close) => {
+                    let authorized = match close { .Some(f) => f.reason != "unauthorized", .None => true }
+                    retryable = job.mode == RelayMode.Remote && job.ready.load() && authorized
+                    job.ready.store(false)
+                    break
+                }
+                _ => {}
+            }
+            .Err(e) => {
+                if e.kind() == "WouldBlock" || e.kind() == "TimedOut" {
+                    if job.mode == RelayMode.Remote && last_activity.elapsed().ns > typo.rt.secs(60).ns {
+                        retryable = job.ready.load()
+                        break
+                    }
+                } else {
+                    retryable = job.mode == RelayMode.Remote && job.ready.load()
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn credential_is_current(origin: str, initial_token: str) -> bool needs { typo.Sys } {
+    let found = try typo.resources.agent_dir()
+    let .Ok(agent_dir) = move found else { return false }
+    let held: Option<str> = match typo.freepi.credentials.load_credential(agent_dir, origin) {
+        .Some(credential) => .Some(credential.token.clone())
+        .None => .None
+    }
+    credential_matches(initial_token, held.clone())
+}
+
+priv fn credential_matches(initial: str, move current: Option<str>) -> bool {
+    match current { .Some(token) => token == initial, .None => false }
+}
+
+priv fn retry_http_status(status: u16) -> bool { status == 429 || status >= 500 }
+
+priv fn parse_event(mode: typo.freepi.relay.RelayMode, raw: str) -> Option<typo.freepi.relay.RelayEvent> {
+    let parsed = try typo.json.parse(raw)
+    let .Ok(v) = move parsed else { return .None }
+    let .Some(ty) = v.at("type").as_str() else { return .None }
+    let hive = mode == RelayMode.Hive
+    let remote = !hive
+    if hive && ty == "room" {
+        let .Some(id) = bounded(v, "id", 64) else { return .None }
+        let .Some(url) = bounded(v, "url", 2048) else { return .None }
+        return .Some(RelayEvent.Room { id, url })
+    }
+    if hive && ty == "state" {
+        let .Some(driver) = bounded(v, "driver", 64) else { return .None }
+        let .Some(revision) = v.at("revision").as_i64() else { return .None }
+        let .Some(settled) = v.at("settled").as_bool() else { return .None }
+        return .Some(RelayEvent.HiveState { driver, revision, settled })
+    }
+    if hive && ty == "members" {
+        if !v.at("members").is_array() { return .None }
+        let providers: Vec<(str, str)> = []
+        for m in v.at("members").members() {
+            let .Some(id) = bounded(m, "provider_id", 64) else { return .None }
+            let .Some(handle) = bounded(m, "handle", 64) else { return .None }
+            providers.push((id, handle))
+        }
+        return .Some(RelayEvent.Members { providers })
+    }
+    if hive && ty == "chat" {
+        let .Some(text) = v.at("text").as_str() else { return .None }
+        let .Some(handle) = v.at("handle").as_str() else { return .None }
+        if char_count(text) > MAX_CHAT { return .None }
+        return .Some(RelayEvent.Chat { handle, text })
+    }
+    if hive && ty == "prompt" {
+        let .Some(text) = v.at("text").as_str() else { return .None }
+        if char_count(text) > MAX_PROMPT { return .None }
+        let .Some(id) = bounded(v, "prompt_id", 64) else { return .None }
+        let .Some(handle) = bounded(v, "handle", 64) else { return .None }
+        return .Some(RelayEvent.Prompt { id, handle, provider_id: v.at("provider_id").as_str(), revision: v.at("revision").as_i64(), text })
+    }
+    if hive && ty == "control_requested" {
+        let .Some(id) = bounded(v, "request_id", 64) else { return .None }
+        let .Some(handle) = bounded(v, "handle", 64) else { return .None }
+        let .Some(provider_id) = bounded(v, "provider_id", 64) else { return .None }
+        let .Some(revision) = v.at("revision").as_i64() else { return .None }
+        return .Some(RelayEvent.ControlRequested { id, handle, provider_id, revision })
+    }
+    if hive && ty == "driver" {
+        let .Some(driver) = bounded(v, "driver", 64) else { return .None }
+        let .Some(revision) = v.at("revision").as_i64() else { return .None }
+        return .Some(RelayEvent.DriverChanged { driver, revision })
+    }
+    if remote && ty == "ready" {
+        let .Some(linked) = v.at("linked").as_bool() else { return .None }
+        return .Some(RelayEvent.Ready { linked, link_url: v.at("link_url").as_str() })
+    }
+    if remote && ty == "prompt" {
+        let .Some(text) = v.at("text").as_str() else { return .None }
+        if char_count(text) > MAX_PROMPT { return .None }
+        let .Some(id) = bounded(v, "prompt_id", 64) else { return .None }
+        return .Some(RelayEvent.Prompt { id, handle: "owner", provider_id: Option.None, revision: Option.None, text })
+    }
+    if remote && ty == "answer" {
+        let .Some(id) = bounded(v, "question_id", 64) else { return .None }
+        let .Some(choice) = bounded(v, "choice", 8) else { return .None }
+        return .Some(RelayEvent.ApprovalAnswer { id, choice })
+    }
+    if remote && ty == "stop" { return .Some(RelayEvent.Stop) }
+    if ty == "closed" {
+        let .Some(reason) = bounded(v, "reason", 64) else { return .None }
+        return .Some(RelayEvent.Closed { reason })
+    }
+    if ty == "error" {
+        let .Some(code) = bounded(v, "code", 64) else { return .None }
+        return .Some(RelayEvent.ServerError { code })
+    }
+    .None
+}
+
+priv fn bounded(v: typo.json.Value, key: str, max: u64) -> Option<str> {
+    let .Some(s) = v.at(key).as_str() else { return .None }
+    if !s.is_empty() && s.len() <= max { .Some(s) } else { .None }
+}

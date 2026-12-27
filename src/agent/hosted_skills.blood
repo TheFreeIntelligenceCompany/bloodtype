@@ -17,17 +17,363 @@ pub struct State {
     url: str
 }
 
-pub fn State.clear_model(mut this: typo.agent.hosted_skills.State) { typo.todo() }
+priv fn public(conn: typo.connection.Connection) -> bool needs { typo.Sys } {
+    (conn.provider == typo.freepi.PROVIDER_ID || conn.provider == typo.freepi.DEFENSE_PROVIDER_ID)
+        && typo.freepi.is_freepi_url(conn.url)
+        && !conn.model.is_empty()
+}
 
-pub fn State.begin_input(mut this: typo.agent.hosted_skills.State) { typo.todo() }
+pub fn State.clear_model(mut this: typo.agent.hosted_skills.State) {
+    this.public_response = .None
+    this.public_calls = []
+    this.profile = .None
+}
 
-pub fn State.record_response(mut this: typo.agent.hosted_skills.State, selected: typo.connection.Connection, actual: typo.connection.Connection, move profile: Option<str>, calls: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn State.begin_input(mut this: typo.agent.hosted_skills.State) {
+    this.failed = false
+    this.awaiting_consent = .None
+    this.prepared = .None
+    this.public_calls = []
+}
 
-pub fn allows_follow_up_hint(args: typo.Args) -> bool { typo.todo() }
+pub fn State.record_response(mut this: typo.agent.hosted_skills.State, selected: typo.connection.Connection, actual: typo.connection.Connection, move profile: Option<str>, calls: typo.json.Value) needs { typo.Sys } {
+    this.clear_model()
+    if public(selected) && public(actual) && selected.provider == actual.provider && selected.model == actual.model {
+        this.public_response = .Some((selected.provider.clone(), selected.model.clone()))
+        this.profile = move profile
+        for call in calls.members() {
+            if call.at("function").at("name").is(typo.freepi.skill_lookup.NAME) {
+                if call.at("id").as_str() is .Some(id) { this.public_calls.push(id.clone()) }
+            }
+        }
+    }
+}
 
-pub fn scoped_tools(definitions: typo.json.Value, move allowed: Option<Vec<str>>) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn allows_follow_up_hint(args: typo.Args) -> bool {
+    !args.print && args.messages.is_empty() && args.file_args.is_empty()
+}
+
+priv fn contains_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+pub fn scoped_tools(definitions: typo.json.Value, move allowed: Option<Vec<str>>) -> typo.json.Value needs { typo.Sys } {
+    let allowed = match move allowed {
+        .Some(allowed) => allowed
+        .None => return definitions.clone()
+    }
+    let out: Vec<typo.json.Value> = []
+    for def in definitions.members() {
+        if def.at("function").at("name").as_str() is .Some(name) && contains_name(allowed, name) {
+            out.push(def.to_owned())
+        }
+    }
+    typo.json.array(move out)
+}
+
+priv fn automatic_lookup_allowed(policy: typo.permissions.PermissionPolicy, args: typo.json.Value) -> bool needs { typo.Sys } {
+    policy.evaluate_static(typo.freepi.skill_lookup.NAME, args) is .Allow(_)
+}
 
 /// Keep the local workflow catalog for API-key-only users. Inference keys
 /// do not grant access to the account's hosted guide endpoint.
-pub fn mode(dir: str, enabled: bool, video: bool) -> typo.freepi.skills.Mode needs { typo.Sys } { typo.todo() }
+pub fn mode(dir: str, enabled: bool, video: bool) -> typo.freepi.skills.Mode needs { typo.Sys } {
+    if enabled && typo.freepi.credentials.load_credential(dir, typo.freepi.base_url()).is_some() {
+        typo.freepi.skills.Mode.Hosted
+    } else {
+        typo.freepi.skills.Mode.Bundled { video }
+    }
+}
 
+pub fn typo.agent.Agent.has_guide_tool(this: typo.agent.Agent) -> bool needs { typo.Sys } {
+    if !typo.freepi.tools.hosted_skills_enabled(this.args) || this.freehand.enabled { return false }
+    if this.active_agent is .Some(agent) && agent.tools is .Some(tools) {
+        if !contains_name(tools, typo.freepi.skill_lookup.NAME) { return false }
+    }
+    match this.connection {
+        .Some(c) => if !typo.freepi.is_freepi_provider(c.provider) { return false }
+        .None => return false
+    }
+    for d in this.definitions.members() {
+        if d.at("function").at("name").is(typo.freepi.skill_lookup.NAME) && typo.freepi.tools.hosted(d.to_owned()) { return true }
+    }
+    false
+}
+
+// A room's explicit tool call goes through the normal approval path.
+// Slash expansion and automatic recovery must not bypass that path.
+priv fn typo.agent.Agent.can_expand_guide(this: typo.agent.Agent) -> bool needs { typo.Sys } {
+    if !this.has_guide_tool() || typo.freepi.rooms.active() { return false }
+    match this.session {
+        .Some(s) => typo.freepi.room_policy.trust_for_session(s).is_none()
+        .None => false
+    }
+}
+
+pub fn typo.agent.Agent.accepts_guide_command(this: typo.agent.Agent, line: str) -> bool needs { typo.Sys } {
+    typo.freepi.skill_lookup.command(line).is_some() && this.can_expand_guide()
+}
+
+pub fn typo.agent.Agent.guide_scope(this: typo.agent.Agent) -> Option<typo.agent.hosted_skills.Scope> {
+    let conn = match this.connection {
+        .Some(conn) => conn
+        .None => return .None
+    }
+    let session: str = match this.cache_session_id() {
+        .Some(id) => id.clone()
+        .None => return .None
+    }
+    .Some(Scope { session, provider: conn.provider.clone(), model: conn.model.clone(), url: conn.url.clone() })
+}
+
+priv fn typo.agent.Agent.scope_is(this: typo.agent.Agent, scope: typo.agent.hosted_skills.Scope) -> bool {
+    match this.guide_scope() {
+        .Some(now) => now == scope
+        .None => false
+    }
+}
+
+priv fn missing_guide_session() -> typo.Error { typo.Error.new("Missing guide session") }
+
+priv fn typo.agent.Agent.lookup_guide(mut this: typo.agent.Agent, args: typo.json.Value, from_public: bool, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let scope = match this.guide_scope() {
+        .Some(scope) => scope
+        .None => fail missing_guide_session()
+    }
+    this.sync_rpc_selection()
+    if !this.scope_is(scope) || !this.has_guide_tool() || sink.cancel.aborted() {
+        fail typo.Error.new("Guide lookup is unavailable.")
+    }
+    let public_model: Option<str> = .None
+    let profile: Option<str> = .None
+    match this.connection {
+        .Some(conn) => {
+            if from_public && public(conn) { public_model = .Some(conn.model.clone()) }
+            if this.guides.public_response is .Some(response) && response.0 == conn.provider && response.1 == conn.model {
+                profile = this.guides.profile.clone()
+            }
+        }
+        .None => fail typo.Error.new("No active model")
+    }
+    let allowed: Option<Vec<str>> = match this.active_agent {
+        .Some(mode) => mode.tools.clone()
+        .None => .None
+    }
+    let definitions = typo.agent.hosted_skills.scoped_tools(this.definitions, move allowed)
+    let session = match this.session {
+        .Some(session) => session.clone()
+        .None => fail missing_guide_session()
+    }
+    let ctx = typo.freepi.skill_lookup.Context {
+        session,
+        skills: this.prompt_resources.skills.clone(),
+        definitions,
+        trusted_root: if this.prompt_resources.trusted { .Some(this.settings.shell.cwd.clone()) } else { .None },
+        public_model,
+        profile,
+        cancel: sink.cancel.clone(),
+    }
+    let reply: Result<typo.json.Value, typo.Error> = try ctx.find(args, mut this.guides.failed)
+    this.sync_rpc_selection()
+    if sink.cancel.aborted() || !this.scope_is(scope) || !this.has_guide_tool() {
+        fail typo.Error.new("Guide lookup cancelled because the active session or model changed.")
+    }
+    reply?
+}
+
+priv fn typo.agent.Agent.remember_guide(mut this: typo.agent.Agent, move pin: typo.freepi.skill_lookup.Pin) needs { typo.Sys } fails { typo.Error } {
+    let session = match std.mem.replace(mut this.session, Option.None) {
+        .Some(session) => session
+        .None => fail missing_guide_session()
+    }
+    let saved = try typo.freepi.skill_lookup.remember(mut session, move pin)
+    this.session = .Some(move session)
+    saved?
+    this.guides.restore = false
+}
+
+pub fn typo.agent.Agent.find_guide(mut this: typo.agent.Agent, call: typo.json.Value, move args: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let from_public = match call.at("id").as_str() {
+        .Some(id) => contains_name(this.guides.public_calls, id)
+        .None => false
+    }
+    let reply = this.lookup_guide(args, from_public, sink)?
+    if typo.freepi.skill_lookup.Pin.from_guide(reply) is .Some(pin) {
+        this.remember_guide(pin.clone())?
+    }
+    let text: str = match reply.at("kind").as_str() ?? "" {
+        "none" => "No matching guide. Continue with the task."
+        "local" => "Use the local /skill:${reply.at("id").as_str() ?? reply.at("id").value().dump()} command."
+        _ => reply.dump()
+    }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", text.clone())
+    let result = typo.json.object()
+    result.put("isError", false)
+    let blocks: Vec<typo.json.Value> = [move block]
+    result.put("content", typo.json.array(move blocks))
+    result.put("details", typo.json.object())
+    result
+}
+
+/// Keep the original text until the saved-credit decision. Local skills
+/// and templates can expand immediately without a hosted request.
+pub fn typo.agent.Agent.defer_guide(mut this: typo.agent.Agent, text: str) -> bool needs { typo.Sys } {
+    let command = match typo.freepi.skill_lookup.command(text) {
+        .Some(command) => command
+        .None => return false
+    }
+    if !this.can_expand_guide() || this.prompt_resources.skills.contains(command.0) { return false }
+    this.guides.awaiting_consent = this.guide_scope()
+    this.guide_pending()
+}
+
+pub fn typo.agent.Agent.discard_prepared_guide(mut this: typo.agent.Agent) {
+    this.guides.awaiting_consent = .None
+    this.guides.prepared = .None
+}
+
+pub fn typo.agent.Agent.guide_pending(this: typo.agent.Agent) -> bool { this.guides.awaiting_consent.is_some() }
+
+pub fn typo.agent.Agent.expand_after_consent(mut this: typo.agent.Agent, mut text: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if std.mem.replace(mut this.guides.awaiting_consent, Option.None) is .Some(scope) {
+        if !this.scope_is(scope) || !this.can_expand_guide() {
+            fail typo.Error.new("The active model or session changed. Submit the guide again.")
+        }
+        let taken = std.mem.replace(mut text, "")
+        text = this.expand_guide(move taken, sink)?
+    }
+}
+
+pub fn typo.agent.Agent.expand_guide(mut this: typo.agent.Agent, move text: str, sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } {
+    let command = match typo.freepi.skill_lookup.command(text) {
+        .Some(command) => command
+        .None => return text
+    }
+    let name: str = command.0.clone()
+    let task: str = command.1.clone()
+    if !this.can_expand_guide() { return text }
+    if this.prompt_resources.skills.contains(name) {
+        // Local expansion uses the same command even for a newline separator.
+        return "/skill:$name $task"
+    }
+    let scope = match this.guide_scope() {
+        .Some(scope) => scope
+        .None => fail missing_guide_session()
+    }
+    let args = typo.json.object()
+    args.put("id", name.clone())
+    if this.check_tool_permission(typo.freepi.skill_lookup.NAME, args, sink.cancel, Option.None, false)? is .Some(reason) {
+        fail typo.Error.new(reason.clone())
+    }
+    // A direct command can precede the first model request of the session.
+    // Its tool list must already include any enabled, priced video model.
+    let _ = this.configure_freepi_turn_tools()?
+    let reply: Result<typo.json.Value, typo.Error> = try this.lookup_guide(args, true, sink)
+    if sink.cancel.aborted() || !this.scope_is(scope) {
+        fail typo.Error.new("Guide lookup cancelled. Submit the command again.")
+    }
+    let guide: typo.json.Value = match move reply {
+        .Ok(guide) => guide
+        .Err(_) => typo.json.Value.Null
+    }
+    let expanded: str = match typo.freepi.skill_lookup.Pin.from_guide(guide) {
+        .Some(pin) => {
+            let tag = pin.opening_tag()
+            this.guides.prepared = .Some((scope.clone(), pin.clone()))
+            "$tag\n${guide.at("content").as_str() ?? ""}\n</skill>"
+        }
+        .None => "Skill $name is unavailable. Continue without it."
+    }
+    if task.is_empty() { expanded } else { "$expanded\n\n$task" }
+}
+
+pub fn typo.agent.Agent.commit_prepared_guide(mut this: typo.agent.Agent, prompt: str) needs { typo.Sys } fails { typo.Error } {
+    if this.guide_pending() {
+        fail typo.Error.new("Review the FreePi credit decision before loading this guide.")
+    }
+    // A declined large-turn prompt never reaches this point. Store only
+    // the release the user actually submitted, after the decision.
+    if std.mem.replace(mut this.guides.prepared, Option.None) is .Some(prepared) {
+        let tag = prepared.1.opening_tag()
+        if !prompt.starts_with(tag) { return }
+        if !this.scope_is(prepared.0) || !this.can_expand_guide() {
+            fail typo.Error.new("The active model or session changed. Submit the guide again.")
+        }
+        this.remember_guide(prepared.1.clone())?
+    }
+}
+
+pub fn typo.agent.Agent.restore_latest_guide(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.guides.failed || !this.can_expand_guide() { return }
+    let latest: Option<typo.freepi.skill_lookup.Pin> = match this.session {
+        .Some(session) => typo.freepi.skill_lookup.latest(session)
+        .None => .None
+    }
+    let pin = match move latest {
+        .Some(pin) => pin
+        .None => return
+    }
+    if this.prompt_resources.skills.contains(pin.id) { return }
+    let args = typo.json.object()
+    args.put("id", pin.id.clone())
+    // Recovery is automatic. Skip it whenever permission requires a
+    // decision, including in read-only mode and under explicit deny rules.
+    if !automatic_lookup_allowed(this.permissions, args) { return }
+    let guide = match try this.lookup_guide(args, true, sink) {
+        .Ok(guide) => guide
+        .Err(_) => return
+    }
+    match typo.freepi.skill_lookup.Pin.from_guide(guide) {
+        .Some(found) => if found != pin { return }
+        .None => return
+    }
+    let content: str = guide.at("content").as_str() ?? ""
+    // Automatic compaction can retain the last guide or tool result.
+    if latest_guide_present(this.messages, pin, guide, content) { return }
+    let details = typo.json.object()
+    details.put("id", pin.id.clone())
+    details.put("release", pin.release.clone())
+    details.put("variant", guide.at("variant").value())
+    let draft = typo.json.object()
+    draft.put("customType", "freepi-skill")
+    draft.put("content", content.clone())
+    draft.put("display", false)
+    draft.put("details", move details)
+    let message = typo.agent.Agent.custom_message(draft)
+    this.store_custom_message(message)?
+    this.publish_custom_message_entry(sink)?
+}
+
+priv fn parses_to(text: str, guide: typo.json.Value) -> bool needs { typo.Sys } {
+    if text.len() > 128 * 1024 { return false }
+    match try typo.json.parse(text) {
+        .Ok(value) => value == guide
+        .Err(_) => false
+    }
+}
+
+priv fn latest_guide_present(messages: typo.json.Value, pin: typo.freepi.skill_lookup.Pin, guide: typo.json.Value, content: str) -> bool needs { typo.Sys } {
+    let all = messages.members()
+    let tag = pin.opening_tag()
+    let i = all.len()
+    let seen: u64 = 0
+    while i > 0 && seen < 12 {
+        i -= 1
+        seen += 1
+        let tool = all[i].at("role").is("tool")
+        for block in all[i].at("content").members() {
+            if block.at("type").is("text") && block.at("text").as_str() is .Some(text) {
+                if text == content || (text.starts_with(tag) && text.contains(content)) || (tool && parses_to(text, guide)) {
+                    return true
+                }
+            }
+        }
+        if all[i].at("content").as_str() is .Some(s) {
+            if (s.starts_with(tag) && s.contains(content)) || (tool && parses_to(s, guide)) { return true }
+        }
+    }
+    false
+}

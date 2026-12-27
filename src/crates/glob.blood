@@ -1,0 +1,226 @@
+/// The `Pattern` half of the vendored `glob` 0.3.3 crate, Unix rules only.
+///
+/// typo never iterates `glob::glob`: the Rust files walk directories with `read_dir` themselves,
+/// so only pattern compiling and matching live here. Matching works on code points; a path is a `str`.
+/// Build: `let p = typo.crates.glob.Pattern.new("src/**/*.rs")?`, then `p.matches(path)`.
+namespace typo.crates.glob
+
+/// `default()` in Rust is every field false; `MatchOptions.new()` is case-sensitive.
+@derive(Copy) pub struct MatchOptions {
+    case_sensitive: bool = false,
+    require_literal_separator: bool = false,
+    require_literal_leading_dot: bool = false,
+}
+pub fn MatchOptions.new() -> MatchOptions { MatchOptions { case_sensitive: true } }
+
+priv enum Specifier { Single(u32), Range(u32, u32) }
+
+priv enum Token { Char(u32), AnyChar, AnySequence, AnyRecursiveSequence, AnyWithin(Vec<Specifier>), AnyExcept(Vec<Specifier>) }
+
+pub struct Pattern {
+    original: str,
+    tokens: Vec<Token>,
+    has_metachars: bool,
+}
+
+@derive(Copy, Eq) priv enum Outcome { Match, SubPatternDoesntMatch, EntirePatternDoesntMatch }
+
+const ERROR_WILDCARDS: str = "wildcards are either regular `*` or recursive `**`"
+const ERROR_RECURSIVE_WILDCARDS: str = "recursive wildcards must form a single path component"
+const ERROR_INVALID_RANGE: str = "invalid range pattern"
+
+priv fn pattern_error(pos: u64, msg: str) -> typo.Error {
+    typo.Error.new("Pattern syntax error near position $pos: $msg")
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let x: u32 = c
+        out.push(x)
+    }
+    out
+}
+
+/// Compiles a Unix shell style pattern.
+pub fn Pattern.new(pattern: str) -> Pattern fails { typo.Error } {
+    let chars = scalars(pattern)
+    let n = chars.len()
+    let tokens: Vec<Token> = []
+    let has_metachars = false
+    let i: u64 = 0
+    // The next `]` at or after each position, so that a run of `[` stays linear.
+    let close: Vec<u64> = Vec.filled(n + 1, n)
+    for k in 0..n {
+        let j = n - 1 - k
+        close[j] = if chars[j] == ']' { j } else { close[j + 1] }
+    }
+    while i < n {
+        let c = chars[i]
+        if c == '?' {
+            has_metachars = true
+            tokens.push(Token.AnyChar)
+            i += 1
+        }
+        else if c == '*' {
+            has_metachars = true
+            let old = i
+            while i < n && chars[i] == '*' { i += 1 }
+            let count = i - old
+            if count > 2 { fail pattern_error(old + 2, ERROR_WILDCARDS) }
+            if count == 2 {
+                // ** can only be an entire path component.
+                if i == 2 || chars[i - count - 1] == '/' {
+                    if i < n && chars[i] == '/' { i += 1 }
+                    else if i != n { fail pattern_error(i, ERROR_RECURSIVE_WILDCARDS) }
+                }
+                else { fail pattern_error(old - 1, ERROR_RECURSIVE_WILDCARDS) }
+                // Collapse consecutive recursive sequences into one.
+                if !(tokens.len() > 1 && tokens[tokens.len() - 1] is .AnyRecursiveSequence) {
+                    tokens.push(Token.AnyRecursiveSequence)
+                }
+            }
+            else { tokens.push(Token.AnySequence) }
+        }
+        else if c == '[' {
+            has_metachars = true
+            if i + 4 <= n && chars[i + 1] == '!' {
+                let end = close[i + 3]
+                if end < n {
+                    tokens.push(Token.AnyExcept(specifiers(chars, i + 2, end)))
+                    i = end + 1
+                    continue
+                }
+            }
+            else if i + 3 <= n && chars[i + 1] != '!' {
+                let end = close[i + 2]
+                if end < n {
+                    tokens.push(Token.AnyWithin(specifiers(chars, i + 1, end)))
+                    i = end + 1
+                    continue
+                }
+            }
+            fail pattern_error(i, ERROR_INVALID_RANGE)
+        }
+        else {
+            tokens.push(Token.Char(c))
+            i += 1
+        }
+    }
+    Pattern { original: pattern.clone(), tokens, has_metachars }
+}
+
+priv fn specifiers(s: Vec<u32>, from: u64, to: u64) -> Vec<Specifier> {
+    let out: Vec<Specifier> = []
+    let i = from
+    while i < to {
+        if i + 3 <= to && s[i + 1] == '-' {
+            out.push(Specifier.Range(s[i], s[i + 2]))
+            i += 3
+        }
+        else {
+            out.push(Specifier.Single(s[i]))
+            i += 1
+        }
+    }
+    out
+}
+
+/// Surrounds each metacharacter with brackets, so that the result matches `s` and nothing else.
+pub fn Pattern.escape(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '?' || c == '*' || c == '[' || c == ']' {
+            out.push("[")
+            std.text.push_scalar(mut out, c)
+            out.push("]")
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// The pattern as written.
+pub fn Pattern.as_str(p: Pattern) -> str { p.original.clone() }
+
+pub fn Pattern.matches(p: Pattern, s: str) -> bool { p.matches_with(s, MatchOptions.new()) }
+
+pub fn Pattern.matches_path(p: Pattern, path: str) -> bool { p.matches(path) }
+
+pub fn Pattern.matches_path_with(p: Pattern, path: str, options: MatchOptions) -> bool { p.matches_with(path, options) }
+
+pub fn Pattern.matches_with(p: Pattern, s: str, options: MatchOptions) -> bool {
+    matches_from(p, true, scalars(s), 0, 0, options) == Outcome.Match
+}
+
+/// ponytail: the crate's own backtracking, polynomial in the number of stars.
+priv fn matches_from(p: Pattern, after_separator: bool, file: Vec<u32>, start: u64, i: u64, options: MatchOptions) -> Outcome {
+    let follows_separator = after_separator
+    let at = start
+    for ti in i..p.tokens.len() {
+        let recursive = p.tokens[ti] is .AnyRecursiveSequence
+        if recursive || p.tokens[ti] is .AnySequence {
+            // Empty match first.
+            let m = matches_from(p, follows_separator, file, at, ti + 1, options)
+            if m != Outcome.SubPatternDoesntMatch { return m }
+            while at < file.len() {
+                let c = file[at]
+                at += 1
+                if follows_separator && options.require_literal_leading_dot && c == '.' {
+                    return Outcome.SubPatternDoesntMatch
+                }
+                follows_separator = c == '/'
+                if recursive && !follows_separator { continue }
+                if !recursive && options.require_literal_separator && follows_separator {
+                    return Outcome.SubPatternDoesntMatch
+                }
+                let next = matches_from(p, follows_separator, file, at, ti + 1, options)
+                if next != Outcome.SubPatternDoesntMatch { return next }
+            }
+        }
+        else {
+            if at >= file.len() { return Outcome.EntirePatternDoesntMatch }
+            let c = file[at]
+            at += 1
+            let is_sep = c == '/'
+            let hidden = (options.require_literal_separator && is_sep) || (follows_separator && options.require_literal_leading_dot && c == '.')
+            let ok = match p.tokens[ti] {
+                .AnyChar => !hidden
+                .AnyWithin(list) => !hidden && in_specifiers(list, c, options)
+                .AnyExcept(list) => !hidden && !in_specifiers(list, c, options)
+                .Char(want) => chars_eq(c, want, options.case_sensitive)
+                _ => false
+            }
+            if !ok { return Outcome.SubPatternDoesntMatch }
+            follows_separator = is_sep
+        }
+    }
+    if at >= file.len() { Outcome.Match } else { Outcome.SubPatternDoesntMatch }
+}
+
+priv fn lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn chars_eq(a: u32, b: u32, case_sensitive: bool) -> bool {
+    if !case_sensitive && a < 128 && b < 128 { lower(a) == lower(b) } else { a == b }
+}
+
+priv fn in_specifiers(list: Vec<Specifier>, c: u32, options: MatchOptions) -> bool {
+    for k in 0..list.len() {
+        match list[k] {
+            .Single(s) => { if chars_eq(c, s, options.case_sensitive) { return true } }
+            .Range(from, to) => {
+                if !options.case_sensitive && c < 128 && from < 128 && to < 128 {
+                    let low = lower(from)
+                    let high = lower(to)
+                    // Only when both ends are letters.
+                    if low >= 'a' && low <= 'z' && high >= 'a' && high <= 'z' {
+                        let x = lower(c)
+                        if x >= low && x <= high { return true }
+                    }
+                }
+                if c >= from && c <= to { return true }
+            }
+        }
+    }
+    false
+}

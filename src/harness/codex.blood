@@ -1,8 +1,265 @@
+/// Official OpenAI Codex CLI (`codex`) streaming driver.
+///
+/// Uses `codex exec --json --ephemeral --skip-git-repo-check --sandbox <mode> -`
+/// with `-c mcp_servers.typo_bus.env_vars=[...]` and private `Command::env(...)`
+/// so ZERO secrets appear in CLI argv and ZERO temp files are written to disk.
 namespace typo.harness.codex
 
-pub fn probe(spec: typo.harness.HarnessSpec) -> typo.harness.HarnessProbeResult needs { typo.Sys } { typo.todo() }
+pub fn probe(spec: typo.harness.HarnessSpec) -> typo.harness.HarnessProbeResult needs { typo.Sys } {
+    let ver_args: Vec<str> = if spec.version_args.is_empty() { ["--version"] } else { spec.version_args.clone() }
+    let not_found = "Install OpenAI Codex CLI (`npm i -g @openai/codex`) and run `codex login`."
+    let ver: str = match try typo.harness.process.run_bounded_probe(spec.command, ver_args, typo.rt.millis(2500)) {
+        .Ok(out) => {
+            if !(out.success() && !out.stdout.is_empty()) {
+                return typo.harness.HarnessProbeResult.not_installed(spec, not_found)
+            }
+            out.stdout.clone()
+        }
+        .Err(_) => return typo.harness.HarnessProbeResult.not_installed(spec, not_found)
+    }
 
-pub fn run(spec: typo.harness.HarnessSpec, ctx: typo.harness.HarnessLaunchContext, cancel: typo.provider.Cancellation, on_pid: (u32) -> () from { on_pid }, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+    let auth_args: Vec<str> = ["login", "status"]
+    let (auth, auth_detail) = match try typo.harness.process.run_bounded_probe(spec.command, auth_args, typo.rt.millis(2500)) {
+        .Ok(out) => {
+            if out.success() {
+                let line = first_line(if !out.stdout.is_empty() { out.stdout } else { out.stderr })
+                (typo.harness.HarnessAuthState.Ready, if line.is_empty() { "logged in" } else { line })
+            } else {
+                let line = first_line(if !out.stderr.is_empty() { out.stderr } else { out.stdout })
+                (typo.harness.HarnessAuthState.LoginRequired, if line.is_empty() { "login required" } else { line })
+            }
+        }
+        .Err(_) => (typo.harness.HarnessAuthState.Unknown, "auth status unavailable")
+    }
+    typo.harness.HarnessProbeResult {
+        id: spec.id.clone(),
+        display_name: spec.display_name.clone(),
+        protocol: spec.protocol.as_str(),
+        command: spec.command.clone(),
+        installed: true,
+        version: .Some(first_line(ver)),
+        auth,
+        auth_detail: auth_detail.clone(),
+        enabled: spec.enabled,
+        login_hint: spec.login_hint(),
+    }
+}
 
-pub fn parse_codex_event(ev: typo.json.Value, mut final_text: str, mut turn_error: Option<str>, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) needs { typo.Sys } { typo.todo() }
+pub fn run(spec: typo.harness.HarnessSpec, ctx: typo.harness.HarnessLaunchContext, cancel: typo.provider.Cancellation, on_pid: (u32) -> () from { on_pid }, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) -> str needs { typo.Sys } fails { typo.Error } {
+    let cmd = typo.rt.Command.new(spec.command)
+    cmd.cwd = .Some(ctx.spec.cwd.clone())
+    cmd.args.append_cloned(spec.args)
+    let sandbox: str = if ctx.spec.read_only || typo.harness.only_reads(spec.permission_mode) {
+        "read-only"
+    } else if ctx.unrestricted(spec) {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    }
+    let typo_exe_toml = toml_quote(ctx.typo_exe)
+    for a in [
+        "exec",
+        "--json",
+        "-C",
+        ctx.spec.cwd.clone(),
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--sandbox",
+        sandbox,
+        "-c",
+        "mcp_servers.typo_bus.command=$typo_exe_toml",
+        "-c",
+        r#"mcp_servers.typo_bus.args=["mcp","bus-bridge"]"#,
+        "-c",
+        "mcp_servers.typo_bus.enabled=true",
+        "-c",
+        r#"mcp_servers.typo_bus.env_vars=["TYPO_BUS_SOCKET","TYPO_BUS_TOKEN","TYPO_SUBAGENT_ID","TYPO_SUBAGENT_HANDLE","TYPO_SUBAGENT_ROLE","TYPO_SUBAGENT_DEPTH","TYPO_SESSION_ID","TYPO_HARNESS_NAME","TYPO_SUBAGENT_MODEL"]"#,
+    ] {
+        cmd.args.push(a.clone())
+    }
 
+    let chosen: Option<str> = if ctx.explicit_model is .Some(m) { .Some(m.clone()) } else { spec.default_model.clone() }
+    if chosen is .Some(m) {
+        let m = typo.text.trim(m)
+        if !m.is_empty() {
+            cmd.args.push("-m")
+            cmd.args.push(m.clone())
+        }
+    }
+    if ctx.spec.thinking is .Some(thinking) && (thinking == "low" || thinking == "medium" || thinking == "high" || thinking == "xhigh") {
+        cmd.args.push("-c")
+        cmd.args.push("model_reasoning_effort=${toml_quote(thinking)}")
+    }
+    cmd.args.push("-")
+
+    typo.harness.process.scrub_typo_secrets(mut cmd)
+    typo.harness.process.apply_bus_bridge_env(mut cmd, ctx)
+    typo.harness.process.configure_isolated_process_group(mut cmd)
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+
+    let child = match try cmd.spawn() {
+        .Ok(child) => move child
+        .Err(e) => fail typo.Error.new("Failed to launch OpenAI Codex harness (`${spec.command}`): ${e.message}. Run `/provider harnesses` to check installation.")
+    }
+    let pid = child.pid.to_u32()
+    on_pid(pid)
+
+    // Pipe orchestration context + task over stdin and close stdin cleanly.
+    if child.stdin is .Some(stdin) {
+        child.stdin = .None
+        let full_prompt = "<typo_orchestration>\n${ctx.orchestration_prompt}\n</typo_orchestration>\n\n${ctx.spec.task}"
+        typo.harness.process.feed_stdin(stdin, move full_prompt)
+    }
+
+    let .Some(stdout) = child.stdout else { fail typo.Error.new("missing codex stdout") }
+    child.stdout = .None
+    defer stdout.close()
+    let (errors, stderr_thread) = typo.harness.process.ErrorOutput.drain(child.stderr)
+    child.stderr = .None
+
+    let watchdog = typo.harness.process.Watchdog.start(pid, cancel, typo.rt.secs(ctx.spec.timeout_secs))
+
+    let reader = watchdog.output(stdout)
+    let line = ""
+    let final_text = ""
+    let turn_error: Option<str> = Option.None
+
+    let read_error: Option<str> = Option.None
+    let completed = false
+    loop {
+        match try typo.harness.process.next_line(mut reader, mut line) {
+            .Ok(more) => if !more { break }
+            .Err(error) => {
+                read_error = .Some(error.message.clone())
+                break
+            }
+        }
+        let trimmed = typo.text.trim(line)
+        if trimmed.is_empty() { continue() }
+        match try typo.json.parse(trimmed) {
+            .Ok(ev) => {
+                if ev.at("type").is("turn.completed") { completed = true }
+                parse_codex_event(ev, mut final_text, mut turn_error, on_event)
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let timed_out = watchdog.finish()
+    let status = typo.harness.process.finish_harness_child(mut child, pid, stderr_thread)
+
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    if timed_out { fail typo.Error.new("OpenAI Codex harness timed out after ${ctx.spec.timeout_secs}s") }
+    if read_error is .Some(error) {
+        fail typo.Error.new("Could not read the output of the OpenAI Codex harness (`${spec.command}`): $error. Run the task again.")
+    }
+    if turn_error is .Some(err) { fail typo.Error.new(err.clone()) }
+    if !completed {
+        fail typo.Error.new(typo.harness.process.unfinished("OpenAI Codex", status, errors.text(), final_text))
+    }
+    if final_text.is_empty() {
+        let stderr = errors.text()
+        if !stderr.is_empty() { fail typo.Error.new("OpenAI Codex exited without output: $stderr") }
+    }
+    final_text
+}
+
+pub fn parse_codex_event(ev: typo.json.Value, mut final_text: str, mut turn_error: Option<str>, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) needs { typo.Sys } {
+    let kind = ev.at("type").as_str() ?? ""
+    match kind {
+        "item.started" => {
+            let item = ev.at("item")
+            let call_id = item.at("id").as_str() ?? ""
+            match item.at("type").as_str() ?? "" {
+                "reasoning" => on_event(typo.harness.HarnessEvent.ThinkingDelta)
+                "command_execution" => {
+                    let cmd = item.at("command").as_str() ?? ""
+                    on_event(typo.harness.HarnessEvent.ToolStart { call_id, name: "bash", summary: clip(cmd, 60) })
+                }
+                "mcp_tool_call" => {
+                    let name = item.at("tool").as_str() ?? (item.at("name").as_str() ?? "mcp")
+                    let server = item.at("server").as_str() ?? ""
+                    let label: str = if server.is_empty() { name } else { "$server/$name" }
+                    on_event(typo.harness.HarnessEvent.ToolStart { call_id, name: label, summary: "" })
+                }
+                "file_change" => on_event(typo.harness.HarnessEvent.ToolStart { call_id, name: "edit", summary: item.at("path").as_str() ?? "" })
+                _ => {}
+            }
+        }
+        "item.updated" => {
+            let item = ev.at("item")
+            if item.at("type").is("reasoning") {
+                on_event(typo.harness.HarnessEvent.ThinkingDelta)
+            } else if item.at("type").is("agent_message") {
+                if item.at("delta").as_str() is .Some(delta) && !delta.is_empty() {
+                    on_event(typo.harness.HarnessEvent.TextDelta(delta.clone()))
+                }
+            }
+        }
+        "item.completed" => {
+            let item = ev.at("item")
+            let call_id = item.at("id").as_str() ?? ""
+            match item.at("type").as_str() ?? "" {
+                "agent_message" => {
+                    if item.at("text").as_str() is .Some(text) && !text.is_empty() {
+                        if !final_text.is_empty() { final_text.push("\n") }
+                        final_text.push(text)
+                        on_event(typo.harness.HarnessEvent.TextDelta(text.clone()))
+                    }
+                }
+                "command_execution" => {
+                    let is_error = (item.at("exit_code").as_i32() ?? 0) != 0 || item.at("status").is("failed")
+                    on_event(typo.harness.HarnessEvent.ToolEnd { call_id, name: "bash", is_error })
+                }
+                "mcp_tool_call" => {
+                    let is_error = item.at("status").is("failed") || !item.at("error").is_null()
+                    on_event(typo.harness.HarnessEvent.ToolEnd { call_id, name: item.at("tool").as_str() ?? "mcp", is_error })
+                }
+                "file_change" => {
+                    let is_error = item.at("status").is("failed")
+                    on_event(typo.harness.HarnessEvent.ToolEnd { call_id, name: "edit", is_error })
+                }
+                _ => {}
+            }
+        }
+        "turn.completed" => {
+            // An `error` before this was one Codex recovered from, such as a reconnect.
+            turn_error = Option.None
+            let u = ev.at("usage")
+            if u.is_object() {
+                let input = u.at("input_tokens").as_u64() ?? 0
+                let output = u.at("output_tokens").as_u64() ?? 0
+                on_event(typo.harness.HarnessEvent.Usage { input, output, total: input + output, cost: 0.0 })
+            }
+        }
+        "turn.failed" => {
+            let msg = ev.at("error").at("message").as_str() ?? (ev.at("message").as_str() ?? "Codex turn failed")
+            turn_error = .Some(msg)
+        }
+        "error" => {
+            if ev.at("message").as_str() is .Some(msg) && !msg.is_empty() { turn_error = .Some(msg.clone()) }
+        }
+        _ => {}
+    }
+}
+
+priv fn toml_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn clip(s: str, max: u64) -> str {
+    let first = typo.text.trim(first_of(s))
+    let out = typo.text.take_chars(first, max)
+    if out.len() < first.len() { out.push("…") }
+    out
+}
+
+priv fn first_of(s: str) -> str {
+    let lines = typo.text.lines(s)
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+priv fn first_line(s: str) -> str { typo.text.trim(first_of(s)) }

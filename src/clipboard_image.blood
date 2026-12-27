@@ -1,4 +1,18 @@
+/// Image clipboard reading and the `app.clipboard.pasteImage` insertion path.
+///
+/// This follows Pi's `utils/clipboard-image.ts` fallback order. Platform
+/// natives are reached through small helper commands: macOS uses JXA through
+/// `osascript`, and Linux uses `wl-paste`/`xclip` before an optional native
+/// bridge. Errors from the native image helper abort the paste rather than
+/// falling through to clipboard text, matching the upstream editor behavior.
 namespace typo.clipboard_image
+
+priv const SUPPORTED_IMAGE_MIME_TYPES: [str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+priv const LIST_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 1_000_000_000 }
+priv const COMMAND_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 3_000_000_000 }
+priv const TEXT_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 5_000_000_000 }
+priv const POWERSHELL_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 5_000_000_000 }
+priv const NATIVE_ERROR: str = "Native clipboard operation failed"
 
 @derive(Eq, Show) pub struct ClipboardImage {
     bytes: Vec<u8>
@@ -19,25 +33,247 @@ namespace typo.clipboard_image
     wsl: bool
 }
 
-pub fn ClipboardEnv.detect() -> typo.clipboard_image.ClipboardEnv needs { typo.Sys } { typo.todo() }
+priv fn configured(name: str) -> bool needs { typo.Sys } {
+    if typo.rt.var(name) is .Some(value) { !value.is_empty() } else { false }
+}
 
-/// TODO: closed enum over the implementations of the Rust trait.
-pub struct ClipboardBackend { tag: u64 }
+pub fn ClipboardEnv.detect() -> typo.clipboard_image.ClipboardEnv needs { typo.Sys } {
+    let host = if std.os.linux() { typo.clipboard_image.Host.Linux } else { typo.clipboard_image.Host.Darwin }
+    let wsl = configured("WSL_DISTRO_NAME") || configured("WSLENV") || (host == typo.clipboard_image.Host.Linux && microsoft_kernel())
+    typo.clipboard_image.ClipboardEnv {
+        host,
+        termux: configured("TERMUX_VERSION"),
+        wayland: configured("WAYLAND_DISPLAY") || (typo.rt.var("XDG_SESSION_TYPE") ?? "") == "wayland",
+        display: configured("DISPLAY"),
+        wsl,
+    }
+}
+
+priv fn microsoft_kernel() -> bool needs { std.sys.Fs } {
+    let version: Option<str> = try std.sys.Fs.read_text("/proc/version")
+    if version is .Some(version) {
+        let release = std.text.ascii_lower_str(version)
+        release.contains("microsoft") || release.contains("wsl")
+    } else {
+        false
+    }
+}
+
+/// What this module asks of the clipboard: Rust's `ClipboardBackend` methods. A backend is one
+/// function from a call to its answer, so the tests give their own.
+pub enum ClipboardBackend {
+    NativeAvailable
+    NativeImage
+    NativeFilePaths
+    NativeText
+    Command(str, Vec<str>, typo.rt.Duration)
+}
+
+pub enum Answer {
+    Available(bool)
+    Image(Option<Vec<u8>>)
+    FilePaths(Option<Vec<str>>)
+    Text(Option<str>)
+    Output(Option<Vec<u8>>)
+}
 
 pub struct SystemBackend {
 }
 
-pub fn SystemBackend.native_available(mut this: typo.clipboard_image.SystemBackend) -> bool needs { typo.Sys } { typo.todo() }
+priv fn SystemBackend.call(mut this: typo.clipboard_image.SystemBackend, call: typo.clipboard_image.ClipboardBackend) -> typo.clipboard_image.Answer needs { typo.Sys } fails { typo.Error } {
+    match call.clone() {
+        .NativeAvailable => typo.clipboard_image.Answer.Available(this.native_available())
+        .NativeImage => typo.clipboard_image.Answer.Image(this.native_image()?)
+        .NativeFilePaths => typo.clipboard_image.Answer.FilePaths(this.native_file_paths()?)
+        .NativeText => typo.clipboard_image.Answer.Text(this.native_text())
+        .Command(program, args, timeout) => typo.clipboard_image.Answer.Output(this.command(program, args, timeout))
+    }
+}
 
-pub fn SystemBackend.native_image(mut this: typo.clipboard_image.SystemBackend) -> Option<Vec<u8>> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn SystemBackend.native_available(mut this: typo.clipboard_image.SystemBackend) -> bool needs { typo.Sys } {
+    if std.os.linux() { typo.clipboard_native_linux.available() } else { true }
+}
 
-pub fn SystemBackend.native_file_paths(mut this: typo.clipboard_image.SystemBackend) -> Option<Vec<str>> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn SystemBackend.native_image(mut this: typo.clipboard_image.SystemBackend) -> Option<Vec<u8>> needs { typo.Sys } fails { typo.Error } {
+    if std.os.linux() { typo.clipboard_native_linux.read_image()? } else { read_macos_image()? }
+}
 
-pub fn SystemBackend.native_text(mut this: typo.clipboard_image.SystemBackend) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn SystemBackend.native_file_paths(mut this: typo.clipboard_image.SystemBackend) -> Option<Vec<str>> needs { typo.Sys } fails { typo.Error } {
+    if std.os.linux() { return Option.None }
+    read_macos_file_paths()?
+}
 
-pub fn SystemBackend.command(mut this: typo.clipboard_image.SystemBackend, program: str, args: Vec<str>, timeout: typo.rt.Duration) -> Option<Vec<u8>> needs { typo.Sys } { typo.todo() }
+pub fn SystemBackend.native_text(mut this: typo.clipboard_image.SystemBackend) -> Option<str> needs { typo.Sys } {
+    if std.os.linux() {
+        return (try typo.clipboard_native_linux.read_text()).ok() ?? Option.None
+    }
+    let script = r#"ObjC.import('AppKit');
+const text = $.NSPasteboard.generalPasteboard.stringForType($.NSPasteboardTypeString);
+JSON.stringify(ObjC.unwrap(text) ?? null)"#
+    let .Some(bytes) = macos_script_output(script) else { return Option.None }
+    let .Some(value) = parse_json(bytes) else { return Option.None }
+    value.as_str()
+}
 
-pub fn extension_for_image_mime_type(mime_type: str) -> Option<str> { typo.todo() }
+pub fn SystemBackend.command(mut this: typo.clipboard_image.SystemBackend, program: str, args: Vec<str>, timeout: typo.rt.Duration) -> Option<Vec<u8>> needs { typo.Sys } {
+    typo.clipboard_command.run(program, args, timeout)
+}
+
+priv fn parse_json(bytes: Vec<u8>) -> Option<typo.json.Value> {
+    let text = try typo.rt.utf8(bytes)
+    let .Ok(text) = text else { return Option.None }
+    (try typo.json.parse(text)).ok()
+}
+
+priv fn macos_script_output(script: str) -> Option<Vec<u8>> needs { typo.Sys } {
+    typo.clipboard_command.run("osascript", ["-l", "JavaScript", "-e", script.clone()], COMMAND_TIMEOUT)
+}
+
+priv fn temp_dir() -> str needs { typo.Sys } { typo.rt.var("TMPDIR") ?? "/tmp" }
+
+priv fn read_macos_image() -> Option<Vec<u8>> needs { typo.Sys } fails { typo.Error } {
+    let .Some(random) = random_hex(12) else { fail typo.Error.new(NATIVE_ERROR.clone()) }
+    let temp = std.path.join(temp_dir(), "pi-clipboard-native-$random.png")
+    let path = ""
+    typo.json.quote(mut path, temp)
+    let script = r#"ObjC.import('AppKit');
+function run() {
+  const pb = $.NSPasteboard.generalPasteboard;
+  let data = pb.dataForType('public.png');
+  if (data.isNil()) {
+    const tiff = pb.dataForType('public.tiff');
+    if (!tiff.isNil()) {
+      const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+      if (!rep.isNil()) data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+      if (data.isNil()) return 'invalid';
+    }
+  }
+  if (data.isNil()) return 'empty';
+  if (!data.writeToFileAtomically(__PATH__, true)) throw Error('Cannot write clipboard image');
+  return 'ok';
+}"#.replace("__PATH__", path)
+    let .Some(output) = macos_script_output(script) else { fail typo.Error.new(NATIVE_ERROR.clone()) }
+    let result = try typo.rt.utf8(output)
+    let .Ok(result) = result else { fail typo.Error.new(NATIVE_ERROR.clone()) }
+    if typo.text.trim(result) == "invalid" {
+        fail typo.Error.new("Clipboard does not contain an image")
+    }
+    if typo.text.trim(result) != "ok" {
+        let _ = try std.sys.Fs.remove(temp)
+        return Option.None
+    }
+    let read = try std.sys.Fs.read(temp)
+    let .Ok(bytes) = read else { fail typo.Error.new(NATIVE_ERROR.clone()) }
+    let _ = try std.sys.Fs.remove(temp)
+    if bytes.is_empty() { Option.None } else { Option.Some(move bytes) }
+}
+
+priv fn read_macos_file_paths() -> Option<Vec<str>> needs { typo.Sys } fails { typo.Error } {
+    let script = r#"ObjC.import('AppKit');
+function run() {
+  const pb = $.NSPasteboard.generalPasteboard;
+  const classes = $.NSArray.arrayWithObject($.NSURL.class);
+  const options = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
+  const urls = pb.readObjectsForClassesOptions(classes, options);
+  const paths = [];
+  for (let i = 0; i < urls.count; i++) paths.push(ObjC.unwrap(urls.objectAtIndex(i).path));
+  return JSON.stringify(paths);
+}"#
+    let .Some(bytes) = macos_script_output(script) else { fail typo.Error.new(NATIVE_ERROR.clone()) }
+    let .Some(value) = parse_json(bytes) else { fail typo.Error.new(NATIVE_ERROR.clone()) }
+    if !value.is_array() { fail typo.Error.new(NATIVE_ERROR.clone()) }
+    let paths: Vec<str> = []
+    for item in value.members() {
+        let .Some(path) = item.as_str() else { fail typo.Error.new(NATIVE_ERROR.clone()) }
+        paths.push(move path)
+    }
+    if paths.is_empty() { Option.None } else { Option.Some(move paths) }
+}
+
+priv fn hex(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        let high = (byte / 16).to_u64()
+        let low = (byte % 16).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+priv fn random_hex(length: u64) -> Option<str> needs { std.sys.Random } {
+    let bytes = try std.sys.Random.bytes(length)
+    if bytes is .Ok(bytes) { Option.Some(hex(bytes)) } else { Option.None }
+}
+
+priv fn random_uuid() -> Option<str> needs { std.sys.Random } {
+    let random = try std.sys.Random.bytes(16)
+    let .Ok(bytes) = random else { return Option.None }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let all = hex(bytes)
+    Option.Some("${all[0..8]}-${all[8..12]}-${all[12..16]}-${all[16..20]}-${all[20..32]}")
+}
+
+priv fn base_mime_type(mime_type: str) -> str {
+    let first = if typo.text.split_once(mime_type, ";") is .Some(pair) { pair.0.clone() } else { mime_type.clone() }
+    std.text.ascii_lower_str(typo.text.trim(first))
+}
+
+pub fn extension_for_image_mime_type(mime_type: str) -> Option<str> {
+    let base = base_mime_type(mime_type)
+    if base == "image/png" { return Option.Some("png") }
+    if base == "image/jpeg" { return Option.Some("jpg") }
+    if base == "image/webp" { return Option.Some("webp") }
+    if base == "image/gif" { return Option.Some("gif") }
+    Option.None
+}
+
+priv fn select_preferred_image_mime_type(mime_types: Vec<str>) -> Option<str> {
+    let normalized: Vec<(str, str)> = []
+    for value in mime_types {
+        let value = typo.text.trim(value)
+        if !value.is_empty() {
+            let base = base_mime_type(value)
+            normalized.push((move value, move base))
+        }
+    }
+    for i in 0..4u64 {
+        for (raw, base) in normalized {
+            if base == SUPPORTED_IMAGE_MIME_TYPES[i] { return Option.Some(raw.clone()) }
+        }
+    }
+    for (raw, base) in normalized {
+        if base.starts_with("image/") { return Option.Some(raw.clone()) }
+    }
+    Option.None
+}
+
+priv fn is_supported_image_mime_type(mime_type: str) -> bool {
+    let base = base_mime_type(mime_type)
+    for i in 0..4u64 {
+        if base == SUPPORTED_IMAGE_MIME_TYPES[i] { return true }
+    }
+    false
+}
+
+priv fn convert_to_png(bytes: Vec<u8>) -> Option<Vec<u8>> needs { typo.Sys } {
+    let decoded = try image.decode(bytes, image.Caps.default())
+    match move decoded {
+        .Ok(picture) => typo.image.encode_png(picture)
+        .Err(_) => Option.None
+    }
+}
+
+priv fn lines(bytes: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in typo.rt.lossy(bytes).split("\n") {
+        let line = typo.text.trim(typo.text.strip_suffix(line, "\r") ?? line.clone())
+        if !line.is_empty() { out.push(move line) }
+    }
+    out
+}
 
 @derive(Eq, Show) pub enum Found {
     Failed
@@ -45,9 +281,225 @@ pub fn extension_for_image_mime_type(mime_type: str) -> Option<str> { typo.todo(
     Image(typo.clipboard_image.ClipboardImage)
 }
 
-pub fn read_clipboard_image_with(mut backend: typo.clipboard_image.ClipboardBackend, environment: typo.clipboard_image.ClipboardEnv) -> Option<typo.clipboard_image.ClipboardImage> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+@inline
+priv fn native_available(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }) -> bool fails { typo.Error } {
+    if backend(typo.clipboard_image.ClipboardBackend.NativeAvailable)? is .Available(yes) { yes } else { false }
+}
 
-pub fn paste_changes_with(mut backend: typo.clipboard_image.ClipboardBackend, environment: typo.clipboard_image.ClipboardEnv, before: str, after: str) -> Vec<typo.events.EditorChange> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+@inline
+priv fn command(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }, program: str, args: Vec<str>, timeout: typo.rt.Duration) -> Option<Vec<u8>> fails { typo.Error } {
+    let answer = backend(typo.clipboard_image.ClipboardBackend.Command(program.clone(), args.clone(), timeout))?
+    if answer is .Output(output) { output.clone() } else { Option.None }
+}
 
-pub fn paste_changes(before: str, after: str) -> Vec<typo.events.EditorChange> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn found(data: Vec<u8>, selected: str) -> typo.clipboard_image.Found {
+    if data.is_empty() { return typo.clipboard_image.Found.Empty }
+    typo.clipboard_image.Found.Image(typo.clipboard_image.ClipboardImage { bytes: data.clone(), mime_type: base_mime_type(selected) })
+}
 
+@inline
+priv fn read_wl_paste(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }) -> typo.clipboard_image.Found needs { typo.Sys } fails { typo.Error } {
+    let .Some(list) = command(backend, "wl-paste", ["--list-types"], LIST_TIMEOUT)? else {
+        return typo.clipboard_image.Found.Failed
+    }
+    let .Some(selected) = select_preferred_image_mime_type(lines(list)) else { return typo.clipboard_image.Found.Empty }
+    let .Some(data) = command(backend, "wl-paste", ["--type", selected.clone(), "--no-newline"], COMMAND_TIMEOUT)? else {
+        return typo.clipboard_image.Found.Failed
+    }
+    found(data, selected)
+}
+
+@inline
+priv fn read_xclip(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }) -> typo.clipboard_image.Found needs { typo.Sys } fails { typo.Error } {
+    let .Some(targets) = command(backend, "xclip", ["-selection", "clipboard", "-t", "TARGETS", "-o"], LIST_TIMEOUT)? else {
+        return typo.clipboard_image.Found.Failed
+    }
+    let .Some(preferred) = select_preferred_image_mime_type(lines(targets)) else { return typo.clipboard_image.Found.Empty }
+    let .Some(data) = command(backend, "xclip", ["-selection", "clipboard", "-t", preferred.clone(), "-o"], COMMAND_TIMEOUT)? else {
+        return typo.clipboard_image.Found.Failed
+    }
+    found(data, preferred)
+}
+
+@inline
+priv fn read_powershell_image(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }) -> typo.clipboard_image.Found needs { typo.Sys } fails { typo.Error } {
+    let .Some(uuid) = random_uuid() else { return typo.clipboard_image.Found.Empty }
+    let temp = std.path.join(temp_dir(), "pi-wsl-clip-$uuid.png")
+    let .Some(output) = command(backend, "wslpath", ["-w", temp.clone()], LIST_TIMEOUT)? else {
+        return typo.clipboard_image.Found.Empty
+    }
+    let win_path = typo.text.trim(typo.rt.lossy(output))
+    if win_path.is_empty() { return typo.clipboard_image.Found.Empty }
+    let quoted = win_path.replace("'", "''")
+    let script = std.text.join([
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type -AssemblyName System.Drawing",
+        "$$path = '$quoted'",
+        "$$img = [System.Windows.Forms.Clipboard]::GetImage()",
+        "if ($$img) { $$img.Save($$path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
+    ], "; ")
+    let result = command(backend, "powershell.exe", ["-NoProfile", "-Command", script], POWERSHELL_TIMEOUT)?
+    let image = powershell_result(move result, temp)
+    let _ = try std.sys.Fs.remove(temp)
+    image
+}
+
+priv fn powershell_result(move result: Option<Vec<u8>>, temp: str) -> typo.clipboard_image.Found needs { typo.Sys } {
+    let .Some(output) = result else { return typo.clipboard_image.Found.Empty }
+    let text = try typo.rt.utf8(output)
+    let .Ok(text) = text else { return typo.clipboard_image.Found.Empty }
+    if typo.text.trim(text) != "ok" { return typo.clipboard_image.Found.Empty }
+    let read = try std.sys.Fs.read(temp)
+    let .Ok(bytes) = read else { return typo.clipboard_image.Found.Empty }
+    if bytes.is_empty() { return typo.clipboard_image.Found.Empty }
+    typo.clipboard_image.Found.Image(typo.clipboard_image.ClipboardImage { bytes: move bytes, mime_type: "image/png" })
+}
+
+@inline
+priv fn read_native_image(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }) -> typo.clipboard_image.Found needs { typo.Sys } fails { typo.Error } {
+    if !native_available(backend)? { return typo.clipboard_image.Found.Empty }
+    let answer = backend(typo.clipboard_image.ClipboardBackend.NativeImage)?
+    let .Image(native) = answer else { return typo.clipboard_image.Found.Empty }
+    let .Some(bytes) = native else { return typo.clipboard_image.Found.Empty }
+    if bytes.is_empty() { return typo.clipboard_image.Found.Empty }
+    let mime_type = typo.image.mime(bytes) ?? "application/octet-stream"
+    typo.clipboard_image.Found.Image(typo.clipboard_image.ClipboardImage { bytes: move bytes, mime_type: move mime_type })
+}
+
+@inline
+pub fn read_clipboard_image_with(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }, environment: typo.clipboard_image.ClipboardEnv) -> Option<typo.clipboard_image.ClipboardImage> needs { typo.Sys } fails { typo.Error } {
+    if environment.termux { return Option.None }
+    let image = typo.clipboard_image.Found.Failed
+    if environment.host == typo.clipboard_image.Host.Linux {
+        let wsl = environment.wsl
+        if environment.wayland || wsl { image = read_wl_paste(backend)? }
+        if image is .Failed { image = read_xclip(backend)? }
+        if wsl && !(image is .Image(_)) {
+            let windows = read_powershell_image(backend)?
+            if windows is .Image(_) { image = windows.clone() }
+        }
+        if image is .Failed { image = read_native_image(backend)? }
+    } else {
+        image = read_native_image(backend)?
+    }
+    let .Image(picture) = image else { return Option.None }
+    if is_supported_image_mime_type(picture.mime_type) { return Option.Some(picture.clone()) }
+    let .Some(bytes) = convert_to_png(picture.bytes) else { return Option.None }
+    Option.Some(typo.clipboard_image.ClipboardImage { bytes: move bytes, mime_type: "image/png" })
+}
+
+@inline
+priv fn read_native_file_paths(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }) -> Option<Vec<str>> needs { typo.Sys } fails { typo.Error } {
+    if !native_available(backend)? { return Option.None }
+    let answer = backend(typo.clipboard_image.ClipboardBackend.NativeFilePaths)?
+    if answer is .FilePaths(paths) { paths.clone() } else { Option.None }
+}
+
+@inline
+priv fn read_clipboard_text_with(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }, environment: typo.clipboard_image.ClipboardEnv) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    if environment.host == typo.clipboard_image.Host.Linux {
+        let commands: Vec<(str, Vec<str>)> = []
+        if environment.termux { commands.push(("termux-clipboard-get", [])) }
+        if environment.wayland { commands.push(("wl-paste", ["--no-newline", "--type", "text"])) }
+        if environment.display { commands.push(("xclip", ["-selection", "clipboard", "-out"])) }
+        if environment.display { commands.push(("xsel", ["--clipboard", "--output"])) }
+        for (program, args) in commands {
+            if command(backend, program, args, TEXT_TIMEOUT)? is .Some(bytes) {
+                let text = typo.rt.lossy(bytes)
+                return if text.is_empty() { Option.None } else { Option.Some(move text) }
+            }
+        }
+    }
+    let answer = backend(typo.clipboard_image.ClipboardBackend.NativeText)?
+    let .Text(native) = answer else { return Option.None }
+    let .Some(text) = native else { return Option.None }
+    if text.is_empty() { Option.None } else { Option.Some(text.clone()) }
+}
+
+priv fn normalize_text(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+}
+
+priv fn safe_char(c: u32) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return true }
+    let marks: Vec<u32> = ['_', '-', '.', '/', '~', ':', '@']
+    marks.contains(c)
+}
+
+priv fn quote_if_needed(value: str) -> str {
+    let safe = !value.is_empty()
+    for c in value.chars() {
+        if !safe_char(c) { safe = false }
+    }
+    if safe {
+        value.clone()
+    } else {
+        "'${value.replace("'", "'\\''")}'"
+    }
+}
+
+priv fn write_clipboard_image(image: typo.clipboard_image.ClipboardImage) -> str needs { typo.Sys } fails { typo.Error } {
+    if image.bytes.len() > 5 * 1024 * 1024 {
+        fail typo.Error.new("Clipboard image exceeds the 5 MiB limit.")
+    }
+    let extension = extension_for_image_mime_type(image.mime_type) ?? "png"
+    typo.media_file.save_pasted_image(image.bytes, extension)?
+}
+
+priv fn paste(move text: str) -> Vec<typo.events.EditorChange> {
+    let changes: Vec<typo.events.EditorChange> = []
+    if !text.is_empty() { changes.push(typo.events.EditorChange.Paste(move text)) }
+    changes
+}
+
+priv fn has_control(path: str) -> bool {
+    for c in path.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+/// A space when the character beside the cursor is not whitespace.
+priv fn spacer(line: str, last: bool) -> str {
+    let near: Option<u32> = Option.None
+    for c in line.chars() {
+        near = Option.Some(c)
+        if !last { break }
+    }
+    if near is .Some(c) && !std.text.is_whitespace(std.text.Char(c)) { " " } else { "" }
+}
+
+@inline
+pub fn paste_changes_with(backend: (typo.clipboard_image.ClipboardBackend) -> Result<typo.clipboard_image.Answer, typo.Error> from { backend }, environment: typo.clipboard_image.ClipboardEnv, before: str, after: str) -> Vec<typo.events.EditorChange> needs { typo.Sys } fails { typo.Error } {
+    if read_native_file_paths(backend)? is .Some(found_paths) && !found_paths.is_empty() {
+        for path in found_paths {
+            if has_control(path) { fail typo.Error.new("Clipboard file path contains control characters") }
+        }
+        let bash_mode = typo.text.trim_start("$before$after").starts_with("!")
+        let paths = if bash_mode {
+            std.text.join([quote_if_needed(path) for path in found_paths], " ")
+        } else {
+            std.text.join(found_paths.clone(), "\n")
+        }
+        let befores = before.split("\n")
+        let current_before = if befores.is_empty() { "" } else { befores[befores.len() - 1].clone() }
+        let current_after = if typo.text.split_once(after, "\n") is .Some(pair) { pair.0.clone() } else { after.clone() }
+        let leading = spacer(current_before, true)
+        let trailing = spacer(current_after, false)
+        return paste(normalize_text("$leading$paths$trailing"))
+    }
+
+    if read_clipboard_image_with(backend, environment)? is .Some(image) {
+        let path = write_clipboard_image(image)?
+        return [typo.events.EditorChange.Paste(normalize_text(path))]
+    }
+
+    let .Some(text) = read_clipboard_text_with(backend, environment)? else { return [] }
+    paste(normalize_text(text))
+}
+
+pub fn paste_changes(before: str, after: str) -> Vec<typo.events.EditorChange> needs { typo.Sys } fails { typo.Error } {
+    let environment = ClipboardEnv.detect()
+    let system = typo.clipboard_image.SystemBackend {}
+    paste_changes_with({ call => try system.call(call) }, environment, before, after)?
+}

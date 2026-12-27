@@ -1,0 +1,186 @@
+namespace typo.freepi.dream.history
+
+priv fn temp_root(label: str) -> str needs { typo.Sys } fails { typo.Error } {
+    // Rust names it with `freepi::new_uuid`; any fresh uuid serves.
+    let path = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-dream-$label-${std.os.current_pid()}-${typo.session.uuid()?}")
+    mkdirs(path)?
+    path
+}
+
+priv fn mkdirs(path: str) needs { std.sys.Fs } fails { typo.Error } {
+    if (try std.sys.Fs.make_dir_all(path)) is .Err(e) { fail typo.rt.io_error(e.clone()) }
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { typo.Error } {
+    if (try std.sys.write_text(path, text)) is .Err(e) { fail typo.rt.io_error(e.clone()) }
+}
+
+priv fn slurp(path: str) -> str needs { std.sys.Fs } fails { typo.Error } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => typo.rt.utf8(bytes)?
+        .Err(e) => fail typo.rt.io_error(e.clone())
+    }
+}
+
+priv fn drop_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn line(role: str, text: str) -> str fails { typo.Error } {
+    let value = typo.json.parse("{\"type\":\"message\",\"message\":{\"role\":\"$role\",\"content\":[{\"type\":\"text\",\"text\":\"\"}]}}")?
+    value.edit("message") { mut m => m.edit("content") { mut c => c.edit_at(0) { mut p => p.put("text", text.clone()) } } }
+    value.dump()
+}
+
+priv fn session(dir: str, id: str, cwd: str, body: str) needs { std.sys.Fs } fails { typo.Error } {
+    let file = std.path.join(dir, "$id.jsonl")
+    let head = typo.json.object()
+    head.put("type", "session")
+    head.put("id", id.clone())
+    head.put("cwd", cwd.clone())
+    let lines: Vec<str> = [
+        head.dump(),
+        line("user", "Build a small tool")?,
+        line("assistant", "I will inspect the project")?,
+        line("user", body)?,
+        line("assistant", "Fixed the issue")?,
+    ]
+    put_file(file, "${std.text.join(lines, "\n")}\n")?
+}
+
+priv fn append(path: str, entry: str) needs { std.sys.Fs } fails { typo.Error } {
+    let old = slurp(path)?
+    put_file(path, "$old${typo.json.parse(entry)?.dump()}\n")?
+}
+
+priv fn any_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items { if item.contains(needle) { return true } }
+    false
+}
+
+priv fn case_digests_keep_unicode_redact_secrets_and_exclude_other_projects_and_active_session() needs { typo.Sys } fails { typo.Error } {
+    let root = temp_root("digest")?
+    let agent = std.path.join(root, "agent")
+    let sessions = std.path.join(root, "sessions")
+    let project = std.path.join(root, "project")
+    let other = std.path.join(root, "other")
+    mkdirs(sessions)?
+    mkdirs(project)?
+    mkdirs(other)?
+    session(sessions, "good", project, "Keep the café label and sk-123456789012345678901234")?
+    session(sessions, "wrong-cwd", other, "Do not include this message")?
+    session(sessions, "active", project, "This session is still active")?
+
+    let digests = digests(agent, project, sessions, "active")?
+    assert digests.len() == 1
+    assert digests[0].contains("café")
+    assert digests[0].contains("[REDACTED]")
+    assert !digests[0].contains("sk-123456789012345678901234")
+    assert !digests[0].contains("wrong-cwd")
+    drop_tree(root)
+}
+
+test "digests_keep_unicode_redact_secrets_and_exclude_other_projects_and_active_session" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    assert (try case_digests_keep_unicode_redact_secrets_and_exclude_other_projects_and_active_session()) is .Ok(_)
+} } }
+
+priv fn case_digest_skips_symlinks_oversized_and_private_or_room_sessions() needs { typo.Sys } fails { typo.Error } {
+    let root = temp_root("unsafe")?
+    let sessions = std.path.join(root, "sessions")
+    let project = std.path.join(root, "project")
+    mkdirs(sessions)?
+    mkdirs(project)?
+    session(sessions, "valid", project, "Unicode works: λ")?
+    session(sessions, "private", project, "exclude this private record")?
+    let private = std.path.join(sessions, "private.jsonl")
+    let change = typo.json.parse("{\"type\":\"model_change\",\"provider\":\"free-pi\",\"model\":\"private/example\"}")?.dump()
+    put_file(private, "${typo.text.trim_end(slurp(private)?)}\n$change\n")?
+    session(sessions, "private-provider", project, "exclude private provider history")?
+    append(std.path.join(sessions, "private-provider.jsonl"), "{\"type\":\"model_change\",\"provider\":\"free-pi-private\",\"model\":\"regular/model\"}")?
+    session(sessions, "private-assistant", project, "private assistant provider")?
+    append(std.path.join(sessions, "private-assistant.jsonl"), "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"provider\":\"free-pi-private\",\"content\":[{\"type\":\"text\",\"text\":\"private\"}]}}")?
+    for (id, custom_type) in [("hive", "hive_tainted"), ("remote", "remote_control")] {
+        session(sessions, id, project, "exclude custom-tainted record")?
+        append(std.path.join(sessions, "$id.jsonl"), "{\"type\":\"custom\",\"customType\":\"$custom_type\",\"data\":{\"version\":1}}")?
+    }
+    session(sessions, "room", project, "exclude this room record")?
+    append(std.path.join(sessions, "room.jsonl"), "{\"type\":\"room_context\",\"room_id\":\"room-secret\"}")?
+    let large: Vec<u8> = Vec.filled<u8>(MAX_SESSION_FILE_BYTES + 1, 'x')
+    if (try std.sys.Fs.write(std.path.join(sessions, "large.jsonl"), large)) is .Err(e) { fail typo.rt.io_error(e.clone()) }
+    if (try std.sys.Fs.symlink(std.path.join(sessions, "valid.jsonl"), std.path.join(sessions, "linked.jsonl"))) is .Err(e) { fail typo.rt.io_error(e.clone()) }
+
+    let result = digests(std.path.join(root, "agent"), project, sessions, "")?
+    assert any_contains(result, "λ")
+    assert !any_contains(result, "exclude this private record")
+    assert !any_contains(result, "private assistant provider")
+    assert !any_contains(result, "exclude private provider history")
+    assert !any_contains(result, "exclude custom-tainted record")
+    assert !any_contains(result, "exclude this room record")
+    assert !any_contains(result, "large")
+    drop_tree(root)
+}
+
+test "digest_skips_symlinks_oversized_and_private_or_room_sessions" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    assert (try case_digest_skips_symlinks_oversized_and_private_or_room_sessions()) is .Ok(_)
+} } }
+
+priv fn case_project_state_updates_preserve_other_projects_and_reset_only_this_project() needs { typo.Sys } fails { typo.Error } {
+    let root = temp_root("state")?
+    let agent = std.path.join(root, "agent")
+    let first = std.path.join(root, "first")
+    let second = std.path.join(root, "second")
+    mkdirs(first)?
+    mkdirs(second)?
+    mkdirs(agent)?
+    put_file(std.path.join(agent, STATE_FILE), typo.json.parse("{\"unrelated-project\":{\"lastDreamAt\":\"2026-01-01T00:00:00.000Z\"}}")?.dump())?
+    complete(agent, first)?
+    complete(agent, second)?
+    reset(agent, first)?
+    let state = read_state(agent)?
+    assert !state.has_key(repo_key(first))
+    assert state.has_key(repo_key(second))
+    assert state.has_key("unrelated-project")
+    drop_tree(root)
+}
+
+test "project_state_updates_preserve_other_projects_and_reset_only_this_project" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    assert (try case_project_state_updates_preserve_other_projects_and_reset_only_this_project()) is .Ok(_)
+} } }
+
+priv fn case_completed_dream_watermark_excludes_old_sessions_until_reset() needs { typo.Sys } fails { typo.Error } {
+    let root = temp_root("watermark")?
+    let agent = std.path.join(root, "agent")
+    let sessions = std.path.join(root, "sessions")
+    let project = std.path.join(root, "project")
+    mkdirs(sessions)?
+    mkdirs(project)?
+    session(sessions, "older", project, "This real session is older")?
+    let day_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 86_400 * 1_000_000_000 }
+    if (try std.sys.Fs.set_times(std.path.join(sessions, "older.jsonl"), .Omit, .At { value: day_ago })) is .Err(e) { fail typo.rt.io_error(e.clone()) }
+
+    assert digests(agent, project, sessions, "")?.len() == 1
+    complete(agent, project)?
+    assert digests(agent, project, sessions, "")?.is_empty()
+    reset(agent, project)?
+    assert digests(agent, project, sessions, "")?.len() == 1
+    drop_tree(root)
+}
+
+test "completed_dream_watermark_excludes_old_sessions_until_reset" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    assert (try case_completed_dream_watermark_excludes_old_sessions_until_reset()) is .Ok(_)
+} } }
+
+priv fn case_nudge_marks_when_shown_and_obeys_cooldown() needs { typo.Sys } fails { typo.Error } {
+    let root = temp_root("nudge")?
+    let agent = std.path.join(root, "agent")
+    let sessions = std.path.join(root, "sessions")
+    let project = std.path.join(root, "project")
+    mkdirs(sessions)?
+    mkdirs(project)?
+    for id in ["one", "two", "three"] { session(sessions, id, project, "A repeated friction fix")? }
+    assert nudge(agent, project, sessions, "", true)
+    assert !nudge(agent, project, sessions, "", true)
+    drop_tree(root)
+}
+
+test "nudge_marks_when_shown_and_obeys_cooldown" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    assert (try case_nudge_marks_when_shown_and_obeys_cooldown()) is .Ok(_)
+} } }

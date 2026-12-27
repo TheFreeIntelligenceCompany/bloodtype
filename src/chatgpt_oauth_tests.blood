@@ -1,0 +1,174 @@
+namespace typo.chatgpt_oauth
+
+priv fn fixed_redirect() -> std.url.Url {
+    let parsed = try std.url.parse(REDIRECT)
+    match move parsed {
+        .Ok(url) => url
+        .Err(_) => {
+            assert false
+            fixed_redirect()
+        }
+    }
+}
+
+/// The callback's error text, or an empty string when it was accepted.
+priv fn refusal(input: str, state: str, redirect: std.url.Url, move issued: Option<str>) -> str needs { typo.Sys } {
+    match try callback(input, state, redirect, move issued) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn accepts(input: str, state: str, redirect: std.url.Url, move issued: Option<str>, code: str, client: str) -> bool needs { typo.Sys } {
+    match try callback(input, state, redirect, move issued) {
+        .Ok(found) => found.0 == code && found.1 == client
+        .Err(_) => false
+    }
+}
+
+priv fn query_fields(url: std.url.Url) -> Map<str, str> {
+    let fields: Map<str, str> = Map.new()
+    let query: str = if url.query is .Some(q) { q.clone() } else { "" }
+    for pair in query.split("&") {
+        if typo.text.split_once(pair, "=") is .Some(parts) { fields.insert(form_decode(parts.0.clone()), form_decode(parts.1.clone())) }
+    }
+    fields
+}
+
+priv fn authorization(client_id: str, fresh: bool, redirect: std.url.Url) -> std.url.Url {
+    let built = try authorization_url("urn:uuid:device", redirect, client_id, fresh, "state", "challenge", "nonce")
+    match move built {
+        .Ok(url) => url
+        .Err(_) => {
+            assert false
+            fixed_redirect()
+        }
+    }
+}
+
+test "manual_redirect_requires_origin_path_state_and_issued_client_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let redirect = fixed_redirect()
+            let good = "$REDIRECT?code=abc&state=nonce&client_id=%20client123%20"
+            assert accepts(good, "nonce", redirect, Option.None, "abc", "client123")
+            for (input, reason) in [
+                ("abc", "full callback URL"),
+                ("http://example.com:1455/auth/callback?code=abc", "must start with"),
+                ("http://127.0.0.1:1455/other?code=abc", "must start with"),
+                ("http://user@127.0.0.1:1455/auth/callback?code=abc", "must start with"),
+                ("http://127.0.0.1:1455/auth/callback?code=abc&state=nonce&state=other", "duplicate state"),
+                ("http://127.0.0.1:1455/auth/callback?code=abc", "Missing OAuth state"),
+                ("http://127.0.0.1:1455/auth/callback?code=abc&state=wrong", "state mismatch"),
+                ("http://127.0.0.1:1455/auth/callback?code=abc&state=nonce", "issued client ID"),
+                ("http://127.0.0.1:1455/auth/callback?error=access_denied", "access_denied"),
+            ] {
+                assert refusal(input, "nonce", redirect, Option.None).contains(reason)
+            }
+        }
+    }
+}
+
+test "chatgpt_rejects_ambiguous_sign_in_responses_before_exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let redirect = fixed_redirect()
+            for fields in [
+                "code=a&error=access_denied",
+                "code=a&error_description=declined",
+                "code=a&code=b",
+                "code=%20",
+                "code=%00",
+                "code=a&client_id=duplicate",
+            ] {
+                let raw = "$REDIRECT?state=current&client_id=issued&$fields"
+                assert !refusal(raw, "current", redirect, Option.None).is_empty()
+            }
+            let long = ""
+            for _ in 0..513 { long.push("x") }
+            for id in ["%20", "registration%0a", long.clone()] {
+                let raw = "$REDIRECT?state=current&client_id=$id&code=a"
+                assert !refusal(raw, "current", redirect, Option.None).is_empty()
+            }
+        }
+    }
+}
+
+test "copied_bracketed_redirect_is_accepted_without_weakening_callback_checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let redirect = fixed_redirect()
+            let good = "$REDIRECT?code=abc&state=nonce&client_id=issued"
+            let copied = " \t<$good>\r\n"
+            assert accepts(copied, "nonce", redirect, Option.None, "abc", "issued")
+            for invalid in [
+                "<http://example.com:1455/auth/callback?code=abc&state=nonce&client_id=issued>",
+                "<$REDIRECT?code=abc&state=wrong&client_id=issued>",
+            ] {
+                assert !refusal(invalid, "nonce", redirect, Option.None).is_empty()
+            }
+        }
+    }
+}
+
+test "occupied_preferred_port_uses_an_ephemeral_callback_redirect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let loopback: Vec<str> = ["127.0.0.1"]
+            let held = listen(loopback, 0)
+            let .Ok(occupied) = held else {
+                assert false
+                return
+            }
+            let preferred_port = occupied.1
+            let attempt = try callback_setup("127.0.0.1", preferred_port)
+            let .Ok(setup) = move attempt else {
+                assert false
+                return
+            }
+            assert setup.listener.is_some()
+            assert setup.redirect.port != .Some(preferred_port)
+            assert setup.redirect.port.is_some()
+            assert setup.redirect.path == "/auth/callback"
+            assert setup.guidance.contains("busy")
+            if setup.listener is .Some(listener) {
+                let socket = std.os.from_raw(listener.fd)
+                let bound = try std.sys.Net.local_port(socket)
+                let _ = std.os.into_raw(move socket)
+                assert bound.ok() == setup.redirect.port
+                listener.close()
+            }
+            occupied.0.close()
+        }
+    }
+}
+
+test "existing_registration_uses_its_client_id_and_can_omit_callback_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let redirect = fixed_redirect()
+            let auth = authorization("issued-client", false, redirect)
+            let fields = query_fields(auth)
+            assert fields.lookup("client_id") == .Some("issued-client")
+            assert fields.lookup("redirect_uri") == .Some(REDIRECT)
+            assert !fields.contains("agent_name_hint")
+            let callback_url = "$REDIRECT?code=abc&state=nonce"
+            assert accepts(callback_url, "nonce", redirect, .Some("issued-client"), "abc", "issued-client")
+            let mismatch = "$REDIRECT?code=abc&state=nonce&client_id=other"
+            assert !refusal(mismatch, "nonce", redirect, .Some("issued-client")).is_empty()
+        }
+    }
+}
+
+test "fresh_registration_uses_typo_hint_and_requires_the_issued_callback_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let redirect = fixed_redirect()
+            let auth = authorization("dynamic_agent_client", true, redirect)
+            let fields = query_fields(auth)
+            assert fields.lookup("agent_name_hint") == .Some("Typo")
+            let missing = "$REDIRECT?code=abc&state=nonce"
+            assert !refusal(missing, "nonce", redirect, Option.None).is_empty()
+        }
+    }
+}

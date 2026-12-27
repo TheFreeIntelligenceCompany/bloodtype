@@ -22,6 +22,9 @@ namespace typo.freepi.api
     prompt_cache: Option<typo.freepi.api.PromptCache>
 }
 
+/// Longest cache lifetime accepted from the API. A larger value is treated as malformed.
+priv const MAX_CACHE_SECONDS: u64 = 604_800
+
 /// `prompt_cache` of a `/client-version` model. Absent means the cache behavior is unknown;
 /// `supported` without `short` means caching works but its lifetime is not published.
 @derive(Eq, Show) pub struct PromptCache {
@@ -36,7 +39,11 @@ namespace typo.freepi.api
 /// Lifetime in seconds reported by a completion's `freepi_cache` object, or 0 when the server
 /// cannot say when this request's cache expires (or the object is malformed). The request's own
 /// report replaces the catalog default, so 0 must not fall back to it.
-pub fn effective_cache_seconds(report: typo.json.Value) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn effective_cache_seconds(report: typo.json.Value) -> u64 needs { typo.Sys } {
+    let dated = if report.at("expires_at").as_str() is .Some(at) { is_utc_timestamp(at) } else { false }
+    if !dated { return 0 }
+    cache_seconds(report.at("ttl_seconds").value()) ?? 0
+}
 
 /// Response from `GET /client-version`.
 @derive(Show) pub struct ClientVersionResponse {
@@ -55,7 +62,23 @@ pub fn effective_cache_seconds(report: typo.json.Value) -> u64 needs { typo.Sys 
     raw: typo.json.Value
 }
 
-pub fn ClientVersionResponse.default() -> typo.freepi.api.ClientVersionResponse needs { typo.Sys } { typo.todo() }
+pub fn ClientVersionResponse.default() -> typo.freepi.api.ClientVersionResponse needs { typo.Sys } {
+    typo.freepi.api.ClientVersionResponse {
+        min: .None,
+        latest: .None,
+        typo_min: .None,
+        typo_latest: .None,
+        typo_notice: .None,
+        model: .None,
+        default_model: .None,
+        notice: .None,
+        models: [],
+        fusion_planner: .None,
+        fusion_executor: .None,
+        cost_experiment_arm: .None,
+        raw: typo.json.Value.Null,
+    }
+}
 
 /// Response from `GET /me`.
 @derive(Show) pub struct MeResponse {
@@ -78,7 +101,27 @@ pub fn ClientVersionResponse.default() -> typo.freepi.api.ClientVersionResponse 
     raw: typo.json.Value
 }
 
-pub fn MeResponse.default() -> typo.freepi.api.MeResponse { typo.todo() }
+pub fn MeResponse.default() -> typo.freepi.api.MeResponse {
+    typo.freepi.api.MeResponse {
+        user_id: .None,
+        github_login: .None,
+        guest: false,
+        consent_version: .None,
+        remaining_credits_today: .None,
+        allowance_credits: .None,
+        premium_credits: .None,
+        bonus_credits: .None,
+        credit_usd: .None,
+        lane: .None,
+        buy_url: .None,
+        notice: .None,
+        credit_tiers: false,
+        owner_unlimited: false,
+        earn_reward_model: .None,
+        earn_reward_remaining: .None,
+        raw: typo.json.Value.Null,
+    }
+}
 
 /// Response from `POST /auth/guest`.
 pub struct GuestStartResponse {
@@ -122,90 +165,549 @@ pub struct GuestStartResponse {
 }
 
 /// `GET /client-version` — startup version gate, model catalog, Fusion ids, and experiments.
-pub fn check_client_version(base_url: str, move jwt: Option<str>) -> typo.freepi.api.ClientVersionResponse needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn check_client_version(base_url: str, move jwt: Option<str>) -> typo.freepi.api.ClientVersionResponse needs { typo.Sys } fails { typo.Error } {
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "GET",
+        url: api_url(base_url, "/client-version"),
+        bearer: move jwt,
+        headers: [
+            ("x-client-name", typo.freepi.CLIENT_NAME.clone()),
+            ("x-typo-version", typo.freepi.typo_version()),
+            ("x-client-version", typo.freepi.client_version()),
+            ("x-freepi-cost-exp", "1"),
+        ],
+        body: .None,
+        timeout_secs: 5,
+        follow_redirects: false,
+    })?
+    if !success(resp.status) { fail typo.Error.new(extract_error(resp)) }
+    parse_client_version(resp.json())
+}
 
 /// Parse a `GET /client-version` JSON payload.
-pub fn parse_client_version(move val: typo.json.Value) -> typo.freepi.api.ClientVersionResponse needs { typo.Sys } { typo.todo() }
+pub fn parse_client_version(move val: typo.json.Value) -> typo.freepi.api.ClientVersionResponse needs { typo.Sys } {
+    let models: Vec<typo.freepi.api.CatalogModel> = []
+    for m in val.at("models").members() {
+        let .Some(id) = m.at("id").as_str() else { continue() }
+        let name = if m.at("name").as_str() is .Some(n) { n.clone() } else { m.at("display_name").as_str() ?? id.clone() }
+        let usage_x: Option<str> = match m.at("usage_x").as_str() {
+            .Some(s) => Option.Some(s.clone())
+            .None => if m.at("usage_x").as_f64() is .Some(v) { Option.Some(display_f64(v)) } else { Option.None }
+        }
+        let free = match m.at("free").as_bool() {
+            .Some(b) => b
+            .None => {
+                let tier = if m.at("tier").as_str() is .Some(t) { Option.Some(t.clone()) } else { m.at("access").as_str() }
+                if tier is .Some(t) { t == "free" || t == "free_unlimited" } else { false }
+            }
+        }
+        models.push(typo.freepi.api.CatalogModel {
+            id: id.clone(),
+            name,
+            display_name: m.at("display_name").as_str(),
+            section: m.at("section").as_str(),
+            tier: m.at("tier").as_str(),
+            access: m.at("access").as_str(),
+            usage_x,
+            input_credits_per_mtok: m.at("input_credits_per_mtok").as_f64(),
+            output_credits_per_mtok: m.at("output_credits_per_mtok").as_f64(),
+            free,
+            note: m.at("note").as_str(),
+            unavailable: m.at("unavailable").as_bool() ?? false,
+            vision: m.at("vision").as_bool() ?? false,
+            healthy: m.at("healthy").as_bool(),
+            prompt_cache: parse_prompt_cache(m.at("prompt_cache").value()),
+        })
+    }
+    typo.freepi.api.ClientVersionResponse {
+        // These are printed to the terminal, so server escapes are removed here.
+        min: shown(val.at("min").value(), false),
+        latest: shown(val.at("latest").value(), false),
+        typo_min: shown(val.at("typo").at("min").value(), false),
+        typo_latest: shown(val.at("typo").at("latest").value(), false),
+        typo_notice: shown(val.at("typo").at("notice").value(), true),
+        model: val.at("model").as_str(),
+        default_model: val.at("default_model").as_str(),
+        notice: shown(val.at("notice").value(), true),
+        models,
+        fusion_planner: val.at("fusion").at("planner").as_str(),
+        fusion_executor: val.at("fusion").at("executor").as_str(),
+        cost_experiment_arm: if val.at("cost_experiment").at("arm").as_str() is .Some(arm) { Option.Some(arm.clone()) } else { val.at("cost_experiment").as_str() },
+        raw: move val,
+    }
+}
 
 /// `POST /auth/guest` — start a guest trial session.
 /// This endpoint is not idempotent: issue one request and do not retry an
 /// ambiguous timeout, which could mint an unobserved second trial.
-pub fn start_guest(base_url: str, move referral_code: Option<str>, move signup_src: Option<str>) -> Result<typo.freepi.api.GuestStartResponse, (u16, str, str)> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn start_guest(base_url: str, move referral_code: Option<str>, move signup_src: Option<str>) -> Result<typo.freepi.api.GuestStartResponse, (u16, str, str)> needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("consent_version", typo.freepi.CONSENT_VERSION.clone())
+    if referral_code is .Some(r) { body.put("referral_code", r.clone()) }
+    if signup_src is .Some(s) { body.put("signup_src", s.clone()) }
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/auth/guest"),
+        bearer: .None,
+        headers: [("x-client-version", typo.freepi.client_version())],
+        body: .Some(body.dump()),
+        timeout_secs: 15,
+        follow_redirects: false,
+    })?
+    let val = resp.json()
+    if !success(resp.status) {
+        let code = val.at("code").as_str() ?? "guest_unavailable"
+        let msg = val.at("message").as_str() ?? "Guest access unavailable"
+        return .Err((resp.status, code, msg))
+    }
+    if !(val.at("guest").value().as_bool() == Option.Some(true)) { fail typo.Error.new("Unexpected /auth/guest response") }
+    let token = required(val, "token", "Missing token in /auth/guest response")?
+    let (claim_code, github_bonus_credits, first_task_treatment) = parse_guest_metadata(val)
+    .Ok(typo.freepi.api.GuestStartResponse {
+        token,
+        allowance_usd: val.at("allowance_usd").as_f64(),
+        remaining_usd: val.at("remaining_usd").as_f64(),
+        claim_code,
+        github_bonus_credits,
+        first_task_treatment,
+    })
+}
 
 /// `POST /auth/connect/start` — begin browser "Connect this terminal" login.
-pub fn start_connect(base_url: str, move referral_code: Option<str>, move signup_src: Option<str>) -> typo.freepi.api.ConnectStartResponse needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn start_connect(base_url: str, move referral_code: Option<str>, move signup_src: Option<str>) -> typo.freepi.api.ConnectStartResponse needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("consent_version", typo.freepi.CONSENT_VERSION.clone())
+    let client = typo.json.object()
+    client.put("os", if std.os.linux() { "linux" } else { "macos" })
+    client.put("cli_version", typo.freepi.client_version())
+    body.put("client", move client)
+    if referral_code is .Some(r) { body.put("referral_code", r.clone()) }
+    if signup_src is .Some(s) { body.put("signup_src", s.clone()) }
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/auth/connect/start"),
+        bearer: .None,
+        headers: [("x-freepi-signin-exp", "1"), ("x-client-version", typo.freepi.client_version())],
+        body: .Some(body.dump()),
+        timeout_secs: 15,
+        follow_redirects: false,
+    })?
+    if !success(resp.status) { fail typo.Error.new(extract_error(resp)) }
+    let val = resp.json()
+    let connect_url = required(val, "connect_url", "Missing connect_url in /auth/connect/start")?
+    if !connect_url.starts_with("https://") && !connect_url.starts_with("http://") { fail typo.Error.new("Invalid connect_url scheme") }
+    typo.freepi.api.ConnectStartResponse {
+        session_id: required(val, "session_id", "Missing session_id")?,
+        poll_secret: required(val, "poll_secret", "Missing poll_secret")?,
+        confirm_code: val.at("confirm_code").as_str() ?? "",
+        connect_url,
+        expires_in: val.at("expires_in").as_u64() ?? 600,
+        interval: std.num.max(val.at("interval").as_u64() ?? 3, 1),
+    }
+}
 
 /// `POST /auth/connect/poll` — poll a pending browser connect session.
-pub fn poll_connect(base_url: str, session_id: str, poll_secret: str, move guest_jwt: Option<str>, cancel: () -> bool from { cancel }) -> typo.freepi.api.PollResult needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn poll_connect(base_url: str, session_id: str, poll_secret: str, move guest_jwt: Option<str>, cancel: () -> bool from { cancel }) -> typo.freepi.api.PollResult needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("session_id", session_id.clone())
+    body.put("poll_secret", poll_secret.clone())
+    let resp = typo.freepi.http.send_cancellable(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/auth/connect/poll"),
+        bearer: move guest_jwt,
+        headers: [("x-client-version", typo.freepi.client_version())],
+        body: .Some(body.dump()),
+        timeout_secs: 30,
+        follow_redirects: false,
+    }, cancel)?
+    parse_poll_response(resp)?
+}
 
 /// `POST /auth/github/device` — begin GitHub device-code login.
-pub fn start_device_flow(base_url: str) -> typo.freepi.api.DeviceFlowResponse needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn start_device_flow(base_url: str) -> typo.freepi.api.DeviceFlowResponse needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("poll_secret", true)
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/auth/github/device"),
+        bearer: .None,
+        headers: [("x-client-version", typo.freepi.client_version())],
+        body: .Some(body.dump()),
+        timeout_secs: 15,
+        follow_redirects: false,
+    })?
+    if !success(resp.status) { fail typo.Error.new(extract_error(resp)) }
+    let val = resp.json()
+    typo.freepi.api.DeviceFlowResponse {
+        session_id: required(val, "session_id", "Missing session_id")?,
+        user_code: required(val, "user_code", "Missing user_code")?,
+        verification_uri: required(val, "verification_uri", "Missing verification_uri")?,
+        verification_uri_complete: val.at("verification_uri_complete").as_str(),
+        poll_secret: val.at("poll_secret").as_str(),
+        interval: std.num.max(val.at("interval").as_u64() ?? 5, 1),
+        expires_in: val.at("expires_in").as_u64() ?? 900,
+    }
+}
 
 /// `POST /auth/consent` — record device-flow consent before polling `/auth/token`.
-pub fn submit_device_consent(base_url: str, session_id: str, move referral_code: Option<str>, move signup_src: Option<str>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn submit_device_consent(base_url: str, session_id: str, move referral_code: Option<str>, move signup_src: Option<str>) needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("session_id", session_id.clone())
+    body.put("consent_version", typo.freepi.CONSENT_VERSION.clone())
+    if referral_code is .Some(r) { body.put("referral_code", r.clone()) }
+    if signup_src is .Some(s) { body.put("signup_src", s.clone()) }
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/auth/consent"),
+        bearer: .None,
+        headers: [("x-client-version", typo.freepi.client_version())],
+        body: .Some(body.dump()),
+        timeout_secs: 15,
+        follow_redirects: false,
+    })?
+    if !success(resp.status) { fail typo.Error.new(extract_error(resp)) }
+}
 
 /// `POST /auth/token` — poll GitHub device-code session for JWT.
-pub fn poll_device_token(base_url: str, session_id: str, move poll_secret: Option<str>, cancel: () -> bool from { cancel }) -> typo.freepi.api.PollResult needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn poll_device_token(base_url: str, session_id: str, move poll_secret: Option<str>, cancel: () -> bool from { cancel }) -> typo.freepi.api.PollResult needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("session_id", session_id.clone())
+    if poll_secret is .Some(secret) { body.put("poll_secret", secret.clone()) }
+    let resp = typo.freepi.http.send_cancellable(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/auth/token"),
+        bearer: .None,
+        headers: [("x-client-version", typo.freepi.client_version())],
+        body: .Some(body.dump()),
+        timeout_secs: 30,
+        follow_redirects: false,
+    }, cancel)?
+    parse_poll_response(resp)?
+}
 
 /// `POST /auth/logout-all` — revoke all tokens for the signed-in user (expects 204).
-pub fn logout_all(base_url: str, jwt: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn logout_all(base_url: str, jwt: str) needs { typo.Sys } fails { typo.Error } {
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/auth/logout-all"),
+        bearer: .Some(jwt.clone()),
+        headers: [("x-client-version", typo.freepi.client_version())],
+        body: .None,
+        timeout_secs: 5,
+        follow_redirects: false,
+    })?
+    if !(resp.status == 204 || success(resp.status)) { fail typo.Error.new(extract_error(resp)) }
+}
 
 /// `GET /me` — fetch account status, credits, allowance, buy_url, and notices.
-pub fn fetch_me(base_url: str, jwt: str) -> typo.freepi.api.MeResponse needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn fetch_me(base_url: str, jwt: str) -> typo.freepi.api.MeResponse needs { typo.Sys } fails { typo.Error } {
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "GET",
+        url: api_url(base_url, "/me"),
+        bearer: .Some(jwt.clone()),
+        headers: [("x-client-version", typo.freepi.client_version()), ("x-freepi-features", "choice-prompts")],
+        body: .None,
+        timeout_secs: 10,
+        follow_redirects: false,
+    })?
+    if resp.status == 401 { fail typo.Error.new("unauthorized: FreePi session expired. Run /login to sign in again.") }
+    if !success(resp.status) { fail typo.Error.new(extract_error(resp)) }
+    parse_me(resp.json())
+}
 
-pub fn parse_me(move val: typo.json.Value) -> typo.freepi.api.MeResponse { typo.todo() }
+pub fn parse_me(move val: typo.json.Value) -> typo.freepi.api.MeResponse {
+    let remaining_credits_today = first_i64(val.at("remaining_credits_today").value(), val.at("allowance").at("remaining_credits").value())
+    let allowance_credits = first_i64(val.at("allowance_credits").value(), val.at("allowance").at("daily_credits").value())
+    let premium_credits: Option<i64> = match first_i64(val.at("premium_credits").value(), val.at("credits").at("premium").value()) {
+        .Some(n) => Option.Some(n)
+        .None => if val.at("credit_usd").as_f64() is .Some(usd) { Option.Some(typo.freepi.credits.usd_to_credits(usd)) } else { Option.None }
+    }
+    let bonus_credits = first_i64(val.at("bonus_credits").value(), val.at("credits").at("bonus").value())
+
+    typo.freepi.api.MeResponse {
+        user_id: if val.at("id").as_str() is .Some(id) { Option.Some(id.clone()) } else { val.at("user_id").as_str() },
+        github_login: if val.at("github_login").as_str() is .Some(login) { Option.Some(login.clone()) } else { val.at("login").as_str() },
+        guest: val.at("guest").as_bool() ?? false,
+        consent_version: val.at("consent_version").as_str(),
+        remaining_credits_today,
+        allowance_credits,
+        premium_credits,
+        bonus_credits,
+        credit_usd: val.at("credit_usd").as_f64(),
+        lane: val.at("lane").as_str(),
+        buy_url: val.at("buy_url").as_str(),
+        notice: val.at("notice").as_str(),
+        credit_tiers: val.at("credit_tiers").as_bool() ?? false,
+        owner_unlimited: val.at("owner_unlimited").as_bool() ?? false,
+        earn_reward_model: val.at("earn_reward").at("model").as_str(),
+        earn_reward_remaining: val.at("earn_reward").at("remaining_credits").as_i64(),
+        raw: move val,
+    }
+}
 
 /// `GET /me/stats` — detailed usage and lifetime token statistics.
-pub fn fetch_stats(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn fetch_stats(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    authed_json(base_url, "GET", "/me/stats", jwt, Option.None, 10)?
+}
 
 /// `POST /me/consent` — update signed-in user's accepted consent version.
-pub fn submit_user_consent(base_url: str, jwt: str, version: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn submit_user_consent(base_url: str, jwt: str, version: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("consent_version", version.clone())
+    authed_json(base_url, "POST", "/me/consent", jwt, Option.Some(body.dump()), 10)?
+}
 
 /// `POST /me/signup-src` — record "how did you find free-pi?" answer.
-pub fn submit_signup_src(base_url: str, jwt: str, signup_src: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn submit_signup_src(base_url: str, jwt: str, signup_src: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("signup_src", signup_src.clone())
+    authed_json(base_url, "POST", "/me/signup-src", jwt, Option.Some(body.dump()), 10)?
+}
 
 /// `POST /me/redeem` — redeem a credit or promo code.
-pub fn redeem_code(base_url: str, jwt: str, code: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn redeem_code(base_url: str, jwt: str, code: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("code", typo.text.trim(code))
+    authed_json(base_url, "POST", "/me/redeem", jwt, Option.Some(body.dump()), 15)?
+}
 
 /// `GET /me/referral` — fetch user's invite code and share URL.
-pub fn fetch_referral(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn fetch_referral(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    authed_json(base_url, "GET", "/me/referral", jwt, Option.None, 10)?
+}
 
 /// `GET /me/referral/status` — fetch referral counts and active bonuses.
-pub fn fetch_referral_status(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn fetch_referral_status(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    authed_json(base_url, "GET", "/me/referral/status", jwt, Option.None, 10)?
+}
 
 /// `POST /me/gift-codes` — mint an owner gift code.
-pub fn mint_gift_code(base_url: str, jwt: str, credits: u64) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn mint_gift_code(base_url: str, jwt: str, credits: u64) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("credits", credits)
+    authed_json(base_url, "POST", "/me/gift-codes", jwt, Option.Some(body.dump()), 15)?
+}
 
 /// `GET /me/gift-codes` — list owner gift codes.
-pub fn list_gift_codes(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn list_gift_codes(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    authed_json(base_url, "GET", "/me/gift-codes", jwt, Option.None, 10)?
+}
 
 /// `POST /session/reset` — release a stuck concurrent session lease.
-pub fn reset_session(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn reset_session(base_url: str, jwt: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    authed_json(base_url, "POST", "/session/reset", jwt, Option.None, 10)?
+}
 
 /// `POST /bug-reports` — submit a bug report or `[feedback] ` note.
-pub fn send_bug_report(base_url: str, jwt: str, description: str, move session_id: Option<str>, move model: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn send_bug_report(base_url: str, jwt: str, description: str, move session_id: Option<str>, move model: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = bug_report_body(description, move session_id, move model).dump()
+    authed_json(base_url, "POST", "/bug-reports", jwt, Option.Some(body), 15)?
+}
 
 /// `BugReportRequestSchema`: text only, at most 4000 characters.
-pub fn bug_report_body(description: str, move session_id: Option<str>, move model: Option<str>) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn bug_report_body(description: str, move session_id: Option<str>, move model: Option<str>) -> typo.json.Value needs { typo.Sys } {
+    let body = typo.json.object()
+    body.put("description", typo.text.take_chars(description, 4000))
+    body.put("cli_version", typo.freepi.client_version())
+    body.put("client", "cli")
+    if model is .Some(m) { body.put("model", m.clone()) }
+    if session_id is .Some(sid) { body.put("session_id", sid.clone()) }
+    body
+}
 
 /// `POST /tools/web-search`
-pub fn tool_web_search(base_url: str, jwt: str, query: str, move num_results: Option<u64>, no_ads: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn tool_web_search(base_url: str, jwt: str, query: str, move num_results: Option<u64>, no_ads: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("query", query.clone())
+    if num_results is .Some(n) { body.put("num_results", n) }
+    let headers: Vec<(str, str)> = [("x-client-version", typo.freepi.client_version())]
+    if no_ads || typo.freepi.ad_context_opted_out() {
+        headers.push(("x-ad-context", "none"))
+    } else {
+        headers.push(("x-sponsored-ok", "1"))
+        headers.push(("x-sponsored-link", "1"))
+    }
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: "POST",
+        url: api_url(base_url, "/tools/web-search"),
+        bearer: .Some(jwt.clone()),
+        headers: headers,
+        body: .Some(body.dump()),
+        timeout_secs: 30,
+        follow_redirects: false,
+    })?
+    if !success(resp.status) { fail typo.Error.new(extract_error(resp)) }
+    resp.json()
+}
 
 /// `POST /tools/docs`
-pub fn tool_docs_lookup(base_url: str, jwt: str, library: str, query: str, move library_id: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn tool_docs_lookup(base_url: str, jwt: str, library: str, query: str, move library_id: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("library", library.clone())
+    body.put("query", query.clone())
+    if library_id is .Some(id) { body.put("library_id", id.clone()) }
+    authed_json(base_url, "POST", "/tools/docs", jwt, Option.Some(body.dump()), 30)?
+}
 
 /// `POST /tools/image`
-pub fn tool_generate_image(base_url: str, jwt: str, prompt: str, move aspect_ratio: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn tool_generate_image(base_url: str, jwt: str, prompt: str, move aspect_ratio: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("prompt", prompt.clone())
+    if aspect_ratio is .Some(ar) { body.put("aspect_ratio", ar.clone()) }
+    authed_json(base_url, "POST", "/tools/image", jwt, Option.Some(body.dump()), 120)?
+}
 
 /// `POST /tools/vision`
-pub fn tool_vision(base_url: str, jwt: str, image_b64: str, media_type: str, question: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn tool_vision(base_url: str, jwt: str, image_b64: str, media_type: str, question: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("image_b64", image_b64.clone())
+    body.put("media_type", media_type.clone())
+    body.put("question", question.clone())
+    authed_json(base_url, "POST", "/tools/vision", jwt, Option.Some(body.dump()), 90)?
+}
 
 /// `POST /tools/stack`
-pub fn tool_stack(base_url: str, jwt: str, tool: str, move arguments: typo.json.Value, call_id: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn tool_stack(base_url: str, jwt: str, tool: str, move arguments: typo.json.Value, call_id: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = typo.json.object()
+    body.put("tool", tool.clone())
+    body.put("arguments", move arguments)
+    body.put("call_id", call_id.clone())
+    authed_json(base_url, "POST", "/tools/stack", jwt, Option.Some(body.dump()), 60)?
+}
 
 /// `POST /sites/publish` — publish a static website via FreePi Sites.
-pub fn sites_publish(base_url: str, jwt: str, move payload: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn sites_publish(base_url: str, jwt: str, move payload: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body = payload.dump()
+    authed_json(base_url, "POST", "/sites/publish", jwt, Option.Some(body), 60)?
+}
 
 /// `GET /sites` or `/sites/:id` — manage FreePi Sites.
-pub fn sites_request(base_url: str, method: str, path: str, jwt: str, move payload: Option<typo.json.Value>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn sites_request(base_url: str, method: str, path: str, jwt: str, move payload: Option<typo.json.Value>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let body: Option<str> = if payload is .Some(v) { Option.Some(v.dump()) } else { Option.None }
+    authed_json(base_url, method, path, jwt, move body, 30)?
+}
 
+
+priv fn cache_seconds(value: typo.json.Value) -> Option<u64> {
+    let .Some(s) = value.as_u64() else { return .None }
+    if s >= 1 && s <= MAX_CACHE_SECONDS { .Some(s) } else { .None }
+}
+
+priv fn parse_prompt_cache(value: typo.json.Value) -> Option<typo.freepi.api.PromptCache> {
+    let .Some(supported) = value.at("supported").as_bool() else { return .None }
+    if !supported {
+        return .Some(typo.freepi.api.PromptCache { supported: false, short: .None, long: .None, supports_long_retention: false })
+    }
+    .Some(typo.freepi.api.PromptCache {
+        supported,
+        short: cache_seconds(value.at("short").value()),
+        long: cache_seconds(value.at("long").value()),
+        supports_long_retention: value.at("supports_long_retention").as_bool() == Option.Some(true),
+    })
+}
+
+/// A complete `YYYY-MM-DDTHH:MM:SS[.fff]Z` on a real calendar date.
+priv fn is_utc_timestamp(text: str) -> bool needs { typo.Sys } {
+    if text.len() < 20 || !text.is_char_boundary(19) || !text.ends_with("Z") { return false }
+    let fraction = text[19..text.len() - 1].clone()
+    if !(fraction.is_empty() || (fraction.starts_with(".") && fraction.len() > 1)) { return false }
+    let .Some(ms) = typo.session.parse_timestamp(text) else { return false }
+    let again = typo.session.timestamp(ms)
+    again.len() >= 19 && text[0..19].clone() == again[0..19].clone()
+}
+
+/// Rust's `{}` of an `f64`: no `.0` on whole numbers and no exponent.
+priv fn display_f64(v: f64) -> str {
+    let s = "$v"
+    let negative = s.starts_with("-")
+    let body = if negative { s[1..s.len()].clone() } else { s.clone() }
+    if typo.text.split_once(body, "e") is .Some((mantissa, exponent)) {
+        let digits = mantissa.replace(".", "")
+        let whole = match typo.text.split_once(mantissa, ".") { .Some((head, _)) => head.len(), .None => mantissa.len() }
+        let point = whole.to_i64() + (std.num.parse_i64(exponent) ?? 0)
+        let out: str = if point <= 0 {
+            "0.${std.text.repeat("0", (-point).to_u64())}$digits"
+        } else if point.to_u64() >= digits.len() {
+            "$digits${std.text.repeat("0", point.to_u64() - digits.len())}"
+        } else {
+            "${digits[0..point.to_u64()]}.${digits[point.to_u64()..digits.len()]}"
+        }
+        return if negative { "-$out" } else { out }
+    }
+    typo.text.strip_suffix(s, ".0") ?? s
+}
+
+priv fn shown(value: typo.json.Value, keep_newlines: bool) -> Option<str> needs { typo.Sys } {
+    let .Some(text) = value.as_str() else { return .None }
+    .Some(typo.interactive.strip_ansi_and_controls(text, keep_newlines))
+}
+
+priv fn api_url(base_url: str, path: str) -> str {
+    let base: str = base_url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let rest: str = path.clone()
+    while rest.starts_with("/") { rest = rest[1..rest.len()].clone() }
+    "$base/$rest"
+}
+
+priv fn success(status: u16) -> bool { status >= 200 && status < 300 }
+
+priv fn extract_error(resp: typo.freepi.http.HttpResponse) -> str needs { typo.Sys } {
+    let val = resp.json()
+    let code = val.at("code").as_str() ?? ""
+    let msg = if val.at("message").as_str() is .Some(m) { m.clone() } else { val.at("error").as_str() ?? typo.text.trim(resp.body) }
+    let status = resp.status
+    if !code.is_empty() && !msg.is_empty() {
+        "HTTP $status ($code): $msg"
+    } else if !msg.is_empty() {
+        "HTTP $status: $msg"
+    } else {
+        "HTTP $status"
+    }
+}
+
+/// The string at `key`, or the error `missing`.
+priv fn required(val: typo.json.Value, key: str, missing: str) -> str fails { typo.Error } {
+    let .Some(s) = val.at(key).as_str() else { fail typo.Error.new(missing.clone()) }
+    s.clone()
+}
+
+priv fn first_i64(a: typo.json.Value, b: typo.json.Value) -> Option<i64> {
+    if a.as_i64() is .Some(n) { .Some(n) } else { b.as_i64() }
+}
+
+priv fn parse_guest_metadata(val: typo.json.Value) -> (Option<str>, Option<u64>, bool) {
+    let credits: Option<u64> = if val.at("github_bonus_credits").as_u64() is .Some(c) && c > 0 { Option.Some(c) } else { Option.None }
+    (val.at("claim_code").as_str(), credits, val.at("experiments").at("first_task").is("treatment"))
+}
+
+priv fn parse_poll_response(resp: typo.freepi.http.HttpResponse) -> typo.freepi.api.PollResult needs { typo.Sys } fails { typo.Error } {
+    let val = resp.json()
+    if success(resp.status) {
+        if val.at("token").as_str() is .Some(token) { return .Token(token.clone()) }
+        if val.at("status").is("consent_required") { return .ConsentRequired }
+        return .Pending { retry_after: val.at("retry_after").as_u64() }
+    }
+    if resp.status == 403 { return .Denied(val.at("message").as_str() ?? "Sign-in was cancelled") }
+    if resp.status == 409 { return .AlreadyUsed(val.at("message").as_str() ?? "Sign-in link was already used") }
+    if resp.status == 410 { return .Expired(val.at("message").as_str() ?? "Sign-in session expired") }
+    fail typo.Error.new(extract_error(resp))
+}
+
+priv fn authed_json(base_url: str, method: str, path: str, jwt: str, move body: Option<str>, timeout_secs: u64) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let resp = typo.freepi.http.send(typo.freepi.http.HttpRequest {
+        method: method.clone(),
+        url: api_url(base_url, path),
+        bearer: .Some(jwt.clone()),
+        headers: [
+            ("x-client-name", typo.freepi.CLIENT_NAME.clone()),
+            ("x-typo-version", typo.freepi.typo_version()),
+            ("x-client-version", typo.freepi.client_version()),
+        ],
+        body: move body,
+        timeout_secs,
+        follow_redirects: false,
+    })?
+    if !success(resp.status) { fail typo.Error.new(extract_error(resp)) }
+    resp.json()
+}
