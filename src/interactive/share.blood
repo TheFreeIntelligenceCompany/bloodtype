@@ -1,4 +1,111 @@
+/// Export and share the active session branch through Radius or a secret gist.
 namespace typo.interactive.share
 
-pub fn run(agent: typo.agent.Agent, move theme: Option<str>, fullscreen: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn radius(dir: str, token: str) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    for c in token.chars() {
+        if c < 32 || (c >= 127 && c < 160) { fail typo.Error.new("Invalid Radius authorization header") }
+    }
+    let config = "header = ${typo.provider.config_value("Authorization: Bearer $token")}\n"
+    let cmd = typo.process_env.command("curl")
+    cmd.cwd = .Some(dir.clone())
+    cmd.args = [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--config",
+        "-",
+        "--header",
+        "Content-Type: application/x-ndjson",
+        "--data-binary",
+        "@session.jsonl",
+        "--write-out",
+        "\n%{http_code}",
+        "https://radius.pi.dev/v1/artifacts?visibility=organization&title=Pi+session",
+    ]
+    let .Some(out) = typo.upload.capture(mut cmd, dir, "Uploading to Radius...", .Some(config))? else { return .None }
+    if !out.status.success() { fail failure(out.stderr) }
+    let .Some(parts) = typo.text.rsplit_once(out.stdout, "\n") else { fail failure("Missing HTTP status") }
+    let body = parts.0.clone()
+    let status = parts.1.clone()
+    let response = (try typo.json.parse(body)).ok() ?? typo.json.Value.Null
+    let parsed: Option<u64> = try std.num.parse_u64(status)
+    let ok = if parsed is .Some(code) { code >= 200 && code < 300 } else { false }
+    if ok && response.at("artifact").at("canonical_url").as_str() is .Some(url) {
+        .Some("Share URL: $url")
+    } else {
+        fail failure(response.at("error").as_str() ?? status.clone())
+    }
+}
 
+priv fn failure(message: str) -> typo.Error { typo.Error.new("Failed to upload Radius artifact: $message") }
+
+priv fn gist(agent: typo.agent.Agent, dir: str, move theme: Option<str>) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let check = typo.process_env.command("gh")
+    check.args = ["auth", "status"]
+    check.stdin = .Null
+    check.stdout = .Null
+    check.stderr = .Null
+    match try check.status() {
+        .Ok(s) => {
+            if !s.success() { fail typo.Error.new("GitHub CLI is not logged in. Run 'gh auth login' first.") }
+        }
+        .Err(e) => {
+            if e.kind == "NotFound" {
+                fail typo.Error.new("GitHub CLI (gh) is not installed. Install it from https://cli.github.com/")
+            }
+            fail typo.Error.new("GitHub CLI is not logged in. Run 'gh auth login' first.")
+        }
+    }
+    let file = std.path.join(dir, "session.html")
+    match try agent.export_html(.Some(file.clone()), theme) {
+        .Ok(_) => {}
+        .Err(e) => { fail typo.Error.new("Failed to export session: ${e.display()}") }
+    }
+    let cmd = typo.process_env.command("gh")
+    cmd.args = ["gist", "create", "--public=false", file.clone()]
+    cmd.stdin = .Null
+    let .Some(out) = typo.upload.capture(mut cmd, dir, "Creating gist...", Option.None)? else { return .None }
+    if !out.status.success() {
+        fail typo.Error.new("Failed to create gist: ${if out.stderr.is_empty() { "Unknown error" } else { out.stderr.clone() }}")
+    }
+    let id = if typo.text.rsplit_once(out.stdout, "/") is .Some(parts) { parts.1.clone() } else { out.stdout.clone() }
+    if id.is_empty() { fail typo.Error.new("Failed to parse gist ID from gh output") }
+    let viewer = typo.rt.var("PI_SHARE_VIEWER_URL") ?? ""
+    if viewer.is_empty() { viewer = "https://pi.dev/session/" }
+    .Some("Share URL: $viewer#$id\nGist: ${out.stdout}")
+}
+
+/// What to say when done; the temporary directory is gone when this returns.
+priv fn shared(agent: typo.agent.Agent, move theme: Option<str>) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let dir = typo.upload.Directory.create("pi-share")?
+    defer dir.dispose()
+    let path = std.path.join(dir.v0, "session.jsonl")
+    let .Some(session) = agent.session else { fail typo.Error.new("Missing session") }
+    match try typo.export.branch_jsonl(session, path, .Some(agent.export_context())) {
+        .Ok(_) => {}
+        .Err(e) => { fail typo.Error.new("Failed to export session: ${e.display()}") }
+    }
+    let token = typo.connection.stored_token(
+        "radius",
+        agent.prompt_resources.providers,
+        .Some(typo.extensions.oauth.Validity.require(300_000)),
+        typo.provider.Cancellation.new(),
+    )?
+    if token is .Some(token) {
+        radius(dir.v0, token)?
+    } else {
+        gist(agent, dir.v0, theme)?
+    }
+}
+
+pub fn run(agent: typo.agent.Agent, move theme: Option<str>, fullscreen: bool) needs { typo.Sys } fails { typo.Error } {
+    let message = shared(agent, theme)?
+    let message = typo.interactive.printable(message ?? "Share cancelled")
+    // Fullscreen redraws the screen after this command; a notice survives that.
+    if fullscreen {
+        typo.interactive.emit_notice(true, message)
+    } else {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$message\n"))
+    }
+}
