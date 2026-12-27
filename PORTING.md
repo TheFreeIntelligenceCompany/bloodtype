@@ -63,6 +63,32 @@ A body that is not ported yet is `{ typo.todo() }`, which traps. Port by replaci
 | `v["a"]["b"] = x` | `v.edit("a") { mut a => a.put("b", x) }` |
 | `for x in v.members()`, `v.entries()` | the same; each `x` is a borrowed value |
 
+## Crates
+
+| Rust crate | Blood |
+|---|---|
+| `base64` | `std.enc.base64_str`, `std.enc.base64_decode_vec` |
+| `sha2`, `sha1`, hmac | `std.crypto.sha256`, `std.crypto.sha1`, `std.crypto.hmac_sha256` |
+| `getrandom` | `std.sys.Random` |
+| `url`, `percent_encoding` | `std.url` |
+| `unicode_segmentation` graphemes | `std.text.next_grapheme`, `std.text.prev_grapheme` |
+| widths, wrapping | `typo.width`, `typo.wrap` |
+| `unicode_normalization`, `icu_*` | `typo.crates.unicode` |
+| `glob` | `typo.crates.glob` |
+| `jsonschema` | `typo.crates.schema` |
+| `yaml_rust` | `typo.crates.yaml` |
+| `pulldown_cmark` | `typo.crates.cmark` |
+| `similar` | `typo.edit` and its `diff`; package `diff` where the output is the same |
+| `node_semver` | package `semver` |
+| `image` (`image_codec`) | package `image` |
+| `miniz_oxide`, `zstd` | `std.compress.deflate`, `std.compress.zstd` |
+| `tungstenite` + `rustls` | `typo.crates.socket` |
+| `regex`, `regex_lite` | `typo.rx` |
+| `rustix`, `signal_hook`, `popol` | `typo.rt.Posix`, `std.os.Libc`, `typo.rt.Signal` |
+
+`src/crates/` holds small ports of what Blood lacks. A module there that does not exist yet is being written:
+call it by the names in this file and list the call in the handoff.
+
 ## Tests
 
 Each test provides the system in its own body, because Blood wants it there:
