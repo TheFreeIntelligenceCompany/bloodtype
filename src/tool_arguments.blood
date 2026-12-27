@@ -1,14 +1,239 @@
+/// Argument preparation and TypeBox-compatible coercion for Pi's built-in tool schemas.
 namespace typo.tool_arguments
+
+priv fn bool_value(value: typo.json.Value) -> Option<bool> {
+    if value.as_bool() is .Some(v) { return .Some(v) }
+    if value.str_view() is .Some(s) {
+        if s == "1" || std.text.eq_ignore_ascii_case(s, "true") { return .Some(true) }
+        if s == "0" || std.text.eq_ignore_ascii_case(s, "false") { return .Some(false) }
+    }
+    if value == typo.json.Value.Number(typo.json.Number { mantissa: 1 }) { return .Some(true) }
+    if value == typo.json.Value.Number(typo.json.Number { mantissa: 0 }) { return .Some(false) }
+    .None
+}
+
+/// `str::trim`: Unicode's `White_Space` at both ends.
+priv fn trim(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    for (at, c) in std.text.char_indices(s) {
+        if (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+            || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 {
+            continue
+        }
+        if start == s.len() { start = at }
+        end = at + std.text.decode_char(s, at).len
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+
+priv fn finite(n: f64) -> bool { n - n == 0.0 }
+
+priv fn digit(c: u8, radix: u64) -> Option<u64> {
+    let d = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+        else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 10 }
+        else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 }
+        else { return .None }
+    if d < radix { .Some(d) } else { .None }
+}
+
+priv fn number_value(value: typo.json.Value) -> Option<f64> {
+    if bool_value(value) is .Some(b) { return .Some(if b { 1.0 } else { 0.0 }) }
+    let .Some(text) = value.as_str() else { return .None }
+    let s = trim(text)
+    if s.is_empty() { return .Some(0.0) }
+    let radix: u64 = 0
+    if s.len() >= 2 && s.byte(0) == '0' {
+        let second = std.text.ascii_lower(s.byte(1))
+        if second == 'x' { radix = 16 }
+        if second == 'o' { radix = 8 }
+        if second == 'b' { radix = 2 }
+    }
+    if radix == 0 {
+        return match try std.num.parse_f64(s) {
+            .Ok(n) => if finite(n) { .Some(n) } else { .None }
+            .Err(_) => .None
+        }
+    }
+    if s.len() == 2 { return .None }
+    let n = 0.0
+    for i in 2..s.len() {
+        let .Some(d) = digit(s.byte(i), radix) else { return .None }
+        n = n * radix.to_f64() + d.to_f64()
+    }
+    if finite(n) { .Some(n) } else { .None }
+}
+
+priv fn child_path(base: str, key: str) -> str {
+    if base.is_empty() { key.clone() } else { "$base.$key" }
+}
+
+/// Converts a copy of `value`; `None` when it does not fit the schema.
+priv fn fits(value: typo.json.Value, schema: typo.json.Value, path: str) -> Option<typo.json.Value> {
+    let candidate = value.clone()
+    let issues: Vec<str> = []
+    convert(mut candidate, schema, path, mut issues)
+    if issues.is_empty() { .Some(candidate) } else { .None }
+}
+
+priv fn required_has(schema: typo.json.Value, key: str) -> bool {
+    for k in schema.at("required").members() { if k.is(key) { return true } }
+    false
+}
+
+priv fn convert(mut value: typo.json.Value, schema: typo.json.Value, path: str, mut errors: Vec<str>) {
+    for key in ["anyOf", "oneOf"] {
+        if !schema.at(key).is_array() { continue }
+        for branch in schema.at(key).members() {
+            if fits(value, branch, path) is .Some(candidate) {
+                value = candidate
+                return
+            }
+        }
+        errors.push("  - $path: must match an allowed schema")
+        return
+    }
+    let allowed = true
+    if schema.at("enum").is_array() {
+        allowed = false
+        for item in schema.at("enum").members() { if item == value { allowed = true } }
+    }
+    if allowed && schema.has_key("const") && schema.at("const").value() != value { allowed = false }
+    if !allowed {
+        errors.push("  - $path: must match an allowed value")
+        return
+    }
+    if schema.at("type").is_array() {
+        for ty in schema.at("type").members() {
+            let branch = schema.clone()
+            branch.put("type", ty.clone())
+            if fits(value, branch, path) is .Some(candidate) {
+                value = candidate
+                return
+            }
+        }
+        errors.push("  - $path: must match an allowed type")
+        return
+    }
+    let .Some(ty) = schema.at("type").as_str() else { return }
+    if ty == "object" && value.is_object() {
+        let missing: Vec<str> = []
+        for k in schema.at("required").members() {
+            if k.as_str() is .Some(key) && !value.has_key(key) { missing.push(key) }
+        }
+        if !missing.is_empty() {
+            errors.push("  - ${child_path(path, missing[0])}: must have required properties ${std.text.join(missing, ", ")}")
+        }
+        for key in schema.at("properties").keys() {
+            if !value.has_key(key) { continue }
+            if value.at(key).is_null() && !required_has(schema, key) {
+                let _ = value.remove(key)
+            } else {
+                let child = schema.at("properties").at(key).value()
+                value.edit(key) { mut v => convert(mut v, child, child_path(path, key), mut errors) }
+            }
+        }
+        return
+    }
+    if ty == "array" {
+        if !value.is_array() {
+            let items: Vec<typo.json.Value> = []
+            items.push(std.mem.replace(mut value, typo.json.Value.Null))
+            value = typo.json.Value.Array(move items)
+        }
+        let items = schema.at("items").value()
+        for i in 0..value.len() {
+            value.edit_at(i) { mut item => convert(mut item, items, child_path(path, "$i"), mut errors) }
+        }
+        return
+    }
+    if ty == "string" && !value.is_array() && !value.is_object() {
+        if !value.is_string() { value = typo.json.Value.Str(value.dump()) }
+        return
+    }
+    if ty == "boolean" && bool_value(value) is .Some(b) {
+        value = typo.json.Value.Bool(b)
+        return
+    }
+    if ty == "null" && value.is_null() { return }
+    if ty == "integer" {
+        let n = value.as_f64()
+        if n is .None { n = number_value(value) }
+        if n is .Some(x) && std.f64.fract(x) == 0.0 {
+            if !value.is_number() { value = typo.json.ToJson.json(x) }
+            return
+        }
+    }
+    if ty == "number" && value.is_number() { return }
+    if ty == "number" && number_value(value) is .Some(n) {
+        value = typo.json.ToJson.json(n)
+        return
+    }
+    errors.push("  - ${if path.is_empty() { "root" } else { path.clone() }}: must be $ty")
+}
+
+priv fn single_edit(v: typo.json.Ref) -> bool { v.at("oldText").is_string() && v.at("newText").is_string() }
+
+priv fn single_edit_of(v: typo.json.Value) -> bool { v.at("oldText").is_string() && v.at("newText").is_string() }
+
+priv fn wrap(move v: typo.json.Value) -> typo.json.Value {
+    let items: Vec<typo.json.Value> = []
+    items.push(move v)
+    typo.json.Value.Array(move items)
+}
+
+priv fn prepare_edit(mut args: typo.json.Value) {
+    prepare_edit_in_place(mut args)
+    if single_edit_of(args) {
+        let old = args.remove("oldText")
+        let new = args.remove("newText")
+        if !args.at("edits").is_array() { args.put("edits", typo.json.Value.Array([])) }
+        let edit = typo.json.object()
+        edit.put("oldText", move old)
+        edit.put("newText", move new)
+        args.edit("edits") { mut edits => let _ = edits.push(edit.clone()) }
+    }
+}
+
+/// The part of `prepareEditArguments` that mutates the caller's object. Pi
+/// returns a new object for the legacy top-level shape, so only these edits
+/// conversions are observable in the live assistant message.
+priv fn prepare_edit_in_place(mut args: typo.json.Value) {
+    if !args.is_object() { return }
+    let parsed: Option<typo.json.Value> = .None
+    if args.at("edits").as_str() is .Some(s) { parsed = (try typo.json.parse(s)).ok() }
+    if parsed is .Some(p) {
+        if p.is_array() {
+            args.put("edits", p.clone())
+        } else if single_edit_of(p) {
+            args.put("edits", wrap(p.clone()))
+        }
+    } else if single_edit(args.at("edits")) {
+        let one = args.at("edits").value()
+        args.put("edits", wrap(move one))
+    }
+}
 
 /// Applies a tool's ``prepareArguments`` compatibility shim in place for
 /// validation and execution. Pi's edit tool also folds the legacy top-level
 /// shape into `edits`.
-pub fn prepare(name: str, mut arguments: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn prepare(name: str, mut arguments: typo.json.Value) needs { typo.Sys } {
+    if name == "edit" { prepare_edit(mut arguments) }
+}
 
 /// The subset of ``prepareArguments`` that Pi mutates in the caller's object.
 /// Only these changes reach the live assistant message and later turns; the
 /// legacy top-level rewrite returns a new object and leaves history untouched.
-pub fn prepare_history(name: str, mut arguments: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn prepare_history(name: str, mut arguments: typo.json.Value) needs { typo.Sys } {
+    if name == "edit" { prepare_edit_in_place(mut arguments) }
+}
 
-pub fn validate(name: str, move arguments: typo.json.Value, schema: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
+pub fn validate(name: str, move arguments: typo.json.Value, schema: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    prepare(name, mut arguments)
+    let coerced = arguments.clone()
+    let errors: Vec<str> = []
+    convert(mut coerced, schema, "", mut errors)
+    if errors.is_empty() { return coerced }
+    fail typo.Error.new("Validation failed for tool \"$name\":\n${std.text.join(errors, "\n")}\n\nReceived arguments:\n${arguments.pretty(2)}")
+}

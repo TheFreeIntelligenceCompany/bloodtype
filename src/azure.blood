@@ -1,6 +1,157 @@
+/// Azure OpenAI Responses deployment and endpoint configuration.
 namespace typo.azure
 
-pub fn deployment(model: str, env: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+priv fn setting(name: str, env: typo.json.Value) -> Option<str> needs { typo.Sys } {
+    if env.at(name).as_str() is .Some(s) && !s.trim().is_empty() { return .Some(s.clone()) }
+    if typo.rt.var(name) is .Some(s) && !s.trim().is_empty() { return .Some(s.clone()) }
+    .None
+}
 
-pub fn endpoint(move config: Option<str>, env: typo.json.Value) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn deployment(model: str, env: typo.json.Value) -> str needs { typo.Sys } {
+    let found = model.clone()
+    for pair in (setting("AZURE_OPENAI_DEPLOYMENT_NAME_MAP", env) ?? "").split(",") {
+        if (try std.text.split_once(pair.trim(), "=")) is .Ok(parts) && parts.before.trim() == model && !parts.after.trim().is_empty() {
+            found = parts.after.trim()
+        }
+    }
+    found
+}
 
+pub fn endpoint(move config: Option<str>, env: typo.json.Value) -> str needs { typo.Sys } fails { typo.Error } {
+    let base = ""
+    if setting("AZURE_OPENAI_BASE_URL", env) is .Some(address) {
+        base = address.clone()
+    } else if setting("AZURE_OPENAI_RESOURCE_NAME", env) is .Some(resource) {
+        if resource.contains(".") || resource.contains("/") || resource.contains(":") {
+            fail typo.Error.new("AZURE_OPENAI_RESOURCE_NAME is a resource's name, such as my-resource, not an address. Put an address in AZURE_OPENAI_BASE_URL.")
+        }
+        base = "https://$resource.openai.azure.com/openai/v1"
+    } else if config is .Some(address) && !address.is_empty() {
+        base = address.clone()
+    } else {
+        fail typo.Error.new("Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.")
+    }
+    response_url(base, setting("AZURE_OPENAI_API_VERSION", env) ?? "v1")?
+}
+
+/// A parsed address, split where the Rust `url` crate's setters act.
+priv struct Address {
+    /// Scheme and authority.
+    origin: str
+    host: str
+    path: str
+    query: Option<str>
+    /// With its `#`, or empty.
+    fragment: str
+}
+
+priv fn parse(text: str) -> Option<Address> {
+    let .Ok(url) = try std.url.parse(text) else { return .None }
+    if url.host.is_empty() { return .None }
+    let href = url.href()
+    let fragment = ""
+    if (try std.text.find(href, "#")).ok() is .Some(at) {
+        fragment = href[at..].clone()
+        href = href[0..at].clone()
+    }
+    if (try std.text.find(href, "?")).ok() is .Some(at) { href = href[0..at].clone() }
+    let authority = if (try std.text.find(href, "://")).ok() is .Some(at) { at + 3 } else { return .None }
+    let slash = (try std.text.find_from(href, "/", authority)).ok() ?? href.len()
+    .Some(Address {
+        origin: href[0..slash].clone(),
+        host: url.host.clone(),
+        path: href[slash..].clone(),
+        query: url.query,
+        fragment,
+    })
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// `form_urlencoded`'s decoding: `+` is a space, and a `%` that starts no escape stays.
+priv fn form_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s.replace("+", " "))
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() && hex(bytes[i + 1]) is .Some(high) && hex(bytes[i + 2]) is .Some(low) {
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    typo.rt.lossy(out)
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// The place a key takes when a JS object lists it: array indices first, in number order.
+priv fn key_order(key: str) -> u64 {
+    let last: u64 = 4294967295
+    let n: Option<u64> = try std.num.parse_u64(key)
+    if n is .Some(index) && index < last && "$index" == key { index } else { last }
+}
+
+priv fn response_url(base: str, version: str) -> str fails { typo.Error } {
+    let invalid = "Invalid Azure OpenAI base URL: $base"
+    let .Some(url) = parse(trim_slashes(base.trim())) else { fail typo.Error.new(invalid) }
+    let azure = url.host.ends_with(".openai.azure.com") || url.host.ends_with(".cognitiveservices.azure.com")
+        || url.host.ends_with(".ai.azure.com")
+    let path = trim_slashes(url.path)
+    if azure && (path == "" || path == "/openai" || path == "/openai/v1/responses") {
+        url.path = "/openai/v1"
+        url.query = .None
+    }
+    let search = ""
+    if url.query is .Some(q) { search = "?$q" }
+    let whole = "${url.origin}${url.path}$search${url.fragment}"
+
+    // The pinned SDK appends the resource to the normalized base string before
+    // parsing its query. On a proxy base with a query the suffix is query data.
+    let .Some(full) = parse("${trim_slashes(whole)}/responses") else { fail typo.Error.new(invalid) }
+    let params: Vec<(str, str)> = []
+    let given: Vec<(str, str)> = []
+    for piece in (full.query ?? "").split("&") {
+        if piece.is_empty() { continue }
+        if (try std.text.split_once(piece, "=")) is .Ok(pair) {
+            given.push((form_decode(pair.before), form_decode(pair.after)))
+        } else {
+            given.push((form_decode(piece), ""))
+        }
+    }
+    given.push(("api-version", version.clone()))
+    for (key, value) in given {
+        let known = false
+        for i in 0..params.len() {
+            if params[i].0 == key {
+                params[i] = (key.clone(), value.clone())
+                known = true
+                break
+            }
+        }
+        if !known { params.push((key.clone(), value.clone())) }
+    }
+    // The SDK spreads URLSearchParams into a JS object before serializing.
+    // Array-index keys enumerate first, followed by other keys in input order.
+    params.sort_by { a, b => std.Ord.cmp(key_order(a.0), key_order(b.0)) }
+    let query = ""
+    for (key, value) in params {
+        if !query.is_empty() { query.push("&") }
+        std.url.encode_form(mut query, key)
+        query.push("=")
+        std.url.encode_form(mut query, value)
+    }
+    query = query.replace("+", "%20").replace("*", "%2A").replace("%7E", "~")
+    "${full.origin}${full.path}?$query${full.fragment}"
+}
