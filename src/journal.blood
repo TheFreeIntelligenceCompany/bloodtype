@@ -1,18 +1,101 @@
 namespace typo.journal
 
+priv const HELP: str = "typo journal [--since 15m|1h|24h|7d|all] [--model PROVIDER/MODEL] [--html [FILE]] [--json] [--dir SESSIONS]\n\nRead recent activity from all sessions in the selected window. Without `--model`, create a local\nsummary. With `--model`, send session excerpts to that explicitly selected provider. Save the\njournal entry under `~/.typo/agent/journal/` and render a terminal status card (or HTML dashboard).\n\nOptions:\n  --since WINDOW     Time window to summarize: e.g. 15m, 30m, 1h, 24h, 7d, all (default: 1h)\n  --model P/M        Explicitly send session excerpts to PROVIDER/MODEL; FreePi requires an active FreePi session\n  --html [FILE]      Also export a self-contained HTML dashboard (default: ~/.typo/agent/journal/latest.html)\n  --json             Print the structured journal snapshot as JSON\n  --dir SESSIONS     Override sessions directory\n  -h, --help         Show this help\n"
+
+const MIN_MS: u64 = 60000
+const HOUR_MS: u64 = 3600000
+const DAY_MS: u64 = 86400000
+const MAX_TRANSCRIPT_CHARS: u64 = 14000
+
+/// Preferred cheap models per provider, ordered cheapest/fastest first.
+priv fn cheap_candidates() -> Vec<(str, Vec<str>)> {
+    [
+        ("openrouter", ["anthropic/claude-haiku-4.5", "anthropic/claude-3.5-haiku", "openai/gpt-4o-mini", "google/gemini-2.5-flash-lite", "google/gemini-2.5-flash"])
+        ("anthropic", ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-3-5-haiku-latest", "claude-3-5-haiku-20241022"])
+        ("openai", ["gpt-4o-mini", "gpt-4.1-mini", "gpt-5-mini"])
+        ("google", ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"])
+        ("free-pi", ["particle", "gemini-2.5-flash"])
+    ]
+}
+
 @derive(Show) pub struct JournalConfig {
     enabled: bool
     interval_minutes: u64
     model: Option<str>
 }
 
-pub fn JournalConfig.default() -> typo.journal.JournalConfig { typo.todo() }
+pub fn JournalConfig.default() -> typo.journal.JournalConfig {
+    typo.journal.JournalConfig { enabled: false, interval_minutes: 15, model: .None }
+}
 
-pub fn JournalConfig.from_settings(settings: typo.json.Value) -> typo.journal.JournalConfig needs { typo.Sys } { typo.todo() }
+pub fn JournalConfig.from_settings(settings: typo.json.Value) -> typo.journal.JournalConfig needs { typo.Sys } {
+    let j = settings.at("journal")
+    let enabled = j.at("enabled").as_bool() ?? false
+    let interval_minutes: u64 = match j.at("intervalMinutes").as_u64() {
+        .Some(m) => if m >= 1 && m <= 1440 { m } else { 15 }
+        .None => 15
+    }
+    let model: Option<str> = .None
+    if j.at("model").as_str() is .Some(text) {
+        let trimmed = typo.text.trim(text)
+        if !trimmed.is_empty() && !std.text.eq_ignore_ascii_case(trimmed, "auto") { model = .Some(trimmed) }
+    }
+    typo.journal.JournalConfig { enabled, interval_minutes, model }
+}
 
-pub fn JournalConfig.load() -> typo.journal.JournalConfig needs { typo.Sys } { typo.todo() }
+pub fn JournalConfig.load() -> typo.journal.JournalConfig needs { typo.Sys } {
+    let settings = match try read_settings() {
+        .Ok(parsed) => parsed.clone()
+        .Err(_) => return JournalConfig.default()
+    }
+    JournalConfig.from_settings(settings)
+}
 
-pub fn JournalConfig.save(this: typo.journal.JournalConfig) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn read_settings() -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let path = std.path.join(typo.resources.agent_dir()?, "settings.json")
+    typo.json.parse(read_text(path)?)?
+}
+
+/// `fs::read_to_string`.
+priv fn read_text(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    typo.rt.utf8(read_bytes(path)?)?
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+
+priv fn make_dirs(path: str) needs { typo.Sys } fails { typo.Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+
+/// Write to a file that is created private (0600).
+priv fn write_file(path: str, bytes: Vec<u8>, how: std.sys.OpenHow) needs { typo.Sys } fails { typo.Error } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)?
+        let file = typo.rt.File { fd: std.os.into_raw(move fd) }
+        defer file.close()
+        file.write_all(bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+        _ => ?
+    }
+}
+
+pub fn JournalConfig.save(this: typo.journal.JournalConfig) needs { typo.Sys } fails { typo.Error } {
+    let _ = typo.resources.update_global_settings({ mut s =>
+        if !s.at("journal").is_object() { s.put("journal", typo.json.object()) }
+        s.edit("journal") { mut j =>
+            j.put("enabled", this.enabled)
+            j.put("intervalMinutes", this.interval_minutes)
+            if this.model is .Some(m) {
+                j.put("model", m.clone())
+            } else {
+                let _ = j.remove("model")
+            }
+        }
+    })?
+}
 
 @derive(Show) pub struct ActivityStats {
     sessions: u64
@@ -28,6 +111,28 @@ pub fn JournalConfig.save(this: typo.journal.JournalConfig) needs { typo.Sys } f
     latest_ts_ms: u64
 }
 
+fn ActivityStats.default() -> typo.journal.ActivityStats {
+    typo.journal.ActivityStats {
+        sessions: 0
+        turns: 0
+        tool_calls: 0
+        errors: 0
+        input_tokens: 0
+        output_tokens: 0
+        tools: std.BTreeMap.new()
+        files: []
+        projects: []
+        transcript_excerpt: ""
+        latest_ts_ms: 0
+    }
+}
+
+priv fn ActivityStats.count_tool(mut this: typo.journal.ActivityStats, name: str) {
+    this.tool_calls += 1
+    let seen = this.tools.get_cloned(name) ?? 0
+    let _ = this.tools.replace(name.clone(), seen + 1)
+}
+
 @derive(Show) pub struct JournalSummary {
     generated_at_ms: u64
     window_label: str
@@ -41,42 +146,854 @@ pub fn JournalConfig.save(this: typo.journal.JournalConfig) needs { typo.Sys } f
     stats: typo.journal.ActivityStats
 }
 
-pub fn JournalSummary.to_json(this: typo.journal.JournalSummary) -> typo.json.Value { typo.todo() }
+priv fn clean_list(list: Vec<str>) -> Vec<str> needs { typo.Sys } {
+    [typo.interactive.strip_ansi_and_controls(text, false) for text in list]
+}
 
-pub fn JournalSummary.from_json(val: typo.json.Value) -> Option<typo.journal.JournalSummary> needs { typo.Sys } { typo.todo() }
+/// Every piece of text here was written by a model or read from a file, and is printed.
+priv fn JournalSummary.without_controls(move this: typo.journal.JournalSummary) -> typo.journal.JournalSummary needs { typo.Sys } {
+    this.window_label = typo.interactive.strip_ansi_and_controls(this.window_label, false)
+    this.model_used = typo.interactive.strip_ansi_and_controls(this.model_used, false)
+    this.headline = typo.interactive.strip_ansi_and_controls(this.headline, false)
+    this.completed = clean_list(this.completed)
+    this.in_progress = clean_list(this.in_progress)
+    this.next_steps = clean_list(this.next_steps)
+    this.waiting_on_user = clean_list(this.waiting_on_user)
+    this.notable_decisions = clean_list(this.notable_decisions)
+    this.stats.files = clean_list(this.stats.files)
+    this.stats.projects = clean_list(this.stats.projects)
+    this
+}
 
-pub fn parse_window(text: str) -> (Option<u64>, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn JournalSummary.to_json(this: typo.journal.JournalSummary) -> typo.json.Value {
+    let tools = typo.json.object()
+    for (k, v) in this.stats.tools.entries_cloned() { tools.put(k, v) }
+    let stats = typo.json.object()
+    stats.put("sessions", this.stats.sessions)
+    stats.put("turns", this.stats.turns)
+    stats.put("toolCalls", this.stats.tool_calls)
+    stats.put("errors", this.stats.errors)
+    stats.put("inputTokens", this.stats.input_tokens)
+    stats.put("outputTokens", this.stats.output_tokens)
+    stats.put("tools", tools)
+    stats.put("files", typo.json.array(this.stats.files.clone()))
+    stats.put("projects", typo.json.array(this.stats.projects.clone()))
+    let out = typo.json.object()
+    out.put("generatedAtMs", this.generated_at_ms)
+    out.put("window", this.window_label.clone())
+    out.put("model", this.model_used.clone())
+    out.put("headline", this.headline.clone())
+    out.put("completed", typo.json.array(this.completed.clone()))
+    out.put("inProgress", typo.json.array(this.in_progress.clone()))
+    out.put("nextSteps", typo.json.array(this.next_steps.clone()))
+    out.put("waitingOnUser", typo.json.array(this.waiting_on_user.clone()))
+    out.put("notableDecisions", typo.json.array(this.notable_decisions.clone()))
+    out.put("stats", stats)
+    out
+}
+
+/// The non-blank strings of an array, trimmed.
+priv fn str_list(v: typo.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for member in v.members() {
+        let .Some(text) = member.as_str() else { continue }
+        let trimmed = typo.text.trim(text)
+        if !trimmed.is_empty() { out.push(trimmed) }
+    }
+    out
+}
+
+pub fn JournalSummary.from_json(val: typo.json.Value) -> Option<typo.journal.JournalSummary> needs { typo.Sys } {
+    let headline = val.at("headline").as_str()?
+    let stats = val.at("stats").value()
+    let tools: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for (k, v) in stats.at("tools").entries() {
+        let _ = tools.replace(k.clone(), v.as_u64() ?? 0)
+    }
+    let waiting = str_list(val.at("waitingOnUser").value())
+    if waiting.is_empty() { waiting = str_list(val.at("blockers").value()) }
+    let summary = typo.journal.JournalSummary {
+        generated_at_ms: val.at("generatedAtMs").as_u64() ?? 0
+        window_label: val.at("window").as_str() ?? "15m"
+        model_used: val.at("model").as_str() ?? "local"
+        headline
+        completed: str_list(val.at("completed").value())
+        in_progress: str_list(val.at("inProgress").value())
+        next_steps: str_list(val.at("nextSteps").value())
+        waiting_on_user: waiting
+        notable_decisions: str_list(val.at("notableDecisions").value())
+        stats: typo.journal.ActivityStats {
+            sessions: stats.at("sessions").as_u64() ?? 0
+            turns: stats.at("turns").as_u64() ?? 0
+            tool_calls: stats.at("toolCalls").as_u64() ?? 0
+            errors: stats.at("errors").as_u64() ?? 0
+            input_tokens: stats.at("inputTokens").as_u64() ?? 0
+            output_tokens: stats.at("outputTokens").as_u64() ?? 0
+            tools
+            files: str_list(stats.at("files").value())
+            projects: str_list(stats.at("projects").value())
+            transcript_excerpt: ""
+            latest_ts_ms: val.at("generatedAtMs").as_u64() ?? 0
+        }
+    }
+    .Some(summary.without_controls())
+}
+
+priv fn invalid_window(text: str) -> typo.Error { typo.Error.new("Invalid window `$text`: use e.g. 10m, 15m, 1h, 24h, 7d, or all") }
+
+pub fn parse_window(text: str) -> (Option<u64>, str) needs { typo.Sys } fails { typo.Error } {
+    let trimmed = std.text.ascii_lower_str(typo.text.trim(text))
+    if trimmed == "all" { return (.None, "all") }
+    if trimmed.len() < 2 { fail invalid_window(text) }
+    let split = trimmed.len() - 1
+    while split > 0 && !trimmed.is_char_boundary(split) { split -= 1 }
+    let number = trimmed[..split].clone()
+    let unit = trimmed[split..].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(number)
+    let n = parsed ?? 0
+    if n == 0 { fail invalid_window(text) }
+    let scale: u64 = match unit {
+        "m" => MIN_MS
+        "h" => HOUR_MS
+        "d" => DAY_MS
+        _ => fail typo.Error.new("Invalid window `$text`: use m, h, or d (e.g. 15m, 1h, 24h), or all")
+    }
+    (.Some(std.u64.saturating_mul(n, scale)), trimmed)
+}
 
 /// The folder sessions are written to, by the same precedence as at startup: environment, then
 /// a trusted project's settings, then global settings, then the agent directory.
-pub fn sessions_dir() -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn sessions_dir() -> str needs { typo.Sys } fails { typo.Error } {
+    let names: Vec<str> = ["TYPO_SESSION_DIR", "PI_CODING_AGENT_SESSION_DIR"]
+    for name in names {
+        if typo.rt.var(name) is .Some(dir) && !dir.is_empty() { return dir.clone() }
+    }
+    let cwd = typo.rt.current_dir()?
+    let agent = typo.resources.agent_dir()?
+    let global = typo.resources.runtime_settings(agent)
+    let local = typo.startup_session.project_session_dir(.None, cwd, agent, global)?
+    let chosen: Option<str> = if local is .Some(dir) { .Some(dir.clone()) } else { global.at("sessionDir").as_str() }
+    if chosen is .Some(dir) && !dir.is_empty() {
+        return typo.path_input.resolve(cwd, typo.path_input.normalize(dir)?)?
+    }
+    std.path.join(typo.resources.agent_dir()?, "sessions")
+}
 
-pub fn journal_dir() -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn journal_dir() -> str needs { typo.Sys } fails { typo.Error } {
+    std.path.join(typo.resources.agent_dir()?, "journal")
+}
+
+priv fn stat(path: str) -> Option<std.sys.Stat> needs { typo.Sys } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn is_jsonl_file(name: str, path: str) -> bool needs { typo.Sys } {
+    name.len() > 6 && name.ends_with(".jsonl") && (stat(path) is .Some(st) && st.kind == std.sys.FileKind.File)
+}
+
+/// The session files, newest first.
+priv fn session_files(dir: str) -> Vec<str> needs { typo.Sys } {
+    let files: Vec<str> = []
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return files }
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if is_jsonl_file(entry.name, path) {
+            files.push(path)
+        } else if (try std.sys.Fs.list(path)) is .Ok(sub) {
+            for item in sub {
+                let p = std.path.join(path, item.name)
+                if is_jsonl_file(item.name, p) { files.push(p) }
+            }
+        }
+    }
+    // A file with no modification time sorts first, then the newest.
+    let dated: Vec<(i64, str)> = []
+    for path in files {
+        let key: i64 = match stat(path) {
+            .Some(st) => 0 - st.modified.ns
+            .None => std.i64.MIN
+        }
+        dated.push((key, path.clone()))
+    }
+    dated.sort_by_key { pair => pair.0 }
+    [pair.1.clone() for pair in dated]
+}
+
+priv fn short_text(s: str, max_chars: u64) -> str {
+    let clean = std.text.join(typo.text.words(s), " ")
+    let count: u64 = 0
+    for _c in clean.chars() { count += 1 }
+    if count <= max_chars { return clean }
+    let cut = typo.text.take_chars(clean, if max_chars > 0 { max_chars - 1 } else { 0 })
+    "$cut…"
+}
+
+priv fn extract_content_text(content: typo.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let parts: Vec<str> = []
+    for item in content.members() {
+        if item.at("type").is("text") && item.at("text").as_str() is .Some(t) { parts.push(t.clone()) }
+    }
+    std.text.join(parts, "\n")
+}
 
 /// Collect activity statistics and a compact transcript excerpt from session `.jsonl` files
 /// within `window_ms` (or all sessions if `None`).
-pub fn collect_from_sessions(dir: str, move window_ms: Option<u64>) -> typo.journal.ActivityStats needs { typo.Sys } { typo.todo() }
+pub fn collect_from_sessions(dir: str, move window_ms: Option<u64>) -> typo.journal.ActivityStats needs { typo.Sys } {
+    collect_from_files(session_files(dir), move window_ms, .None)
+}
 
 /// Collect only messages attributed to `provider` from one persisted session.
 /// Entries without provider attribution are omitted to avoid crossing accounts.
-pub fn collect_for_provider(path: str, move window_ms: Option<u64>, provider: str) -> typo.journal.ActivityStats needs { typo.Sys } { typo.todo() }
+pub fn collect_for_provider(path: str, move window_ms: Option<u64>, provider: str) -> typo.journal.ActivityStats needs { typo.Sys } {
+    collect_from_files([path.clone()], move window_ms, .Some(provider.clone()))
+}
+
+/// Add one session's lines, in order, dropping its oldest ones when the excerpt has no room.
+priv fn keep_newest(mut excerpt: Vec<str>, mut used: u64, session: Vec<str>) {
+    let start = session.len()
+    while start > 0 && used + session[start - 1].len() < MAX_TRANSCRIPT_CHARS {
+        start -= 1
+        used += session[start].len() + 1
+    }
+    for i in start..session.len() { excerpt.push(session[i].clone()) }
+}
+
+priv fn first_of(set: std.BTreeSet<str>, max: u64) -> Vec<str> {
+    let all = set.to_vec_cloned()
+    [all[i].clone() for i in 0..std.num.min(all.len(), max)]
+}
+
+priv fn path_keys() -> Vec<str> { ["path", "file_path", "Path", "TargetFile"] }
+
+fn collect_from_files(paths: Vec<str>, move window_ms: Option<u64>, move only_provider: Option<str>) -> typo.journal.ActivityStats needs { typo.Sys } {
+    let now = typo.bus.now_ms()
+    let cutoff: Option<u64> = if window_ms is .Some(w) { .Some(if now > w { now - w } else { 0 }) } else { .None }
+    let stats = ActivityStats.default()
+    let files_seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let projects_seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let excerpt_lines: Vec<str> = []
+    let excerpt_chars: u64 = 0
+
+    for path in paths {
+        if cutoff is .Some(cut) && stat(path) is .Some(st) && st.modified.ns >= 0 && (st.modified.ns / 1000000).to_u64() < cut { continue }
+        // One bad byte, such as a last line cut mid-character, must not drop the whole session.
+        let .Ok(bytes) = try std.sys.Fs.read(path) else { continue }
+        let text = typo.rt.lossy(bytes)
+        let session_lines: Vec<str> = []
+        let session_had_activity = false
+        let session_cwd = ""
+        let current_provider: Option<str> = .None
+        let pending_user: Option<str> = .None
+
+        for line in typo.text.lines(text) {
+            let .Ok(entry) = try typo.json.parse(line) else { continue }
+            if entry.at("type").is("session") {
+                if entry.at("cwd").as_str() is .Some(cwd) { session_cwd = cwd.clone() }
+                continue
+            }
+            if entry.at("type").is("model_change") {
+                current_provider = entry.at("provider").as_str()
+                pending_user = .None
+                continue
+            }
+            let ts: u64 = match entry.at("timestamp").as_u64() {
+                .Some(n) => n
+                .None => match entry.at("timestamp").as_str() {
+                    .Some(s) => typo.session.parse_timestamp(s) ?? 0
+                    .None => 0
+                }
+            }
+            if cutoff is .Some(cut) && ts > 0 && ts < cut { continue }
+            let msg = entry.at("message").value()
+            let role = msg.at("role").as_str() ?? ""
+            if role == "assistant" { current_provider = msg.at("provider").as_str() }
+            if role == "user" && only_provider.is_some() {
+                // A router can change providers without recording model_change.
+                // Wait for the reply to identify which provider saw this prompt.
+                let trimmed = typo.text.trim(extract_content_text(msg.at("content").value()))
+                pending_user = if trimmed.is_empty() { .None } else { .Some(short_text(trimmed, 240)) }
+                continue
+            }
+            if only_provider is .Some(wanted) && !(current_provider is .Some(current) && current == wanted) {
+                if role == "assistant" { pending_user = .None }
+                continue
+            }
+            if ts > stats.latest_ts_ms { stats.latest_ts_ms = ts }
+            match role {
+                "user" => {
+                    let trimmed = typo.text.trim(extract_content_text(msg.at("content").value()))
+                    if !trimmed.is_empty() {
+                        session_had_activity = true
+                        stats.turns += 1
+                        session_lines.push("USER: ${short_text(trimmed, 240)}")
+                    }
+                }
+                "assistant" => {
+                    session_had_activity = true
+                    if std.mem.replace(mut pending_user, Option.None) is .Some(user) {
+                        stats.turns += 1
+                        session_lines.push("USER: $user")
+                    }
+                    stats.input_tokens += msg.at("usage").at("input").as_u64() ?? 0
+                    stats.output_tokens += msg.at("usage").at("output").as_u64() ?? 0
+                    let trimmed = typo.text.trim(extract_content_text(msg.at("content").value()))
+                    if !trimmed.is_empty() {
+                        session_lines.push("ASSISTANT: ${short_text(trimmed, 280)}")
+                    }
+                    for item in msg.at("content").members() {
+                        if item.at("type").is("toolCall") {
+                            stats.count_tool(item.at("name").as_str() ?? "tool")
+                            for key in path_keys() {
+                                if item.at("arguments").at(key).as_str() is .Some(fp) {
+                                    let p = typo.text.trim(fp)
+                                    if !p.is_empty() { let _ = files_seen.insert(p) }
+                                }
+                            }
+                        }
+                    }
+                }
+                "toolResult" => {
+                    if msg.at("isError").as_bool() == Option.Some(true) { stats.errors += 1 }
+                }
+                _ => {}
+            }
+        }
+        keep_newest(mut excerpt_lines, mut excerpt_chars, session_lines)
+        if session_had_activity {
+            stats.sessions += 1
+            if !session_cwd.is_empty() { let _ = projects_seen.insert(session_cwd) }
+        }
+    }
+
+    stats.files = first_of(files_seen, 20)
+    stats.projects = first_of(projects_seen, 8)
+    stats.transcript_excerpt = std.text.join(excerpt_lines, "\n")
+    stats
+}
 
 /// Also collect from live in-memory chat messages (e.g. when running with `--no-session`).
-pub fn collect_from_messages(messages: typo.json.Value, cwd: str) -> typo.journal.ActivityStats needs { typo.Sys } { typo.todo() }
+pub fn collect_from_messages(messages: typo.json.Value, cwd: str) -> typo.journal.ActivityStats needs { typo.Sys } {
+    let stats = ActivityStats.default()
+    stats.sessions = 1
+    stats.projects = [cwd.clone()]
+    stats.latest_ts_ms = typo.bus.now_ms()
+    let files_seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let excerpt_lines: Vec<str> = []
+    let excerpt_chars: u64 = 0
+    let session_lines: Vec<str> = []
 
-pub fn resolve_summary_connection(move override_model: Option<str>, config: typo.journal.JournalConfig, move preferred_provider: Option<str>, move fallback_current: Option<(str, str)>, providers: typo.catalog.ProviderRegistrations) -> Option<(typo.connection.Connection, str)> needs { typo.Sys } { typo.todo() }
+    let first = true
+    for msg in messages.members() {
+        if first {
+            first = false
+            continue
+        }
+        let role = msg.at("role").as_str() ?? ""
+        match role {
+            "user" => {
+                let text = extract_content_text(msg.at("content").value())
+                if !typo.text.trim(text).is_empty() {
+                    stats.turns += 1
+                    session_lines.push("USER: ${short_text(text, 240)}")
+                }
+            }
+            "assistant" => {
+                let text = extract_content_text(msg.at("content").value())
+                if !typo.text.trim(text).is_empty() {
+                    session_lines.push("ASSISTANT: ${short_text(text, 280)}")
+                }
+                for tc in msg.at("tool_calls").members() {
+                    let .Some(name) = tc.at("function").at("name").as_str() else { continue }
+                    stats.count_tool(name)
+                    if tc.at("function").at("arguments").as_str() is .Some(raw_args) && (try typo.json.parse(raw_args)) is .Ok(parsed) {
+                        for key in path_keys() {
+                            if parsed.at(key).as_str() is .Some(fp) && !typo.text.trim(fp).is_empty() {
+                                let _ = files_seen.insert(typo.text.trim(fp))
+                            }
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                if msg.at("is_error").as_bool() == Option.Some(true) { stats.errors += 1 }
+            }
+            _ => {}
+        }
+    }
+    keep_newest(mut excerpt_lines, mut excerpt_chars, session_lines)
+    stats.files = first_of(files_seen, 20)
+    stats.transcript_excerpt = std.text.join(excerpt_lines, "\n")
+    stats
+}
+
+/// Resolve a summary model without selecting a provider other than the active one.
+/// A CLI override is explicit, but FreePi is reserved for an explicitly active FreePi session.
+fn summary_model_allowed(spec: str, move active_provider: Option<str>, explicit_cli: bool) -> bool needs { typo.Sys } {
+    let .Some((head, _)) = typo.text.split_once(spec, "/") else { return false }
+    let provider = typo.text.trim(head)
+    if typo.freepi.is_freepi_provider(provider)
+        && !(active_provider is .Some(active) && typo.freepi.is_freepi_provider(active)) {
+        return false
+    }
+    match active_provider {
+        .Some(active) => active == provider
+        .None => explicit_cli
+    }
+}
+
+/// The connection for a `provider/model` spec, if it can be loaded.
+priv fn load_spec(spec: str, providers: typo.catalog.ProviderRegistrations) -> Option<(typo.connection.Connection, str)> needs { typo.Sys } {
+    let (head, tail) = typo.text.split_once(spec, "/")?
+    let prov = typo.text.trim(head)
+    let model = typo.text.trim(tail)
+    match try typo.connection.Connection.load(prov, model, .None, providers) {
+        .Ok(conn) => .Some((conn.clone(), "$prov/$model"))
+        .Err(_) => .None
+    }
+}
+
+pub fn resolve_summary_connection(move override_model: Option<str>, config: typo.journal.JournalConfig, move preferred_provider: Option<str>, move fallback_current: Option<(str, str)>, providers: typo.catalog.ProviderRegistrations) -> Option<(typo.connection.Connection, str)> needs { typo.Sys } {
+    if override_model is .Some(spec) {
+        if !summary_model_allowed(spec, preferred_provider.clone(), true) { return .None }
+        return load_spec(spec, providers)
+    }
+    if config.model is .Some(spec) {
+        if !summary_model_allowed(spec, preferred_provider.clone(), false) { return .None }
+        return load_spec(spec, providers)
+    }
+
+    // Without a known active provider, do not probe other configured accounts.
+    let preferred = preferred_provider?
+    let available: Vec<typo.json.Value> = match try typo.catalog.available(providers) {
+        .Ok(models) => models.clone()
+        .Err(_) => []
+    }
+    for (p, candidates) in cheap_candidates() {
+        if p != preferred { continue }
+        for cand in candidates {
+            let known = false
+            for m in available {
+                if m.at("provider").is(preferred) && m.at("id").is(cand) { known = true }
+            }
+            if known && (try typo.connection.Connection.load(preferred, cand, .None, providers)) is .Ok(conn) {
+                return .Some((conn.clone(), "$preferred/$cand"))
+            }
+        }
+        break
+    }
+
+    // Fall back only to the active provider's current model.
+    if fallback_current is .Some((prov, model)) && prov == preferred && prov != typo.claude_code.PROVIDER
+        && (try typo.connection.Connection.load(prov, model, .None, providers)) is .Ok(conn) {
+        return .Some((conn.clone(), "$prov/$model"))
+    }
+
+    .None
+}
+
+priv const SYSTEM_TEXT: str = "You are a sharp engineering journal summarizer helping a user catch up after stepping away. Read the session transcript and respond with ONLY a JSON object (no markdown fences) with these keys:\n{\n  \"headline\": \"1 clear sentence explaining where things stand overall\",\n  \"completed\": [\"Specific explanation of what was actually accomplished, changed, or verified (max 5)\"],\n  \"in_progress\": [\"What is actively being worked on right now and its current state (max 3)\"],\n  \"next_steps\": [\"Concrete next actions queued up (max 3)\"],\n  \"waiting_on_user\": [\"Anything blocked on the user: decisions, approvals, credentials, or clarifications (max 3)\"],\n  \"notable_decisions\": [\"Any unexpected or non-obvious decisions, assumptions, shortcuts, workarounds, or scope choices the model made on its own that the user should review (max 4)\"]\n}\nBe factual, plain-English, specific about files/features, and concise. Use empty arrays when a section has nothing to report."
+
+priv fn chat_message(role: str, content: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("role", role.clone())
+    o.put("content", content.clone())
+    o
+}
+
+priv fn summarize_with_model(conn: typo.connection.Connection, model_label: str, window_label: str, move stats: typo.journal.ActivityStats, cancel: typo.provider.Cancellation) -> typo.journal.JournalSummary needs { typo.Sys } fails { typo.Error } {
+    let projects = if stats.projects.is_empty() { "(none)" } else { std.text.join(stats.projects.clone(), ", ") }
+    let files = if stats.files.is_empty() { "(none)" } else { std.text.join(stats.files.clone(), ", ") }
+    let user_prompt = "Window: $window_label\nSessions: ${stats.sessions} | Turns: ${stats.turns} | Tool calls: ${stats.tool_calls} | Errors: ${stats.errors}\nProjects: $projects\nFiles touched: $files\n\nTranscript excerpt:\n${stats.transcript_excerpt}"
+
+    let messages = typo.json.Value.Array([chat_message("system", SYSTEM_TEXT), chat_message("user", user_prompt)])
+    let stream = typo.stream.Stream.default()
+    let events = typo.events.Events.new(false)
+    events.cancel = cancel.clone()
+    let options = typo.provider.RequestOptions {
+        observer: .None
+        message_start: .None
+        output_limit: 2048
+        block_images: true
+        cache_retention: .Some("none")
+        cache_session: .None
+        sdk_hooks: .None
+        request_metadata: .None
+    }
+    let (reply, reason) = typo.provider.complete(conn, messages, typo.json.Value.Array([]), options, mut stream, events)?
+    let raw_text = extract_content_text(reply.at("content").value())
+    check_reply(raw_text, reason)?
+    parse_summary_reply(raw_text, model_label, window_label, move stats)
+}
+
+/// `strip_prefix("```json").or_else(|| strip_prefix("```"))`.
+priv fn after_fence(text: str) -> Option<str> {
+    if typo.text.strip_prefix(text, "```json") is .Some(rest) { return .Some(rest.clone()) }
+    typo.text.strip_prefix(text, "```")
+}
+
+priv fn without_closing_fences(text: str) -> str {
+    let out = text.clone()
+    while typo.text.strip_suffix(out, "```") is .Some(rest) { out = rest.clone() }
+    typo.text.trim(out)
+}
+
+/// `rfind('}')`.
+priv fn last_brace(text: str) -> Option<u64> {
+    let at = text.len()
+    while at > 0 {
+        at -= 1
+        if text.byte(at) == '}' { return .Some(at) }
+    }
+    .None
+}
+
+/// A reply that is empty or was cut off is not a summary, so it is not saved as one.
+fn check_reply(raw: str, reason: str) fails { typo.Error } {
+    let trimmed = typo.text.trim(raw)
+    let text = without_closing_fences(after_fence(trimmed) ?? trimmed)
+    let unreadable = text.starts_with("{") && (match last_brace(text) {
+        .Some(end) => (try typo.json.parse(text[..end + 1].clone())) is .Err(_)
+        .None => true
+    })
+    let problem = if reason == "length" {
+        "stopped at its output limit before finishing"
+    } else if text.is_empty() {
+        "returned no text"
+    } else if unreadable {
+        "returned a summary that cannot be read"
+    } else {
+        return
+    }
+    fail typo.Error.new("the model $problem. Try again, or choose another model with --model.")
+}
+
+fn parse_summary_reply(raw: str, model_label: str, window_label: str, move stats: typo.journal.ActivityStats) -> typo.journal.JournalSummary needs { typo.Sys } {
+    let trimmed = typo.text.trim(raw)
+    let stripped = if after_fence(trimmed) is .Some(rest) { without_closing_fences(rest) } else { trimmed.clone() }
+    let json_slice = stripped.clone()
+    if typo.text.find(stripped, "{") is .Some(start) && last_brace(stripped) is .Some(end) && end > start {
+        json_slice = stripped[start..end + 1].clone()
+    }
+    let parsed: typo.json.Value = match try typo.json.parse(json_slice) {
+        .Ok(value) => value.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+    let headline = typo.text.trim(parsed.at("headline").as_str() ?? "")
+    if headline.is_empty() {
+        let first = "Session activity recorded."
+        for line in typo.text.lines(stripped) {
+            let l = typo.text.trim(line)
+            if !l.is_empty() && !l.starts_with("```") && l != "{" {
+                first = l.clone()
+                break
+            }
+        }
+        headline = short_text(first, 140)
+    }
+    let waiting = str_list(parsed.at("waiting_on_user").value())
+    if waiting.is_empty() { waiting = str_list(parsed.at("blockers").value()) }
+    let summary = typo.journal.JournalSummary {
+        generated_at_ms: typo.bus.now_ms()
+        window_label: window_label.clone()
+        model_used: model_label.clone()
+        headline
+        completed: str_list(parsed.at("completed").value())
+        in_progress: str_list(parsed.at("in_progress").value())
+        next_steps: str_list(parsed.at("next_steps").value())
+        waiting_on_user: waiting
+        notable_decisions: str_list(parsed.at("notable_decisions").value())
+        stats: move stats
+    }
+    summary.without_controls()
+}
+
+/// Deterministic fallback when no model is authenticated or there are zero turns.
+fn deterministic_summary(window_label: str, move stats: typo.journal.ActivityStats) -> typo.journal.JournalSummary needs { typo.Sys } {
+    let headline = if stats.turns == 0 {
+        "No session activity recorded in the last $window_label."
+    } else {
+        "${stats.turns} turn(s) across ${stats.sessions} session(s) with ${stats.tool_calls} tool call(s) in the last $window_label."
+    }
+    let completed: Vec<str> = []
+    if !stats.files.is_empty() {
+        let shown = [stats.files[i].clone() for i in 0..std.num.min(stats.files.len(), 4)]
+        completed.push("Touched ${stats.files.len()} file(s): ${std.text.join(shown, ", ")}")
+    }
+    let waiting: Vec<str> = []
+    if stats.errors > 0 { waiting.push("${stats.errors} tool error(s) occurred in this window.") }
+    let summary = typo.journal.JournalSummary {
+        generated_at_ms: typo.bus.now_ms()
+        window_label: window_label.clone()
+        model_used: "local (no model)"
+        headline
+        completed
+        in_progress: []
+        next_steps: []
+        waiting_on_user: waiting
+        notable_decisions: []
+        stats: move stats
+    }
+    summary.without_controls()
+}
 
 /// Run a full journal summarization, persist to `~/.typo/agent/journal/`, and return the summary.
-pub fn generate_and_save(move stats: typo.journal.ActivityStats, window_label: str, move override_model: Option<str>, config: typo.journal.JournalConfig, move preferred_provider: Option<str>, move fallback_current: Option<(str, str)>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> (typo.journal.JournalSummary, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn generate_and_save(move stats: typo.journal.ActivityStats, window_label: str, move override_model: Option<str>, config: typo.journal.JournalConfig, move preferred_provider: Option<str>, move fallback_current: Option<(str, str)>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> (typo.journal.JournalSummary, str) needs { typo.Sys } fails { typo.Error } {
+    let summary = if stats.turns == 0 {
+        deterministic_summary(window_label, move stats)
+    } else if override_model is .Some(spec) {
+        // A model asked for by name is used or reported, never quietly replaced by the local summary.
+        let found = resolve_summary_connection(.Some(spec.clone()), config, preferred_provider.clone(), .None, providers)
+        let .Some((conn, label)) = found else { fail typo.Error.new("Cannot use --model $spec: give PROVIDER/MODEL for a provider you have set up") }
+        match try summarize_with_model(conn, label, window_label, move stats, cancel) {
+            .Ok(s) => s.clone()
+            .Err(error) => fail typo.Error.new("Summary by $label failed: ${error.message}")
+        }
+    } else if resolve_summary_connection(override_model.clone(), config, preferred_provider.clone(), fallback_current.clone(), providers) is .Some((conn, label)) {
+        match try summarize_with_model(conn, label, window_label, stats.clone(), cancel) {
+            .Ok(s) => s.clone()
+            .Err(_) => deterministic_summary(window_label, move stats)
+        }
+    } else {
+        deterministic_summary(window_label, move stats)
+    }
 
-pub fn load_latest() -> Option<typo.journal.JournalSummary> needs { typo.Sys } { typo.todo() }
+    let md_path = save_journal(summary)?
+    (summary, md_path)
+}
+
+priv fn today_and_time() -> (str, str) needs { typo.Sys } {
+    let dt = typo.session.local_datetime(typo.session.millis())
+    let date = if dt.len() >= 10 && dt.is_char_boundary(10) { dt[..10].clone() } else { "journal" }
+    let time = if dt.len() >= 16 && dt.is_char_boundary(11) && dt.is_char_boundary(16) { dt[11..16].clone() } else { "00:00" }
+    (date, time)
+}
+
+priv fn append_list(mut out: str, title: str, items: Vec<str>) {
+    if !items.is_empty() {
+        out.push("\n### $title\n")
+        for item in items { out.push("- $item\n") }
+    }
+}
+
+fn save_journal(summary: typo.journal.JournalSummary) -> str needs { typo.Sys } fails { typo.Error } {
+    let dir = journal_dir()?
+    make_dirs(dir)?
+    let (date, time) = today_and_time()
+    let md_path = std.path.join(dir, "$date.md")
+
+    let entry = "\n## $time (${summary.window_label} · ${summary.model_used})\n\n**${summary.headline}**\n\n- Sessions: ${summary.stats.sessions} | Turns: ${summary.stats.turns} | Tool calls: ${summary.stats.tool_calls} | Errors: ${summary.stats.errors}\n"
+    append_list(mut entry, "What Was Done", summary.completed)
+    append_list(mut entry, "Working On", summary.in_progress)
+    append_list(mut entry, "Up Next", summary.next_steps)
+    append_list(mut entry, "Waiting on You / Blockers", summary.waiting_on_user)
+    append_list(mut entry, "Notable / Unexpected Model Decisions", summary.notable_decisions)
+    if !summary.stats.files.is_empty() {
+        entry.push("\n**Files:** ${std.text.join(summary.stats.files.clone(), ", ")}\n")
+    }
+
+    write_file(md_path, std.bytes.of_str(entry), .Append)?
+
+    // Replaced in one step: another Typo may be saving or reading it.
+    let latest = summary.to_json().pretty(2)
+    typo.workflows.write_atomic(std.path.join(dir, "latest.json"), std.bytes.of_str(latest), true)?
+
+    md_path
+}
+
+pub fn load_latest() -> Option<typo.journal.JournalSummary> needs { typo.Sys } {
+    let val = match try read_latest() {
+        .Ok(value) => value.clone()
+        .Err(_) => return .None
+    }
+    JournalSummary.from_json(val)
+}
+
+priv fn read_latest() -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    typo.json.parse(read_text(std.path.join(journal_dir()?, "latest.json"))?)?
+}
 
 /// Render a crisp, dark-native ANSI terminal visualization card for the journal summary.
-pub fn render_ansi_card(summary: typo.journal.JournalSummary, move md_path: Option<str>) -> str needs { typo.Sys } { typo.todo() }
+pub fn render_ansi_card(summary: typo.journal.JournalSummary, move md_path: Option<str>) -> str needs { typo.Sys } {
+    ansi_card(summary, move md_path, typo.interactive.terminal_width())
+}
+
+priv fn section(mut out: str, icon: str, label: str, items: Vec<str>, paint: Paint) needs { typo.Sys } {
+    if items.is_empty() { return }
+    out.push("\n  ${painted("$icon $label", paint)}\n")
+    for item in items { out.push("    • $item\n") }
+}
+
+@derive(Copy) priv enum Paint { Success, Accent, Muted, Error, Warning }
+
+priv fn painted(text: str, paint: Paint) -> str needs { typo.Sys } {
+    match paint {
+        .Success => typo.canvas.success(text)
+        .Accent => typo.canvas.accent(text)
+        .Muted => typo.canvas.muted(text)
+        .Error => typo.canvas.error(text)
+        .Warning => typo.canvas.warning(text)
+    }
+}
+
+/// `Path::file_name`, or the whole text where there is none.
+priv fn file_name_or_all(path: str) -> str {
+    let last = ""
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { last = part.clone() }
+    }
+    if last.is_empty() || last == ".." { path.clone() } else { last }
+}
+
+fn ansi_card(summary: typo.journal.JournalSummary, move md_path: Option<str>, terminal: u64) -> str needs { typo.Sys } {
+    let out = ""
+    let (_, time) = today_and_time()
+    let header = "TYPO JOURNAL · ${summary.window_label} · ${summary.model_used} · $time"
+    // Both borders take this width; two cells are left for the notice's indent.
+    let width = std.num.max(std.num.min(typo.width.visible_width(header) + 6, if terminal > 2 { terminal - 2 } else { 0 }), 8)
+    let header = typo.session_picker.clipped_ellipsis(header, width - 6)
+    let fill = "─".repeat(width - 6 - typo.width.visible_width(header))
+    out.push("${typo.canvas.bold_accent("╭─ $header $fill─╮")}\n")
+    out.push("  ${typo.canvas.accent(summary.headline)}\n")
+    let counts = "Sessions: ${summary.stats.sessions}   Turns: ${summary.stats.turns}   Files touched: ${summary.stats.files.len()}"
+    out.push("  ${typo.canvas.muted(counts)}\n")
+
+    section(mut out, "✓", "What Was Done", summary.completed, .Success)
+    section(mut out, "◐", "Working On", summary.in_progress, .Accent)
+    section(mut out, "→", "Up Next", summary.next_steps, .Muted)
+    section(mut out, "!", "Waiting on You / Blockers", summary.waiting_on_user, .Error)
+    section(mut out, "?", "Notable / Unexpected Model Decisions", summary.notable_decisions, .Warning)
+
+    if !summary.stats.files.is_empty() {
+        let shown: Vec<str> = [file_name_or_all(summary.stats.files[i]) for i in 0..std.num.min(summary.stats.files.len(), 6)]
+        let extra = summary.stats.files.len() - shown.len()
+        let suffix = if extra > 0 { " (+$extra more)" } else { "" }
+        out.push("\n  ${typo.canvas.muted("Files:")} ${std.text.join(shown, ", ")}$suffix\n")
+    }
+
+    if md_path is .Some(p) {
+        let saved = "Saved: $p · run `/journal html` for a browser dashboard"
+        out.push("  ${typo.canvas.dim(saved)}\n")
+    }
+    out.push(typo.canvas.muted("╰${"─".repeat(width - 2)}╯"))
+    out
+}
+
+priv fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn list_html(items: Vec<str>, empty: str) -> str {
+    if items.is_empty() { return "<p class=\"muted\">${escape_html(empty)}</p>" }
+    let s = "<ul>"
+    for i in items { s.push("<li>${escape_html(i)}</li>") }
+    s.push("</ul>")
+    s
+}
 
 /// Export a self-contained dark-theme HTML dashboard for the journal summary.
-pub fn write_html_dashboard(summary: typo.journal.JournalSummary, move target: Option<str>) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn write_html_dashboard(summary: typo.journal.JournalSummary, move target: Option<str>) -> str needs { typo.Sys } fails { typo.Error } {
+    let path = match target {
+        .Some(p) => p.clone()
+        .None => std.path.join(journal_dir()?, "latest.html")
+    }
+    // A name the user gave must not cost them another file.
+    if target.is_some() && (try std.sys.Fs.read(path)) is .Ok(old) && !old.is_empty() && typo.text.find(typo.rt.lossy(old.clone()), "<title>Typo Journal") is .None {
+        fail typo.Error.new("$path already exists and is not a Typo journal. Choose another name.")
+    }
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() { make_dirs(parent)? }
+
+    let files_html = if summary.stats.files.is_empty() {
+        "<p class=\"muted\">None</p>"
+    } else {
+        let chips: Vec<str> = ["<span class=\"chip\">${escape_html(f)}</span>" for f in summary.stats.files]
+        std.text.join(chips, " ")
+    }
+
+    let window = escape_html(summary.window_label)
+    let model = escape_html(summary.model_used)
+    let headline = escape_html(summary.headline)
+    let file_count = summary.stats.files.len()
+    let done = list_html(summary.completed, "Nothing marked complete yet.")
+    let in_progress = list_html(summary.in_progress, "None.")
+    let next_steps = list_html(summary.next_steps, "None.")
+    let waiting = list_html(summary.waiting_on_user, "Nothing waiting on you.")
+    let decisions = list_html(summary.notable_decisions, "No unexpected decisions flagged.")
+    let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>Typo Journal — ${window}</title>\n<style>\n  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }\n  * { box-sizing:border-box; }\n  body { margin:0; padding:32px; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,monospace; }\n  .wrap { max-width:960px; margin:0 auto; }\n  .header { display:flex; justify-content:space-between; align-items:baseline; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:20px; }\n  .title { font-size:20px; font-weight:700; color:var(--accent); }\n  .meta { color:var(--muted); font-size:12px; }\n  .headline { font-size:16px; background:var(--card); border:1px solid var(--border); border-left:3px solid var(--accent); padding:14px 16px; border-radius:8px; margin-bottom:20px; }\n  .kpis { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-bottom:20px; }\n  .kpi { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }\n  .kpi-num { font-size:22px; font-weight:700; }\n  .kpi-lbl { font-size:11px; color:var(--muted); text-transform:uppercase; }\n  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:16px; }\n  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; }\n  .card.decision { border-left:3px solid var(--warn); margin-bottom:16px; }\n  .card h3 { margin:0 0 10px 0; font-size:13px; text-transform:uppercase; letter-spacing:.04em; }\n  .ok { color:var(--ok); } .warn { color:var(--warn); } .accent { color:var(--accent); } .err { color:var(--err); }\n  ul { margin:0; padding-left:18px; } li { margin-bottom:6px; }\n  .muted { color:var(--muted); margin:0; }\n  .chip { display:inline-block; background:#21262d; border:1px solid var(--border); padding:2px 8px; border-radius:12px; font-size:12px; margin:3px 3px 0 0; }\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n  <div class=\"header\">\n    <div class=\"title\">Typo Journal</div>\n    <div class=\"meta\">Window: ${window} &middot; Model: ${model}</div>\n  </div>\n  <div class=\"headline\">${headline}</div>\n  <div class=\"kpis\">\n    <div class=\"kpi\"><div class=\"kpi-num\">${summary.stats.sessions}</div><div class=\"kpi-lbl\">Sessions</div></div>\n    <div class=\"kpi\"><div class=\"kpi-num\">${summary.stats.turns}</div><div class=\"kpi-lbl\">Turns</div></div>\n    <div class=\"kpi\"><div class=\"kpi-num\">${file_count}</div><div class=\"kpi-lbl\">Files Touched</div></div>\n  </div>\n  <div class=\"grid\">\n    <div class=\"card\"><h3 class=\"ok\">&#10003; What Was Done</h3>${done}</div>\n    <div class=\"card\"><h3 class=\"accent\">&#9680; Working On</h3>${in_progress}</div>\n    <div class=\"card\"><h3 class=\"accent\">&rarr; Up Next</h3>${next_steps}</div>\n    <div class=\"card\"><h3 class=\"err\">! Waiting on You / Blockers</h3>${waiting}</div>\n  </div>\n  <div class=\"card decision\">\n    <h3 class=\"warn\">? Notable / Unexpected Model Decisions</h3>\n    ${decisions}\n  </div>\n  <div class=\"card\">\n    <h3 class=\"accent\">Files Touched</h3>\n    ${files_html}\n  </div>\n</div>\n</body>\n</html>\n"
+
+    write_file(path, std.bytes.of_str(html), .Truncate)?
+    path
+}
 
 /// CLI entrypoint: `typo journal [--since 15m|1h|24h|7d|all] [--model P/M] [--html [FILE]] [--json]`
-pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let since_text = "1h"
+    let model_override: Option<str> = .None
+    let wants_html = false
+    let html_target: Option<str> = .None
+    let json_out = false
+    let dir_override: Option<str> = .None
 
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        match arg {
+            "-h" | "--help" => {
+                print(HELP)
+                return 0
+            }
+            "--since" => {
+                if i >= args.len() { fail typo.Error.new("--since requires a window such as 15m, 1h, 24h, 7d, or all") }
+                since_text = args[i].clone()
+                i += 1
+            }
+            "--model" => {
+                if i >= args.len() { fail typo.Error.new("--model requires PROVIDER/MODEL (e.g. openrouter/openai/gpt-4o-mini)") }
+                model_override = .Some(args[i].clone())
+                i += 1
+            }
+            "--html" => {
+                wants_html = true
+                html_target = .None
+                if i < args.len() && !args[i].starts_with("-") {
+                    html_target = .Some(args[i].clone())
+                    i += 1
+                }
+            }
+            "--json" => json_out = true
+            "--dir" => {
+                if i >= args.len() { fail typo.Error.new("--dir requires a sessions directory path") }
+                dir_override = .Some(args[i].clone())
+                i += 1
+            }
+            _ => fail typo.Error.new("Unknown option `$arg`\n\n$HELP")
+        }
+    }
+
+    let (window_ms, window_label) = parse_window(since_text)?
+    let sdir = match dir_override {
+        .Some(d) => d.clone()
+        .None => sessions_dir()?
+    }
+    let stats = collect_from_sessions(sdir, window_ms)
+    let config = JournalConfig.load()
+    let providers = typo.catalog.ProviderRegistrations.default()
+    let cancel = typo.provider.Cancellation.new()
+
+    let (summary, md_path) = generate_and_save(move stats, window_label, move model_override, config, .None, .None, providers, cancel)?
+
+    if wants_html {
+        let html_path = write_html_dashboard(summary, move html_target)?
+        if !json_out { print("HTML dashboard saved: $html_path\n") }
+    }
+
+    if json_out {
+        print("${summary.to_json().pretty(2)}\n")
+    } else {
+        print("${render_ansi_card(summary, .Some(md_path))}\n")
+    }
+    0
+}
+
+priv fn print(text: str) needs { typo.Sys } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }

@@ -1,0 +1,219 @@
+namespace typo.journal
+
+/// The agent directory comes from the environment; every test has its own world.
+priv fn scratch(name: str) -> str needs { typo.Sys } {
+    std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-journal-$name-${std.sys.Process.pid()}")
+}
+
+priv fn remove_dir(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn say(role: str, content: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("role", role.clone())
+    o.put("content", content.clone())
+    o
+}
+
+test "a_long_session_is_excerpted_from_its_newest_messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let messages = typo.json.Value.Array([say("system", "s")])
+        for n in 0..200 {
+            let digits = if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+            let _ = messages.push(say("user", "step-$digits ${"x".repeat(200)}"))
+        }
+        let excerpt = collect_from_messages(messages, "/p").transcript_excerpt
+        assert excerpt.len() <= MAX_TRANSCRIPT_CHARS
+        assert excerpt.contains("step-199") && !excerpt.contains("step-000")
+        let earlier = typo.text.find(excerpt, "step-198")
+        let later = typo.text.find(excerpt, "step-199")
+        assert earlier is .Some(a) && later is .Some(b) && a < b
+    } }
+}
+
+test "the_card_borders_are_one_width_within_the_terminal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let value = typo.json.parse(r#"{"generatedAtMs":0,"window":"last 24 hours","model":"openrouter/openai/gpt-4o-mini","headline":"h"}"#)?
+        let .Some(summary) = JournalSummary.from_json(value) else { std.test.fail_msg("no summary"); return }
+        let terminals: Vec<u64> = [40, 60, 100]
+        for terminal in terminals {
+            let lines = typo.text.lines(ansi_card(summary, .None, terminal))
+            let top = typo.width.visible_width(lines[0])
+            let bottom = typo.width.visible_width(lines[lines.len() - 1])
+            assert top == bottom
+            assert top <= terminal - 2
+        }
+    } }
+}
+
+test "a_window_ending_in_a_multibyte_character_is_an_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let texts: Vec<str> = ["résumé", "10м", "1д", "é"]
+        for text in texts { assert (try parse_window(text)) is .Err(_) }
+    } }
+}
+
+test "periodic_journal_is_opt_in_by_default" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !JournalConfig.default().enabled
+        assert !JournalConfig.from_settings(typo.json.object()).enabled
+        assert JournalConfig.from_settings(typo.json.parse(r#"{"journal":{"enabled":true}}"#)?).enabled
+    } }
+}
+
+test "provider_scoped_collection_uses_only_matching_messages_from_one_session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = scratch("scope")
+        std.sys.Fs.make_dir_all(dir)?
+        defer remove_dir(dir)
+        let path = std.path.join(dir, "active.jsonl")
+        let timestamp = typo.session.timestamp(typo.session.millis())
+        // The last but one is a routed turn, which can switch providers without a model_change.
+        let entries: Vec<str> = [
+            r#"{"type":"session","cwd":"/project"}"#
+            r#"{"type":"message","timestamp":"@","message":{"role":"user","content":"personal request"}}"#
+            r#"{"type":"message","timestamp":"@","message":{"role":"assistant","provider":"openai","model":"gpt-4.1","content":[{"type":"text","text":"personal result"}],"usage":{"input":3,"output":4}}}"#
+            r#"{"type":"model_change","provider":"free-pi","modelId":"particle"}"#
+            r#"{"type":"message","timestamp":"@","message":{"role":"user","content":"freepi request"}}"#
+            r#"{"type":"message","timestamp":"@","message":{"role":"assistant","provider":"free-pi","model":"particle","content":[{"type":"text","text":"freepi result"}]}}"#
+            r#"{"type":"message","timestamp":"@","message":{"role":"user","content":"private routed prompt"}}"#
+            r#"{"type":"message","timestamp":"@","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-4-8","content":"private response"}}"#
+        ]
+        let contents = std.text.join([e.replace("\"@\"", "\"$timestamp\"") for e in entries], "\n")
+        std.sys.Fs.write(path, std.bytes.of_str(contents))?
+        std.sys.Fs.write(std.path.join(dir, "other.jsonl"), std.bytes.of_str(r#"{"type":"message","timestamp":5,"message":{"role":"user","content":"other session"}}"#))?
+
+        let stats = collect_for_provider(path, .None, "openai")
+
+        let free = collect_for_provider(path, .None, "free-pi")
+        assert free.transcript_excerpt.contains("freepi request")
+        assert !free.transcript_excerpt.contains("private routed prompt")
+        assert stats.sessions == 1
+        assert stats.turns == 1
+        assert stats.transcript_excerpt.contains("personal request")
+        assert stats.transcript_excerpt.contains("personal result")
+        assert !stats.transcript_excerpt.contains("freepi")
+        assert !stats.transcript_excerpt.contains("other session")
+        assert stats.input_tokens == 3
+        assert stats.output_tokens == 4
+        assert typo.session.parse_timestamp(timestamp) == .Some(stats.latest_ts_ms)
+    } }
+}
+
+test "summary_model_scope_rejects_other_accounts_and_freepi_personal_sessions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert summary_model_allowed("openai/gpt-4.1", .Some("openai"), false)
+        assert !summary_model_allowed("free-pi/particle", .Some("openai"), false)
+        assert !summary_model_allowed("free-pi-defense/particle", .Some("openai"), false)
+        assert !summary_model_allowed("anthropic/claude-haiku", .Some("openai"), false)
+        assert !summary_model_allowed("free-pi/particle", .None, true)
+        assert summary_model_allowed("anthropic/claude-haiku", .None, true)
+    } }
+}
+
+test "parses_minutes_hours_days_and_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert parse_window("15m")? == (.Some(15 * MIN_MS), "15m")
+        assert parse_window("1h")? == (.Some(HOUR_MS), "1h")
+        assert parse_window("7d")? == (.Some(7 * DAY_MS), "7d")
+        assert parse_window("all")? == (.None, "all")
+        assert (try parse_window("0m")) is .Err(_)
+        assert (try parse_window("bad")) is .Err(_)
+    } }
+}
+
+test "a_summary_prints_no_control_codes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let bad = "a\u{1b}]0;title\u{7}\u{1b}[2Jb"
+        let stats = ActivityStats.default()
+        stats.turns = 1
+        stats.sessions = 1
+        stats.files = [bad.clone()]
+        let bads: Vec<str> = [bad.clone()]
+        let raw = typo.json.object()
+        raw.put("headline", bad.clone())
+        raw.put("completed", typo.json.array(bads.clone()))
+        let saved = typo.json.object()
+        saved.put("headline", bad.clone())
+        saved.put("nextSteps", typo.json.array(bads.clone()))
+        let .Some(loaded) = JournalSummary.from_json(saved) else { std.test.fail_msg("no summary"); return }
+        let summaries: Vec<typo.journal.JournalSummary> = [
+            parse_summary_reply(raw.dump(), bad.clone(), "15m", stats.clone())
+            deterministic_summary("15m", stats.clone())
+            loaded
+        ]
+        for summary in summaries {
+            let text = summary.to_json().dump()
+            assert !text.contains("title") && !text.contains("u001b") && !text.contains("u0007")
+        }
+    } }
+}
+
+test "a_session_cut_mid_character_is_still_counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = scratch("cut")
+        std.sys.Fs.make_dir_all(dir)?
+        defer remove_dir(dir)
+        let path = std.path.join(dir, "s.jsonl")
+        let text = std.bytes.of_str("{\"type\":\"session\",\"cwd\":\"/w\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n{\"type\":\"")
+        text.push(0xc3)
+        std.sys.Fs.write(path, text)?
+        let stats = collect_from_files([path], .None, .None)
+        assert stats.sessions == 1 && stats.turns == 1
+    } }
+}
+
+test "a_cut_or_empty_summary_reply_is_an_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let bad: Vec<(str, str)> = [("", "stop"), ("```json\n```", "stop"), ("{\"headline\": \"Shi", "stop"), ("{\"headline\":\"x\"}", "length")]
+        for (raw, reason) in bad { assert (try check_reply(raw, reason)) is .Err(_) }
+        let good: Vec<str> = ["```json\n{\"headline\":\"x\"}\n```", "{\"headline\":\"x\"}", "Work went well."]
+        for raw in good { assert (try check_reply(raw, "stop")) is .Ok(_) }
+    } }
+}
+
+test "latest_json_is_replaced_not_rewritten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Every test has its own world, so the agent directory needs no child process.
+        let dir = scratch("latest")
+        defer remove_dir(dir)
+        typo.rt.with_world { mut w => w.env.insert("TYPO_AGENT_DIR", dir.clone()) }
+        let _ = save_journal(deterministic_summary("15m", ActivityStats.default()))?
+        // A reader that already has the file open keeps a whole summary.
+        let held = typo.rt.File.open(std.path.join(journal_dir()?, "latest.json"))?
+        defer held.close()
+        let _ = save_journal(deterministic_summary("1h", ActivityStats.default()))?
+        let text = typo.rt.utf8(held.read_all()?)?
+        assert typo.json.parse(text)?.at("window").is("15m")
+        assert load_latest() is .Some(latest) && latest.window_label == "1h"
+    } }
+}
+
+test "parses_fenced_json_summary_and_renders_ansi_and_html" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let raw = "```json\n{\"headline\":\"Shipped journal feature\",\"completed\":[\"Added src/journal.rs\"],\"in_progress\":[\"Testing\"],\"next_steps\":[\"Release\"],\"waiting_on_user\":[\"Approve npm publish\"],\"notable_decisions\":[\"Defaulted interval to 15m\"]}\n```"
+        let stats = ActivityStats.default()
+        stats.sessions = 2
+        stats.turns = 6
+        stats.tool_calls = 12
+        stats.errors = 1
+        stats.files = ["src/journal.rs"]
+        let summary = parse_summary_reply(raw, "openrouter/openai/gpt-4o-mini", "15m", stats)
+        assert summary.headline == "Shipped journal feature"
+        assert summary.completed == ["Added src/journal.rs"]
+        assert summary.waiting_on_user == ["Approve npm publish"]
+        assert summary.notable_decisions == ["Defaulted interval to 15m"]
+
+        let card = render_ansi_card(summary, .None)
+        assert card.contains("TYPO JOURNAL")
+        assert card.contains("Shipped journal feature")
+        assert card.contains("Notable / Unexpected Model Decisions")
+        assert card.contains("Defaulted interval to 15m")
+
+        let tmp = "${scratch("html")}.html"
+        let written = write_html_dashboard(summary, .Some(tmp))?
+        defer remove_dir(written)
+        let html = typo.rt.utf8(std.sys.Fs.read(written)?)?
+        assert html.contains("Shipped journal feature")
+        assert html.contains("Defaulted interval to 15m")
+    } }
+}
