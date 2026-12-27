@@ -1,0 +1,168 @@
+namespace typo.read_tool
+
+priv fn new_cancel() -> typo.provider.Cancellation needs { typo.Sys } {
+    let request = typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }
+    typo.provider.Cancellation { v0: typo.world.CellProviderActiveRequest.new(move request), v1: typo.rt.Signal.new(), v2: .None }
+}
+
+priv fn temp_root() -> str needs { typo.Sys } { typo.rt.var("TMPDIR") ?? "/tmp" }
+
+priv fn temp_dir(name: str) -> str needs { typo.Sys } fails { std.sys.IoError } {
+    let dir = std.path.join(temp_root(), "$name-${typo.rt.Posix.getpid()}-${typo.rt.Instant.now().ns}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn path_args(path: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("path", path.clone())
+    o
+}
+
+priv fn error_of(cwd: str, args: typo.json.Value, move agent: Option<str>) -> str needs { typo.Sys } {
+    let cancel = new_cancel()
+    let model = typo.json.Value.Null
+    match try read_in(cwd, args, model, false, cancel, move agent) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn first_text(result: typo.json.Value) -> str { result.at("content").idx(0).at("text").as_str() ?? "<missing>" }
+
+priv fn refusal(input: str, offset: f64) -> str {
+    match try text(input, "doc.txt", offset, .None) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "numeric_read_bounds_match_pi_slice_and_continuation" {
+        let input = "a\nb\nc\nd\ne"
+        for (offset, limit, expected) in [
+            (1.5f64, 2.0f64, "a\nb\n\n[2.5 more lines in file. Use offset=3.5 to continue.]"),
+            (2.0, -2.0, "b\nc\nd\n\n[6 more lines in file. Use offset=0 to continue.]"),
+        ] {
+            let result = try text(input, "doc", offset, .Some(limit))
+            assert result is .Ok(value) && first_text(value) == expected
+        }
+}
+
+test "upstream_line_truncation_and_offsets" {
+        let lines = std.text.join(["Line $n" for n in 1..=2500u64], "\n")
+        let whole = try text(lines, "large.txt", 1.0, .None)
+        assert whole is .Ok(_)
+        if whole is .Ok(result) {
+            let out = first_text(result)
+            assert out.ends_with("Line 2000\n\n[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]")
+            assert result.at("details").at("truncation").at("outputLines").as_u64() == Option.Some(2000u64)
+            assert result.at("details").at("truncation").at("truncatedBy").is("lines")
+            assert result.at("details").at("truncation").at("totalLines").as_u64() == Option.Some(2500u64)
+        }
+        let slice = try text(lines, "large.txt", 41.0, .Some(20.0))
+        assert slice is .Ok(_)
+        if slice is .Ok(result) {
+            let out = first_text(result)
+            assert out.starts_with("Line 41\n")
+            assert out.ends_with("Line 60\n\n[2440 more lines in file. Use offset=61 to continue.]")
+        }
+        let past = try text("a\nb\nc", "short", 100.0, .None)
+        assert past is .Err(e) && e.message == "Offset 100 is beyond end of file (3 lines total)"
+}
+
+test "byte_boundary_preserves_whole_utf8_lines_and_flags_oversized_first_line" {
+        let first = "é".repeat(25600)
+        let src = "$first\nb"
+        let result = try text(src, "doc.txt", 1.0, .None)
+        assert result is .Ok(_)
+        if result is .Ok(value) {
+            assert value.at("details").at("truncation").at("outputBytes").as_u64() == Option.Some(51200u64)
+            assert first_text(value).ends_with("[Showing lines 1-1 of 2 (50.0KB limit). Use offset=2 to continue.]")
+        }
+        let long = try text("${first}x", "doc.txt", 1.0, .None)
+        assert long is .Ok(_)
+        if long is .Ok(value) {
+            assert value.at("details").at("truncation").at("firstLineExceedsLimit").as_bool() == Option.Some(true)
+            assert value.at("details").at("truncation").at("outputLines").as_u64() == Option.Some(0u64)
+        }
+        assert refusal("skip\n${first}x", 2.5) == "The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received undefined"
+        let exact_with_newline = try text("$first\n", "doc.txt", 1.0, .None)
+        assert exact_with_newline is .Ok(_)
+        if exact_with_newline is .Ok(value) {
+            assert value.at("details").at("truncation").at("totalBytes").as_u64() == Option.Some(51201u64)
+            assert value.at("details").at("truncation").at("totalLines").as_u64() == Option.Some(1u64)
+            assert value.at("details").at("truncation").at("outputBytes").as_u64() == Option.Some(51200u64)
+        }
+        let second = try text("$first\n", "doc.txt", 2.0, .None)
+        assert second is .Ok(value) && value.at("content").idx(0).at("text").is_empty()
+        let short = try text("a\n", "doc.txt", 1.0, .None)
+        assert short is .Ok(value) && first_text(value) == "a\n"
+}
+
+/// `read` is called after the permission check approved `link`. If `link` now points at a
+/// credential file (swapped in between), the opened file must still be refused.
+test "read_refuses_a_path_swapped_to_a_credential_file_after_approval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+            let r = try {
+                let root = temp_dir("typo-read-swap")?
+                let agent = std.path.join(root, "agent")
+                std.sys.Fs.make_dir_all(agent)?
+                std.sys.write_text(std.path.join(agent, "auth.json"), "SYNTH_TOKEN_123\n")?
+                std.sys.write_text(std.path.join(root, "notes.txt"), "plain\n")?
+                let link = std.path.join(root, "link")
+                std.sys.Fs.symlink(std.path.join(root, "notes.txt"), link)?
+                let args = path_args("link")
+                assert error_of(root, args, .Some(agent.clone())) == ""
+                std.sys.Fs.remove(link)?
+                std.sys.Fs.symlink(std.path.join(agent, "auth.json"), link)?
+                let error = error_of(root, args, .Some(agent.clone()))
+                assert error.contains("credential")
+                let _ = try std.sys.Fs.remove_tree(root)
+            }
+            assert r is .Ok(_)
+    } }
+}
+
+test "a_file_too_large_to_read_is_refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+            let r = try {
+                let path = std.path.join(temp_root(), "typo-read-large-${typo.rt.Posix.getpid()}-${typo.rt.Instant.now().ns}")
+                // Sparse: takes no room on disk.
+                let file = std.sys.Fs.open(path, .CreateNew)?
+                defer std.sys.Fs.close_quiet(move file)
+                std.sys.Fs.truncate(file, MAX_BYTES + 1)?
+                let args = path_args(path)
+                args.put("limit", 1u64)
+                let error = error_of(temp_root(), args, .None)
+                std.sys.Fs.remove(path)?
+                assert error.contains("larger than 100 MiB") && error.contains("bash")
+            }
+            assert r is .Ok(_)
+    } }
+}
+
+test "read_refuses_pipes_and_endless_devices_instead_of_hanging" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+            let r = try {
+                let root = temp_dir("typo-read-fifo")?
+                let mkfifo = typo.rt.Command.new("mkfifo")
+                mkfifo.args = [std.path.join(root, "pipe")]
+                let made = try mkfifo.status()
+                assert made is .Ok(status) && status.success()
+                for name in ["pipe", "/dev/zero"] {
+                    let started = typo.rt.Instant.now()
+                    let args = path_args(name)
+                    let error = error_of(root, args, .None)
+                    assert started.elapsed().as_secs() < 5
+                    assert error.contains("not a regular file")
+                }
+                let cancel = new_cancel()
+                let model = typo.json.Value.Null
+                let args = path_args("/dev/null")
+                let empty = try read_in(root, args, model, false, cancel, .None)
+                assert empty is .Ok(value) && value.at("content").idx(0).at("text").is("")
+                let _ = try std.sys.Fs.remove_tree(root)
+            }
+            assert r is .Ok(_)
+    } }
+}
