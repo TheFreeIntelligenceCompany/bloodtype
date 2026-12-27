@@ -1,0 +1,189 @@
+namespace typo.anthropic
+
+priv fn parsed(source: str) -> typo.json.Value {
+    let result = try typo.json.parse(source)
+    assert result is .Ok(_)
+    match move result {
+        .Ok(value) => move value
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+/// Rust's `Connection::for_upstream_test`.
+priv fn upstream_connection(entry: typo.json.Value, thinking: str) -> typo.connection.Connection {
+    let provider = entry.at("provider").as_str() ?? "test"
+    let model = entry.at("id").as_str() ?? "test"
+    let base = entry.at("baseUrl").as_str() ?? "https://example.invalid/v1"
+    while base.ends_with("/") {
+        let cut: str = base[0..base.len() - 1]
+        base = cut.clone()
+    }
+    typo.connection.Connection {
+        stream_host: Option.None,
+        registration: typo.json.Value.Null,
+        extension: false,
+        supplied_key: true,
+        sdk_call: false,
+        operation_transport: Option.None,
+        sdk_has_chatgpt_token: Option.None,
+        fallback_template: Option.None,
+        copilot_oauth: false,
+        copilot_enterprise: Option.None,
+        native: false,
+        oauth: Option.None,
+        provider,
+        model,
+        url: "$base/chat/completions",
+        descriptor: entry.clone(),
+        thinking: thinking.clone(),
+        transport: "auto",
+        http_timeouts: typo.provider.http_idle.Timeouts { idle: 300000, provider: Option.None },
+        websocket_connect_timeout_ms: Option.None,
+        provider_retries: typo.provider.RetrySettings { max_retries: 3, max_delay_ms: 60000 },
+        request_cap: Option.None,
+        model_default_thinking: Option.None,
+        kept_thinking: Option.None,
+        global_thinking: Option.None,
+        thinking_budgets: typo.json.Value.Null,
+        sdk_thinking: Option.None,
+        sdk_temperature: Option.None,
+        sdk_interleaved: true,
+        key: "test",
+        key_source: .Literal,
+        auth_header: false,
+        credential_env: typo.json.Value.Null,
+        operation_tool_choice: Option.None,
+        operation_service_tier: Option.None,
+        default_service_tier: Option.None,
+        vertex_credentials: Option.None,
+        headers: [],
+        operation_headers: typo.json.Value.Null,
+    }
+}
+
+test "tool_streaming_compatibility_matches_anthropic_request_headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let definition = parsed("{\"function\":{\"name\":\"lookup\",\"description\":\"Look up a value\",\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}}}")
+        let eager_model = typo.json.object()
+        let legacy_model = parsed("{\"compat\":{\"supportsEagerToolInputStreaming\":false}}")
+        let eager = try tool_definition(definition, eager_model)
+        let legacy = try tool_definition(definition, legacy_model)
+        assert eager is .Ok(_)
+        assert legacy is .Ok(_)
+        if eager is .Ok(eager_tool) && legacy is .Ok(legacy_tool) {
+            assert eager_tool.at("eager_input_streaming").as_bool() == Option.Some(true)
+            assert !legacy_tool.has_key("eager_input_streaming")
+
+            let eager_request = typo.json.object()
+            eager_request.put("tools", typo.json.Value.Array([eager_tool.clone()]))
+            let legacy_request = typo.json.object()
+            legacy_request.put("tools", typo.json.Value.Array([legacy_tool.clone()]))
+            let empty_request = typo.json.object()
+            assert betas(eager_model, eager_request, typo.json.object(), true).is_empty()
+            assert betas(legacy_model, legacy_request, typo.json.object(), true) == ["fine-grained-tool-streaming-2025-05-14"]
+            assert betas(legacy_model, empty_request, typo.json.object(), true).is_empty()
+        }
+    } }
+}
+
+// Upstream: packages/ai/test/google-shared-signed-empty-blocks.test.ts analogue for
+// Anthropic convertMessages whitespace rules, and anthropic-sse-parsing stop/usage cases.
+test "whitespace_blocks_drop_and_signed_empty_thinking_survives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let msg = parsed("{\"_sourceBlocks\":{\"api\":\"anthropic-messages\",\"provider\":\"p\",\"model\":\"m\",\"blocks\":[{\"type\":\"text\",\"text\":\"   \"},{\"type\":\"thinking\",\"thinking\":\"  \",\"thinkingSignature\":\"\"},{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"sig\"},{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        let same = try assistant_blocks(msg, true, false)
+        assert same is .Ok(_)
+        if same is .Ok(blocks) {
+            assert blocks.len() == 2
+            assert blocks[0].at("type").is("thinking")
+            assert blocks[1].at("text").is("hi")
+        }
+        // Cross-model: signed empty thinking is dropped, unsigned non-empty becomes text.
+        let other = try assistant_blocks(msg, false, false)
+        assert other is .Ok(_)
+        if other is .Ok(cross) {
+            assert cross.len() == 1
+            assert cross[0].at("text").is("hi")
+        }
+    } }
+}
+
+test "stop_reasons_and_usage_delta_noop_match_upstream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let model = parsed("{\"id\":\"m\",\"provider\":\"p\"}")
+        let events = typo.events.Events.new(false)
+        let r = Response.default()
+        assert (try r.event(parsed("{\"type\":\"message_start\",\"message\":{\"id\":\"x\",\"model\":\"m\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}"), model, events)) is .Ok(_)
+        // message_delta without usage is a no-op for usage (anthropic-sse-parsing.test.ts).
+        assert (try r.event(parsed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"nope\"}}}"), model, events)) is .Ok(_)
+        assert r.stop == "error"
+        assert r.error_message == Option.Some("nope")
+        assert r.usage.at("input_tokens").as_u64() == Option.Some(12)
+        let r2 = Response.default()
+        assert (try r2.event(parsed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"brand_new\"}}"), model, events)) is .Err(_)
+    } }
+}
+
+test "fallback_usage_applies_tier_prices_and_long_cache_writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let model = parsed("{\"id\":\"requested\",\"provider\":\"local\",\"compat\":{\"allowedFallbackModels\":[{\"provider\":\"local\",\"model\":\"served\",\"cost\":{\"input\":1,\"tiers\":[{\"inputTokensAbove\":20,\"input\":5,\"output\":10,\"cacheRead\":1,\"cacheWrite\":6}]}}]}}")
+        let response = Response.default()
+        let events = typo.events.Events.new(false)
+        let frames = [
+            parsed("{\"type\":\"message_start\",\"message\":{\"id\":\"reply\",\"model\":\"served\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":10,\"output_tokens\":5,\"output_tokens_details\":{\"thinking_tokens\":9},\"cache_creation\":{\"ephemeral_1h_input_tokens\":3}}}}"),
+            parsed("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}"),
+            parsed("{\"type\":\"content_block_stop\",\"index\":0}"),
+            parsed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens_details\":{\"thinking_tokens\":2}}}"),
+            parsed("{\"type\":\"message_stop\"}"),
+        ]
+        assert (try response.event(frames[0], model, events)) is .Ok(_)
+        assert !pi_usage(response, model).has_key("reasoning")
+        for i in 1..frames.len() {
+            assert (try response.event(frames[i], model, events)) is .Ok(_)
+        }
+        assert (try response.finish_stream(model)) is .Ok(_)
+        let msg = typo.json.object()
+        response.apply(mut msg, model)
+        assert msg.at("usage").at("reasoning").as_u64() == Option.Some(2)
+        assert msg.at("usage").at("cacheWrite1h").as_u64() == Option.Some(3)
+        assert msg.at("usage").at("totalTokens").as_u64() == Option.Some(35)
+        let off = (msg.at("usage").at("cost").at("total").as_f64() ?? 0.0) - 0.000182
+        assert off < 0.000000000001 && off > -0.000000000001
+        assert msg.at("content").idx(0).at("thinkingSignature").is("opaque")
+        assert msg.at("responseModel").is("served")
+    } }
+}
+
+test "anthropic_fast_mode_sets_speed_and_beta_header" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let model = parsed("{\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"id\":\"claude-opus-4-6\",\"input\":[\"text\"]}")
+        let history = parsed("[{\"role\":\"user\",\"content\":\"hi\"}]")
+        let defs = typo.json.Value.Array([])
+        let opts = typo.provider.RequestOptions {
+            message_start: Option.None,
+            observer: Option.None,
+            output_limit: 4096,
+            block_images: false,
+            cache_retention: Option.None,
+            cache_session: Option.None,
+            sdk_hooks: Option.None,
+            request_metadata: Option.None,
+        }
+
+        let conn = upstream_connection(model, "off")
+        let standard = try request(conn, history, defs, opts)
+        assert standard is .Ok(_)
+        if standard is .Ok(std_body) {
+            assert !std_body.has_key("speed")
+            assert !betas(model, std_body, typo.json.Value.Null, false).contains("fast-mode-2026-02-01")
+        }
+
+        conn.default_service_tier = .Some("fast")
+        let fast = try request(conn, history, defs, opts)
+        assert fast is .Ok(_)
+        if fast is .Ok(fast_body) {
+            assert fast_body.at("speed").is("fast")
+            assert betas(model, fast_body, typo.json.Value.Null, false).contains("fast-mode-2026-02-01")
+        }
+    } }
+}
