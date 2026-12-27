@@ -1,3 +1,11 @@
+/// Prompt input while a model turn is streaming.
+///
+/// Upstream Pi keeps one editor alive across a turn: the draft, the cursor,
+/// Escape, Ctrl+C, Enter (steer), Alt+Enter (follow-up) and Alt+Up (dequeue)
+/// all keep working while the model runs. A blocking `Agent::prompt` cannot do
+/// that, so the turn runs on a worker thread while the main thread keeps
+/// driving the same `Editor`. Streamed output reaches the screen through the
+/// working indicator's queue and is placed above the live prompt frame.
 namespace typo.turn_input
 
 /// Shared with the editor for the duration of one turn.
@@ -27,58 +35,366 @@ pub struct Hooks {
     panel: Option<typo.interactive.panel.source.Source>
     hide_thinking: typo.rt.Flag
     transcript_display: typo.world.CellInteractiveTranscriptDisplay
-    flush_held_text: Option<typo.rt.Callback>
+    flush_held_text: Option<typo.events.HeldTextFlusher>
 }
 
-pub fn Hooks.new(move queue: typo.world.CellRpcQueues, move cancel: typo.provider.Cancellation, move draft: typo.world.CellEventsDraft) -> typo.turn_input.Hooks needs { typo.Sys } { typo.todo() }
+pub fn Hooks.new(move queue: typo.world.CellRpcQueues, move cancel: typo.provider.Cancellation, move draft: typo.world.CellEventsDraft) -> typo.turn_input.Hooks needs { typo.Sys } {
+    Hooks {
+        queue,
+        cancel,
+        draft,
+        shutdown: typo.rt.Flag.new(false),
+        done: typo.rt.Flag.new(false),
+        stream: typo.world.CellVecU8.new([]),
+        shell: typo.world.CellTurnInputShellTail.new(ShellTail { text: "", changed: false }),
+        deferred: typo.world.CellVecU8OptionTypoRtInstant.new(([], Option.None)),
+        notes: typo.world.CellVecStr.new([]),
+        next_frame: typo.world.CellRtInstant.new(typo.rt.Instant.now()),
+        hint: "",
+        subagents: .None,
+        aside: .None,
+        aside_ctx: .None,
+        panel: .None,
+        hide_thinking: typo.rt.Flag.new(false),
+        transcript_display: typo.world.CellInteractiveTranscriptDisplay.new(typo.interactive.transcript.Display { expanded: false, hidden_label: .None, freepi: false, endpoint: .None, attempts: 0, pins_notices: false }),
+        flush_held_text: .None,
+    }
+}
 
 /// Take a chunk of `!command` output. It is trimmed here, on the thread that reads the
 /// command, so a flood never queues up for the screen.
-pub fn Hooks.shell_output(this: typo.turn_input.Hooks, chunk: str) needs { typo.Sys } { typo.todo() }
+pub fn Hooks.shell_output(this: typo.turn_input.Hooks, chunk: str) needs { typo.Sys } {
+    this.shell.with { mut s => s.push(chunk) }
+}
 
 /// The worker signals completion, including on unwind.
-pub fn Hooks.finish(this: typo.turn_input.Hooks) needs { typo.Sys } { typo.todo() }
+pub fn Hooks.finish(this: typo.turn_input.Hooks) needs { typo.Sys } { this.done.store(true) }
 
-pub fn Hooks.finished(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Hooks.finished(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { this.done.load() }
 
-pub fn Hooks.shutdown_requested(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Hooks.shutdown_requested(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { this.shutdown.load() }
 
-pub fn Hooks.stop_from_remote(this: typo.turn_input.Hooks) needs { typo.Sys } { typo.todo() }
+pub fn Hooks.stop_from_remote(this: typo.turn_input.Hooks) needs { typo.Sys } {
+    this.cancel.abort()
+    // A remote stop cannot press Esc twice, so it takes background agents too.
+    if this.subagents is .Some(subagents) {
+        let _ = typo.rt.spawn(typo.jobs.Job.AbortSubagents(subagents.clone()))
+    }
+}
 
 /// An extension dialog is drawing and reading the console itself.
-pub fn Hooks.blocked(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Hooks.blocked(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { typo.working_indicator.open_dialogs() > 0 }
 
 /// True when streamed output or the spinner needs the frame repainted.
-pub fn Hooks.needs_redraw(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Hooks.needs_redraw(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } {
+    if this.flush_held_text is .Some(flush) { flush.call() }
+    let streaming = typo.working_indicator.pending_output()
+    let aside_dirty = match this.aside {
+        .Some(a) => a.take_dirty()
+        .None => false
+    }
+    let now = typo.rt.Instant.now()
+    // Read `deferred` before taking `next_frame`: `write_output` holds
+    // `deferred` while it takes `next_frame`, so the reverse order deadlocks.
+    let since = this.deferred.with { mut d => d.1 }
+    let overdue = match since {
+        .Some(at) => at.elapsed().ns >= 2_000_000_000
+        .None => false
+    }
+    this.next_frame.with { mut next =>
+        if streaming || aside_dirty || overdue || now.ns >= next.ns {
+            next = now.plus(typo.working_indicator.turn_interval())
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Escape means "abort this turn" while it is streaming.
-pub fn Hooks.intercept(this: typo.turn_input.Hooks, move key: typo.terminal.Key) -> typo.terminal.Key needs { typo.Sys } { typo.todo() }
+pub fn Hooks.intercept(this: typo.turn_input.Hooks, move key: typo.terminal.Key) -> typo.terminal.Key needs { typo.Sys } {
+    if key is .Cancel {
+        typo.terminal.Key.Edit(typo.terminal.EditKey.App(typo.terminal.EditorEvent.AbortTurn))
+    } else {
+        key
+    }
+}
+
+priv fn push_row(mut rows: Vec<str>, row: str, width: u64) needs { typo.Sys } {
+    rows.push(typo.editor_layout.status_line(row, width))
+}
+
+priv fn dim_row(text: str) -> str needs { typo.Sys } { " ${typo.canvas.dim(text)}" }
 
 /// Rows the frame owner draws above the prompt.
 /// In fullscreen viewport mode, pass `include_tail = false` because the
 /// live streaming response is rendered directly inside the transcript
 /// viewport under the last message (avoiding any bottom-to-top jump).
-pub fn Hooks.rows_for(this: typo.turn_input.Hooks, width: u64, height: u64, include_tail: bool) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Hooks.rows_for(this: typo.turn_input.Hooks, width: u64, height: u64, include_tail: bool) -> Vec<str> needs { typo.Sys } {
+    let rows: Vec<str> = if include_tail { this.tail_rows(width, height) } else { [] }
+    let running = match this.subagents {
+        .Some(s) => s.running_agents() > 0
+        .None => false
+    }
+    typo.working_indicator.agents_running(running)
+    for row in typo.working_indicator.live_thinking_rows(width) { push_row(mut rows, row, width) }
+    if typo.working_indicator.turn_line_frame() is .Some(line) { push_row(mut rows, line, width) }
+    if typo.working_indicator.wait_tip_row(width) is .Some(tip) { push_row(mut rows, tip, width) }
+    // Live Aside companion panel (streaming progress narrations + side Q&A).
+    if this.aside is .Some(aside) {
+        for row in aside.render_panel_lines(width) { push_row(mut rows, row, width) }
+    }
+    // Kimi-style graphical rounded subagent Updates Panel drawn above the prompt
+    // whenever subagents are actively running or recently completed during this turn.
+    if this.subagents is .Some(subagents) {
+        let records = subagents.live_panel_records()
+        for row in typo.interactive.tasks.render_live_panel(records, width, false) { push_row(mut rows, row, width) }
+    }
+    let previews = this.queue.with { mut queue => queue.previews() }
+    let (steering, follow_up) = previews
+    let queued: u64 = 0
+    for message in steering {
+        push_row(mut rows, dim_row("Queued: ${one_line(message)}"), width)
+        queued += 1
+    }
+    for message in follow_up {
+        push_row(mut rows, dim_row("Follow-up: ${one_line(message)}"), width)
+        queued += 1
+    }
+    if queued > 0 {
+        // Says when a steering message is read; it can be minutes away.
+        let text = if steering.is_empty() {
+            "↳ ${this.hint} to edit all queued messages"
+        } else if typo.working_indicator.slow_command() is .Some(stop) {
+            "↳ Read when the command ends · $stop stops it and keeps your message · ${this.hint} to edit"
+        } else {
+            "↳ Read after this step · ${this.hint} to edit all queued messages"
+        }
+        push_row(mut rows, dim_row(text), width)
+    }
+    rows.retain { row => !row.is_empty() }
+    rows
+}
+
+/// The unterminated part of the streamed text, wrapped into frame rows.
+/// Complete lines go to the conversation above the frame instead.
+priv fn Hooks.tail_rows(this: typo.turn_input.Hooks, width: u64, height: u64) -> Vec<str> needs { typo.Sys } {
+    let tail = this.tail()
+    if tail.is_empty() { return [] }
+    let styles = typo.interactive.transcript.styles()
+    let plain = typo.interactive.transcript.renderer_text(typo.rx.replace_all(styles, tail, ""))
+    if plain.is_empty() { return [] }
+    let pastes = typo.editor.Pastes.default()
+    let budget = std.num.max<u64>(if height > 6 { height - 6 } else { 0 }, 1)
+    // Only the last lines can show, so only they are wrapped.
+    let newline: u8 = '\n'
+    let from: u64 = 0
+    let seen: u64 = 0
+    let i = plain.len()
+    while i > 0 {
+        i -= 1
+        if plain.byte(i) == newline {
+            if seen == budget {
+                from = i + 1
+                break
+            }
+            seen += 1
+        }
+    }
+    let shown = plain[from..plain.len()].clone()
+    let layout = typo.editor_layout.Layout.new(shown, shown.len(), std.num.max<u64>(width, 1), pastes)
+    let ranges = layout.row_ranges()
+    let first = if ranges.len() > budget { ranges.len() - budget } else { 0 }
+    let out: Vec<str> = []
+    for n in first..ranges.len() { out.push(shown[ranges[n].0..ranges[n].1].clone()) }
+    out
+}
+
+priv fn Hooks.tail(this: typo.turn_input.Hooks) -> str needs { typo.Sys } {
+    let tail = this.stream.with { mut s => typo.rt.lossy(s) }
+    tail.push(this.shell.with { mut s => s.shown() })
+    tail
+}
 
 /// Styled unterminated streaming text for in-place fullscreen viewport display.
-pub fn Hooks.live_tail_text(this: typo.turn_input.Hooks) -> str needs { typo.Sys } { typo.todo() }
+pub fn Hooks.live_tail_text(this: typo.turn_input.Hooks) -> str needs { typo.Sys } {
+    let tail = this.tail()
+    if tail.is_empty() { return "" }
+    typo.interactive.transcript.renderer_text(tail)
+}
 
 /// Streamed bytes that can be written above the frame without splitting a
 /// line, merged from the indicator's queue.
-pub fn Hooks.take_notes(this: typo.turn_input.Hooks) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Hooks.take_notes(this: typo.turn_input.Hooks) -> Vec<str> needs { typo.Sys } {
+    this.notes.with { mut notes => std.mem.replace(mut notes, []) }
+}
 
-pub fn Hooks.take_output(this: typo.turn_input.Hooks, viewport: bool, finish: bool) -> (u64, Vec<u8>) needs { typo.Sys } { typo.todo() }
+pub fn Hooks.take_output(this: typo.turn_input.Hooks, viewport: bool, finish: bool) -> (u64, Vec<u8>) needs { typo.Sys } {
+    let newline: u8 = '\n'
+    this.stream.with { mut stream =>
+        stream.append_move(typo.working_indicator.take_output())
+        let rewind = if viewport { apply_progress_rewrites(mut stream) } else { 0 }
+        if finish {
+            if !stream.is_empty() && stream[stream.len() - 1] != newline { stream.push(newline) }
+            let output = std.mem.replace(mut stream, [])
+            this.deferred.with { mut deferred =>
+                output.append_move(std.mem.replace(mut deferred.0, []))
+                deferred.1 = Option.None
+            }
+            let shell = this.shell.with { mut s => std.mem.replace(mut s, ShellTail { text: "", changed: false }) }
+            if !shell.text.is_empty() {
+                output.append_move(std.bytes.of_str(shell.shown()))
+                output.push(newline)
+            }
+            (rewind, output)
+        } else {
+            this.shell.with { mut s => s.changed = false }
+            let output: Vec<u8> = []
+            if last_newline(stream) is .Some(end) {
+                output = stream[0..end + 1].to_vec()
+                stream = stream[end + 1..stream.len()].to_vec()
+            }
+            // Hold notices until the reply finishes a paragraph, so they don't split
+            // one; a reply that stalls mid-paragraph shows them after two seconds.
+            this.deferred.with { mut deferred =>
+                if deferred.1 is .Some(since) {
+                    if paragraph_end(output) is .Some(at) {
+                        let notice = std.mem.replace(mut deferred.0, [])
+                        notice.append_move(std.bytes.of_str(LIVE_NOTE))
+                        notice.push(newline)
+                        let merged = output[0..at].to_vec()
+                        merged.append_move(notice)
+                        merged.append_move(output[at..output.len()].to_vec())
+                        output = move merged
+                        deferred.1 = Option.None
+                    } else if since.elapsed().ns >= 2_000_000_000 {
+                        output.append_move(std.mem.replace(mut deferred.0, []))
+                        deferred.1 = Option.None
+                    }
+                }
+            }
+            (rewind, output)
+        }
+    }
+}
 
-pub fn Hooks.needs_flush(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Hooks.needs_flush(this: typo.turn_input.Hooks) -> bool needs { typo.Sys } {
+    if typo.working_indicator.pending_output() { return true }
+    let newline: u8 = '\n'
+    this.stream.with { mut stream =>
+        stream.contains(newline)
+            || this.shell.with { mut s => s.changed }
+            || this.deferred.with { mut d => d.1.is_some() }
+    }
+}
 
 /// Publish the live cursor and collect extension draft edits.
-pub fn Hooks.sync_draft(this: typo.turn_input.Hooks, move before: str, move after: str) -> Vec<typo.events.EditorChange> needs { typo.Sys } { typo.todo() }
+pub fn Hooks.sync_draft(this: typo.turn_input.Hooks, move before: str, move after: str) -> Vec<typo.events.EditorChange> needs { typo.Sys } {
+    this.draft.with { mut draft =>
+        draft.before = before.clone()
+        draft.after = after.clone()
+        std.mem.replace(mut draft.changes, [])
+    }
+}
+
+/// Queue a submitted message: Enter steers, Alt+Enter is a follow-up.
+priv fn Hooks.push(this: typo.turn_input.Hooks, text: str, follow_up: bool) needs { typo.Sys } {
+    let delivery = if follow_up { "followUp" } else { "steer" }
+    this.queue.with { mut queue =>
+        let _ = try queue.push_user((text.clone(), []), typo.json.Value.Str(delivery.clone()))
+    }
+}
+
+priv fn Hooks.clear_draft(this: typo.turn_input.Hooks) needs { typo.Sys } {
+    this.draft.with { mut draft =>
+        draft.before = ""
+        draft.after = ""
+        draft.changes.push(typo.events.EditorChange.Restore { text: "", cursor: 0 })
+    }
+}
+
+/// Put command output above the prompt without waiting for the worker. The
+/// next editor frame flushes complete lines, just like streamed text.
+pub fn Hooks.write_output(this: typo.turn_input.Hooks, text: str) needs { typo.Sys } {
+    typo.interactive.tool_rows.interrupt()
+    let newline: u8 = '\n'
+    this.stream.with { mut stream =>
+        // A reply is streaming a paragraph; `take_output` adds the notice
+        // after it.
+        this.deferred.with { mut deferred =>
+            let idle = (stream.is_empty() || stream[stream.len() - 1] == newline)
+                && !typo.working_indicator.pending_output()
+            let direct = idle && deferred.1.is_none()
+            if !direct && deferred.1.is_none() { deferred.1 = .Some(typo.rt.Instant.now()) }
+            let lines = typo.text.strip_suffix(text, "\n") ?? text.clone()
+            for line in lines.split("\n") {
+                let row = std.bytes.of_str(LIVE_NOTE)
+                row.append_move(std.bytes.of_str(line))
+                row.push(newline)
+                if direct { stream.append_move(row) } else { deferred.0.append_move(row) }
+            }
+            this.next_frame.with { mut next => next = typo.rt.Instant.now() }
+        }
+    }
+}
+
+/// Upstream `restoreQueuedMessagesToEditor`: queued text first, then the
+/// draft that was already in the editor.
+priv fn Hooks.restore(this: typo.turn_input.Hooks, current: str) -> Option<(typo.events.EditorChange, u64)> needs { typo.Sys } {
+    let restored = this.queue.with { mut queue => queue.restore() }
+    if restored.is_empty() { return .None }
+    let text = restored_editor_text(std.text.join(restored, "\n\n"), current)
+    let cursor = text.len()
+    .Some((typo.events.EditorChange.Restore { text, cursor }, restored.len()))
+}
+
+/// As much as the saved message keeps.
+priv const SHELL_BYTES: u64 = 50 * 1024
+priv const SHELL_LINES: u64 = 2000
 
 /// The end of a `!command`'s output: all the live view keeps of it, so a flood of output costs
 /// a fixed amount of memory and of drawing per frame.
 pub struct ShellTail {
     text: str
     changed: bool
+}
+
+priv fn ShellTail.push(mut this: ShellTail, chunk: str) {
+    this.text.push(chunk)
+    this.changed = true
+    if this.text.len() > 2 * SHELL_BYTES {
+        let cut = this.text.len() - SHELL_BYTES - 4
+        while !this.text.is_char_boundary(cut) { cut -= 1 }
+        this.text = this.text[cut..this.text.len()].clone()
+    }
+}
+
+/// The last whole lines within both limits, without the final line break.
+priv fn ShellTail.shown(this: ShellTail) -> str {
+    let text = typo.text.strip_suffix(this.text, "\n") ?? this.text.clone()
+    let from = if text.len() > SHELL_BYTES { text.len() - SHELL_BYTES } else { 0 }
+    while !text.is_char_boundary(from) { from += 1 }
+    let newline: u8 = '\n'
+    if from > 0 && text.byte(from - 1) != newline {
+        let i = from
+        while i < text.len() {
+            if text.byte(i) == newline {
+                from = i + 1
+                break
+            }
+            i += 1
+        }
+    }
+    let lines: u64 = 0
+    let i = text.len()
+    while i > from {
+        i -= 1
+        if text.byte(i) == newline {
+            lines += 1
+            if lines == SHELL_LINES { return text[i + 1..text.len()].clone() }
+        }
+    }
+    text[from..text.len()].clone()
 }
 
 /// The live half of one turn: commands run here while the worker streams.
@@ -107,23 +423,429 @@ pub struct LiveTurn {
     guides: bool
 }
 
-pub fn restored_editor_text(move queued: str, current: str) -> str needs { typo.Sys } { typo.todo() }
+/// What to say instead of sending a `/word` that is no command, by the idle prompt's
+/// rule, and whether more than the name was typed, so a second Enter may send it.
+priv fn mistyped(text: str, known: Vec<str>, guides: bool) -> Option<(str, bool)> needs { typo.Sys } {
+    let words = typo.text.words(text)
+    if words.is_empty() { return .None }
+    let word = words[0].clone()
+    let bare = typo.text.strip_prefix(word, "/")?
+    if bare.is_empty() || bare.contains("/") || text.contains("\n")
+        || typo.interactive.is_builtin_name(bare)
+        || bare == "debug" || bare == "?"
+        || has_name(typo.editor_completion.builtin_names(), bare)
+        || has_name(known, bare)
+        || guides && typo.freepi.skill_lookup.command(text).is_some()
+    {
+        return .None
+    }
+    let suggestion = typo.interactive.unknown_command(bare, known)
+    let more = text != word
+    if more && suggestion.is_none() { return .None }
+    let message = suggestion ?? "Unknown command \"$word\". Type /help to see commands."
+    .Some((message, more))
+}
+
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// The context a command receives from Pi: the live session tree, current
+/// entries, queue state, busy flag and editor draft.
+priv fn LiveTurn.context(this: LiveTurn) -> typo.json.Value needs { typo.Sys } {
+    let context = this.active.with { mut active =>
+        active.journal.writer.with { mut session =>
+            let window = active.context_window(session)
+            let leaf: typo.json.Value = session.leaf_id().to_owned()
+            let context = typo.json.object()
+            context.put("mode", this.mode.clone())
+            context.put("header", session.header.clone())
+            context.put("entries", session.transcript.clone())
+            context.put("leafId", leaf.clone())
+            context.put("projection", typo.session_message.extension_projection(session.transcript.clone(), .Some(leaf.clone()), window))
+            context.put("labels", typo.session.resolved_labels(session.transcript))
+            let file: Option<str> = if session.path.is_empty() { .None } else { .Some(session.path.clone()) }
+            context.put("file", file)
+            context.put("sessionName", session.name())
+            context.put("thinkingLevel", active.thinking())
+            context.put("model", active.model_description())
+            context.put("systemPrompt", this.system_prompt.clone())
+            context.put("busy", !this.hooks.finished())
+            context.put("pending", this.queue.with { mut queue => queue.has_messages() })
+            context.put("trusted", this.trusted)
+            context.put("systemPromptOptions", this.system_prompt_options.clone())
+            context
+        }
+    }
+    if this.mode == "tui" {
+        let (width, height) = typo.interactive.terminal_dimensions()
+        let size = typo.json.object()
+        size.put("columns", width)
+        size.put("rows", height)
+        context.put("terminalSize", size)
+        let draft = this.draft.with { mut d =>
+            let o = typo.json.object()
+            o.put("before", d.before.clone())
+            o.put("after", d.after.clone())
+            o
+        }
+        context.put("editorDraft", draft)
+        context.put("externalEditor", this.external_editor.clone())
+    }
+    context
+}
+
+priv fn LiveTurn.is_extension_command(this: LiveTurn, text: str) -> bool needs { typo.Sys } {
+    this.commands.resolve(text).is_some()
+}
+
+/// Dispatch an extension command now and keep listening for editor keys.
+priv fn LiveTurn.spawn_command(this: LiveTurn, text: str) needs { typo.Sys } {
+    let .Some((name, args)) = this.commands.resolve(text) else { return }
+    let live = this.clone()
+    let context = live.context()
+    let thread = typo.rt.spawn(typo.jobs.Job.TurnInput(Job.Command(live, name.clone(), args.clone(), context)))
+    this.command_threads.with { mut threads => threads.push(thread) }
+}
+
+/// Extension commands can outlive the model response. Wait for the ones
+/// this turn started before merging the journal back into the agent, so a
+/// final `appendEntry` or `setSessionName` is not written to an orphaned
+/// writer.
+priv fn LiveTurn.join_commands(this: LiveTurn) needs { typo.Sys } {
+    let threads = this.command_threads.with { mut threads => std.mem.replace(mut threads, []) }
+    for thread in threads { thread.join() }
+}
+
+priv fn LiveTurn.update(this: LiveTurn, move event: typo.json.Value) needs { typo.Sys } {
+    let kind = event.at("type").as_str() ?? ""
+    match kind {
+        "wait_for_idle" => this.wait_for_idle(event.at("id").value())
+        "extension_abort" => this.cancel.abort()
+        "extension_shutdown" => {
+            this.hooks.shutdown.store(true)
+            this.cancel.abort()
+        }
+        "extension_error" => this.write(event.at("error").as_str() ?? "Extension command failed")
+        "extension_ui_request" => {
+            if event.at("method").is("notify") {
+                if event.at("message").as_str() is .Some(message) { this.write(message) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `Shift+Tab` during a reply: the request under way keeps its level, the next
+/// model call gets the new one.
+priv fn LiveTurn.cycle_thinking(this: LiveTurn, mut editor: typo.editor.Editor) needs { typo.Sys } {
+    let picked: Option<(str, Result<(), typo.Error>, Option<str>)> = this.active.with { mut active =>
+        match active.next_thinking() {
+            .None => Option.None
+            .Some(level) => {
+                let changed: Result<(), typo.Error> = match try active.set_thinking(level) {
+                    .Ok(_) => .Ok(())
+                    .Err(e) => .Err(e.clone())
+                }
+                .Some((level.clone(), changed, active.selected_name()))
+            }
+        }
+    }
+    let .Some((level, changed, model)) = picked else {
+        this.write("Current model does not support thinking")
+        return
+    }
+    let saved: Result<(), typo.Error> = match changed {
+        .Err(e) => .Err(e.clone())
+        .Ok(_) => match model {
+            .Some(m) => try typo.interactive.save_thinking_level(m, level, this.commands)
+            .None => .Ok(())
+        }
+    }
+    match saved {
+        .Ok(_) => {
+            editor.set_footer_thinking(level)
+            this.write("Thinking level: $level, from the next model call.")
+        }
+        .Err(error) => this.write(error.display())
+    }
+}
+
+/// `ctx.waitForIdle()` resolves with a fresh context after the turn's
+/// settlement. The worker sets `done` before it is joined, so the new
+/// context already has the final assistant entry and `busy:false`.
+priv fn LiveTurn.wait_for_idle(this: LiveTurn, move id: typo.json.Value) needs { typo.Sys } {
+    while !this.hooks.finished() {
+        typo.rt.sleep(typo.rt.Duration { ns: 10_000_000 })
+    }
+    let reply = typo.json.object()
+    reply.put("id", id)
+    reply.put("value", this.context())
+    let _ = try this.commands.ui_response(reply)
+}
+
+priv fn LiveTurn.handle_action(this: LiveTurn, move request: typo.extensions.SessionAction) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    match move request {
+        .Model(model) => {
+            let applied: Result<Option<(typo.json.Value, Vec<typo.json.Value>)>, typo.Error> = this.active.with { mut active => try active.apply_extension_model(model) }
+            let .Some((description, events)) = applied? else { return typo.json.Value.Null }
+            for event in events {
+                if event.at("type").is("model_select") {
+                    this.write("Model: ${event.at("model").at("id").as_str() ?? "unknown"}")
+                }
+            }
+            description.clone()
+        }
+        .Thinking(level) => {
+            let applied: Result<(Option<typo.json.Value>, str), typo.Error> = this.active.with { mut active =>
+                match try active.set_thinking(level) {
+                    .Ok(event) => .Ok((event.clone(), active.thinking()))
+                    .Err(e) => .Err(e.clone())
+                }
+            }
+            let (event, current) = applied?
+            if event is .Some(event) {
+                this.write("Thinking: ${event.at("level").as_str() ?? current}")
+            }
+            typo.json.Value.Str(current.clone())
+        }
+        .AppendEntry(entry) => {
+            let saved: Result<typo.json.Value, typo.Error> = this.active.with { mut active => try active.append_extension_entry_value(entry.clone()) }
+            saved?
+        }
+        .SendMessage { draft, options, busy, settled: _ } => {
+            if busy && !options.at("deliverAs").is("nextTurn") && !(options.at("triggerTurn").as_bool() == .Some(false)) {
+                let message = typo.agent.Agent.custom_turn_input(draft)?
+                this.queue.with { mut queue => queue.push_custom(message.clone(), options.at("deliverAs").is("followUp")) }
+                return typo.json.Value.Null
+            }
+            fail typo.Error.new("Custom messages are unavailable after the turn settles")
+        }
+        .SendUserMessage { content, options, busy, settled: _ } => {
+            if busy {
+                let prompt = typo.input.extension_prompt(content)?
+                let pushed: Result<(), typo.Error> = this.queue.with { mut queue => try queue.push_user(prompt.clone(), options.at("deliverAs").value()) }
+                pushed?
+                return typo.json.Value.Null
+            }
+            fail typo.Error.new("User messages are unavailable after the turn settles")
+        }
+        _ => fail typo.Error.new("This session action is unavailable during a live turn")
+    }
+}
+
+/// `/session` and `/name` only need the live session, not the worker's
+/// `Agent`, so they can answer at the moment they are submitted.
+priv fn LiveTurn.local(this: LiveTurn, text: str) -> bool needs { typo.Sys } {
+    if text == "/session" || text == "/status" {
+        this.write_session_info(false)
+        true
+    } else if text == "/name" || text.starts_with("/name ") {
+        let name = typo.text.trim(typo.text.strip_prefix(text, "/name") ?? "")
+        if name.is_empty() {
+            let current = this.active.with { mut active => active.journal.writer.with { mut session => session.name() } }
+            match current {
+                .Some(name) => this.write("Session name: ${typo.interactive.printable(name)}")
+                .None => this.write("Usage: /name <name>")
+            }
+        } else {
+            match try this.rename(name) {
+                .Ok(_) => this.write("Session name set: ${typo.interactive.printable(name)}")
+                .Err(error) => this.write("Could not set session name: ${error.display()}")
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn LiveTurn.write_session_info(this: LiveTurn, cost_first: bool) needs { typo.Sys } {
+    let text = this.active.with { mut active =>
+        active.journal.writer.with { mut session =>
+            let file: Option<str> = if session.path.is_empty() { .None } else { .Some(session.path.clone()) }
+            let stats = typo.session.stats(session.header.at("id").value(), file, session.transcript.clone())
+            let report = typo.usage.Report.from_entries(session.transcript, { provider, model => active.cache_read_price(provider, model) })
+            let status = active.cache_warming_status(this.cache_mode)
+            let selected = active.selected_name()
+            let cost = stats.at("cost").as_f64() ?? 0.0
+            typo.interactive.session_info_block(typo.interactive.SessionInfo {
+                stats,
+                name: session.name(),
+                cache_mode: this.cache_mode.clone(),
+                cache_status: status,
+                report,
+                cost,
+                selected,
+                cost_first,
+            })
+        }
+    }
+    this.write(text)
+}
+
+priv fn LiveTurn.rename(this: LiveTurn, name: str) needs { typo.Sys } fails { typo.Error } {
+    let renamed: Result<typo.json.Value, typo.Error> = this.active.with { mut active => try active.rename(name) }
+    let _ = renamed?
+}
+
+priv fn LiveTurn.write(this: LiveTurn, text: str) needs { typo.Sys } {
+    let block = typo.interactive.notice_block(text)
+    let note = block.clone()
+    while typo.text.strip_suffix(note, "\n") is .Some(shorter) { note = shorter.clone() }
+    this.hooks.notes.with { mut notes => notes.push(note.clone()) }
+    this.hooks.write_output(block)
+}
+
+priv fn last_newline(bytes: Vec<u8>) -> Option<u64> {
+    let newline: u8 = '\n'
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == newline { return .Some(i) }
+    }
+    .None
+}
+
+/// The byte offset just past the last blank row (ignoring styling) in
+/// flushed rows: where a paragraph ended.
+priv fn paragraph_end(output: Vec<u8>) -> Option<u64> needs { typo.Sys } {
+    let end: Option<u64> = Option.None
+    let start: u64 = 0
+    let newline: u8 = '\n'
+    for i in 0..output.len() {
+        if output[i] == newline {
+            let row = typo.rt.lossy(output[start..i].to_vec())
+            if typo.text.trim(typo.interactive.strip_ansi_and_controls(row, false)).is_empty() {
+                end = .Some(i + 1)
+            }
+            start = i + 1
+        }
+    }
+    end
+}
+
+pub fn restored_editor_text(move queued: str, current: str) -> str needs { typo.Sys } {
+    let blank = true
+    for c in current.chars() {
+        let x: u32 = c
+        if !typo.ecmascript_whitespace(x) { blank = false }
+    }
+    if blank { move queued } else { "$queued\n\n$current" }
+}
 
 /// Invisible, on every line of a notice written into a running reply: the reply rewrites
 /// its own last lines by count, and those counts must pass over notices.
+// ponytail: fullscreen only. Inline mode leaves those rewrites to the terminal, which
+// cannot skip a line; holding notices to the end of the block would cover it.
 pub const LIVE_NOTE: str = "\u{1b}]typo-live\u{7}"
+
+priv fn at_bytes(bytes: Vec<u8>, at: u64, part: str) -> bool {
+    if at + part.len() > bytes.len() { return false }
+    for i in 0..part.len() {
+        if bytes[at + i] != part.byte(i) { return false }
+    }
+    true
+}
+
+priv fn has_bytes(bytes: Vec<u8>, part: str) -> bool {
+    for at in 0..bytes.len() {
+        if at_bytes(bytes, at, part) { return true }
+    }
+    false
+}
 
 /// Live::render overwrites a partial tool result using a carriage return and
 /// erase-line, or cursor-up and erase-display. Apply those edits to the view's
 /// text and return how many previously published lines the replacement spans.
-pub fn apply_progress_rewrites(mut stream: Vec<u8>) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn apply_progress_rewrites(mut stream: Vec<u8>) -> u64 needs { typo.Sys } {
+    let carriage: u8 = '\r'
+    let newline: u8 = '\n'
+    if !stream.contains(carriage) { return 0 }
+    let bytes = std.mem.replace(mut stream, [])
+    let pos: u64 = 0
+    let rewind: u64 = 0
+    while true {
+        let at = pos
+        while at < bytes.len() && bytes[at] != carriage { at += 1 }
+        if at >= bytes.len() { break }
+        stream.append_move(bytes[pos..at].to_vec())
+        pos = at + 1
+        let rows: u64 = 0
+        if at_bytes(bytes, pos, "\u{1b}[2K") {
+            pos += 4
+        } else if at_bytes(bytes, pos, "\u{1b}[J") {
+            pos += 3
+        } else {
+            let parsed = cursor_up(bytes, pos)
+            let .Some((count, next)) = parsed else {
+                stream.push(carriage)
+                continue
+            }
+            rows = count
+            pos = next
+        }
+        let line_start = match last_newline(stream) {
+            .Some(i) => i + 1
+            .None => 0
+        }
+        stream.truncate(line_start)
+        let notices: Vec<Vec<u8>> = []
+        let remaining = rows
+        while remaining > 0 {
+            if stream.is_empty() {
+                rewind = rewind.saturating_add(remaining)
+                break
+            }
+            stream.truncate(stream.len() - 1)
+            let start = match last_newline(stream) {
+                .Some(i) => i + 1
+                .None => 0
+            }
+            let line = stream[start..stream.len()].to_vec()
+            stream.truncate(start)
+            if has_bytes(line, LIVE_NOTE) {
+                notices.push(move line)
+            } else {
+                remaining -= 1
+            }
+        }
+        let i = notices.len()
+        while i > 0 {
+            i -= 1
+            stream.append_move(notices[i].clone())
+            stream.push(newline)
+        }
+    }
+    stream.append_move(bytes[pos..bytes.len()].to_vec())
+    rewind
+}
+
+/// `ESC [ <digits> A ESC [ J` at `at`: the row count and where it ends.
+priv fn cursor_up(bytes: Vec<u8>, at: u64) -> Option<(u64, u64)> {
+    if !at_bytes(bytes, at, "\u{1b}[") { return .None }
+    let first: u8 = '0'
+    let last: u8 = '9'
+    let end = at + 2
+    while end < bytes.len() && bytes[end] >= first && bytes[end] <= last { end += 1 }
+    if end >= bytes.len() || !at_bytes(bytes, end, "A\u{1b}[J") { return .None }
+    let digits = typo.rt.lossy(bytes[at + 2..end].to_vec())
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let rows = parsed?
+    .Some((rows, end + 4))
+}
+
+priv fn one_line(text: str) -> str needs { typo.Sys } {
+    typo.interactive.transcript.renderer_text(text).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+}
 
 /// One live turn: the worker owns the agent, the main thread the editor.
 pub struct Done {
     v0: typo.rt.Flag
 }
 
-pub fn Done.dispose(mut this: typo.turn_input.Done) needs { typo.Sys } { typo.todo() }
+pub fn Done.dispose(mut this: typo.turn_input.Done) needs { typo.Sys } { this.v0.store(true) }
 
 /// What one live turn produced.
 pub struct Turn {
@@ -132,6 +854,590 @@ pub struct Turn {
     commands: Vec<str>
 }
 
-/// Run one prompt, keeping the prompt live until the turn ends.
-pub fn run(mut agent: typo.agent.Agent, mut sink: typo.events.Events, mut editor: typo.editor.Editor, move prompt: str, commands_allowed: bool, move images: Vec<typo.json.Value>, move prepared: Option<(str, Vec<typo.json.Value>)>) -> typo.turn_input.Turn needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// What the worker thread hands back when the turn ends.
+pub struct Finished {
+    agent: Box<typo.agent.Agent>
+    sink: typo.events.Events
+    result: Result<str, typo.Error>
+}
 
+/// The threads of one live turn.
+pub enum Job {
+    /// The worker that runs the prompt. It owns the agent and the sink until it hands them back.
+    Prompt { agent: Box<typo.agent.Agent>, sink: typo.events.Events, prompt: str, images: Vec<typo.json.Value>, prepared: Option<(str, Vec<typo.json.Value>)>, shell: bool, view: typo.turn_input.Hooks, terminal: typo.terminal.ParentTerminal, tx: typo.world.ChanTurnInputFinished }
+    /// One extension command: its name, arguments and context.
+    Command(typo.turn_input.LiveTurn, str, str, typo.json.Value)
+}
+
+priv fn work(mut agent: typo.agent.Agent, mut sink: typo.events.Events, move prompt: str, move images: Vec<typo.json.Value>, move prepared: Option<(str, Vec<typo.json.Value>)>, shell: bool, view: typo.turn_input.Hooks) -> str needs { typo.Sys } fails { typo.Error } {
+    match move prepared {
+        .Some(input) => agent.send_prepared_prompt(move input, mut sink)?
+        .None => if shell {
+            typo.interactive.run_shell(mut agent, prompt, sink, { chunk => view.shell_output(chunk) })?
+            ""
+        } else {
+            agent.prompt(move prompt, move images, mut sink)?
+        }
+    }
+}
+
+pub fn run_job(move job: Job) needs { typo.Sys } {
+    match move job {
+        .Prompt { agent, sink, prompt, images, prepared, shell, view, terminal, tx } => {
+            let boxed = move agent
+            let worker_agent = boxed.take()
+            let worker_sink = move sink
+            terminal.enter_turn_thread()
+            let result: Result<str, typo.Error> = match try work(mut worker_agent, mut worker_sink, move prompt, move images, move prepared, shell, view) {
+                .Ok(reply) => .Ok(reply.clone())
+                .Err(error) => .Err(typo.Error.new(error.display()))
+            }
+            view.finish()
+            let _ = tx.send(Finished { agent: Box.new(move worker_agent), sink: move worker_sink, result })
+        }
+        .Command(live, name, args, context) => {
+            let commands = live.commands.clone()
+            let result = try commands.invoke(name, args, context, live.cancel, { move event => live.update(move event) }, { move request => try live.handle_action(move request) })
+            if result is .Err(error) {
+                let text = typo.interactive.strip_ansi_and_controls(error.display(), true)
+                live.write("Extension command /$name: $text")
+            }
+        }
+    }
+}
+
+/// Rust reports "Agent turn panicked"; here a panic has already ended the program.
+priv fn worker_lost() -> Finished {
+    assert false
+    worker_lost()
+}
+
+/// Run one prompt, keeping the prompt live until the turn ends.
+///
+/// The worker thread owns the agent and the sink for the turn, so both are moved in and handed
+/// back with what the turn produced; a failure before or after the worker is in `Turn.result`.
+pub fn run(move agent: typo.agent.Agent, move sink: typo.events.Events, mut editor: typo.editor.Editor, move prompt: str, commands_allowed: bool, move images: Vec<typo.json.Value>, move prepared: Option<(str, Vec<typo.json.Value>)>) -> (typo.agent.Agent, typo.events.Events, typo.turn_input.Turn) needs { typo.Sys } {
+    let markdown = typo.interactive.markdown.Markdown.for_agent(agent)
+    editor.set_scrollbar(agent.settings.fullscreen_scrollbar, markdown.scrollbar_styles())
+    editor.set_search_styles(markdown.search_styles())
+    editor.set_padding_x(agent.settings.editor_padding_x)
+    editor.set_bottom_margin(agent.settings.fullscreen_bottom_margin)
+    editor.markdown = .Some(move markdown)
+    editor.commands = typo.editor_completion.Catalog.load(agent)
+    editor.set_shortcuts(agent.extension_commands().shortcuts)
+    editor.set_widget_host(agent.extension_commands().widget_host())
+    let footer = typo.footer.Footer.from_agent(agent)
+    // The conversation does not hold this message yet, and it may start or end planning.
+    if prompt.starts_with("/plan ") {
+        footer.planning = true
+    } else if typo.builtin_files.go_ahead(prompt) {
+        footer.planning = false
+    }
+    editor.set_footer(move footer)
+    let external = agent.settings.external_editor.clone()
+    sink.hide_thinking = agent.settings.hide_thinking
+    sink.transcript_display = agent.settings.transcript_display
+    sink.set_transcript_renderers(agent)
+    // Interactive mode has no steering queue of its own; a live turn needs one
+    // so Enter/Alt+Enter can hand the message to the running prompt.
+    let installing = sink.queue.is_none()
+    if installing {
+        sink.queue = .Some(typo.world.CellRpcQueues.new(typo.rpc.Queues.with_modes(agent.settings.queue_modes)))
+    }
+    let queue = sink.queue ?? typo.world.CellRpcQueues.new(typo.rpc.Queues.with_modes(agent.settings.queue_modes))
+    let hooks = Hooks.new(queue, sink.cancel.clone(), sink.draft_handle())
+    let live_hide_thinking = typo.rt.Flag.new(agent.settings.hide_thinking)
+    sink.hide_thinking_live = .Some(live_hide_thinking)
+    hooks.hide_thinking = live_hide_thinking
+    hooks.transcript_display = agent.settings.transcript_display
+    hooks.transcript_display.with { mut d => d.pins_notices = true }
+    hooks.subagents = .Some(agent.subagents.clone())
+    let source = typo.interactive.panel.source.Source.from_agent(agent)
+    source.turn = .Some(hooks.done)
+    hooks.panel = .Some(move source)
+    hooks.shutdown = sink.shutdown_handle()
+    hooks.flush_held_text = sink.held_text_flusher()
+    hooks.hint = editor.turn_key_label(typo.terminal.Key.Edit(typo.terminal.EditKey.App(typo.terminal.EditorEvent.Dequeue)), "Alt+Up")
+    // Any streamed output still buffered belongs above the new frame.
+    if (try sink.frame_terminal_progress(true)) is .Err(error) {
+        return (move agent, move sink, Turn { result: .Err(error.clone()), commands: [] })
+    }
+    let interrupt = editor.turn_key_label(typo.terminal.Key.Cancel, "escape")
+    sink.interrupt_key = if interrupt == "unbound" { "" } else { typo.keybindings.format_keys(interrupt, false) }
+    let pending = typo.working_indicator.framed(true)
+    hooks.stream.with { mut s => s.append_move(pending.clone()) }
+    // Working from the moment the message is sent, not from the first event.
+    typo.working_indicator.stop_key(sink.interrupt_key)
+    let shell = commands_allowed && prepared.is_none() && prompt.starts_with("!")
+    if shell { typo.freepi.checkpoints.settle() }
+    let message: Option<str> = if shell { .Some(typo.working_indicator.swap_message("Running")) } else { .None }
+    if (try typo.working_indicator.active(true)) is .Err(error) {
+        return (move agent, move sink, Turn { result: .Err(error.clone()), commands: [] })
+    }
+    // RPC uses the same handle to keep selection and session writes live while
+    // its worker owns the agent. The interactive turn needs exactly that.
+    let active = typo.world.CellAgentSelectionActiveRun.new(typo.agent.selection.ActiveRun.begin(mut agent))
+    let aside_mgr = agent.aside.clone()
+    let aside_ctx = agent.aside_runtime_context(.Some(active))
+    hooks.aside = .Some(aside_mgr.clone())
+    hooks.aside_ctx = .Some(aside_ctx.clone())
+    let known: Vec<str> = []
+    for c in agent.commands() {
+        if c.at("name").as_str() is .Some(name) { known.push(name.clone()) }
+    }
+    let live = LiveTurn {
+        active,
+        commands: agent.extension_commands().to_owned(),
+        queue,
+        cancel: sink.cancel.clone(),
+        draft: sink.draft_handle(),
+        hooks: hooks.clone(),
+        mode: sink.mode(),
+        external_editor: external.clone(),
+        system_prompt: agent.system_prompt_value(),
+        system_prompt_options: agent.system_prompt_options_public(),
+        trusted: agent.prompt_resources.trusted,
+        cache_mode: agent.settings.cache_warming_mode.clone(),
+        command_threads: typo.world.CellVecTypoRtJoinHandle.new([]),
+        known,
+        guides: agent.accepts_guide_command("/skill:guide"),
+    }
+    editor.set_turn(.Some(hooks.clone()))
+    editor.show_turn_prompt(prompt)
+    aside_mgr.spawn_turn_narrator(move aside_ctx, hooks.done)
+
+    let terminal = typo.terminal.ParentTerminal.capture()
+    terminal.publish()
+    let tx = typo.world.ChanTurnInputFinished.new()
+    let worker = typo.rt.spawn(typo.jobs.Job.TurnInput(Job.Prompt {
+        agent: Box.new(move agent),
+        sink: move sink,
+        prompt: move prompt,
+        images: move images,
+        prepared: move prepared,
+        shell,
+        view: hooks.clone(),
+        terminal: move terminal,
+        tx,
+    }))
+    let commands = drive(mut editor, hooks, external, live)
+    worker.join()
+    tx.close()
+    // The worker sends before it ends; a panic there ends the program, as a trap does.
+    let finished = match tx.recv() {
+        .Some(finished) => move finished
+        .None => worker_lost()
+    }
+    let Finished { agent: returned, sink: worker_sink, result } = move finished
+    let boxed = move returned
+    let agent = boxed.take()
+    let sink = move worker_sink
+    live.join_commands()
+    agent.settings.hide_thinking = hooks.hide_thinking.load()
+    sink.hide_thinking = agent.settings.hide_thinking
+    sink.hide_thinking_live = .None
+    agent.finish_rpc_run()
+    typo.editor.unpin_exit_notice()
+    editor.set_turn(.None)
+    hooks.finish()
+    aside_mgr.notify_turn_end()
+    // A turn that failed before it started never reports `agent_end`.
+    if (try typo.working_indicator.active(false)) is .Err(error) {
+        return (move agent, move sink, Turn { result: .Err(error.clone()), commands: [] })
+    }
+    if message is .Some(message) {
+        let _ = typo.working_indicator.swap_message(message)
+    }
+    let leftover = typo.working_indicator.framed(false)
+    hooks.stream.with { mut s => s.append_move(leftover.clone()) }
+    // A failed write must not bypass progress cleanup or lose queued commands.
+    let output: Result<(), typo.Error> = try editor.finish_turn_output(hooks)
+    let progress: Result<(), typo.Error> = try sink.frame_terminal_progress(false)
+    if result is .Ok(_) {
+        if output is .Err(error) {
+            result = .Err(error.clone())
+        } else if progress is .Err(error) {
+            result = .Err(error.clone())
+        }
+    }
+    // Hand the draft the turn kept alive to the idle editor, cursor included.
+    if !hooks.shutdown_requested() {
+        let remaining = queue.with { mut q => q.restore() }
+        hooks.draft.with { mut draft =>
+            let queued = std.mem.replace(mut draft.declined_prompts, [])
+            if hooks.cancel.aborted() {
+                queued.append_move(remaining.clone())
+            } else {
+                // The agent may have completed its last queue check just before Enter.
+                commands.append_move(remaining.clone())
+            }
+            editor.finish_turn_input(mut draft, std.text.join(queued, "\n\n"))
+        }
+    }
+    if installing { sink.queue = .None }
+    (move agent, move sink, Turn { result, commands })
+}
+
+/// Open the panel over the running turn. Returns changes to the draft.
+priv fn open_panel(mut editor: typo.editor.Editor, hooks: typo.turn_input.Hooks, live: LiveTurn, move target: Option<Result<(typo.interactive.panel.Section, typo.interactive.tasks.TaskFilter), typo.Error>>, before: str, after: str, mut commands: Vec<str>) -> Vec<typo.events.EditorChange> needs { typo.Sys } {
+    let asked: Option<(typo.interactive.panel.Section, typo.interactive.tasks.TaskFilter)> = match move target {
+        .None => Option.None
+        .Some(.Ok(pair)) => .Some(pair)
+        .Some(.Err(usage)) => {
+            editor.show_turn_error(typo.canvas.warning(usage.message))
+            return []
+        }
+    }
+    let .Some(source) = hooks.panel else { return [] }
+    let cost = live.active.with { mut active =>
+        active.journal.writer.with { mut session =>
+            typo.interactive.panel.source.Cost.of(session, { provider, model => active.cache_read_price(provider, model) })
+        }
+    }
+    // One total: the footer's. The panel adds the running agents back itself.
+    if editor.footer_cost() is .Some(total) {
+        let agents: Option<typo.json.Value> = match hooks.subagents {
+            .Some(s) => s.uncounted_usage(false)
+            .None => Option.None
+        }
+        let spent = match agents {
+            .Some(u) => u.at("cost").at("total").as_f64() ?? 0.0
+            .None => 0.0
+        }
+        cost.total = total - spent
+    }
+    let changes = typo.interactive.panel.open.live(source.clone(), move cost, asked, (before.clone(), after.clone()), mut commands)
+    editor.mark_viewport_dirty()
+    changes
+}
+
+/// Keep reading keys for the editor until the worker finishes.
+///
+/// Return local commands to dispatch once the agent is available.
+priv fn drive(mut editor: typo.editor.Editor, hooks: typo.turn_input.Hooks, external: str, live: LiveTurn) -> Vec<str> needs { typo.Sys } {
+    let commands: Vec<str> = []
+    let asked_to_leave = false
+    let held: Option<str> = Option.None
+    // It was open when this turn started, for example because a scheduled prompt was due.
+    let changes: Vec<typo.events.EditorChange> = if typo.interactive.panel.open.kept() {
+        open_panel(mut editor, hooks, live, .None, "", "", mut commands)
+    } else {
+        []
+    }
+    while true {
+        if hooks.finished() { break }
+        let read: Result<Option<str>, typo.Error> = try editor.read(std.mem.replace(mut changes, []), external, { => hooks.finished() }, { => (false, false) }, .None, { mut editor, move event, move before, move after =>
+            on_event(mut editor, hooks, live, move event, before, after, mut commands)
+        })
+        match read {
+            .Ok(.Some(input)) => {
+                let text = typo.text.trim(input)
+                // Any new input takes the exit warning off the screen, so it starts over.
+                let asked = false
+                if !text.is_empty() {
+                    asked = asked_to_leave
+                    asked_to_leave = false
+                }
+                let follow_up = editor.submitted_follow_up
+                // Extensions are dispatched immediately, even with Alt+Enter:
+                // upstream sends the submission through `session.prompt`, which
+                // checks extension commands before deciding to queue it.
+                text = typo.interactive.canonical_command(text)
+                if live.is_extension_command(text) {
+                    live.spawn_command(text)
+                    editor.add_history(text)
+                    hooks.clear_draft()
+                    continue
+                }
+                if !follow_up {
+                    if typo.interactive.reject_invalid_typo_command_args(text) is .Some(warning) {
+                        editor.show_turn_error(typo.canvas.warning(warning))
+                        editor.add_history(text)
+                        hooks.clear_draft()
+                        if hooks.finished() { break }
+                        continue
+                    }
+                }
+                if !follow_up {
+                    // Non-interrupting Aside shorthand (`? <question>`) or `/aside ...`
+                    let question = typo.text.trim(typo.text.strip_prefix(text, "? ") ?? "")
+                    if !question.is_empty() {
+                        if hooks.aside is .Some(aside) {
+                            if hooks.aside_ctx is .Some(ctx) { aside.ask_async(ctx.clone(), question.clone()) }
+                        }
+                        editor.add_history(text)
+                        hooks.clear_draft()
+                        if hooks.finished() { break }
+                        continue
+                    }
+                    let (cmd_name, cmd_arg) = typo.text.split_once(text, " ") ?? (text.clone(), "")
+                    if std.text.eq_ignore_ascii_case(cmd_name, "/aside") {
+                        if hooks.aside is .Some(aside) {
+                            if hooks.aside_ctx is .Some(ctx) { aside_command(mut editor, aside, ctx, cmd_arg) }
+                        }
+                        editor.add_history(text)
+                        hooks.clear_draft()
+                        if hooks.finished() { break }
+                        continue
+                    }
+                    if typo.interactive.panel.open.parse(text) is .Some(target) {
+                        editor.add_history(text)
+                        hooks.clear_draft()
+                        // After the cleared draft, so what the panel puts there stays.
+                        let put = open_panel(mut editor, hooks, live, .Some(target.clone()), "", "", mut commands)
+                        hooks.draft.with { mut d => d.changes.append_move(put.clone()) }
+                        continue
+                    }
+                }
+                if !follow_up && typo.interactive.exit_word(text) {
+                    // With agents or background commands running, leaving asks first, and
+                    // nothing stops until the answer: stopping the reply would end its agents.
+                    let agents = match hooks.subagents {
+                        .Some(s) => s.running_agents()
+                        .None => 0
+                    }
+                    let work = typo.interactive.running_work(agents, typo.background_shells.manager().running_count())
+                    if work.is_some() && !asked {
+                        asked_to_leave = true
+                        // No count: it would be wrong as soon as one of them finishes.
+                        typo.editor.pin_notice("Exiting now stops the agents and commands still running. Enter /quit again to exit, or keep working.")
+                        editor.add_history(text)
+                        hooks.clear_draft()
+                        continue
+                    }
+                    hooks.shutdown.store(true)
+                    hooks.cancel.abort()
+                    break
+                }
+                // Not a prompt: as a steering message /plan would expand and plan again.
+                // /connect and /disconnect are not in every `/` list: they wait like
+                // other commands and are answered there.
+                let words = typo.text.words(text)
+                let word = words.get_cloned(0) ?? ""
+                if typo.builtin_files.plan_off(text) || typo.text.trim(text) == "/plan"
+                    || (word == "/connect" || word == "/disconnect") && !has_name(live.known, word[1..word.len()].clone())
+                {
+                    live.write("Queued: $text. It runs when this reply ends.")
+                    commands.push(text.clone())
+                    editor.add_history(text)
+                    hooks.clear_draft()
+                    continue
+                }
+                if editor.commands.immediate_command(text) {
+                    // A built-in command with Alt+Enter is a follow-up prompt in
+                    // Pi. Enter runs it now, before the turn settles.
+                    if !follow_up {
+                        if text == "/new" || text == "/clear" {
+                            if hooks.subagents is .Some(subagents) {
+                                if subagents.has_running() { subagents.note_stopped_for_session_reset() }
+                                let _ = typo.rt.spawn(typo.jobs.Job.AbortSubagents(subagents.clone()))
+                            }
+                            hooks.cancel.abort()
+                            commands.push(text.clone())
+                            editor.add_history(text)
+                            hooks.clear_draft()
+                            break
+                        }
+                        // `/goal clear` must stop the goal now, not after the queued
+                        // goal turns finish.
+                        let clears = match typo.text.strip_prefix(text, "/goal ") {
+                            .Some(arg) => typo.tasks_loop.is_goal_clear(arg)
+                            .None => false
+                        }
+                        if clears {
+                            live.write(if editor.clear_goal() {
+                                "Goal cleared. Its task list is removed; the current reply finishes first."
+                            } else {
+                                typo.tasks_loop.NO_GOAL
+                            })
+                            editor.add_history(text)
+                            hooks.clear_draft()
+                            continue
+                        }
+                        if live.local(text) {
+                            editor.add_history(text)
+                            hooks.clear_draft()
+                            continue
+                        }
+                        // Say so, or the command looks lost until the turn ends.
+                        live.write("Queued: $text. It runs when this reply ends.")
+                        commands.push(text.clone())
+                        editor.add_history(text)
+                        hooks.clear_draft()
+                        continue
+                    }
+                }
+                let previous = std.mem.replace(mut held, Option.None)
+                if previous != .Some(text.clone()) {
+                    if mistyped(text, live.known, live.guides) is .Some((found, more)) {
+                        let message = found.clone()
+                        editor.add_history(text)
+                        hooks.clear_draft()
+                        if more {
+                            message.push(" Press Enter again to send it as a message.")
+                            // What was typed after it stays in the box to be corrected.
+                            hooks.draft.with { mut d => d.changes.push(typo.events.EditorChange.Set(text.clone())) }
+                            held = .Some(text.clone())
+                        }
+                        editor.show_turn_error(typo.canvas.warning(message))
+                        continue
+                    }
+                }
+                if hooks.cancel.aborted() || hooks.finished() {
+                    // Input submitted while the canceled stream unwinds belongs
+                    // to the next prompt, with a fresh cancellation token.
+                    commands.push(text.clone())
+                } else {
+                    hooks.push(text, follow_up)
+                }
+                hooks.clear_draft()
+                if hooks.finished() { break }
+            }
+            .Ok(.None) => {
+                if hooks.finished() { break }
+                // Ctrl+C twice: upstream shuts the session down.
+                hooks.shutdown.store(true)
+                hooks.cancel.abort()
+                break
+            }
+            .Err(_) => {
+                hooks.cancel.abort()
+                break
+            }
+        }
+    }
+    commands
+}
+
+/// `/aside ...` typed during a reply.
+priv fn aside_command(mut editor: typo.editor.Editor, aside: typo.aside.AsideManager, ctx: typo.aside.AsideRuntimeContext, cmd_arg: str) needs { typo.Sys } {
+    let arg = typo.text.trim(cmd_arg)
+    // `splitn(2, char::is_whitespace)`.
+    let cut = arg.len()
+    let after = arg.len()
+    let at: u64 = 0
+    for c in arg.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if std.text.is_whitespace(c) {
+            cut = at
+            after = next
+            break
+        }
+        at = next
+    }
+    let sub = std.text.ascii_lower_str(arg[0..cut].clone())
+    let rest = typo.text.trim(arg[after..arg.len()].clone())
+    if sub == "on" && rest.is_empty() {
+        aside.set_enabled(true)
+        aside.narrate_async(ctx.clone())
+    } else if sub == "off" && rest.is_empty() {
+        aside.set_enabled(false)
+    } else if sub == "clear" && rest.is_empty() {
+        aside.clear()
+    } else if (sub == "" || sub == "status") && rest.is_empty() {
+        aside.narrate_async(ctx.clone())
+    } else if sub == "interval" {
+        let parsed: Option<u64> = try std.num.parse_u64(rest)
+        match parsed {
+            .Some(secs) => {
+                aside.set_interval_secs(secs)
+                editor.show_status("Aside update interval set to ${aside.config().interval_secs}s.")
+            }
+            .None => editor.show_turn_error(typo.canvas.warning("Usage: /aside interval <seconds> (10..=120)"))
+        }
+    } else if sub == "model" {
+        editor.show_status("Run `/aside model` once this turn finishes to open the model picker.")
+    } else {
+        aside.ask_async(ctx.clone(), arg.clone())
+    }
+}
+
+/// The keys the editor hands back while a reply is streaming.
+priv fn on_event(mut editor: typo.editor.Editor, hooks: typo.turn_input.Hooks, live: LiveTurn, move event: typo.terminal.EditorEvent, before: str, after: str, mut commands: Vec<str>) -> Vec<typo.events.EditorChange> needs { typo.Sys } {
+    match move event {
+        .AbortTurn => {
+            if hooks.cancel.retry_pending() {
+                // Escape during a retry backoff only cancels that
+                // backoff, as upstream `abortRetry()` does. The turn
+                // then unwinds with "Retry cancelled"; the draft and
+                // cursor stay exactly as the editor shows them.
+                hooks.cancel.abort_retry()
+                return []
+            }
+            // With agents running, the first press only offers: the turn goes on.
+            if editor.escape_agents() == typo.editor.AgentEsc.Offer { return [] }
+            let restored = hooks.restore("$before$after")
+            hooks.cancel.abort()
+            let shells = typo.background_shells.manager().running_count()
+            if shells > 0 {
+                let what = if shells == 1 { "1 background command still running" } else { "$shells background commands still running" }
+                editor.show_status("$what. /shells stops it.")
+            }
+            match move restored {
+                .Some((change, _)) => [move change]
+                .None => []
+            }
+        }
+        .Dequeue => {
+            let restored = hooks.restore("$before$after")
+            let count = match restored {
+                .Some((_, count)) => count
+                .None => 0
+            }
+            editor.show_dequeue_status(count)
+            match move restored {
+                .Some((change, _)) => [move change]
+                .None => []
+            }
+        }
+        .RoomActivity | .DreamActivity => []
+        .PasteImage => {
+            match try typo.clipboard_image.paste_changes(before, after) {
+                .Ok(changes) => changes.clone()
+                .Err(error) => {
+                    editor.show_turn_error("Failed to paste from clipboard: ${error.display()}")
+                    []
+                }
+            }
+        }
+        .ToggleThinking => {
+            let hidden = !hooks.hide_thinking.load()
+            hooks.hide_thinking.store(hidden)
+            let _ = try typo.resources.update_global_settings({ mut s => s.put("hideThinkingBlock", hidden) })
+            typo.sound.play_max(typo.sound.Cue.Toggle)
+            editor.show_status(if hidden { "Thinking hidden (Ctrl+T to show)" } else { "Thinking shown (Ctrl+T to hide)" })
+            []
+        }
+        .ExpandTools => {
+            let expanded = hooks.transcript_display.with { mut display =>
+                display.expanded = !display.expanded
+                display.expanded
+            }
+            typo.sound.play_max(typo.sound.Cue.Toggle)
+            editor.show_status(if expanded {
+                "Tool details open for new calls; earlier ones open when the turn ends (Ctrl+O to close)"
+            } else {
+                "Tool details closed (Ctrl+O to open)"
+            })
+            []
+        }
+        .CycleThinking => {
+            live.cycle_thinking(mut editor)
+            []
+        }
+        .Debug => {
+            commands.push("/debug")
+            []
+        }
+        .SessionCommand(command) => {
+            if command == "/panel" {
+                open_panel(mut editor, hooks, live, typo.interactive.panel.open.parse("/panel"), before, after, mut commands)
+            } else {
+                []
+            }
+        }
+        // Fullscreen redraws come from the session after the turn;
+        // keep the frame stable while it streams.
+        _ => []
+    }
+}

@@ -1,0 +1,169 @@
+namespace typo.tool_history
+
+priv fn parsed(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            typo.json.Value.Null
+        }
+    }
+}
+
+priv fn call(id: str, name: str, args: str) -> typo.json.Value {
+    let function = typo.json.object()
+    function.put("name", name.clone())
+    function.put("arguments", args.clone())
+    let o = typo.json.object()
+    o.put("id", id.clone())
+    o.put("type", "function")
+    o.put("function", function)
+    o
+}
+
+priv fn tool_result(id: str, content: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("role", "tool")
+    o.put("tool_call_id", id.clone())
+    o.put("content", content.clone())
+    o
+}
+
+priv fn named_result(id: str) -> typo.json.Value {
+    let o = tool_result(id, "r")
+    o.put("name", "")
+    o
+}
+
+priv fn list(move items: Vec<typo.json.Value>) -> typo.json.Value { typo.json.Value.Array(items) }
+
+priv fn text_message(role: str, content: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("role", role.clone())
+    o.put("content", content.clone())
+    o
+}
+
+test "long_ids_stay_distinct_after_switching_model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let name = "mcp__atlassian_cloud_server__getJiraIssueRemoteIssueLinks"
+        let ids = ["${name}_1766000000000_1", "${name}_1766000000000_2"]
+        let assistant = parsed("{\"role\":\"assistant\",\"_sourceBlocks\":{\"api\":\"google-generative-ai\",\"provider\":\"google\",\"model\":\"gemini-2.5-pro\"}}")
+        assistant.put("tool_calls", list([call(ids[0], name, "{}"), call(ids[1], name, "{}")]))
+        let history = list([assistant, tool_result(ids[0], "a"), tool_result(ids[1], "b")])
+        for (api, provider) in [("anthropic-messages", "anthropic"), ("bedrock-converse-stream", "amazon-bedrock"), ("openai-responses", "github-copilot"), ("openai-completions", "openai")] {
+            let model = parsed("{\"id\":\"m\"}")
+            model.put("api", api.clone())
+            model.put("provider", provider.clone())
+            let out = prepare(history, model)
+            let first = out.idx(0).at("tool_calls").idx(0).at("id").value()
+            let second = out.idx(0).at("tool_calls").idx(1).at("id").value()
+            assert first != second
+            assert out.idx(1).at("tool_call_id").value() == first
+            assert out.idx(2).at("tool_call_id").value() == second
+        }
+    } }
+}
+
+test "malformed_calls_are_never_replayed_in_a_rejectable_form" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let model = parsed("{\"id\":\"m\",\"api\":\"openai-completions\",\"provider\":\"openrouter\"}")
+        // Empty name, empty id, duplicate id, broken arguments, orphan result, aborted call.
+        let first = parsed("{\"role\":\"assistant\",\"content\":\"\",\"_sourceBlocks\":{\"api\":\"openai-completions\",\"provider\":\"openrouter\",\"model\":\"m\",\"blocks\":[{\"type\":\"toolCall\",\"id\":\"a\",\"name\":\"\",\"arguments\":\"oops\"}]}}")
+        first.put("tool_calls", list([call("a", "", "{not json")]))
+        let second = text_message("assistant", "")
+        second.put("tool_calls", list([call("a", "read", "{}"), call("", "bash", "[1]")]))
+        let third = text_message("assistant", "")
+        third.put("tool_calls", list([call("z", "ls", "{}")]))
+        let history = list([
+            text_message("user", "go"),
+            named_result("nobody"),
+            first,
+            named_result("a"),
+            second,
+            named_result("a"),
+            named_result(""),
+            third,
+            text_message("user", "continue"),
+        ])
+        let out = prepare(history, model)
+        let ids = Set.new<str>()
+        let open: Vec<str> = []
+        for message in out.members() {
+            if message.at("role").is("tool") {
+                let id = message.at("tool_call_id").as_str() ?? ""
+                let at: Option<u64> = Option.None
+                for i in 0..open.len() { if at.is_none() && open[i] == id { at = .Some(i) } }
+                // A result without its call would leave `at` empty.
+                assert at is .Some(_)
+                if at is .Some(i) { let _ = try open.remove(i) }
+                assert !message.at("name").is("")
+                continue
+            }
+            assert open.is_empty()
+            for c in message.at("tool_calls").members() {
+                let id = c.at("id").as_str() ?? ""
+                assert !id.is_empty() && ids.insert(id.clone())
+                assert !(c.at("function").at("name").as_str() ?? "").is_empty()
+                assert parsed(c.at("function").at("arguments").as_str() ?? "").is_object()
+                open.push(id.clone())
+            }
+            for block in message.at("_sourceBlocks").at("blocks").members() {
+                assert !(block.at("name").as_str() ?? "").is_empty()
+                assert block.at("arguments").is_object()
+                assert block.at("id").value() == message.at("tool_calls").idx(0).at("id").value()
+            }
+        }
+        assert open.is_empty()
+    } }
+}
+
+test "same_model_ids_survive_and_system_updates_follow_all_results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let model = parsed("{\"id\":\"m\",\"api\":\"anthropic-messages\",\"provider\":\"test\"}")
+        let source = parsed("{\"model\":\"m\",\"api\":\"anthropic-messages\",\"provider\":\"test\"}")
+        let id = "some/😀|call"
+        let assistant = parsed("{\"role\":\"assistant\"}")
+        assistant.put("_sourceBlocks", source.clone())
+        let entry = parsed("{\"function\":{\"name\":\"read\"}}")
+        entry.put("id", id.clone())
+        assistant.put("tool_calls", list([entry]))
+        let history = list([
+            assistant,
+            text_message("system", "updated instructions"),
+            tool_result(id, "answer"),
+            text_message("user", "continue"),
+        ])
+        let same = prepare(history, model)
+        assert same.idx(0).at("tool_calls").idx(0).at("id").is(id)
+        assert same.idx(1).at("tool_call_id").is(id)
+        assert same.idx(2).at("content").is("updated instructions")
+        assert same.len() == history.len()
+        let other = model.clone()
+        other.put("id", "other")
+        let cross = prepare(history, other)
+        assert cross.idx(0).at("tool_calls").idx(0).at("id").is("some____call")
+        assert cross.idx(1).at("tool_call_id").is("some____call")
+        assert cross.len() == history.len()
+    } }
+}
+
+test "the_next_message_says_which_calls_never_ran" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let reply = parsed("{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"1\",\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}},{\"type\":\"toolCall\",\"id\":\"2\",\"name\":\"write\",\"arguments\":{\"path\":\"b.txt\"}}]}}")
+        let result = parsed("{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"1\",\"isError\":false}}")
+        let note = unrun_note([result.clone(), reply.clone()])
+        assert note is .Some(_)
+        if note is .Some(n) {
+            let said = n.at("content").as_str() ?? ""
+            assert said.contains("write b.txt") && !said.contains("a.txt")
+        }
+        let shell = parsed("{\"type\":\"message\",\"message\":{\"role\":\"bashExecution\",\"command\":\"ls\"}}")
+        let other = parsed("{\"type\":\"custom_message\",\"customType\":\"extension\",\"content\":\"x\"}")
+        assert unrun_note([other.clone(), shell.clone(), result.clone(), reply.clone()]) is .Some(_)
+        let given = parsed("{\"type\":\"custom_message\",\"customType\":\"unrun-calls\",\"content\":\"x\"}")
+        assert unrun_note([shell.clone(), given.clone(), result.clone(), reply.clone()]) is .None
+        let user = parsed("{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}")
+        assert unrun_note([user.clone(), reply.clone()]) is .None
+    } }
+}

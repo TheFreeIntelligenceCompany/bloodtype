@@ -1,0 +1,113 @@
+namespace typo.trigger
+
+priv fn request(body: str) -> Request {
+    let query: Map<str, str> = Map.new()
+    query.insert("env", "prod")
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-github-event", "push")
+    Request { method: "POST", path: "/trigger/x", query, headers, body: std.bytes.of_str(body) }
+}
+
+priv fn hex(key: Vec<u8>, data: str) -> str needs { typo.Sys } {
+    typo.bus.hex_encode(typo.bus.hmac_sha256(key, std.bytes.of_str(data)).to_vec())
+}
+
+test "hmac_matches_the_published_test_vectors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // RFC 4231, test cases 1 and 2.
+        assert hex(Vec.filled<u8>(20, 0x0b), "Hi There") == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        assert hex(std.bytes.of_str("Jefe"), "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        // A key longer than the block size is hashed first (RFC 4231, test case 6).
+        assert hex(Vec.filled<u8>(131, 0xaa), "Test Using Larger Than Block-Size Key - Hash Key First") == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    } }
+}
+
+test "templates_fill_from_the_body_headers_and_query" {
+    let r = request("{\"service\":\"api\",\"result\":{\"ok\":false,\"items\":[{\"id\":7}]},\"n\":3}")
+    let out = render("{{body.service}} ok={{ body.result.ok }} id={{body.result.items.0.id}} n={{body.n}} ev={{header.X-GitHub-Event}} env={{query.env}} gone=[{{body.nope}}]", r)
+    assert out == "api ok=false id=7 n=3 ev=push env=prod gone=[]"
+    assert render("all: {{body}}", r).contains("\"service\": \"api\"")
+    assert render("raw: {{body}}", request("plain text")) == "raw: plain text"
+    assert render("open {{ never closed", r) == "open {{ never closed"
+}
+
+priv fn set_var(name: str, value: str) needs { typo.rt.Rt } {
+    typo.rt.with_world { mut w => w.env.insert(name.clone(), value.clone()) }
+}
+
+priv fn loaded() -> Vec<Trigger> needs { typo.Sys } {
+    let got = try load()
+    assert got is .Ok(_)
+    match move got { .Ok(all) => all, .Err(_) => [] }
+}
+
+/// `add` reads and writes the trigger list and the vault, both located through the agent
+/// directory's environment. The Rust test runs in a child process with a private agent dir;
+/// here each test has its own environment, so it is set directly.
+test "re_adding_a_trigger_keeps_its_credentials" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-trigger-readd-${typo.rt.Posix.getpid()}-${typo.rt.Instant.now().ns}")
+        set_var("TYPO_AGENT_DIR", dir)
+        assert (try add(["t1", "hi"])) is .Ok(_)
+        let first = loaded()
+        let secret = ""
+        for t in first { if t.name == "t1" { secret = t.token_secret.clone() ?? "" } }
+        assert !secret.is_empty()
+        let token = secret_value(secret) ?? ""
+        assert !token.is_empty()
+        assert (try add(["t1", "other"])) is .Ok(_)
+        let all = loaded()
+        assert all.len() == 1
+        let updated = all[0].clone()
+        assert updated.prompt == "other"
+        assert updated.token_secret == .Some(secret.clone())
+        assert secret_value(secret) == .Some(token.clone())
+        // Explicit secret flags still take effect on a re-add.
+        assert (try typo.secret_command.store("MY_OWN_TOKEN", "synthetic-test-token")) is .Ok(_)
+        assert (try add(["t1", "third", "--token-secret", "MY_OWN_TOKEN"])) is .Ok(_)
+        assert loaded()[0].token_secret == .Some("MY_OWN_TOKEN")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+priv fn vault(name: str) -> Option<str> { if name == "SECRET" { .Some("s3cret") } else { .None } }
+
+priv fn trigger(token: Option<str>, hmac: Option<str>) -> Trigger {
+    Trigger { name: "x", prompt: "p", token_secret: token.clone(), hmac_secret: hmac.clone(), cwd: "/", model: .None, permission_mode: "read-only", tools: .None, timeout_secs: 1 }
+}
+
+priv fn allowed(t: Trigger, r: Request) -> bool needs { typo.Sys } { authorized(t, r, { n: str => vault(n) }) }
+
+test "credentials_are_checked_and_a_trigger_without_any_is_never_open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let r = request("{}")
+        assert !allowed(trigger(.Some("SECRET"), .None), r)
+        r.headers.insert("authorization", "Bearer wrong")
+        assert !allowed(trigger(.Some("SECRET"), .None), r)
+        r.headers.insert("authorization", "Bearer s3cret")
+        assert allowed(trigger(.Some("SECRET"), .None), r)
+        // An unset secret never matches.
+        assert !allowed(trigger(.Some("MISSING"), .None), r)
+        // No credentials configured.
+        assert !allowed(trigger(.None, .None), r)
+        let signed = request("{\"a\":1}")
+        signed.headers.insert("x-hub-signature-256", "sha256=${hex(std.bytes.of_str("s3cret"), "{\"a\":1}")}")
+        assert allowed(trigger(.None, .Some("SECRET")), signed)
+        signed.body = std.bytes.of_str("{\"a\":2}")
+        // The body changed after signing.
+        assert !allowed(trigger(.None, .Some("SECRET")), signed)
+    } }
+}
+
+test "names_and_constant_time_comparison" {
+    let long = ""
+    for _i in 0..65 { long.push("a") }
+    assert valid_name("deploy-1_x") && !valid_name("a/b") && !valid_name("") && !valid_name(long)
+    assert typo.bus.constant_time_eq(std.bytes.of_str("abc"), std.bytes.of_str("abc")) && !typo.bus.constant_time_eq(std.bytes.of_str("abc"), std.bytes.of_str("abd")) && !typo.bus.constant_time_eq(std.bytes.of_str("abc"), std.bytes.of_str("abcd"))
+}
+
+test "systemd_words_are_quoted_and_do_not_expand" {
+    assert typo.trigger.r#service.systemd_quote("/usr/bin/typo") == "\"/usr/bin/typo\""
+    assert typo.trigger.r#service.systemd_quote("a b\"c\\d") == "\"a b\\\"c\\\\d\""
+    assert typo.trigger.r#service.systemd_quote("/home/100%/$$HOME") == "\"/home/100%%/$$$$HOME\""
+}

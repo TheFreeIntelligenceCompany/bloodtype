@@ -1,11 +1,267 @@
+/// Pi 1.0 tool-call ID conversion and repair for provider request histories.
 namespace typo.tool_history
 
-pub fn short_hash(id: str) -> str needs { typo.Sys } { typo.todo() }
+priv fn base36(value: u32) -> str {
+    let digits: Vec<str> = []
+    let rest = value
+    while true {
+        let d = (rest % 36).to_u64()
+        digits.push("0123456789abcdefghijklmnopqrstuvwxyz"[d..d + 1].clone())
+        rest /= 36
+        if rest == 0 { break }
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(digits[i])
+    }
+    out
+}
+
+/// The UTF-16 code units of `text`, as JavaScript sees it.
+priv fn utf16_units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let u: u32 = c
+        if u < 0x10000 { out.push(u) } else {
+            out.push(0xd800 + (u - 0x10000) / 0x400)
+            out.push(0xdc00 + (u - 0x10000) % 0x400)
+        }
+    }
+    out
+}
+
+priv fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c < 0x10000 { 1 } else { 2 } }
+    n
+}
+
+priv fn mix(a: u32, b: u32) -> u32 {
+    (a ^ (a >> 16)).wrapping_mul(2246822507) ^ (b ^ (b >> 13)).wrapping_mul(3266489909)
+}
+
+// Matches Pi's shortHash, including JavaScript's UTF-16 code units and 32-bit arithmetic.
+pub fn short_hash(id: str) -> str needs { typo.Sys } {
+    let first: u32 = 0xdeadbeef
+    let second: u32 = 0x41c6ce57
+    for unit in utf16_units(id) {
+        first = (first ^ unit).wrapping_mul(2654435761)
+        second = (second ^ unit).wrapping_mul(1597334677)
+    }
+    first = mix(first, second)
+    second = mix(second, first)
+    "${base36(second)}${base36(first)}"
+}
+
+priv fn ascii_alnum(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+priv fn safe_chars(id: str) -> str {
+    let out = ""
+    for unit in utf16_units(id) {
+        if unit < 128 && (ascii_alnum(unit) || unit == '_' || unit == '-') { out.push(std.text.from_scalar(std.text.Char(unit))) } else { out.push("_") }
+    }
+    out
+}
+
+/// The first `limit` characters; `safe_chars` output is ASCII, so these are bytes.
+priv fn head(text: str, limit: u64) -> str {
+    if text.len() <= limit { text.clone() } else { text[0..limit].clone() }
+}
+
+/// `sent` cut to `limit`, ending in a hash of the whole id when cut, so two
+/// ids that only differ at the end stay two ids.
+priv fn fit(move sent: str, limit: u64, id: str) -> str needs { typo.Sys } {
+    if utf16_len(sent) <= limit { return sent }
+    let hash = head(short_hash(id), 8)
+    let take = limit - hash.len() - 1
+    // A pair that the limit would split is left out whole.
+    let kept = ""
+    let used: u64 = 0
+    for c in sent.chars() {
+        let width: u64 = if c < 0x10000 { 1 } else { 2 }
+        if used + width > take { break }
+        used += width
+        kept.push_char(c)
+    }
+    "${kept}_$hash"
+}
+
+priv fn part(s: str) -> str needs { typo.Sys } {
+    let cut = fit(safe_chars(s), 64, s)
+    let underscore: u8 = '_'
+    let end = cut.len()
+    while end > 0 && cut.byte(end - 1) == underscore { end -= 1 }
+    cut[0..end].clone()
+}
+
+priv fn normalize(id: str, model: typo.json.Value, source: typo.json.Value) -> str needs { typo.Sys } {
+    if typo.responses.uses_api(model) {
+        let provider = model.at("provider").as_str() ?? ""
+        if provider == "openai" || provider == "openai-codex" || provider == "opencode" || provider == "azure-openai-responses" {
+            if typo.text.split_once(id, "|") is .Some((call, item)) {
+                let sent = if source.at("api").value() != model.at("api").value() || source.at("provider").value() != model.at("provider").value() {
+                    "fc_${short_hash(item)}"
+                } else if !item.starts_with("fc_") {
+                    part("fc_$item")
+                } else {
+                    part(item)
+                }
+                return "${part(call)}|$sent"
+            }
+        }
+        return part(id)
+    }
+    if typo.google.uses_api(model) && !typo.google.requires_id(model.at("id").as_str() ?? "") { return id.clone() }
+    let api = model.at("api").as_str() ?? ""
+    if api == "anthropic-messages" || api == "bedrock-converse-stream" || api == "google-generative-ai" || api == "google-vertex" {
+        return fit(safe_chars(id), 64, id)
+    }
+    if typo.text.split_once(id, "|") is .Some((call_part, item_part)) {
+        let call = head(safe_chars(call_part), 41)
+        let item = head(safe_chars(item_part), 41)
+        let combined = if item.is_empty() { call.clone() } else { "${call}_$item" }
+        if combined.len() <= 40 { return combined }
+        let hash = head(short_hash(id), 8)
+        return "${head(call, 39 - hash.len())}_$hash"
+    }
+    if model.at("provider").is("openai") { return fit(id.clone(), 40, id) }
+    id.clone()
+}
+
+priv fn tool_name(name: typo.json.Value, model: typo.json.Value) -> str needs { typo.Sys } {
+    // Google also accepts '.' and ':' in names; the other APIs do not.
+    let google = typo.google.uses_api(model)
+    let limit: u64 = if google { 128 } else { 64 }
+    let out = ""
+    for c in (name.as_str() ?? "").chars() {
+        if out.len() >= limit { break }
+        let u: u32 = c
+        if ascii_alnum(u) || u == '_' || u == '-' || google && (u == '.' || u == ':') {
+            out.push(std.text.from_scalar(c))
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "invalid_tool" } else { out }
+}
+
+/// A call still waiting for a result.
+priv struct Open { recorded: str, id: str, name: str }
 
 /// A model can stream a call no provider accepts back (empty name, empty or
 /// repeated id, broken arguments), and it stays in the session for good. Every
 /// request is repaired here, so such a session keeps working and resumes.
-pub fn repair(history: typo.json.Value, model: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn repair(history: typo.json.Value, model: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let changed = false
+    let seen = Set.new<str>()
+    let open: Vec<Open> = []
+    let output: Vec<typo.json.Value> = []
+    for message in history.members() {
+        let wire = message.to_owned()
+        match message.at("role").as_str() ?? "" {
+            "assistant" => {
+                open.clear()
+                let index: u64 = 0
+                for call in message.at("tool_calls").members() {
+                    let recorded = call.at("id").as_str() ?? ""
+                    // Responses IDs are "call|item" and only the call half is
+                    // sent, so that half must be unique there.
+                    let head_part = recorded.clone()
+                    let item = ""
+                    if (try recorded.find("|")) is .Ok(at) && typo.responses.uses_api(model) {
+                        head_part = recorded[0..at].clone()
+                        item = recorded[at..recorded.len()].clone()
+                    }
+                    let base = if head_part.is_empty() { "call_repair" } else { head_part }
+                    let unique = base.clone()
+                    let copy: u64 = 1
+                    while !seen.insert(unique.clone()) {
+                        copy += 1
+                        unique = "${base}_$copy"
+                    }
+                    let id = "$unique$item"
+                    let function = call.at("function")
+                    let name = tool_name(function.at("name").value(), model)
+                    let object = match function.at("arguments").as_str() {
+                        .Some(a) => (try typo.json.parse(a)) is .Ok(v) && v.is_object()
+                        .None => false
+                    }
+                    if !call.at("id").is(id) {
+                        wire.edit("tool_calls") { mut calls => calls.edit_at(index) { mut c => c.put("id", id.clone()) } }
+                        changed = true
+                    }
+                    if !function.at("name").is(name) {
+                        wire.edit("tool_calls") { mut calls => calls.edit_at(index) { mut c =>
+                            c.edit("function") { mut f => f.put("name", name.clone()) }
+                        } }
+                        changed = true
+                    }
+                    if !object {
+                        wire.edit("tool_calls") { mut calls => calls.edit_at(index) { mut c =>
+                            c.edit("function") { mut f => f.put("arguments", "{}") }
+                        } }
+                        changed = true
+                    }
+                    open.push(Open { recorded, id, name })
+                    index += 1
+                }
+                if wire.at("_sourceBlocks").at("blocks").is_array() {
+                    let next: u64 = 0
+                    wire.edit("_sourceBlocks") { mut source => source.edit("blocks") { mut blocks =>
+                        blocks.edit_each { mut block =>
+                            if block.at("type").is("toolCall") && next < open.len() {
+                                let id = open[next].id.clone()
+                                let name = open[next].name.clone()
+                                next += 1
+                                if !block.at("id").is(id) || !block.at("name").is(name) {
+                                    block.put("id", id)
+                                    block.put("name", name)
+                                    changed = true
+                                }
+                                if !block.at("arguments").is_object() {
+                                    block.put("arguments", typo.json.object())
+                                    changed = true
+                                }
+                            }
+                        }
+                    } }
+                }
+            }
+            "tool" => {
+                let recorded = message.at("tool_call_id").as_str() ?? ""
+                let found: Option<u64> = Option.None
+                for i in 0..open.len() {
+                    if recorded.is_empty() || open[i].recorded == recorded {
+                        found = .Some(i)
+                        break
+                    }
+                }
+                let .Some(at) = found else {
+                    // A result without its call is rejected by every provider.
+                    changed = true
+                    continue
+                }
+                let id = open[at].id.clone()
+                let name = open[at].name.clone()
+                let _ = try open.remove(at)
+                if !message.at("tool_call_id").is(id) {
+                    wire.put("tool_call_id", id)
+                    changed = true
+                }
+                if message.has_key("name") && !message.at("name").is(name) {
+                    wire.put("name", name)
+                    changed = true
+                }
+            }
+            "user" => open.clear()
+            _ => {}
+        }
+        output.push(wire)
+    }
+    if changed { typo.json.Value.Array(output) } else { history.clone() }
+}
 
 pub struct Pending {
     active: bool
@@ -13,9 +269,136 @@ pub struct Pending {
     held_system: Vec<typo.json.Value>
 }
 
-pub fn prepare(history: typo.json.Value, model: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+priv fn Pending.close(mut this: Pending, mut output: Vec<typo.json.Value>) {
+    for (id, name) in std.mem.replace(mut this.calls, []) {
+        let result = typo.json.object()
+        result.put("role", "tool")
+        result.put("tool_call_id", id.clone())
+        result.put("name", name.clone())
+        result.put("content", "No result provided")
+        result.put("is_error", true)
+        output.push(result)
+    }
+    this.active = false
+    output.append_move(std.mem.replace(mut this.held_system, []))
+}
+
+pub fn prepare(history: typo.json.Value, model: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    convert(repair(history, model), model)
+}
+
+priv fn convert(move history: typo.json.Value, model: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let called = false
+    for m in history.members() { if !m.at("tool_calls").is_empty() { called = true } }
+    if !called { return history }
+
+    let mapped: Map<str, str> = Map.new()
+    let mistral_ids: Map<str, str> = Map.new()
+    let pending = Pending { active: false, calls: [], held_system: [] }
+    let output: Vec<typo.json.Value> = []
+    for message in history.members() {
+        let wire = message.to_owned()
+        match message.at("role").as_str() ?? "" {
+            "assistant" => {
+                pending.close(mut output)
+                pending.active = !message.at("tool_calls").is_empty()
+                let source = message.at("_sourceBlocks").value()
+                let same = source.at("provider").value() == model.at("provider").value()
+                    && source.at("model").value() == model.at("id").value()
+                    && source.at("api").value() == model.at("api").value()
+                let index: u64 = 0
+                for call in message.at("tool_calls").members() {
+                    let at = index
+                    index += 1
+                    let .Some(id) = call.at("id").as_str() else { continue }
+                    let new_id = if same {
+                        id.clone()
+                    } else if model.at("api").is("mistral-conversations") {
+                        let attempt: u64 = 0
+                        loop {
+                            let candidate = typo.mistral.call_id(id, attempt)
+                            if (mistral_ids.lookup(candidate) ?? id.clone()) == id {
+                                mistral_ids.insert(candidate.clone(), id.clone())
+                                break candidate
+                            }
+                            attempt += 1
+                        }
+                    } else {
+                        normalize(id, model, source)
+                    }
+                    if new_id != id {
+                        wire.edit("tool_calls") { mut calls => calls.edit_at(at) { mut c => c.put("id", new_id.clone()) } }
+                        mapped.insert(id.clone(), new_id.clone())
+                    }
+                    pending.calls.push((new_id, call.at("function").at("name").value()))
+                }
+                if wire.at("_sourceBlocks").at("blocks").is_array() && !same {
+                    wire.edit("_sourceBlocks") { mut s => s.edit("blocks") { mut blocks =>
+                        blocks.edit_each { mut block =>
+                            if block.at("type").is("toolCall") && block.at("id").as_str() is .Some(old) {
+                                if mapped.lookup(old) is .Some(id) { block.put("id", id) }
+                            }
+                        }
+                    } }
+                }
+            }
+            "tool" => {
+                if wire.at("tool_call_id").as_str() is .Some(old) {
+                    if mapped.lookup(old) is .Some(id) { wire.put("tool_call_id", id) }
+                }
+                pending.calls.retain { call => !wire.at("tool_call_id").is(call.0) }
+            }
+            "system" => {
+                if pending.active {
+                    pending.held_system.push(wire)
+                    continue
+                }
+            }
+            "user" => pending.close(mut output)
+            _ => {}
+        }
+        output.push(wire)
+    }
+    pending.close(mut output)
+    typo.json.Value.Array(output)
+}
 
 /// The hidden note the next message carries when Typo closed, or crashed, before tool calls finished.
 /// The request itself only gets "No result provided" for them, which a model reads as done.
-pub fn unrun_note(move newest_first: Vec<typo.json.Value>) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
-
+pub fn unrun_note(move newest_first: Vec<typo.json.Value>) -> Option<typo.json.Value> needs { typo.Sys } {
+    let answered: Vec<typo.json.Value> = []
+    // As in `Session::cut_off_note`: `!cmd`, /undo or an extension's message is not a new request.
+    for entry in newest_first {
+        let relevant = match entry.at("type").as_str() ?? "" {
+            "message" => {
+                let role = entry.at("message").at("role").as_str() ?? ""
+                role == "user" || role == "assistant" || role == "toolResult"
+            }
+            "custom_message" => entry.at("customType").is("unrun-calls")
+            _ => false
+        }
+        if !relevant { continue }
+        let message = entry.at("message")
+        if message.at("role").is("toolResult") {
+            answered.push(message.at("toolCallId").value())
+        } else if message.at("role").is("assistant") && message.at("stopReason").is("toolUse") {
+            let unrun: Vec<str> = []
+            for call in message.at("content").members() {
+                if !call.at("type").is("toolCall") || answered.contains(call.at("id").value()) { continue }
+                let arguments = call.at("arguments")
+                let what = arguments.at("path").as_str() ?? arguments.at("command").as_str() ?? ""
+                unrun.push("${call.at("name").as_str() ?? "tool"} $what")
+            }
+            if unrun.is_empty() { return .None }
+            let content = "Note from Typo, not written by the user: Typo closed before these tool calls finished, so there is no result for them. Each may have run, fully or part way: ${std.text.join(unrun, "; ")}. Check what happened before running any of them again."
+            let note = typo.json.object()
+            note.put("customType", "unrun-calls")
+            note.put("display", false)
+            note.put("content", content)
+            return .Some(note)
+        } else {
+            return .None
+        }
+    }
+    .None
+}
