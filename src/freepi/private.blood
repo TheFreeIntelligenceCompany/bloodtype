@@ -1,25 +1,279 @@
 namespace typo.freepi.private
 
-// TODO const BRIDGE: str = concat ! ("const nacl = (() => { const module = { exports: {} };\n" , include_str ! ("../../vendor/tweetnacl/nacl-fast.js") , "\nreturn module.exports; })();\n"
+/// The text of Rust's `BRIDGE`, which the provider transport writes to a private file.
+pub fn bridge() -> str {
+    let out = "const nacl = (() => { const module = { exports: {} };\n"
+    out.push(typo.assets.VENDOR_TWEETNACL_NACL_FAST_JS)
+    out.push("\nreturn module.exports; })();\n")
+    out.push(typo.assets.SRC_FREEPI_TIMP_UPSTREAM_JS)
+    out.push("\n")
+    out.push(typo.assets.SRC_FREEPI_TIMP_BRIDGE_CJS)
+    out
+}
 
-/// The text of `BRIDGE` above, which the provider transport writes to a private file.
-pub fn bridge() -> str { typo.todo() }
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 32 || (c >= 127 && c <= 159) { return true } }
+    false
+}
 
-pub fn valid_target(target: typo.json.Value, id: str) -> bool needs { typo.Sys } { typo.todo() }
+/// `url.domain()`: `None` for an IPv4 or IPv6 host. `std.url.parse` has already normalised IPv4.
+priv fn domain_of(host: str) -> Option<str> {
+    if host.is_empty() || host.starts_with("[") { return .None }
+    let labels = host.split(".")
+    let last = labels.len() - 1
+    if last > 0 && labels[last].is_empty() { last -= 1 }
+    let numeric = !labels[last].is_empty()
+    for b in std.bytes.of_str(labels[last]) { if !std.text.is_ascii_digit(b) { numeric = false } }
+    if numeric { .None } else { .Some(host.clone()) }
+}
 
-pub fn catalog_models(base: str, info: typo.freepi.api.ClientVersionResponse) -> Vec<typo.json.Value> needs { typo.Sys } { typo.todo() }
+priv fn trim_end_byte(s: str, c: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == c { end -= 1 }
+    s[..end].clone()
+}
 
-pub fn configured_model(base: str) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+priv fn endpoint(raw: str) -> Option<str> {
+    let .Ok(url) = try std.url.parse(raw) else { return .None }
+    let .Some(domain) = domain_of(url.host) else { return .None }
+    let domain = trim_end_byte(domain, '.')
+    let banned = false
+    for suffix in [".local", ".internal", ".localhost", ".test"] { if domain.ends_with(suffix) { banned = true } }
+    if raw.len() > 2048
+        || has_control(raw)
+        || url.scheme != "https"
+        || !url.username().is_empty()
+        || !url.password().is_empty()
+        || url.query.is_some()
+        || url.fragment.is_some()
+        || !domain.contains(".")
+        || banned
+    {
+        return .None
+    }
+    .Some(trim_end_byte(url.href(), '/'))
+}
 
-pub fn require_route(provider: str, model: str, descriptor: typo.json.Value, url: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn measurement(value: typo.json.Value, bytes: u64) -> Option<str> {
+    let .Some(s) = value.as_str() else { return .None }
+    let hex: str = if s.starts_with("0x") || s.starts_with("0X") { s[2..].clone() } else { s.clone() }
+    if hex.len() != bytes * 2 { return .None }
+    for b in std.bytes.of_str(hex) { if !std.text.is_ascii_hexdigit(b) { return .None } }
+    .Some(hex)
+}
 
-pub fn input(connection: typo.connection.Connection, request: typo.json.Value, account: str) -> (str, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn optional_pins() -> Vec<(str, str)> {
+    [
+        ("expectedRtmr0", "timp_expected_rtmr0"),
+        ("expectedRtmr1", "timp_expected_rtmr1"),
+        ("expectedRtmr2", "timp_expected_rtmr2"),
+    ]
+}
 
+priv fn valid_pins(pins: typo.json.Value) -> bool {
+    if !pins.is_array() || pins.len() < 1 || pins.len() > 128 { return false }
+    for pin in pins.members() { if measurement(pin, 48).is_none() { return false } }
+    true
+}
+
+pub fn valid_target(target: typo.json.Value, id: str) -> bool needs { typo.Sys } {
+    if id.is_empty() || id.len() > 256 || has_control(id) || !target.at("modelId").is(id) { return false }
+    let .Some(enclave) = target.at("enclaveUrl").as_str() else { return false }
+    if endpoint(enclave).is_none() || !target.at("streamSupported").is_boolean() { return false }
+    for key in ["expectedMrtd", "expectedRtmr3"] { if !valid_pins(target.at(key).value()) { return false } }
+    for (key, _) in optional_pins() {
+        if !target.at(key).is_null() && !valid_pins(target.at(key).value()) { return false }
+    }
+    true
+}
+
+priv fn catalog_entry(base: str, info: typo.freepi.api.ClientVersionResponse, m: typo.freepi.api.CatalogModel) -> Option<typo.json.Value> needs { typo.Sys } {
+    let found: Option<typo.json.Value> = Option.None
+    for raw in info.raw.at("models").members() {
+        if raw.at("id").is(m.id) && raw.at("section").is("private") && !(raw.at("unavailable").as_bool() ?? false) {
+            found = .Some(raw.to_owned())
+            break
+        }
+    }
+    let .Some(raw) = found else { return .None }
+    let .Some(enclave) = raw.at("timp_enclave_url").as_str() else { return .None }
+    let .Some(enclave) = endpoint(enclave) else { return .None }
+    let target = typo.json.object()
+    target.put("modelId", m.id.clone())
+    target.put("enclaveUrl", enclave)
+    target.put("expectedMrtd", raw.at("timp_expected_mrtd").value())
+    target.put("expectedRtmr3", raw.at("timp_expected_rtmr3").value())
+    target.put("streamSupported", raw.at("timp_stream_supported").as_bool() ?? false)
+    for (key, field) in optional_pins() {
+        let pins = raw.at(field).value()
+        if !(pins.is_null() || (pins.is_array() && pins.is_empty())) { target.put(key, pins.clone()) }
+    }
+    if !valid_target(target, m.id) { return .None }
+    let entry = typo.freepi.catalog.catalog_model_to_json(typo.freepi.PRIVATE_PROVIDER_ID, base, m)
+    entry.put("freepiTimp", target.clone())
+    .Some(entry)
+}
+
+pub fn catalog_models(base: str, info: typo.freepi.api.ClientVersionResponse) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let out: Vec<typo.json.Value> = []
+    for m in info.models {
+        let private = match m.section { .Some(s) => s == "private", .None => false }
+        if !private || m.unavailable { continue }
+        if catalog_entry(base, info, m) is .Some(entry) { out.push(entry.clone()) }
+    }
+    out
+}
+
+priv fn setting(name: str) -> Option<str> needs { typo.Sys } {
+    let .Some(s) = typo.rt.var(name) else { return .None }
+    let s = typo.text.trim(s)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn list(key: str) -> typo.json.Value needs { typo.Sys } {
+    let items: Vec<str> = []
+    for s in (setting(key) ?? "").split(",") {
+        let s = typo.text.trim(s)
+        if !s.is_empty() { items.push(s) }
+    }
+    typo.json.array(items)
+}
+
+pub fn configured_model(base: str) -> Option<typo.json.Value> needs { typo.Sys } {
+    let model = setting("FREEPI_TIMP_MODEL") ?? "Jaython/Qwen4-35B-A3B-FP8-Uncensored"
+    let .Some(enclave) = setting("FREEPI_TIMP_ENCLAVE_URL") else { return .None }
+    let o = typo.json.object()
+    o.put("id", model)
+    o.put("section", "private")
+    o.put("timp_enclave_url", enclave)
+    for n in ["mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3"] {
+        o.put("timp_expected_$n", list("FREEPI_TIMP_EXPECTED_${std.text.ascii_upper_str(n)}"))
+    }
+    let stream = match setting("FREEPI_TIMP_STREAM") { .Some(s) => s == "1", .None => false }
+    o.put("timp_stream_supported", stream)
+    let body = typo.json.object()
+    let models: Vec<typo.json.Value> = [o.clone()]
+    body.put("models", typo.json.array(models))
+    let info = typo.freepi.api.parse_client_version(body.clone())
+    let found = catalog_models(base, info)
+    (try found.pop()).ok()
+}
+
+pub fn require_route(provider: str, model: str, descriptor: typo.json.Value, url: str) needs { typo.Sys } fails { typo.Error } {
+    if provider == typo.freepi.PRIVATE_PROVIDER_ID {
+        let base = typo.freepi.completions_base_url(typo.freepi.base_url())
+        if !descriptor.at("api").is("openai-completions")
+            || !descriptor.at("provider").is(typo.freepi.PRIVATE_PROVIDER_ID)
+            || !descriptor.at("id").is(model)
+            || !valid_target(descriptor.at("freepiTimp").value(), model)
+            || endpoint(base).is_none()
+            || url != "$base/chat/completions"
+        {
+            fail typo.Error.new("Private FreePi requires a pinned model and the configured HTTPS endpoint. Refresh the catalog or select another model.")
+        }
+    } else if !descriptor.at("freepiTimp").is_null() {
+        fail typo.Error.new("A private FreePi model cannot use a public provider.")
+    }
+}
+
+priv fn upstream_token(url: str, move explicit: Option<str>, account: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let key: Option<str> = match move explicit {
+        .Some(k) => .Some(k)
+        .None => if typo.freepi.is_freepi_url(url) { .Some(account.clone()) } else { .None }
+    }
+    if key is .Some(k) && !typo.text.trim(k).is_empty() { return k.clone() }
+    fail typo.Error.new("A separate TIMP gateway needs FREEPI_TIMP_UPSTREAM_TOKEN.")
+}
+
+/// Only pass routing identifiers to the proxy. Never forward user-supplied
+/// HTTP headers, ad data, tool telemetry or credentials from other providers.
+pub fn input(connection: typo.connection.Connection, request: typo.json.Value, account: str) -> (str, str) needs { typo.Sys } fails { typo.Error } {
+    let target = connection.descriptor.at("freepiTimp").value()
+    if !request.at("model").is(connection.model) || !valid_target(target, connection.model) {
+        fail typo.Error.new("The private request must use the selected pinned model.")
+    }
+    let url = setting("FREEPI_TIMP_UPSTREAM_BASE_URL") ?? typo.freepi.completions_base_url(typo.freepi.base_url())
+    let checked = endpoint(url)
+    let .Some(url) = checked else { fail typo.Error.new("Expected a TIMP HTTPS base URL ending in /v1.") }
+    if !url.ends_with("/v1") { fail typo.Error.new("Expected a TIMP HTTPS base URL ending in /v1.") }
+    let token = upstream_token(url, setting("FREEPI_TIMP_UPSTREAM_TOKEN"), account)?
+    let session = typo.freepi.state().with { mut s => s.session_id.clone() }
+    let headers = typo.json.object()
+    headers.put("x-session-id", session.clone())
+    headers.put("x-client-version", typo.freepi.client_version())
+    let body = typo.json.object()
+    body.put("url", url.clone())
+    body.put("token", token)
+    body.put("headers", headers.clone())
+    body.put("target", target.clone())
+    body.put("request", request.clone())
+    body.put("includeHeaders", true)
+    let input = typo.unicode.sanitized_dump(body)
+    if input.len() > 8 * 1024 * 1024 {
+        fail typo.Error.new("Private requests are limited to 8 MiB. Compact the session or start a new one.")
+    }
+    (input, session)
+}
+
+/// Just the public measurements from the last successful call. A session
+/// change invalidates the proof even if the model stays the same.
 pub const PROOF: typo.world.CellOptionStrStr = typo.world.FREEPI_PRIVATE_PROOF
 
-pub fn clear_proof() needs { typo.Sys } { typo.todo() }
+pub fn clear_proof() needs { typo.Sys } { PROOF.set(Option.None) }
 
-pub fn record_proof(target: typo.json.Value, session: str, output: Vec<u8>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const PROOF_ERROR: str = "The private provider did not return a matching verification record."
 
-pub fn proof(model: str) -> str needs { typo.Sys } { typo.todo() }
+priv fn proof_error() -> typo.Error { typo.Error.new(PROOF_ERROR.clone()) }
 
+priv fn pinned(target: typo.json.Value, key: str, observed: str) -> bool {
+    for pin in target.at(key).members() {
+        if measurement(pin, 48) is .Some(p) && std.text.eq_ignore_ascii_case(p, observed) { return true }
+    }
+    false
+}
+
+priv fn parse_proof(output: Vec<u8>) -> typo.json.Value fails { typo.Error } {
+    let text = std.sys.decode_utf8_lossy(output.clone())
+    if std.bytes.of_str(text) != output { fail proof_error() }
+    let text = typo.text.trim(text)
+    if !text.starts_with("TIMP_PROOF ") { fail proof_error() }
+    let parsed = try typo.json.parse(text[11..].clone())
+    let .Ok(record) = move parsed else { fail proof_error() }
+    record
+}
+
+priv fn field(value: typo.json.Value, bytes: u64) -> str fails { typo.Error } {
+    let .Some(hex) = measurement(value, bytes) else { fail proof_error() }
+    hex
+}
+
+pub fn record_proof(target: typo.json.Value, session: str, output: Vec<u8>) needs { typo.Sys } fails { typo.Error } {
+    let record = parse_proof(output)?
+    let .Some(model) = record.at("modelId").as_str() else { fail proof_error() }
+    let .Some(raw_enclave) = record.at("enclaveUrl").as_str() else { fail proof_error() }
+    let .Some(enclave) = endpoint(raw_enclave) else { fail proof_error() }
+    let mrtd = field(record.at("mrtd").value(), 48)?
+    let rtmr3 = field(record.at("rtmr3").value(), 48)?
+    let tls = field(record.at("tlsSpkiSha256").value(), 32)?
+    if !valid_target(target, model) { fail proof_error() }
+    let same = match target.at("enclaveUrl").as_str() {
+        .Some(u) => match endpoint(u) { .Some(e) => e == enclave, .None => false }
+        .None => false
+    }
+    if !same || !pinned(target, "expectedMrtd", mrtd) || !pinned(target, "expectedRtmr3", rtmr3) { fail proof_error() }
+    let current = typo.freepi.state().with { mut st => st.session_id == session }
+    if current {
+        let summary = "Private model $model\nEnclave  $enclave\nMRTD  $mrtd\nRTMR3  $rtmr3\nTLS public key SHA-256  $tls"
+        PROOF.set(.Some((model.clone(), summary)))
+    }
+}
+
+pub fn proof(model: str) -> str needs { typo.Sys } {
+    let held = PROOF.with { mut slot =>
+        match slot {
+            .Some(pair) => if pair.0 == model { Option.Some(pair.1.clone()) } else { Option.None }
+            .None => Option.None
+        }
+    }
+    held ?? "No verified response from this private model in this session yet."
+}
