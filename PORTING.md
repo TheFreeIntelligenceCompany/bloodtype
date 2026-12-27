@@ -1,0 +1,68 @@
+# Porting typo from Rust to Blood
+
+Source of truth: typo v0.1.51, commit `2d41e563` (Rust). This repository is the Blood version of the
+same program. Behaviour, text, file formats, exit codes and screens match the Rust program exactly.
+The one intended difference is the default theme, which is `blood`.
+
+## Layout
+
+- `src/<path>.blood` ports `src/<path>.rs`. The namespace is `typo.<path with dots>`.
+- `src/rt.blood` is the runtime layer: shared state, threads, processes, files, sockets, time.
+- `src/world.blood` holds the generated tables behind shared handles.
+- `src/json.blood` is the JSON value (a port of typo's `vendor/json`).
+- `src/<path>_tests.blood` holds the ported unit tests of that module, one Blood `test` for each Rust
+  `#[test]`, with the Rust function name as the test name.
+- `tools/stubgen` generated the first version of every file. Never run it over ported files.
+
+A body that is not ported yet is `{ typo.todo() }`, which traps. Port by replacing it. Finish with no
+`typo.todo()` and no `// TODO` left in your files.
+
+## Rules
+
+1. Port the logic line by line. Keep function names, constants, strings and the order of side effects.
+   Do not redesign, shorten, or skip a branch. Windows-only branches are not ported.
+2. Never fake a result, never weaken or skip a test, never add a mode that pretends.
+3. If a signature is wrong for its real use, fix it and its callers, and list it in the handoff.
+4. Private Rust helpers become `priv fn` in the same namespace. Keep the Rust doc comments.
+5. Secrets go through 0600 files or the environment, never through a command line.
+
+## Type map
+
+| Rust | Blood |
+|---|---|
+| `String`, `&str`, `Path`, `PathBuf`, `Cow<str>` | `str` (a value; `.clone()` where moved twice) |
+| `char` | `u32` code point |
+| `usize`, `isize` | `u64`, `i64`; arithmetic traps on overflow, so use saturating forms where Rust does |
+| `&T`, `&mut T`, `T` parameter | `x: T`, `mut x: T`, `move x: T` |
+| `Result<T, E>` | `-> T fails { E }`; a string error becomes `typo.Error.new(text)` |
+| `Result<T, ()>` | `Option<T>` |
+| `Box<dyn Error>` | `typo.Error { message, kind }`; test `kind` where Rust downcasts |
+| `impl Fn(A) -> B` parameter | `f: (A) -> B from { f }` |
+| callback that can fail | `f: (A) -> B from { f } fails E`, and `E` in the function's own row |
+| stored callback, `dyn Trait` | an enum of the known implementations and one `call` function |
+| `Arc<Mutex<T>>`, `static Mutex<T>` | `typo.world.CellT`, a Copy handle; `cell.with { mut v => ... }` |
+| `AtomicBool`, atomics, `Condvar` | `typo.rt.Flag`, `typo.rt.Counter`, `typo.rt.Signal` |
+| `mpsc` channel | `typo.world.ChanT`; call `close()` where Rust drops the last sender |
+| `thread::spawn` | a variant in the module's `Job` enum and `typo.rt.spawn` |
+| `thread::scope` | `scope { let t = fork { ... } ... }` |
+| `impl Drop` | `dispose()`, called with `defer` where the Rust value goes out of scope |
+| a function that touches the system | `needs { typo.Sys }`; a pure function has no `needs` |
+
+## Traps
+
+- `cell.with` holds that cell's lock, as a Rust guard does. Taking the same cell again inside deadlocks.
+- A closure that captures can only be passed directly to a call. It cannot be stored.
+- `fork` cannot capture a value that is not Copy. Send it through a channel or a cell.
+- `$` starts interpolation in a string literal; write `$$` for a dollar sign.
+- `pop`, `first` and similar calls raise `NotFound`: use `(try v.pop()).ok()` or `?? fallback`.
+- A `.None` with no expected type needs the full name, `Option.None`.
+- `.bytes()` does not exist on `str`: use `std.bytes.of_str(s)` or `s.byte(i)`.
+
+## Checks
+
+    export PATH="$HOME/.blood/bin:$PATH"
+    blood check
+    blood test --help
+
+Look up std and package signatures in `~/.blood/toolchains/v0.0.24/share/skill/std.sig` and
+`pkg.sig`, and language questions in `share/skill/references/`. Do not guess an API.

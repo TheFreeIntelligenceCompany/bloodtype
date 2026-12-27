@@ -1,0 +1,766 @@
+/// The runtime layer: what Rust's standard library gives typo, on Blood's services.
+/// Handles (flags, counters, signals, cells, channels, files) are Copy, so passing one shares it.
+namespace typo.rt
+
+pub const SLOTS: u64 = 1024
+pub const FOREVER: u64 = 1_000_000_000_000_000_000
+
+/// The few libc calls std has no binding for.
+pub shareable extern service Posix {
+    fn getuid() -> u32 = "getuid";
+    fn getpid() -> i32 = "getpid";
+    fn getpgrp() -> i32 = "getpgrp";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn umask(mask: u32) -> u32 = "umask";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
+}
+
+/// All shared state. One owner at a time holds it, for a few instructions.
+pub struct World {
+    tables: typo.world.Tables = typo.world.Tables {}
+    flags: Vec<bool> = []
+    counters: Vec<i64> = []
+    signals: Vec<SignalState> = []
+    /// Park slots no thread is using.
+    free: Vec<u64> = []
+    jobs: std.VecDeque<Pending> = std.VecDeque.new()
+    threads: Vec<ThreadState> = []
+    env: Map<str, str> = Map.new()
+    args: Vec<str> = []
+}
+
+pub struct SignalState { epoch: u64 = 0, waiters: Vec<u64> = [] }
+pub struct Pending { thread: u64, job: typo.jobs.Job }
+pub struct ThreadState { done: bool = false, waiters: Vec<u64> = [] }
+/// A value one thread at a time can take out; `None` while it is taken.
+pub struct Slot<T> { value: Option<T>, waiters: Vec<u64> = [] }
+/// A channel's queue.
+pub struct Queue<T> { items: std.VecDeque<T>, closed: bool = false, waiters: Vec<u64> = [] }
+
+@derive(Copy, Eq, Show) pub enum TryRecv { Empty, Disconnected }
+
+pub shareable service Rt {
+    fn take() -> Vec<World>
+    fn put(move w: Vec<World>)
+    fn park(slot: u64, ns: u64) -> bool
+    fn unpark(slot: u64)
+    fn ticket() -> bool
+    fn issue()
+    fn stop()
+}
+
+pub layer Rt.Live(move cell: std.sync.Channel<Vec<World>>, move parks: Vec<std.sync.Semaphore>, move tickets: std.sync.Channel<u64>): Rt {
+    defer free_world(move cell)
+    defer free_tickets(move tickets)
+    fn take() -> Vec<World> { cell.recv() ?? [] }
+    fn put(move w: Vec<World>) { let _ = cell.try_send(move w) }
+    fn park(slot: u64, ns: u64) -> bool { parks[slot].acquire_timeout(1, std.time.nanos(ns)) }
+    fn unpark(slot: u64) { parks[slot].release(1) }
+    fn ticket() -> bool { (try tickets.recv()).ok().is_some() }
+    fn issue() { let _ = tickets.try_send(1) }
+    fn stop() { std.sync.Channel.close(tickets) }
+}
+priv fn free_world(move c: std.sync.Channel<Vec<World>>) { std.sync.Channel.release(move c) }
+priv fn free_tickets(move c: std.sync.Channel<u64>) { std.sync.Channel.release(move c) }
+
+/// Runs `f` on the shared state. `f` must not call anything that takes the state again.
+pub fn with_world<R>(f: (mut World) -> R from { f }) -> R needs { Rt } {
+    let ws = Rt.take()
+    let r = f(mut ws[0])
+    Rt.put(move ws)
+    r
+}
+
+/// Borrows a park slot for one wait.
+pub fn slot_take(mut w: World) -> u64 {
+    match try w.free.pop() {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+/// Parks until `unpark(slot)` or the time runs out.
+/// `leave` runs under the state lock and answers whether the slot was still queued: if it was not,
+/// a wake is on its way and is consumed here, so the slot goes back clean.
+pub fn park(slot: u64, ns: u64, leave: (mut World) -> bool from { leave }) -> bool needs { Rt } {
+    let woken = Rt.park(slot, ns)
+    let queued = with_world { mut w => leave(mut w) }
+    if !woken && !queued { let _ = Rt.park(slot, FOREVER) }
+    with_world { mut w => w.free.push(slot) }
+    woken || !queued
+}
+
+/// Removes `slot` from `waiters`; false when it was not there.
+pub fn unqueue(mut waiters: Vec<u64>, slot: u64) -> bool {
+    let before = waiters.len()
+    waiters.retain { x => x != slot }
+    waiters.len() != before
+}
+
+// Flags and counters
+
+@derive(Copy, Eq, Show) pub struct Flag { id: u64 }
+pub fn Flag.new(value: bool) -> Flag needs { Rt } {
+    with_world { mut w =>
+        w.flags.push(value)
+        Flag { id: w.flags.len() - 1 }
+    }
+}
+pub fn Flag.load(this: Flag) -> bool needs { Rt } { with_world { mut w => w.flags[this.id] } }
+pub fn Flag.store(this: Flag, value: bool) needs { Rt } { with_world { mut w => w.flags[this.id] = value } }
+/// Sets the flag and returns what it held.
+pub fn Flag.swap(this: Flag, value: bool) -> bool needs { Rt } {
+    with_world { mut w =>
+        let old = w.flags[this.id]
+        w.flags[this.id] = value
+        old
+    }
+}
+
+@derive(Copy, Eq, Show) pub struct Counter { id: u64 }
+pub fn Counter.new(value: i64) -> Counter needs { Rt } {
+    with_world { mut w =>
+        w.counters.push(value)
+        Counter { id: w.counters.len() - 1 }
+    }
+}
+pub fn Counter.load(this: Counter) -> i64 needs { Rt } { with_world { mut w => w.counters[this.id] } }
+pub fn Counter.store(this: Counter, value: i64) needs { Rt } { with_world { mut w => w.counters[this.id] = value } }
+/// Adds `by` and returns the value before, like `fetch_add`.
+pub fn Counter.add(this: Counter, by: i64) -> i64 needs { Rt } {
+    with_world { mut w =>
+        let old = w.counters[this.id]
+        w.counters[this.id] = old + by
+        old
+    }
+}
+pub fn Counter.swap(this: Counter, value: i64) -> i64 needs { Rt } {
+    with_world { mut w =>
+        let old = w.counters[this.id]
+        w.counters[this.id] = value
+        old
+    }
+}
+
+/// A condition variable. Read `epoch()`, check the condition, then `wait(epoch, ns)`: a
+/// `notify` between the two makes the wait return at once, so no wake is lost.
+@derive(Copy, Eq, Show) pub struct Signal { id: u64 }
+pub fn Signal.new() -> Signal needs { Rt } {
+    with_world { mut w =>
+        w.signals.push(SignalState {})
+        Signal { id: w.signals.len() - 1 }
+    }
+}
+pub fn Signal.epoch(this: Signal) -> u64 needs { Rt } { with_world { mut w => w.signals[this.id].epoch } }
+pub fn Signal.notify(this: Signal) needs { Rt } {
+    let ready = with_world { mut w =>
+        w.signals[this.id].epoch += 1
+        std.mem.replace(mut w.signals[this.id].waiters, [])
+    }
+    for s in ready { Rt.unpark(s) }
+}
+/// True when notified, false when `ns` ran out.
+pub fn Signal.wait(this: Signal, seen: u64, ns: u64) -> bool needs { Rt } {
+    let slot: Option<u64> = with_world { mut w =>
+        if w.signals[this.id].epoch != seen { Option.None } else {
+            let s = slot_take(mut w)
+            w.signals[this.id].waiters.push(s)
+            Option.Some(s)
+        }
+    }
+    match slot {
+        .None => true
+        .Some(s) => park(s, ns) { mut w => unqueue(mut w.signals[this.id].waiters, s) }
+    }
+}
+
+// Threads
+
+@derive(Copy, Eq, Show) pub struct JoinHandle { id: u64 }
+/// Starts `job` on its own thread. The program can end while it runs, as with a detached Rust thread.
+pub fn spawn(move job: typo.jobs.Job) -> JoinHandle needs { Rt } {
+    let ws = Rt.take()
+    ws[0].threads.push(ThreadState {})
+    let id = ws[0].threads.len() - 1
+    ws[0].jobs.push_back(Pending { thread: id, job: move job })
+    Rt.put(move ws)
+    Rt.issue()
+    JoinHandle { id }
+}
+pub fn JoinHandle.is_finished(this: JoinHandle) -> bool needs { Rt } { with_world { mut w => w.threads[this.id].done } }
+pub fn JoinHandle.join(this: JoinHandle) needs { Rt } {
+    let slot: Option<u64> = with_world { mut w =>
+        if w.threads[this.id].done { Option.None } else {
+            let s = slot_take(mut w)
+            w.threads[this.id].waiters.push(s)
+            Option.Some(s)
+        }
+    }
+    if slot is .Some(s) { let _ = park(s, FOREVER) { mut w => unqueue(mut w.threads[this.id].waiters, s) } }
+}
+priv fn finish(id: u64) needs { Rt } {
+    let ready = with_world { mut w =>
+        w.threads[id].done = true
+        std.mem.replace(mut w.threads[id].waiters, [])
+    }
+    for s in ready { Rt.unpark(s) }
+}
+priv fn run_next() needs { typo.Sys } {
+    let ws = Rt.take()
+    let next = ws[0].jobs.pop_front()
+    Rt.put(move ws)
+    match move next {
+        .Some(p) => {
+            let id = p.thread
+            typo.jobs.run(move p.job)
+            finish(id)
+        }
+        .None => {}
+    }
+}
+
+/// Runs `body` as the main thread and every spawned job beside it, then ends the process with the
+/// code `body` returned, without waiting for jobs that still run.
+pub fn run_main(body: () -> u8 from { body }) needs { typo.Sys, std.sys.Env } {
+    load_env()
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let main = fork {
+            let code = body()
+            std.sys.Process.exit(code)
+            Rt.stop()
+        }
+        while Rt.ticket() { running.push_linear(fork { run_next() }) }
+        running.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        std.tasks.Task.join_ok(move main)
+    }
+}
+
+/// Runs a test's body with the same threads, and joins them all at the end. A test reads:
+/// `test "name" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() { ... } } }`
+@inline
+pub fn run_test(body: () -> () from { body }) needs { typo.Sys, std.sys.Env } {
+    load_env()
+    scope {
+        let jobs = fork { dispatch() }
+        defer std.tasks.Task.join_ok(move jobs)
+        defer Rt.stop()
+        body()
+    }
+}
+/// Gives each spawned job a thread until `stop`, then joins them.
+priv fn dispatch() needs { typo.Sys } {
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while Rt.ticket() { running.push_linear(fork { run_next() }) }
+        running.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// The three parts of `Rt.Live`, which only `main` and tests put together.
+pub fn world() -> std.sync.Channel<Vec<World>> {
+    let c = std.sync.Channel.new<Vec<World>>(1)
+    let w = World {}
+    for i in 0..SLOTS { w.free.push(i) }
+    let _ = c.try_send([move w])
+    c
+}
+pub fn parks() -> Vec<std.sync.Semaphore> { [std.sync.Semaphore.new(0) for _i in 0..SLOTS] }
+
+pub fn tickets() -> std.sync.Channel<u64> { std.sync.Channel.new<u64>(0) }
+
+// Environment
+
+/// Copies the process environment and arguments into the shared state, once, at the start.
+priv fn load_env() needs { Rt, std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
+    let args: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) {
+        args.push(a)
+        i += 1
+    }
+    with_world { mut w =>
+        w.env = env.clone()
+        w.args = args.clone()
+    }
+}
+
+pub fn var(name: str) -> Option<str> needs { Rt } { with_world { mut w => (try w.env.get(name)).ok() } }
+pub fn vars() -> Vec<(str, str)> needs { Rt } { with_world { mut w => [(k.clone(), v.clone()) for (k, v) in w.env.entries()] } }
+/// The program's arguments, without its own name.
+pub fn args() -> Vec<str> needs { Rt } { with_world { mut w => w.args.clone() } }
+
+// Time
+
+@derive(Copy, Eq, Ord, Hash, Show) pub struct Duration { ns: u64 }
+pub const Duration.ZERO: Duration = Duration { ns: 0 }
+pub fn secs(n: u64) -> Duration { Duration { ns: n * 1_000_000_000 } }
+pub fn millis(n: u64) -> Duration { Duration { ns: n * 1_000_000 } }
+pub fn micros(n: u64) -> Duration { Duration { ns: n * 1000 } }
+pub fn secs_f64(n: f64) -> Duration { Duration { ns: (n * 1e9).to_u64() } }
+pub fn Duration.as_secs(this: Duration) -> u64 { this.ns / 1_000_000_000 }
+pub fn Duration.as_millis(this: Duration) -> u64 { this.ns / 1_000_000 }
+pub fn Duration.as_secs_f64(this: Duration) -> f64 { this.ns.to_f64() / 1e9 }
+pub fn Duration.plus(this: Duration, other: Duration) -> Duration { Duration { ns: this.ns + other.ns } }
+/// `saturating_sub`.
+pub fn Duration.minus(this: Duration, other: Duration) -> Duration { Duration { ns: if this.ns > other.ns { this.ns - other.ns } else { 0 } } }
+
+@derive(Copy, Eq, Ord, Hash, Show) pub struct Instant { ns: u64 }
+pub fn Instant.now() -> Instant needs { std.sys.Clock } { Instant { ns: std.sys.Clock.now() } }
+pub fn Instant.elapsed(this: Instant) -> Duration needs { std.sys.Clock } { Instant.now().since(this) }
+/// `saturating_duration_since`.
+pub fn Instant.since(this: Instant, earlier: Instant) -> Duration { Duration { ns: if this.ns > earlier.ns { this.ns - earlier.ns } else { 0 } } }
+pub fn Instant.plus(this: Instant, d: Duration) -> Instant { Instant { ns: this.ns + d.ns } }
+
+/// Nanoseconds since 1970.
+@derive(Copy, Eq, Ord, Hash, Show) pub struct SystemTime { ns: i64 }
+pub fn SystemTime.now() -> SystemTime needs { std.sys.Clock } { SystemTime { ns: std.sys.Clock.wall().ns } }
+/// `duration_since(UNIX_EPOCH)`, zero for a time before it.
+pub fn SystemTime.unix(this: SystemTime) -> Duration { Duration { ns: if this.ns > 0 { this.ns.to_u64() } else { 0 } } }
+pub fn sleep(d: Duration) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(d.ns)) }
+
+// Errors
+
+/// The `ErrorKind` name of an `errno`.
+pub fn kind_of(code: i32) -> str {
+    if code == std.os.ENOENT { return "NotFound" }
+    if code == std.os.EACCES || code == std.os.EPERM { return "PermissionDenied" }
+    if code == std.os.EEXIST { return "AlreadyExists" }
+    if code == std.os.EAGAIN { return "WouldBlock" }
+    if code == std.os.EINTR { return "Interrupted" }
+    if code == std.os.EPIPE { return "BrokenPipe" }
+    if code == std.os.ETIMEDOUT { return "TimedOut" }
+    if code == std.os.EINVAL { return "InvalidInput" }
+    if code == std.os.ENOTDIR { return "NotADirectory" }
+    if code == std.os.EISDIR { return "IsADirectory" }
+    if code == std.os.ENOTEMPTY { return "DirectoryNotEmpty" }
+    if code == std.os.EADDRINUSE { return "AddrInUse" }
+    if code == std.os.ECONNREFUSED { return "ConnectionRefused" }
+    if code == std.os.ECONNRESET { return "ConnectionReset" }
+    if code == std.os.ECONNABORTED { return "ConnectionAborted" }
+    "Other"
+}
+/// A std file error as Rust would show it.
+pub fn io_error(e: std.sys.IoError) -> typo.Error {
+    let code = match e.kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .UnexpectedEof => { return typo.Error.of("UnexpectedEof", "failed to fill whole buffer") }
+        .Other { code } => code
+    }
+    typo.Error.os(code)
+}
+
+// Descriptors
+
+/// An open descriptor. Copy: whoever owns it calls `close` once.
+@derive(Copy, Eq, Show) pub struct File { fd: i32 }
+
+pub fn File.open(path: str) -> File needs { std.sys.Fs } fails { typo.Error } { open(path, .Read)? }
+pub fn open(path: str, how: std.sys.OpenHow) -> File needs { std.sys.Fs } fails { typo.Error } {
+    try { File { fd: std.os.into_raw(std.sys.Fs.open(path, how)?) } } catch { std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path }) }
+}
+/// Reads once, up to `max` bytes; an empty answer is end of file.
+pub fn File.read(this: File, max: u64) -> Vec<u8> needs { std.os.Libc } fails { typo.Error } {
+    let buf = Vec.filled<u8>(max, 0)
+    let n = loop {
+        match try std.os.Libc.read(this.fd, mut buf) {
+            .Ok(n) => break n
+            .Err(e) => if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+        }
+    }
+    buf.truncate(n.to_u64())
+    buf
+}
+pub fn File.read_all(this: File) -> Vec<u8> needs { std.os.Libc } fails { typo.Error } {
+    let out: Vec<u8> = []
+    while true {
+        let part = this.read(65536)?
+        if part.is_empty() { break }
+        out.append_move(move part)
+    }
+    out
+}
+pub fn File.write_all(this: File, bytes: Vec<u8>) needs { std.os.Libc } fails { typo.Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match try std.os.Libc.write(this.fd, bytes[at..]) {
+            .Ok(n) => at += n.to_u64()
+            .Err(e) => if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+        }
+    }
+}
+pub fn File.write_str(this: File, text: str) needs { std.os.Libc } fails { typo.Error } { this.write_all(std.bytes.of_str(text))? }
+pub fn File.close(this: File) needs { Posix } { let _ = try Posix.close(this.fd) }
+/// Waits for input; false when `ns` ran out.
+pub fn File.wait_readable(this: File, ns: u64) -> bool needs { std.os.Libc } { ready(this.fd, std.os.POLLIN, ns) }
+priv fn ready(fd: i32, events: i16, ns: u64) -> bool needs { std.os.Libc } {
+    let batch = std.os.PollBatch { items: [std.os.PollFd { fd: 0, events: 0, revents: 0 }; 16] }
+    batch.items[0] = std.os.PollFd { fd, events, revents: 0 }
+    let ms = if ns >= 2_000_000_000_000_000 { -1i32 } else { (ns / 1_000_000 + (if ns % 1_000_000 > 0 { 1 } else { 0 })).to_i32() }
+    ((try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)).ok() ?? 0) > 0
+}
+
+/// A Unix socket pair, both ends open.
+pub fn unix_connect(path: str) -> File needs { std.os.Libc } fails { typo.Error } {
+    try { File { fd: std.os.into_raw(std.os.unix_connect(path)?) } } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+pub fn unix_listen(path: str) -> File needs { std.os.Libc } fails { typo.Error } {
+    try { File { fd: std.os.into_raw(std.os.unix_listen(path, 128)?) } } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+pub fn File.accept(this: File) -> File needs { std.os.Libc } fails { typo.Error } {
+    while true {
+        let from = std.os.sockaddr_in(0, 0)
+        let len = std.os.SockLen { len: 128 }
+        match try std.os.Libc.accept(this.fd, mut from, mut len) {
+            .Ok(fd) => { return File { fd } }
+            .Err(e) => if e.code != std.os.EINTR && e.code != std.os.ECONNABORTED { fail typo.Error.os(e.code) }
+        }
+    }
+    fail typo.Error.new("accept ended")
+}
+/// Ends both directions, which wakes a reader blocked on this socket.
+pub fn File.shutdown(this: File) needs { std.os.Libc } { let _ = try std.os.Libc.shutdown(this.fd, 2) }
+
+// Buffered reading and writing
+
+@derive(Copy, Eq, Show) pub enum Source { Fd(i32), Memory }
+/// Rust's `BufReader` over a descriptor, or a reader over bytes already in memory.
+pub struct Reader { source: Source, buf: Vec<u8> = [], at: u64 = 0, ended: bool = false }
+pub fn File.reader(this: File) -> Reader { Reader { source: .Fd(this.fd) } }
+pub fn stdin() -> Reader { Reader { source: .Fd(0) } }
+pub fn Reader.of(move bytes: Vec<u8>) -> Reader { Reader { source: .Memory, buf: move bytes, ended: true } }
+priv fn Reader.fill(mut this: Reader) needs { std.os.Libc } fails { typo.Error } {
+    if this.ended { return }
+    match this.source {
+        .Memory => this.ended = true
+        .Fd(fd) => {
+            let part = File { fd }.read(65536)?
+            if part.is_empty() { this.ended = true }
+            if this.at > 0 {
+                this.buf = this.buf[this.at..].to_vec()
+                this.at = 0
+            }
+            this.buf.append_move(move part)
+        }
+    }
+}
+/// The next bytes through `end`, or what is left at end of file; `None` once nothing is left.
+pub fn Reader.until(mut this: Reader, end: u8) -> Option<Vec<u8>> needs { std.os.Libc } fails { typo.Error } {
+    let scanned: u64 = 0
+    while true {
+        let i = this.at + scanned
+        while i < this.buf.len() {
+            if this.buf[i] == end {
+                let line = this.buf[this.at..i + 1].to_vec()
+                this.at = i + 1
+                return .Some(line)
+            }
+            i += 1
+        }
+        scanned = this.buf.len() - this.at
+        if this.ended {
+            if scanned == 0 { return .None }
+            let rest = this.buf[this.at..].to_vec()
+            this.at = this.buf.len()
+            return .Some(rest)
+        }
+        this.fill()?
+    }
+    .None
+}
+/// The next line without its line ending; bytes that are not UTF-8 become U+FFFD.
+pub fn Reader.line(mut this: Reader) -> Option<str> needs { std.os.Libc } fails { typo.Error } {
+    match this.until(10)? {
+        .None => .None
+        .Some(bytes) => {
+            if !bytes.is_empty() && bytes[bytes.len() - 1] == 10 { let _ = try bytes.pop() }
+            if !bytes.is_empty() && bytes[bytes.len() - 1] == 13 { let _ = try bytes.pop() }
+            .Some(lossy(bytes))
+        }
+    }
+}
+/// Exactly `n` bytes, or an `UnexpectedEof` error.
+pub fn Reader.exact(mut this: Reader, n: u64) -> Vec<u8> needs { std.os.Libc } fails { typo.Error } {
+    while this.buf.len() - this.at < n {
+        if this.ended { fail typo.Error.of("UnexpectedEof", "failed to fill whole buffer") }
+        this.fill()?
+    }
+    let out = this.buf[this.at..this.at + n].to_vec()
+    this.at += n
+    out
+}
+pub fn Reader.rest(mut this: Reader) -> Vec<u8> needs { std.os.Libc } fails { typo.Error } {
+    while !this.ended { this.fill()? }
+    let out = this.buf[this.at..].to_vec()
+    this.at = this.buf.len()
+    out
+}
+
+@derive(Copy, Eq, Show) pub enum Sink { Fd(i32), Memory }
+/// Rust's `BufWriter`, standard output, or bytes collected in memory.
+pub struct Writer { sink: Sink, buf: Vec<u8> = [] }
+pub fn File.writer(this: File) -> Writer { Writer { sink: .Fd(this.fd) } }
+pub fn stdout() -> Writer { Writer { sink: .Fd(1) } }
+pub fn stderr() -> Writer { Writer { sink: .Fd(2) } }
+pub fn Writer.memory() -> Writer { Writer { sink: .Memory } }
+pub fn Writer.write(mut this: Writer, text: str) needs { std.os.Libc } fails { typo.Error } { this.write_bytes(std.bytes.of_str(text))? }
+pub fn Writer.write_bytes(mut this: Writer, bytes: Vec<u8>) needs { std.os.Libc } fails { typo.Error } {
+    this.buf.append_cloned(bytes)
+    if this.sink is .Fd(_) && this.buf.len() >= 65536 { this.flush()? }
+}
+pub fn Writer.flush(mut this: Writer) needs { std.os.Libc } fails { typo.Error } {
+    if this.sink is .Fd(fd) {
+        let bytes = std.mem.replace(mut this.buf, [])
+        File { fd }.write_all(bytes)?
+    }
+}
+/// What a memory writer holds.
+pub fn Writer.text(this: Writer) -> str { lossy(this.buf) }
+
+pub fn lossy(bytes: Vec<u8>) -> str { std.sys.decode_utf8_lossy(bytes) }
+/// The text, or the error `String::from_utf8` gives.
+pub fn utf8(bytes: Vec<u8>) -> str fails { typo.Error } {
+    let text = lossy(bytes)
+    if std.bytes.of_str(text) != bytes { fail typo.Error.of("InvalidData", "stream did not contain valid UTF-8") }
+    text
+}
+
+// Processes
+
+@derive(Copy, Eq, Show) pub enum Stdio { Inherit, Null, Piped, Fd(i32) }
+@derive(Copy, Eq, Show) pub enum ExitStatus { Code(i32), Signal(i32) }
+pub fn ExitStatus.success(this: ExitStatus) -> bool { this == ExitStatus.Code(0) }
+pub fn ExitStatus.code(this: ExitStatus) -> Option<i32> { if this is .Code(c) { .Some(c) } else { .None } }
+pub fn ExitStatus.signal(this: ExitStatus) -> Option<i32> { if this is .Signal(s) { .Some(s) } else { .None } }
+pub fn ExitStatus.display(this: ExitStatus) -> str {
+    match this {
+        .Code(c) => "exit status: $c"
+        .Signal(s) => "signal: $s${signal_name(s)}"
+    }
+}
+priv fn signal_name(s: i32) -> str {
+    match s {
+        1 => " (SIGHUP)"
+        2 => " (SIGINT)"
+        3 => " (SIGQUIT)"
+        6 => " (SIGABRT)"
+        9 => " (SIGKILL)"
+        11 => " (SIGSEGV)"
+        13 => " (SIGPIPE)"
+        14 => " (SIGALRM)"
+        15 => " (SIGTERM)"
+        _ => ""
+    }
+}
+
+pub struct Command {
+    program: str
+    args: Vec<str> = []
+    /// Changes over the program's own environment; `None` removes a name.
+    env: Vec<(str, Option<str>)> = []
+    env_clear: bool = false
+    cwd: Option<str> = .None
+    stdin: Stdio = .Inherit
+    stdout: Stdio = .Inherit
+    stderr: Stdio = .Inherit
+    /// `process_group(0)`: the child leads its own group.
+    group: bool = false
+}
+pub fn Command.new(program: str) -> Command { Command { program: program.clone() } }
+
+pub struct Child { pid: i32, stdin: Option<File>, stdout: Option<File>, stderr: Option<File>, status: Option<ExitStatus> = .None }
+pub struct Output { status: ExitStatus, stdout: Vec<u8>, stderr: Vec<u8> }
+
+@derive(Copy) priv struct Ends { child: i32, parent: Option<File>, close: bool }
+priv fn ends(how: Stdio, fd: i32) -> Ends needs { typo.Sys } fails { typo.Error } {
+    match how {
+        .Inherit => Ends { child: fd, parent: .None, close: false }
+        .Fd(other) => Ends { child: other, parent: .None, close: false }
+        .Null => {
+            let null = open("/dev/null", .ReadWrite)?
+            Ends { child: null.fd, parent: .None, close: true }
+        }
+        .Piped => {
+            let (r, w) = pipe()?
+            if fd == 0 { Ends { child: r.fd, parent: .Some(w), close: true } } else { Ends { child: w.fd, parent: .Some(r), close: true } }
+        }
+    }
+}
+/// Both ends of a pipe, read end first. Neither is inherited by a child.
+pub fn pipe() -> (File, File) needs { typo.Sys } fails { typo.Error } {
+    let p = std.sys.PipePair { read: 0, write: 0 }
+    try {
+        if std.os.linux() { let _ = std.sys.ProcSys.pipe2(mut p, 524288)? } else {
+            let _ = std.sys.ProcSys.pipe(mut p)?
+            let _ = std.os.Libc.fcntl(p.read, 2, 1)?
+            let _ = std.os.Libc.fcntl(p.write, 2, 1)?
+        }
+    } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    (File { fd: p.read }, File { fd: p.write })
+}
+
+pub fn Command.spawn(this: Command) -> Child needs { typo.Sys } fails { typo.Error } {
+    let i = ends(this.stdin, 0)?
+    let o = ends(this.stdout, 1)?
+    let e = ends(this.stderr, 2)?
+    let all = [i, o, e]
+    let started = try start(this, i.child, o.child, e.child)
+    for x in all { if x.close { File { fd: x.child }.close() } }
+    match started {
+        .Ok(pid) => Child { pid, stdin: i.parent, stdout: o.parent, stderr: e.parent }
+        .Err(err) => {
+            for x in all { if x.parent is .Some(f) { f.close() } }
+            fail err
+        }
+    }
+}
+priv fn start(c: Command, i: i32, o: i32, e: i32) -> i32 needs { typo.Sys } fails { typo.Error } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let set = std.sys.SigSet { words: [0; 16] }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let env: Map<str, str> = if c.env_clear { Map.new() } else { with_world { mut w => w.env.clone() } }
+    for (k, v) in c.env {
+        match v {
+            .Some(v) => env.insert(k.clone(), v.clone())
+            .None => { let _ = env.remove(k) }
+        }
+    }
+    let envp = ["$k=$v" for (k, v) in env.entries()]
+    let argv: Vec<str> = [c.program.clone()]
+    argv.append_cloned(c.args)
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    defer drop_spawn(mut actions, mut attrs)
+    let r = try {
+        // Targets go above the standard three first, so no copy overwrites a source.
+        let moved = [std.os.Libc.fcntl(fd, if std.os.linux() { 1030 } else { 67 }, 3)? for fd in [i, o, e]]
+        for n in 0..3u64 { let _ = std.sys.ProcSys.actions_dup(mut actions, moved[n], n.to_i32()) }
+        defer close_all(moved.clone())
+        if c.cwd is .Some(dir) { let _ = std.sys.ProcSys.actions_dir(mut actions, dir)? }
+        // SIGPIPE back to its default, and an empty signal mask, as Rust's spawn does.
+        let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut set)
+        set.words[0] = 4096
+        let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut set)
+        let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+        let group: i16 = if c.group { std.sys.SPAWN_SETPGROUP } else { 0 }
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF + std.sys.SPAWN_SETSIGMASK + group)
+        std.sys.ProcSys.spawn_attrs(mut pid, c.program, .Some(actions), .Some(attrs), argv, envp)?
+    }
+    match r {
+        .Ok(0) => pid.value
+        .Ok(code) => fail typo.Error.os(code)
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+}
+priv fn close_all(fds: Vec<i32>) needs { Posix } {
+    for fd in fds { let _ = try Posix.close(fd) }
+}
+priv fn drop_spawn(mut a: std.sys.SpawnActions, mut b: std.sys.SpawnAttrs) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.actions_destroy(mut a)
+    let _ = std.sys.ProcSys.attrs_destroy(mut b)
+}
+
+priv fn Child.reap(mut this: Child, options: i32) -> Option<ExitStatus> needs { std.sys.ProcSys } fails { typo.Error } {
+    if this.status is .Some(s) { return .Some(s) }
+    let raw = std.sys.SpawnStatus { value: 0 }
+    while true {
+        match try std.sys.ProcSys.wait(this.pid, mut raw, options) {
+            .Ok(0) => { return .None }
+            .Ok(_) => {
+                let sig = raw.value % 128
+                this.status = .Some(if sig == 0 { ExitStatus.Code(raw.value / 256 % 256) } else { ExitStatus.Signal(sig) })
+                return this.status
+            }
+            .Err(e) => if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+        }
+    }
+    .None
+}
+pub fn Child.try_wait(mut this: Child) -> Option<ExitStatus> needs { std.sys.ProcSys } fails { typo.Error } { this.reap(std.sys.WNOHANG)? }
+/// Closes the child's input, then waits for it, as Rust does.
+pub fn Child.wait(mut this: Child) -> ExitStatus needs { typo.Sys } fails { typo.Error } {
+    if this.stdin is .Some(f) {
+        f.close()
+        this.stdin = .None
+    }
+    this.reap(0)? ?? ExitStatus.Code(0)
+}
+pub fn Child.kill(this: Child) needs { std.sys.ProcSys } {
+    if this.status.is_none() { let _ = std.sys.ProcSys.kill(this.pid, std.sys.SIGKILL) }
+}
+/// Sends `sig` to the process group `pid` leads; false when no such group is left.
+pub fn kill_group(pid: i32, sig: i32) -> bool needs { std.sys.ProcSys } { std.sys.ProcSys.kill(-pid, sig) == 0 }
+pub fn kill(pid: i32, sig: i32) -> bool needs { std.sys.ProcSys } { std.sys.ProcSys.kill(pid, sig) == 0 }
+
+/// Reads both streams to their end, then waits.
+pub fn Child.wait_with_output(mut this: Child) -> Output needs { typo.Sys } fails { typo.Error } {
+    if this.stdin is .Some(f) {
+        f.close()
+        this.stdin = .None
+    }
+    let out: Vec<u8> = []
+    let err: Vec<u8> = []
+    let open_out = this.stdout
+    let open_err = this.stderr
+    while open_out.is_some() || open_err.is_some() {
+        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+        if open_out is .Some(f) { batch.items[0] = std.os.PollFd { fd: f.fd, events: std.os.POLLIN, revents: 0 } }
+        if open_err is .Some(f) { batch.items[1] = std.os.PollFd { fd: f.fd, events: std.os.POLLIN, revents: 0 } }
+        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1)
+        if open_out is .Some(f) && batch.items[0].revents != 0 {
+            let part = f.read(65536)?
+            if part.is_empty() {
+                f.close()
+                open_out = .None
+            }
+            out.append_move(move part)
+        }
+        if open_err is .Some(f) && batch.items[1].revents != 0 {
+            let part = f.read(65536)?
+            if part.is_empty() {
+                f.close()
+                open_err = .None
+            }
+            err.append_move(move part)
+        }
+    }
+    this.stdout = .None
+    this.stderr = .None
+    Output { status: this.reap(0)? ?? ExitStatus.Code(0), stdout: out, stderr: err }
+}
+/// Runs the command and collects what it prints. Input is closed unless it was set.
+pub fn Command.output(this: Command) -> Output needs { typo.Sys } fails { typo.Error } {
+    let c = this
+    if c.stdin == Stdio.Inherit { c.stdin = .Null }
+    if c.stdout == Stdio.Inherit { c.stdout = .Piped }
+    if c.stderr == Stdio.Inherit { c.stderr = .Piped }
+    let child = c.spawn()?
+    child.wait_with_output()?
+}
+pub fn Command.status(this: Command) -> ExitStatus needs { typo.Sys } fails { typo.Error } {
+    let child = this.spawn()?
+    child.wait()?
+}
+
+/// Placeholders the generator writes where a Rust type has no direct match. A finished module uses neither.
+pub struct Opaque { tag: u64 = 0 }
+pub struct Callback { tag: u64 = 0 }
