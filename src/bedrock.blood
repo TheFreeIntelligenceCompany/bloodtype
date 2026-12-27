@@ -1,6 +1,312 @@
 namespace typo.bedrock
 
-pub fn request(conn: typo.connection.Connection, history: typo.json.Value, definitions: typo.json.Value, opts: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn text_value(s: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("text", s.clone())
+    o
+}
 
-pub fn env_value(env: typo.json.Value, key: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+/// `object! { key: value }`.
+priv fn single(key: str, move value: typo.json.Value) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put(key, value)
+    o
+}
 
+priv fn push_text_block(mut blocks: Vec<typo.json.Value>, s: str) {
+    if !typo.text.trim(s).is_empty() { blocks.push(text_value(s)) }
+}
+
+priv fn content_blocks(content: typo.json.Value) -> Vec<typo.json.Value> fails { typo.Error } {
+    let blocks: Vec<typo.json.Value> = []
+    if content.as_str() is .Some(text) { push_text_block(mut blocks, text) }
+    for part in content.members() {
+        if part.at("text").as_str() is .Some(text) {
+            push_text_block(mut blocks, text)
+        } else if part.at("type").is("image_url") {
+            let inline: Option<(str, str)> = match part.at("image_url").at("url").as_str() {
+                .Some(url) => match typo.text.strip_prefix(url, "data:") {
+                    .Some(rest) => typo.text.split_once(rest, ";base64,")
+                    .None => Option.None
+                }
+                .None => Option.None
+            }
+            let .Some((mime, data)) = inline else { fail typo.Error.new("Expected inline image") }
+            let format = if mime == "image/jpeg" || mime == "image/jpg" {
+                "jpeg"
+            } else if mime == "image/png" {
+                "png"
+            } else if mime == "image/webp" {
+                "webp"
+            } else if mime == "image/gif" {
+                "gif"
+            } else {
+                fail typo.Error.new("Unknown image type: $mime")
+            }
+            let source = typo.json.object()
+            source.put("bytes", data.clone())
+            let image = typo.json.object()
+            image.put("format", format)
+            image.put("source", source)
+            blocks.push(single("image", image))
+        }
+    }
+    if blocks.is_empty() { blocks.push(text_value("<empty>")) }
+    blocks
+}
+
+priv fn sanitize_document(mut value: typo.json.Value) {
+    if value.is_object() { let _ = value.remove("") }
+    if value.is_array() || value.is_object() {
+        value.edit_each { item => sanitize_document(mut item) }
+    }
+}
+
+priv fn tool_use(id: typo.json.Value, name: typo.json.Value, move args: typo.json.Value) -> typo.json.Value {
+    sanitize_document(mut args)
+    let call = typo.json.object()
+    call.put("toolUseId", id.clone())
+    call.put("name", name.clone())
+    call.put("input", args)
+    single("toolUse", call)
+}
+
+priv fn assistant_blocks(msg: typo.json.Value, model: typo.json.Value, claude: bool) -> Vec<typo.json.Value> fails { typo.Error } {
+    let blocks: Vec<typo.json.Value> = []
+    let source = msg.at("_sourceBlocks").value()
+    if !source.at("blocks").is_array() {
+        if msg.at("content").as_str() is .Some(text) { push_text_block(mut blocks, text) }
+        for call in msg.at("tool_calls").members() {
+            let f = call.at("function").value()
+            blocks.push(tool_use(
+                call.at("id").value(),
+                f.at("name").value(),
+                typo.json.parse(f.at("arguments").as_str() ?? "{}")?,
+            ))
+        }
+        return blocks
+    }
+    let same = source.at("api").value() == model.at("api").value()
+        && source.at("provider").value() == model.at("provider").value()
+        && source.at("model").value() == model.at("id").value()
+    for block in source.at("blocks").members() {
+        let signature = block.at("thinkingSignature").as_str() ?? ""
+        let kind = block.at("type").as_str() ?? ""
+        if kind == "text" {
+            if block.at("text").as_str() is .Some(text) { push_text_block(mut blocks, text) }
+        } else if kind == "toolCall" {
+            blocks.push(tool_use(block.at("id").value(), block.at("name").value(), block.at("arguments").value()))
+        } else if kind == "thinking" && (block.at("redacted").as_bool() ?? false) {
+            if !same || signature.is_empty() || (try std.enc.base64_decode_vec(std.bytes.of_str(signature), .Standard)).is_err() {
+                continue
+            }
+            let redacted = typo.json.object()
+            redacted.put("redactedContent", signature)
+            blocks.push(single("reasoningContent", redacted))
+        } else if kind == "thinking" {
+            let text = block.at("thinking").as_str() ?? ""
+            if typo.text.trim(text).is_empty() { continue }
+            if !same || (claude && typo.text.trim(signature).is_empty()) {
+                blocks.push(text_value(text))
+            } else {
+                let reasoning = text_value(text)
+                if claude { reasoning.put("signature", signature) }
+                blocks.push(single("reasoningContent", single("reasoningText", reasoning)))
+            }
+        }
+    }
+    blocks
+}
+
+priv fn contains_any(text: str, patterns: Vec<str>) -> bool {
+    for p in patterns {
+        if text.contains(p) { return true }
+    }
+    false
+}
+
+pub fn request(conn: typo.connection.Connection, history: typo.json.Value, definitions: typo.json.Value, opts: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let model = conn.descriptor.clone()
+    let id = std.text.lower(conn.model)
+    let name = std.text.lower(model.at("name").as_str() ?? "")
+    let claude = id.contains("anthropic.claude")
+        || id.contains("anthropic/claude")
+        || name.contains("claude")
+    let normalized = "$id $name".replace(" ", "-").replace(".", "-").replace(":", "-").replace("_", "-")
+    let cache_supported = if normalized.contains("claude") {
+        contains_any(normalized, [
+            "fable-5",
+            "opus-5",
+            "sonnet-5",
+            "-4-",
+            "claude-3-7-sonnet",
+            "claude-3-5-haiku",
+        ])
+    } else {
+        (env_value(conn.credential_env, "AWS_BEDROCK_FORCE_CACHE") ?? "") == "1"
+    }
+    let cache: Option<typo.json.Value> = .None
+    if opts.cache_retention() != "none" && cache_supported {
+        let point = typo.json.object()
+        point.put("type", "default")
+        if opts.long_cache(true) { point.put("ttl", "1h") }
+        cache = .Some(single("cachePoint", point))
+    }
+    let vision = false
+    for m in model.at("input").members() {
+        if m.is("image") { vision = true }
+    }
+    let system: Vec<typo.json.Value> = []
+    let messages: Vec<typo.json.Value> = []
+    let entries = history.members()
+    for i in 0..entries.len() {
+        let msg = history.idx(i).value()
+        let role = msg.at("role").as_str() ?? ""
+        let content: Vec<typo.json.Value> = []
+        if role == "system" {
+            if msg.at("content").as_str() is .Some(s) && !s.is_empty() { system.push(text_value(s)) }
+            continue
+        } else if role == "assistant" {
+            content = assistant_blocks(msg, model, claude)?
+        } else if role == "user" || role == "tool" {
+            let filtered = typo.provider.filter_images(
+                msg.at("content").value(),
+                vision,
+                opts.block_images,
+                role == "tool",
+            )
+            let blocks = content_blocks(filtered)?
+            if role == "user" {
+                content = blocks
+            } else {
+                let tool = typo.json.object()
+                tool.put("toolUseId", msg.at("tool_call_id").value())
+                tool.put("content", typo.json.array(blocks))
+                tool.put("status", if msg.at("is_error").as_bool() ?? false { "error" } else { "success" })
+                let result = single("toolResult", tool)
+                if i > 0 && history.idx(i - 1).at("role").is("tool") && !messages.is_empty() {
+                    let last = messages.len() - 1
+                    messages[last].edit("content") { mut c => let _ = c.push(result.clone()) }
+                    continue
+                }
+                content = [result]
+            }
+        } else {
+            continue
+        }
+        if !content.is_empty() {
+            let message = typo.json.object()
+            message.put("role", if role == "tool" { "user" } else { role.clone() })
+            message.put("content", typo.json.array(content))
+            messages.push(message)
+        }
+    }
+    if cache is .Some(point) {
+        if !messages.is_empty() {
+            let last = messages.len() - 1
+            if messages[last].at("role").is("user") {
+                messages[last].edit("content") { mut c => let _ = c.push(point.clone()) }
+            }
+        }
+        if !system.is_empty() { system.push(point.clone()) }
+    }
+    let inference = typo.json.object()
+    inference.put("maxTokens", opts.output_limit)
+    let body = typo.json.object()
+    body.put("modelId", conn.model.clone())
+    body.put("messages", typo.json.array(messages))
+    body.put("inferenceConfig", inference)
+    if !system.is_empty() { body.put("system", typo.json.array(system)) }
+    let choice = match conn.operation_tool_choice {
+        .Some(c) => c.clone()
+        .None => typo.json.Value.Null
+    }
+    if !choice.is("none") && !definitions.is_empty() {
+        let tools: Vec<typo.json.Value> = []
+        let supports_strict = model.at("compat").at("supportsStrictMode").as_bool() ?? false
+        for d in definitions.members() {
+            let f = d.at("function").value()
+            let (parameters, strict) = typo.tools.strict_schema.tool_parameters(d.to_owned(), supports_strict)?
+            let spec = typo.json.object()
+            spec.put("name", f.at("name").value())
+            spec.put("description", f.at("description").value())
+            spec.put("inputSchema", single("json", parameters.clone()))
+            if strict { spec.put("strict", true) }
+            tools.push(single("toolSpec", spec))
+        }
+        let config = single("tools", typo.json.array(tools))
+        if choice.is("auto") {
+            config.put("toolChoice", single("auto", typo.json.object()))
+        } else if choice.is("any") {
+            config.put("toolChoice", single("any", typo.json.object()))
+        } else if choice.at("type").is("tool") && choice.at("name").is_string() {
+            config.put("toolChoice", single("tool", single("name", choice.at("name").value())))
+        }
+        body.put("toolConfig", config)
+    }
+    if opts.request_metadata is .Some(metadata) { body.put("requestMetadata", metadata.clone()) }
+    if claude && (model.at("reasoning").as_bool() ?? false) && conn.thinking != "off" {
+        let level = conn.thinking.clone()
+        let native_xhigh = contains_any(normalized, ["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "fable-5"])
+        let fields = typo.json.object()
+        if native_xhigh || contains_any(normalized, ["opus-4-6", "sonnet-4-6"]) {
+            let effort = if native_xhigh && level == "xhigh" {
+                level.clone()
+            } else {
+                model.at("thinkingLevelMap").at(level).as_str() ?? (if level == "minimal" || level == "low" {
+                    "low"
+                } else if level == "medium" {
+                    "medium"
+                } else {
+                    "high"
+                })
+            }
+            fields.put("thinking", single("type", typo.json.Value.Str("adaptive")))
+            fields.put("output_config", single("effort", typo.json.Value.Str(effort)))
+        } else {
+            let budget_level = if level == "xhigh" || level == "max" { "high" } else { level.clone() }
+            let default_budget: u64 = if budget_level == "minimal" {
+                1024
+            } else if budget_level == "low" {
+                2048
+            } else if budget_level == "medium" {
+                8192
+            } else {
+                16384
+            }
+            let asked = conn.thinking_budgets.at(budget_level).as_u64() ?? default_budget
+            let room: u64 = if opts.output_limit > 1024 { opts.output_limit - 1024 } else { 0 }
+            let thinking = single("type", typo.json.Value.Str("enabled"))
+            thinking.put("budget_tokens", if asked < room { asked } else { room })
+            fields.put("thinking", thinking)
+            let beta: Vec<str> = ["interleaved-thinking-2025-05-14"]
+            fields.put("anthropic_beta", typo.json.array(beta))
+        }
+        let gov = id.starts_with("us-gov.")
+            || id.starts_with("arn:aws-us-gov:")
+            || region_setting(conn.credential_env).starts_with("us-gov-")
+        if !gov {
+            fields.edit("thinking") { mut t => t.put("display", "summarized") }
+        }
+        body.put("additionalModelRequestFields", fields)
+    }
+    body
+}
+
+priv fn region_setting(env: typo.json.Value) -> str needs { typo.Sys } {
+    match env_value(env, "AWS_REGION") {
+        .Some(r) => r.clone()
+        .None => env_value(env, "AWS_DEFAULT_REGION") ?? ""
+    }
+}
+
+pub fn env_value(env: typo.json.Value, key: str) -> Option<str> needs { typo.Sys } {
+    let value = match env.at(key).as_str() {
+        .Some(s) => Option.Some(s.clone())
+        .None => typo.rt.var(key)
+    }
+    match value {
+        .Some(s) => if s.is_empty() { Option.None } else { .Some(s.clone()) }
+        .None => Option.None
+    }
+}

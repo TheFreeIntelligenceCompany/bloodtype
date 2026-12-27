@@ -1,6 +1,175 @@
 namespace typo.bedrock.auth
 
-pub fn endpoint(move base: Option<str>, model: str, env: typo.json.Value) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn setting(env: typo.json.Value, key: str) -> Option<str> needs { typo.Sys } { typo.bedrock.env_value(env, key) }
+
+priv fn valid_region(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn arn_region(model: str) -> Option<str> {
+    let parts = model.split(":")
+    if parts.len() < 4 || parts[0] != "arn" { return Option.None }
+    let partition = parts[1].clone()
+    if !(partition == "aws" || partition.starts_with("aws-")) || parts[2] != "bedrock" { return Option.None }
+    let name = parts[3].clone()
+    if valid_region(name) { .Some(name) } else { Option.None }
+}
+
+priv fn host_region(url: std.url.Url) -> Option<str> {
+    if url.host.is_empty() { return Option.None }
+    let host = match typo.text.strip_prefix(url.host, "bedrock-runtime.") {
+        .Some(h) => h.clone()
+        .None => match typo.text.strip_prefix(url.host, "bedrock-runtime-fips.") {
+            .Some(h) => h.clone()
+            .None => { return Option.None }
+        }
+    }
+    let name = match typo.text.strip_suffix(host, ".amazonaws.com") {
+        .Some(r) => r.clone()
+        .None => match typo.text.strip_suffix(host, ".amazonaws.com.cn") {
+            .Some(r) => r.clone()
+            .None => { return Option.None }
+        }
+    }
+    if valid_region(name) { .Some(name) } else { Option.None }
+}
+
+priv fn profile_section(env: typo.json.Value, config: bool) -> Map<str, str> needs { typo.Sys } {
+    let name = match setting(env, "AWS_PROFILE") {
+        .Some(n) => n.clone()
+        .None => setting(env, "AWS_DEFAULT_PROFILE") ?? "default"
+    }
+    let path_var = if config { "AWS_CONFIG_FILE" } else { "AWS_SHARED_CREDENTIALS_FILE" }
+    let file_name = if config { "config" } else { "credentials" }
+    let path: Option<str> = match setting(env, path_var) {
+        .Some(p) => .Some(p.clone())
+        .None => match setting(env, "HOME") {
+            .Some(home) => .Some(std.path.join(std.path.join(home, ".aws"), file_name))
+            .None => Option.None
+        }
+    }
+    let fields: Map<str, str> = Map.new()
+    let .Some(found) = path else { return fields }
+    let .Some(contents) = read_text(found) else { return fields }
+    let target = if config && name != "default" { "profile $name" } else { name.clone() }
+    let active = false
+    for raw in typo.text.lines(contents) {
+        let line = typo.text.trim(raw)
+        if line.starts_with("[") {
+            active = match typo.text.strip_prefix(line, "[") {
+                .Some(rest) => match typo.text.strip_suffix(rest, "]") {
+                    .Some(section) => typo.text.trim(section) == target
+                    .None => false
+                }
+                .None => false
+            }
+        } else if active && !line.starts_with("#") && !line.starts_with(";") {
+            if typo.text.split_once(line, "=") is .Some((k, v)) {
+                fields.insert(ascii_lower(typo.text.trim(k)), typo.text.trim(v))
+            }
+        }
+    }
+    fields
+}
+
+priv fn read_text(path: str) -> Option<str> needs { typo.Sys } {
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+/// `to_ascii_lowercase`.
+priv fn ascii_lower(text: str) -> str {
+    let out: str = ""
+    for ch in text.chars() {
+        let c: u32 = ch
+        std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out
+}
+
+priv fn pick_region(env: typo.json.Value, move arn: Option<str>, move host: Option<str>, prefer_endpoint: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let found: Option<str> = arn
+    if found.is_none() { found = setting(env, "AWS_REGION") }
+    if found.is_none() { found = setting(env, "AWS_DEFAULT_REGION") }
+    if found.is_none() && prefer_endpoint { found = host.clone() }
+    if found.is_none() && (setting(env, "AWS_PROFILE").is_some() || host.is_none()) {
+        found = profile_section(env, true).lookup("region")
+    }
+    if found.is_none() { found = host.clone() }
+    let value = found ?? "us-east-1"
+    if !valid_region(value) { fail typo.Error.new("Invalid Amazon Bedrock region") }
+    value
+}
+
+/// `Url::parse`, with the `url` crate's words for the common mistakes.
+priv fn parse_url(text: str) -> std.url.Url fails { typo.Error } {
+    match try std.url.parse(text) {
+        .Ok(url) => url.clone()
+        .Err(_) => fail typo.Error.new(if text.contains(":") { "invalid URL" } else { "relative URL without a base" })
+    }
+}
+
+/// The URL as text with `path` in place of its own and no fragment.
+priv fn with_path(url: std.url.Url, path: str) -> str {
+    let out = "${url.scheme}://"
+    if !url.userinfo.is_empty() { out.push("${url.userinfo}@") }
+    out.push(url.host)
+    if url.port is .Some(port) { out.push(":$port") }
+    out.push(path)
+    if url.query is .Some(query) { out.push("?$query") }
+    out
+}
+
+pub fn endpoint(move base: Option<str>, model: str, env: typo.json.Value) -> str needs { typo.Sys } fails { typo.Error } {
+    let parsed: Option<std.url.Url> = .None
+    if base is .Some(text) && !text.is_empty() { parsed = .Some(parse_url(text)?) }
+    if parsed is .Some(url) {
+        if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() || !url.userinfo.is_empty() {
+            fail typo.Error.new("Expected an HTTP(S) Bedrock endpoint")
+        }
+        if typo.interactive.provider_setup.endpoint.crosses_internet_in_clear(url.clone()) {
+            fail typo.Error.new("This Bedrock address is http, which would send your AWS sign-in unprotected over the internet. Use https.")
+        }
+    }
+    let host: Option<str> = match parsed {
+        .Some(url) => host_region(url)
+        .None => Option.None
+    }
+    let ambient_profile = setting(typo.json.Value.Null, "AWS_PROFILE").is_some()
+    let preserve = host.is_none()
+        || (setting(env, "AWS_REGION").is_none()
+            && setting(env, "AWS_DEFAULT_REGION").is_none()
+            && !ambient_profile)
+    let selected = pick_region(env, arn_region(model), host.clone(), preserve)?
+    let suffix = if selected.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" }
+    let url = match parsed {
+        .Some(u) if preserve => u.clone()
+        _ => parse_url("https://bedrock-runtime.$selected.$suffix")?
+    }
+    let encoded: str = ""
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
+            std.text.push_byte(mut encoded, b)
+        } else {
+            encoded.push("%${hex(b / 16)}${hex(b % 16)}")
+        }
+    }
+    let prefix: str = url.path.clone()
+    while prefix.ends_with("/") { prefix = prefix[..prefix.len() - 1].clone() }
+    let text = with_path(url, "$prefix/model/$encoded/converse-stream")
+    parse_url(text)?.href()
+}
+
+priv fn hex(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let at = n.to_u64()
+    digits[at..at + 1].clone()
+}
 
 pub struct Credentials {
     id: str
@@ -8,7 +177,131 @@ pub struct Credentials {
     token: Option<str>
 }
 
-pub fn configured(env: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+priv fn non_empty(move value: Option<str>) -> Option<str> {
+    match value {
+        .Some(s) => if s.is_empty() { Option.None } else { .Some(s.clone()) }
+        .None => Option.None
+    }
+}
 
-pub fn transport(env: typo.json.Value, url: str, bearer: bool) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn from_pair(move id: Option<str>, move secret: Option<str>, move token: Option<str>) -> Option<typo.bedrock.auth.Credentials> {
+    let .Some(key) = non_empty(id) else { return Option.None }
+    let .Some(value) = non_empty(secret) else { return Option.None }
+    .Some(Credentials { id: key, secret: value, token: non_empty(token) })
+}
 
+priv fn from_profile(env: typo.json.Value) -> Option<typo.bedrock.auth.Credentials> needs { typo.Sys } {
+    let fields = profile_section(env, true)
+    for (k, v) in profile_section(env, false).entries() { fields.insert(k.clone(), v.clone()) }
+    let token = match fields.lookup("aws_session_token") {
+        .Some(t) => Option.Some(t.clone())
+        .None => fields.lookup("aws_security_token")
+    }
+    from_pair(fields.lookup("aws_access_key_id"), fields.lookup("aws_secret_access_key"), token)
+}
+
+priv fn ambient(env: typo.json.Value) -> Option<typo.bedrock.auth.Credentials> needs { typo.Sys } {
+    from_pair(
+        setting(env, "AWS_ACCESS_KEY_ID"),
+        setting(env, "AWS_SECRET_ACCESS_KEY"),
+        setting(env, "AWS_SESSION_TOKEN"),
+    )
+}
+
+priv fn chain(env: typo.json.Value) -> typo.bedrock.auth.Credentials needs { typo.Sys } fails { typo.Error } {
+    // AWS CLI v2 resolves SSO, assume-role, web identity, container and credential_process profiles.
+    let command = typo.process_env.command("aws")
+    command.args.append_move(["configure", "export-credentials", "--format", "process"])
+    for (name, value) in env.entries() {
+        if name.starts_with("AWS_") {
+            if value.as_str() is .Some(text) { command.env.push((name.clone(), Option.Some(text.clone()))) }
+        }
+    }
+    if setting(env, "AWS_PROFILE") is .Some(profile) {
+        command.args.append_move(["--profile", profile.clone()])
+    }
+    let response = match try typo.connection.bounded_command(command, typo.rt.secs(15)) {
+        .Ok(text) => text.clone()
+        .Err(_) => fail typo.Error.new("Could not resolve AWS credentials. Configure an AWS profile or access keys, or install AWS CLI v2 for the credential provider chain.")
+    }
+    let value = match try typo.json.parse(response) {
+        .Ok(v) => v.clone()
+        .Err(_) => fail typo.Error.new("Invalid AWS credential provider response")
+    }
+    match from_pair(
+        value.at("AccessKeyId").as_str(),
+        value.at("SecretAccessKey").as_str(),
+        value.at("SessionToken").as_str(),
+    ) {
+        .Some(creds) => creds
+        .None => fail typo.Error.new("AWS credential provider returned incomplete access keys")
+    }
+}
+
+pub fn configured(env: typo.json.Value) -> bool needs { typo.Sys } {
+    if (setting(env, "AWS_BEDROCK_SKIP_AUTH") ?? "") == "1" { return true }
+    for key in [
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_PROFILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    ] {
+        if setting(env, key).is_some() { return true }
+    }
+    ambient(env).is_some() || from_profile(env).is_some()
+}
+
+priv fn has_control(text: str) -> bool {
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true }
+    }
+    false
+}
+
+pub fn transport(env: typo.json.Value, url: str, bearer: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let skip = (setting(env, "AWS_BEDROCK_SKIP_AUTH") ?? "") == "1"
+    let config: str = ""
+    if (setting(env, "AWS_BEDROCK_FORCE_HTTP1") ?? "") == "1" { config.push("http1.1\n") }
+    if bearer && !skip { return config }
+    let creds = if skip {
+        Credentials { id: "dummy-access-key", secret: "dummy-secret-key", token: Option.None }
+    } else {
+        let named = !(env.at("AWS_PROFILE").as_str() ?? "").is_empty()
+        let found = if named {
+            from_profile(env)
+        } else {
+            match ambient(env) {
+                .Some(c) => Option.Some(c.clone())
+                .None => from_profile(env)
+            }
+        }
+        match found {
+            .Some(c) => c.clone()
+            .None => chain(env)?
+        }
+    }
+    let bad_token = match creds.token {
+        .Some(token) => has_control(token)
+        .None => false
+    }
+    if creds.id.contains(":") || has_control(creds.id) || has_control(creds.secret) || bad_token {
+        fail typo.Error.new("Invalid AWS credentials")
+    }
+    let parsed = parse_url(url)?
+    let model = match typo.text.rsplit_once(parsed.path, "/model/") {
+        .Some((_, rest)) => typo.text.strip_suffix(rest, "/converse-stream") ?? ""
+        .None => ""
+    }
+    let decoded = model.replace("%3A", ":")
+    let chosen = pick_region(env, arn_region(decoded), host_region(parsed), true)?
+    let sigv4 = typo.provider.config_value("aws:amz:$chosen:bedrock")
+    let user = typo.provider.config_value("${creds.id}:${creds.secret}")
+    config.push("aws-sigv4 = $sigv4\nuser = $user\n")
+    if creds.token is .Some(token) {
+        let header = typo.provider.config_value("X-Amz-Security-Token: $token")
+        config.push("header = $header\n")
+    }
+    config
+}

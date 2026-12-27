@@ -1,0 +1,211 @@
+namespace typo.bedrock.stream
+
+priv fn push_be(mut out: Vec<u8>, value: u64, width: u64) {
+    for i in 0..width { out.push(((value >> (8 * (width - 1 - i))) & 0xff).to_u8()) }
+}
+
+priv fn packet(headers: Vec<(str, str)>, payload: typo.json.Value) -> Vec<u8> {
+    let fields: Vec<u8> = []
+    for (name, value) in headers {
+        fields.push(name.len().to_u8())
+        fields.append_move(std.bytes.of_str(name))
+        fields.push(7)
+        push_be(mut fields, value.len(), 2)
+        fields.append_move(std.bytes.of_str(value))
+    }
+    let body = payload.dump()
+    let out: Vec<u8> = []
+    push_be(mut out, 16 + fields.len() + body.len(), 4)
+    push_be(mut out, fields.len(), 4)
+    push_be(mut out, std.hash.crc32(out).to_u64(), 4)
+    out.append_move(fields)
+    out.append_move(std.bytes.of_str(body))
+    push_be(mut out, std.hash.crc32(out).to_u64(), 4)
+    out
+}
+
+priv fn json(text: str) -> typo.json.Value { typo.json.parse(text) ?? typo.json.Value.Null }
+
+priv fn event(name: str, value: str) -> Vec<u8> {
+    packet([(":message-type", "event"), (":event-type", name.clone())], json(value))
+}
+
+priv fn stream(body: Vec<u8>, mut response: Response, model: typo.json.Value, events: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    response.read(typo.rt.Reader.of(body.clone()), model, events, Option.None, Option.None, Option.None)?
+}
+
+priv fn frame_error(bytes: Vec<u8>) -> str needs { std.os.Libc } {
+    let input = typo.rt.Reader.of(bytes.clone())
+    let data: Vec<u8> = []
+    match try frame(mut input, mut data) {
+        .Ok(_) => "no error"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "a_stream_cut_inside_a_frame_is_retried" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let good = event("messageStart", r#"{"role":"assistant"}"#)
+        for len in [5u64, 12, 20, good.len() - 2] {
+            let error = frame_error(good[..len].to_vec())
+            assert error != "no error"
+            let retry = typo.retry.Retry.load(typo.json.Value.Null, typo.resources.EnabledSetting.new("retry", typo.json.Value.Null, typo.json.Value.Null))
+            assert retry.delay(0, error).is_some()
+        }
+    } }
+}
+
+test "verifies_crc_and_rejects_partial_or_malformed_frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert std.hash.crc32_from(0, std.bytes.of_str("123456789")) == 0xcbf43926
+        let good = event("messageStart", r#"{"role":"assistant"}"#)
+        for index in [0u64, 8, 19, good.len() - 1] {
+            let bytes = good.clone()
+            bytes[index] ^= 1
+            assert frame_error(bytes).contains("CRC")
+        }
+        for len in [1u64, 11, 12, 17, good.len() - 1] {
+            assert frame_error(good[..len].to_vec()) != "no error"
+        }
+        let invalid = good.clone()
+        for i in 4..8u64 { invalid[i] = 0xff }
+        let prelude = std.hash.crc32(invalid[..8].to_vec()).to_u64()
+        for i in 0..4u64 { invalid[8 + i] = ((prelude >> (8 * (3 - i))) & 0xff).to_u8() }
+        assert frame_error(invalid).contains("headers length")
+        assert (try parse_headers([5, 97])) is .Err(_)
+        assert (try parse_headers([1, 120, 10])) is .Err(_)
+    } }
+}
+
+test "maps_interleaved_blocks_usage_and_tool_results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let data: Vec<u8> = []
+        data.append_move(event("messageStart", r#"{"role":"assistant"}"#))
+        data.append_move(event("contentBlockDelta", r#"{"contentBlockIndex":6,"delta":{"reasoningContent":{"text":"why","signature":"s1"}}}"#))
+        data.append_move(event("contentBlockStart", r#"{"contentBlockIndex":8,"start":{"toolUse":{"toolUseId":"call-1","name":"inspect"}}}"#))
+        data.append_move(event("contentBlockDelta", r#"{"contentBlockIndex":8,"delta":{"toolUse":{"input":"{\"id\":"}}}"#))
+        data.append_move(event("contentBlockDelta", r#"{"contentBlockIndex":6,"delta":{"reasoningContent":{"signature":"s2"}}}"#))
+        data.append_move(event("contentBlockStop", r#"{"contentBlockIndex":6}"#))
+        data.append_move(event("contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"text":"hello"}}"#))
+        data.append_move(event("contentBlockStop", r#"{"contentBlockIndex":1}"#))
+        data.append_move(event("contentBlockDelta", r#"{"contentBlockIndex":8,"delta":{"toolUse":{"input":"3}"}}}"#))
+        data.append_move(event("contentBlockStop", r#"{"contentBlockIndex":8}"#))
+        data.append_move(event("messageStop", r#"{"stopReason":"tool_use"}"#))
+        data.append_move(event("metadata", r#"{"usage":{"inputTokens":11,"outputTokens":2,"cacheReadInputTokens":9,"cacheWriteInputTokens":5,"totalTokens":27,"cacheDetails":[{"ttl":"1h","inputTokens":3},{"ttl":"5m","inputTokens":2}]}}"#))
+        let response = Response {}
+        let events = typo.events.Events.new(false)
+        let channel = typo.world.ChanRpcInput.new()
+        events.channel = .Some(channel)
+        let model = json(r#"{"cost":{"input":1,"output":2,"cacheRead":0.5,"cacheWrite":1.25}}"#)
+        match try stream(data, mut response, model, events) {
+            .Err(e) => assert e.message == ""
+            .Ok((reply, reason)) => {
+                assert reason == "tool_calls"
+                assert reply.at("tool_calls").idx(0).at("function").at("arguments").is("{\"id\":3}")
+            }
+        }
+        let seen: Vec<typo.json.Value> = []
+        while channel.try_recv() is .Ok(input) {
+            if input is .Event(v) { seen.push(v.at("assistantMessageEvent").value()) }
+        }
+        assert !seen.is_empty()
+        assert seen[0].at("type").is("thinking_start")
+        assert seen.any { e => e.at("type").is("text_delta") && e.at("contentIndex").as_u64() == .Some(2) && e.at("delta").is("hello") }
+        assert seen[seen.len() - 1].at("toolCall").at("arguments").at("id").as_u64() == .Some(3)
+        let msg = typo.json.object()
+        response.apply(mut msg)
+        assert msg.at("content").idx(0).at("thinkingSignature").is("s1s2")
+        assert msg.at("content").idx(1).at("type").is("toolCall")
+        assert msg.at("content").idx(2).at("text").is("hello")
+        assert msg.at("usage").at("cacheWrite1h").as_u64() == .Some(3)
+        assert msg.at("usage").at("totalTokens").as_u64() == .Some(27)
+        assert (msg.at("usage").at("cost").at("total").as_f64() ?? 0.0) > 0.0
+        assert msg.at("rawStopReason").is("tool_use")
+    } }
+}
+
+test "http_failures_decode_aws_exception_names_and_request_diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let headers = json(r#"{"X-Amzn-ErrorType":"aws.bedrock#ValidationException:detail","X-Amzn-RequestId":"  trace-a  "}"#)
+        let response = Response {}
+        let err = response.http_error(400, "Bad Request", headers, r#"{"__type":"ignored","message":"Input is too long"}"#)
+        assert err.message == "Validation error: Input is too long"
+        let msg = typo.json.object()
+        response.apply(mut msg)
+        assert msg.at("diagnostics").idx(0).at("details").value() == json(r#"{"errorCode":"ValidationException","status":400,"requestId":"trace-a"}"#)
+        let second = Response {}
+        let error = second.http_error(503, "", typo.json.Value.Null, r#"{"__type":"ServiceUnavailableException","Message":"busy"}"#)
+        assert error.message == "Service unavailable: busy"
+        let third = Response {}
+        let denied = third.http_error(403, "Forbidden", typo.json.Value.Null, "  denied by gateway  ")
+        assert denied.message == "Unknown: 403: denied by gateway"
+        let last = typo.json.object()
+        third.apply(mut last)
+        assert last.at("diagnostics").idx(0).at("details").value() == json(r#"{"status":403}"#)
+    } }
+}
+
+test "distinguishes_output_limits_missing_stops_and_unmodeled_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let events = typo.events.Events.new(false)
+        for (raw, reason) in [
+            ("end_turn", "stop"),
+            ("stop_sequence", "stop"),
+            ("max_tokens", "length"),
+            ("model_context_window_exceeded", "length"),
+        ] {
+            let data = event("messageStop", "{\"stopReason\":\"$raw\"}")
+            let response = Response {}
+            match try stream(data, mut response, typo.json.Value.Null, events) {
+                .Err(e) => assert e.message == ""
+                .Ok((_, actual)) => assert actual == reason
+            }
+        }
+        for (data, expected) in [
+            (
+                event("messageStop", r#"{"stopReason":"guardrail_intervened"}"#),
+                "Provider stopped with: guardrail_intervened",
+            ),
+            (
+                event("messageStart", r#"{"role":"assistant"}"#),
+                "Bedrock stream ended without a stop reason",
+            ),
+            (
+                packet(
+                    [
+                        (":message-type", "error"),
+                        (":error-code", "BadStream"),
+                        (":error-message", "connection closed"),
+                    ],
+                    typo.json.Value.Null,
+                ),
+                "BadStream: connection closed",
+            ),
+        ] {
+            let response = Response {}
+            match try stream(data, mut response, typo.json.Value.Null, events) {
+                .Ok(_) => assert false
+                .Err(error) => assert error.message == expected
+            }
+        }
+    } }
+}
+
+test "finalizes_partial_reasoning_on_exception_and_preserves_diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let data: Vec<u8> = []
+        data.append_move(event("contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"reasoningContent":{"redactedContent":"AQI="}}}"#))
+        data.append_move(event("contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"reasoningContent":{"redactedContent":"AwQ=","signature":"ignored"}}}"#))
+        data.append_move(packet([(":message-type", "exception"), (":exception-type", "throttlingException")], json(r#"{"message":"busy"}"#)))
+        let response = Response {}
+        response.set_request_id(typo.json.Value.Str(" req-123 "))
+        match try stream(data, mut response, typo.json.Value.Null, typo.events.Events.new(false)) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.message == "Throttling error: busy"
+        }
+        let msg = typo.json.object()
+        response.apply(mut msg)
+        assert msg.at("content").idx(0).value() == json(r#"{"type":"thinking","thinking":"[Reasoning redacted]","thinkingSignature":"AQIDBA==","redacted":true}"#)
+        assert msg.at("diagnostics").idx(0).at("details").value() == json(r#"{"errorCode":"ThrottlingException","requestId":"req-123"}"#)
+    } }
+}
