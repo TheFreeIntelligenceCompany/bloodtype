@@ -954,17 +954,30 @@ priv fn download_completed(
 }
 
 /// Up to `limit` bytes of what an ended process left in a pipe. Closes the pipe.
-priv fn drain_pipe(move pipe: Option<typo.rt.File>, limit: u64) -> Vec<u8> needs { typo.Sys } {
-    let out: Vec<u8> = []
-    if pipe is .Some(file) {
-        while out.len() < limit {
-            let .Ok(part) = try file.read(limit - out.len()) else { break }
-            if part.is_empty() { break }
-            out.append_copy(part)
+/// Takes what `pipe` holds now, up to `limit` bytes in `out`, as Rust's reader threads do while
+/// curl runs: the pipe is closed at the limit or at its end, so curl never blocks on a full one.
+priv fn read_ready(mut pipe: Option<typo.rt.File>, mut out: Vec<u8>, limit: u64) needs { typo.Sys } {
+    while pipe is .Some(file) && file.wait_readable(0) {
+        let done = match try file.read(limit - out.len()) {
+            .Ok(part) => {
+                out.append_copy(part)
+                part.is_empty() || out.len() >= limit
+            }
+            .Err(_) => true
         }
-        file.close()
+        if done {
+            file.close()
+            pipe = .None
+        }
     }
-    out
+}
+
+/// `join` of a reader thread: everything up to the end of the pipe or `limit`.
+priv fn drain_pipe(mut pipe: Option<typo.rt.File>, mut out: Vec<u8>, limit: u64) needs { typo.Sys } {
+    while pipe is .Some(file) {
+        let _ = file.wait_readable(typo.rt.FOREVER)
+        read_ready(mut pipe, mut out, limit)
+    }
 }
 
 priv fn curl_download(url: str, jwt: str, cancel: typo.provider.Cancellation) -> (u16, Vec<u8>) needs { typo.Sys } fails { typo.Error } {
@@ -1007,10 +1020,10 @@ priv fn curl_download(url: str, jwt: str, cancel: typo.provider.Cancellation) ->
         pipe.close()
         if written is .Err(error) { fail error.clone() }
     }
-    // curl writes the body to `output`, so these two pipes hold a status code and one error
-    // line: they are read after it ends, with no reader threads.
     let stdout_pipe = child.with { mut c => std.mem.replace(mut c.stdout, Option.None) }
     let stderr_pipe = child.with { mut c => std.mem.replace(mut c.stderr, Option.None) }
+    let stdout: Vec<u8> = []
+    let stderr: Vec<u8> = []
     let deadline = typo.rt.Instant.now().plus(typo.rt.secs(FILE_TIMEOUT_SECS + 5))
     let ended: Option<typo.rt.ExitStatus> = .None
     while ended.is_none() {
@@ -1025,16 +1038,18 @@ priv fn curl_download(url: str, jwt: str, cancel: typo.provider.Cancellation) ->
                 c.kill()
                 let _ = try c.wait()
             }
-            let _ = drain_pipe(stdout_pipe, 64)
-            let _ = drain_pipe(stderr_pipe, 8192)
+            drain_pipe(mut stdout_pipe, mut stdout, 64)
+            drain_pipe(mut stderr_pipe, mut stderr, 8192)
             fail typo.Error.new(reason)
         }
+        read_ready(mut stdout_pipe, mut stdout, 64)
+        read_ready(mut stderr_pipe, mut stderr, 8192)
         ended = child.with { mut c => c.try_wait()? }?
         if ended.is_none() { typo.rt.sleep(typo.rt.millis(25)) }
     }
     let process_status = ended ?? typo.rt.ExitStatus.Code(0)
-    let stdout = drain_pipe(stdout_pipe, 64)
-    let stderr = drain_pipe(stderr_pipe, 8192)
+    drain_pipe(mut stdout_pipe, mut stdout, 64)
+    drain_pipe(mut stderr_pipe, mut stderr, 8192)
     let status_code: u16 = 0
     let parsed_code: Option<u64> = try std.num.parse_u64(typo.text.trim(typo.rt.lossy(stdout)))
     if parsed_code is .Some(n) {
