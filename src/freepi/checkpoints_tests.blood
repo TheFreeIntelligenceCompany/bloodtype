@@ -1,0 +1,998 @@
+namespace typo.freepi.checkpoints
+
+priv fn ok<T>(move result: Result<T, typo.Error>) -> T {
+    match move result {
+        .Ok(value) => value
+        .Err(error) => {
+            assert error.message == ""
+            typo.unreachable<T>()
+        }
+    }
+}
+
+priv fn some<T>(move value: Option<T>) -> T {
+    match move value {
+        .Some(value) => value
+        .None => {
+            assert false
+            typo.unreachable<T>()
+        }
+    }
+}
+
+priv fn capture(cwd: str, session_id: str, seq: u32) -> Option<Checkpoint> needs { typo.Sys } fails { typo.Error } {
+    save(cwd, session_id, .Some(seq), now())?
+}
+
+/// `capture(..).unwrap().unwrap()`
+priv fn captured(cwd: str, session_id: str, seq: u32) -> Checkpoint needs { typo.Sys } { some(ok(try capture(cwd, session_id, seq))) }
+
+priv fn capture_error(cwd: str, session_id: str, seq: u32) -> str needs { typo.Sys } {
+    match try capture(cwd, session_id, seq) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(error) => error.message.clone()
+    }
+}
+
+priv fn join(root: str, name: str) -> str { std.path.join(root, name) }
+
+priv fn put(path: str, text: str) needs { typo.Sys } { ok(try write_file(path, std.bytes.of_str(text))) }
+
+priv fn get(path: str) -> str needs { typo.Sys } {
+    assert (try std.sys.Fs.read(path)) is .Ok(_)
+    typo.rt.lossy(std.sys.Fs.read(path) ?? [])
+}
+
+priv fn read(root: str, name: str) -> str needs { typo.Sys } { get(join(root, name)) }
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { typo.Sys } {
+    assert (try std.sys.Fs.read(path)) is .Ok(_)
+    std.sys.Fs.read(path) ?? []
+}
+
+priv fn remove_file(path: str) needs { typo.Sys } { assert (try std.os.unlink(path)) is .Ok(_) }
+priv fn make_dir(path: str) needs { typo.Sys } { assert (try std.os.mkdir(path, 0o777)) is .Ok(_) }
+priv fn make_dirs(path: str) needs { typo.Sys } { assert (try std.os.mkdir_all(path)) is .Ok(_) }
+priv fn remove_all(path: str) needs { typo.Sys } { assert (try std.sys.Fs.remove_tree(path)) is .Ok(_) }
+priv fn symlink(target: str, link: str) needs { typo.Sys } { assert (try std.sys.Fs.symlink(target, link)) is .Ok(_) }
+priv fn chmod(path: str, mode: u32) needs { typo.Sys } { ok(try set_mode(path, mode)) }
+priv fn mode_at(path: str) -> u32 needs { typo.Sys } { some(file_mode(path)) }
+
+priv fn unique(kind: str) -> str needs { typo.Sys } {
+    TESTING.store(true)
+    join(temp_root(), "$kind-${std.sys.Process.pid()}-${typo.rt.Instant.now().ns}")
+}
+
+priv fn git_status(root: str, args: Vec<str>) -> bool needs { typo.Sys } {
+    let command = typo.rt.Command.new("git")
+    command.args = args.clone()
+    command.cwd = .Some(root.clone())
+    command.stdout = .Null
+    command.stderr = .Null
+    (try command.status()) is .Ok(status) && status.success()
+}
+
+priv fn identity(args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    all.append_cloned(args)
+    all
+}
+
+priv fn git_ok(root: str, args: Vec<str>) needs { typo.Sys } { assert git_status(root, identity(args)) }
+
+priv fn temp_repo() -> str needs { typo.Sys } {
+    let path = unique("typo-checkpoints")
+    make_dir(path)
+    assert git_status(path, ["init", "-q"])
+    let _ = git_status(path, identity(["add", "-A"]))
+    put(join(path, ".gitignore"), "ignored.txt\n")
+    put(join(path, "tracked.txt"), "base\n")
+    let _ = git_status(path, ["add", ".gitignore", "tracked.txt"])
+    assert git_status(path, identity(["commit", "-qm", "base"]))
+    path
+}
+
+priv fn plain_folder() -> str needs { typo.Sys } {
+    let path = unique("typo-plain")
+    make_dir(path)
+    ok(try typo.rt.canonicalize(path))
+}
+
+priv fn git_text(root: str, args: Vec<str>) -> str needs { typo.Sys } {
+    typo.rt.lossy(ok(try run_git(root, args, [], Option.None, TWO_SECS)))
+}
+
+priv fn commit_all(root: str) needs { typo.Sys } {
+    let _ = git_text(root, ["add", "-A"])
+    let _ = git_text(root, ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "more"])
+}
+
+priv fn listed(root: str, session: str) -> Vec<Checkpoint> needs { typo.Sys } { ok(try list(root, session)) }
+
+priv fn previewed(root: str, session: str, seq: u32) -> RestorePreview needs { typo.Sys } { some(ok(try preview(root, session, seq))) }
+
+priv fn undo(root: str, session: str, seq: u32) -> (str, RestoreResult) needs { typo.Sys } fails { typo.Error } {
+    let .Some(shown) = preview(root, session, seq)? else { fail typo.Error.new("nothing to undo") }
+    let result = restore(root, session, seq, shown.current_tree_sha, Option.None)?
+    (shown.summary.clone(), result)
+}
+
+priv fn undo_to(root: str, session: str, seq: u32) -> (str, RestoreResult) needs { typo.Sys } { ok(try undo(root, session, seq)) }
+
+const SECRET_LINE: str = "password = \"hunter2hunter2hunter2\"\n"
+
+priv fn set_len(path: str, len: u64) needs { typo.Sys } {
+    let command = typo.rt.Command.new("truncate")
+    command.args = ["-s", "$len", path.clone()]
+    assert (try command.status()) is .Ok(status) && status.success()
+}
+
+priv fn skipped_after(root: str, budget: typo.rt.Duration, time: typo.rt.Duration) -> std.BTreeSet<str> needs { typo.Sys } {
+    let none: std.BTreeSet<str> = std.BTreeSet.new()
+    ok(try snapshot_reading(root, budget, time, none)).record.skipped.clone()
+}
+
+test "captures_and_restores_real_working_files_with_recovery_snapshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "tracked.txt"), "first turn\n")
+        put(join(root, "new.txt"), "new in first turn\n")
+        let checkpoint = captured(root, "session-1", 1)
+        assert checkpoint.tree_sha.len() >= 40
+        put(join(root, "tracked.txt"), "later change\n")
+        put(join(root, "later.txt"), "later addition\n")
+        let shown = previewed(root, "session-1", 1)
+        let restored = ok(try restore(root, "session-1", 1, shown.current_tree_sha, Option.None))
+        assert read(root, "tracked.txt") == "first turn\n"
+        assert read(root, "new.txt") == "new in first turn\n"
+        assert !exists(join(root, "later.txt"))
+        let recovery = restored.pre_undo_ref.clone()
+        assert git_text(root, ["show", "$recovery:tracked.txt"]) == "later change\n"
+        remove_all(root)
+    } }
+}
+
+test "rejects_changes_after_preview_and_keeps_ignored_files_and_credentials_out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "tracked.txt"), "turn\n")
+        put(join(root, "ignored.txt"), "ignored secret\n")
+        make_dirs(join(root, ".typo/agent"))
+        put(join(root, ".typo/agent/credentials.json"), "private\n")
+        make_dirs(join(root, ".free-pi/agent"))
+        put(join(root, ".free-pi/agent/auth.json"), "private\n")
+        for dir in [".typo/timp", ".timp"] {
+            make_dirs(join(root, dir))
+            put(join(join(root, dir), "wallet.db"), "private\n")
+        }
+        put(join(root, ".env"), "PRIVATE_VALUE=not-for-checkpoints\n")
+        put(join(root, "private.pem"), "private key data\n")
+        make_dirs(join(root, "vault"))
+        put(join(root, "vault/secrets.json"), "private\n")
+        let cp = captured(root, "session-2", 1)
+        let listing = git_text(root, ["ls-tree", "-r", "--name-only", cp.commit_sha.clone()])
+        assert !listing.contains("ignored.txt")
+        assert !listing.contains("credentials.json")
+        assert !listing.contains("auth.json")
+        assert !listing.contains("wallet.db")
+        assert !listing.contains(".env")
+        assert !listing.contains("private.pem")
+        assert !listing.contains("vault/")
+        // Nothing to write or remove, but the files undo cannot cover are named.
+        let unchanged = previewed(root, "session-2", 1).summary.clone()
+        assert !unchanged.contains("Restore:") && !unchanged.contains("Remove:")
+        assert unchanged.contains(".typo/agent/credentials.json")
+        put(join(root, "tracked.txt"), "second turn\n")
+        let confirmation = previewed(root, "session-2", 1)
+        put(join(root, "tracked.txt"), "changed after confirmation\n")
+        assert (try restore(root, "session-2", 1, confirmation.current_tree_sha, Option.None)) is .Err(_)
+        assert read(root, "ignored.txt") == "ignored secret\n"
+        assert read(root, ".typo/agent/credentials.json") == "private\n"
+        remove_all(root)
+    } }
+}
+
+test "a_folder_in_a_files_place_goes_only_when_it_is_empty_and_never_stops_the_rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "mod.py"), "module\n")
+        put(join(root, "data"), "data\n")
+        let _ = captured(root, "package", 1)
+        for name in ["mod.py", "data"] {
+            remove_file(join(root, name))
+            make_dir(join(root, name))
+        }
+        make_dir(join(root, "mod.py/__pycache__"))
+        put(join(root, "mod.py/__init__.py"), "package\n")
+        put(join(root, "data/ignored.txt"), "kept\n")
+        put(join(root, "tracked.txt"), "later\n")
+        let shown = previewed(root, "package", 1)
+        assert shown.summary.contains("in the way (move it, then /undo again): data")
+        let _ = ok(try restore(root, "package", 1, shown.current_tree_sha, Option.None))
+        assert read(root, "mod.py") == "module\n"
+        assert read(root, "tracked.txt") == "base\n"
+        assert read(root, "data/ignored.txt") == "kept\n"
+        remove_all(root)
+    } }
+}
+
+test "a_backslash_name_or_a_looping_link_is_left_out_and_the_rest_is_saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "odd\\name.txt"), "odd\n")
+        symlink("loop", join(root, "loop"))
+        let _ = captured(root, "odd", 1)
+        symlink("later", join(root, "later"))
+        put(join(root, "tracked.txt"), "later\n")
+        let shown = previewed(root, "odd", 1)
+        for name in ["odd\\name.txt", "loop", "later"] { assert shown.summary.contains(name) }
+        let _ = ok(try restore(root, "odd", 1, shown.current_tree_sha, Option.None))
+        assert read(root, "tracked.txt") == "base\n"
+        assert is_link(join(root, "later")) && exists(join(root, "odd\\name.txt"))
+        remove_all(root)
+    } }
+}
+
+test "a_removed_private_file_comes_back_private" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let private = join(root, "private.txt")
+        put(private, "mine\n")
+        chmod(private, 0o600)
+        let _ = captured(root, "private", 1)
+        remove_file(private)
+        let shown = previewed(root, "private", 1)
+        let _ = ok(try restore(root, "private", 1, shown.current_tree_sha, Option.None))
+        assert mode_at(private) & 0o777 == 0o600
+        remove_all(root)
+    } }
+}
+
+test "refuses_capture_when_a_local_clean_filter_is_configured" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, ".gitattributes"), "*.txt filter=guard\n")
+        put(join(root, "tracked.txt"), "changed\n")
+        assert git_status(root, ["config", "--local", "filter.guard.clean", "cat > marker; cat"])
+        assert (try capture(root, "filter-session", 1)) is .Err(_)
+        assert !exists(join(root, "marker"))
+        assert listed(root, "filter-session").is_empty()
+        remove_all(root)
+    } }
+}
+
+test "refuses_capture_during_a_real_merge_conflict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        assert git_status(root, ["switch", "-c", "checkpoint-conflict-side"])
+        put(join(root, "tracked.txt"), "side change\n")
+        assert git_status(root, identity(["commit", "-qam", "side"]))
+        assert git_status(root, ["switch", "-"])
+        put(join(root, "tracked.txt"), "main change\n")
+        assert git_status(root, identity(["commit", "-qam", "main"]))
+        assert !git_status(root, identity(["merge", "checkpoint-conflict-side"]))
+        assert (try capture(root, "conflict-session", 1)) is .Err(_)
+        assert listed(root, "conflict-session").is_empty()
+        remove_all(root)
+    } }
+}
+
+test "does_not_snapshot_paths_outside_the_repository_through_symlinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let outside = join(some((try std.path.parent(root)).ok()), "typo-checkpoint-outside-${std.sys.Process.pid()}")
+        put(outside, "must not be read or copied\n")
+        symlink(outside, join(root, "linked.txt"))
+        let cp = captured(root, "session-3", 1)
+        let listing = git_text(root, ["ls-tree", "-r", "--name-only", cp.commit_sha.clone()])
+        assert !listing.contains("linked.txt")
+        remove_file(join(root, "linked.txt"))
+        remove_file(outside)
+        remove_all(root)
+    } }
+}
+
+test "a_damaged_checkpoint_leaves_the_others_usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let first = captured(root, "damaged", 1)
+        put(join(root, "tracked.txt"), "second\n")
+        let _ = captured(root, "damaged", 2)
+        let object = join(join(join(root, ".git/objects"), first.commit_sha[..2].clone()), first.commit_sha[2..].clone())
+        remove_file(object)
+        put(object, "")
+        let left: Vec<u32> = [c.seq for c in listed(root, "damaged")]
+        assert left == [2]
+        put(join(root, "tracked.txt"), "third\n")
+        assert some(ok(try save(root, "damaged", Option.None, now()))).seq == 3
+        remove_all(root)
+    } }
+}
+
+test "session_ids_that_clean_up_alike_do_not_share_checkpoints" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let _ = captured(root, "v1.2", 1)
+        assert listed(root, "v12").is_empty()
+        assert listed(root, "v1.2").len() == 1
+        let long = "a-session-id.a-session-id.a-session-id.a-session-id.a-session-id."
+        for seq in [1u32, 2] {
+            put(join(root, "long.txt"), "$seq")
+            assert some(ok(try save(root, long, Option.None, now()))).seq == seq
+        }
+        assert listed(root, long).len() == 2
+        remove_all(root)
+    } }
+}
+
+test "a_name_that_is_not_utf8_is_named_in_the_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Rust builds this test on Linux only: other file systems refuse such a name.
+        if std.os.linux() {
+            let root = temp_repo()
+            let command = typo.rt.Command.new("sh")
+            command.args = ["-c", "printf x > \"$$(printf 'bad\\377name')\""]
+            command.cwd = .Some(root.clone())
+            assert (try command.status()) is .Ok(status) && status.success()
+            let error = capture_error(root, "bytes", 1)
+            assert error.contains("bad") && error.contains("Rename")
+            remove_all(root)
+        }
+    } }
+}
+
+test "each_checkpoint_counts_the_files_its_restore_would_change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "a.txt"), "one")
+        let _ = ok(try capture(root, "s", 1))
+        put(join(root, "a.txt"), "two")
+        let _ = ok(try capture(root, "s", 2))
+        put(join(root, "b.txt"), "new")
+        let entries = listed(root, "s")
+        assert change_counts(root, entries) == [.Some(2u64), .Some(1u64)]
+        let shown = previewed(root, "s", 1)
+        assert shown.files.len() == 2
+        remove_all(root)
+    } }
+}
+
+test "undo_restores_code_that_only_mentions_a_token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "lexer.rs"), "fn lex() {}\n")
+        commit_all(root)
+        put(join(root, "tracked.txt"), "before turn\n")
+        let _ = captured(root, "s", 1)
+        put(join(root, "lexer.rs"), "let token = self.next_token();\n")
+        put(join(root, "tracked.txt"), "after turn\n")
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "lexer.rs") == "fn lex() {}\n"
+        assert read(root, "tracked.txt") == "before turn\n"
+        remove_all(root)
+    } }
+}
+
+test "undo_leaves_and_names_files_it_could_not_save" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "config.py"), "a = 1\n")
+        commit_all(root)
+        put(join(root, "config.py"), SECRET_LINE)
+        let _ = captured(root, "s", 1)
+        put(join(root, "config.py"), "password = None\n")
+        put(join(root, "tracked.txt"), "after turn\n")
+        let (summary, _) = undo_to(root, "s", 1)
+        assert read(root, "config.py") == "password = None\n"
+        assert read(root, "tracked.txt") == "base\n"
+        assert summary.contains("config.py")
+        remove_all(root)
+    } }
+}
+
+test "undo_keeps_a_file_the_turn_only_unignored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "ignored.txt"), "mine\n")
+        put(join(root, "tracked.txt"), "before\n")
+        let _ = captured(root, "s", 1)
+        put(join(root, ".gitignore"), "")
+        put(join(root, "tracked.txt"), "after\n")
+        let (summary, _) = undo_to(root, "s", 1)
+        assert read(root, "ignored.txt") == "mine\n"
+        assert read(root, ".gitignore") == "ignored.txt\n"
+        assert read(root, "tracked.txt") == "before\n"
+        assert summary.contains("ignored.txt")
+        remove_all(root)
+    } }
+}
+
+test "undo_removes_nothing_for_a_checkpoint_without_a_file_record" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "tracked.txt"), "before\n")
+        let cp = captured(root, "s", 1)
+        let old = git_text(root, ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit-tree", cp.tree_sha.clone(), "-m", "old"])
+        assert (try update_ref(root, cp.reference, typo.text.trim(old))) is .Ok(_)
+        put(join(root, "tracked.txt"), "after\n")
+        put(join(root, "unknown.txt"), "maybe mine\n")
+        let (summary, _) = undo_to(root, "s", 1)
+        assert read(root, "tracked.txt") == "before\n"
+        assert read(root, "unknown.txt") == "maybe mine\n"
+        assert summary.contains("unknown.txt")
+        remove_all(root)
+    } }
+}
+
+test "undo_names_the_files_and_can_itself_be_undone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "notes.txt"), "base\n")
+        commit_all(root)
+        let _ = captured(root, "s", 1)
+        assert ok(try recoveries(root, "s")).is_empty()
+        put(join(root, "notes.txt"), "written by hand\n")
+        put(join(root, "new.txt"), "new\n")
+        let summary = previewed(root, "s", 1).summary.clone()
+        assert summary.contains("Restore: notes.txt") && summary.contains("Remove: new.txt")
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "notes.txt") == "base\n"
+        let _ = undo_to(root, "s", BEFORE_LAST_UNDO)
+        assert read(root, "notes.txt") == "written by hand\n"
+        assert read(root, "new.txt") == "new\n"
+        // One file alone: the other keeps what it has.
+        let shown = previewed(root, "s", 1)
+        assert shown.files == ["notes.txt", "new.txt"]
+        let _ = ok(try restore(root, "s", 1, shown.current_tree_sha, .Some("new.txt")))
+        assert !exists(join(root, "new.txt"))
+        assert read(root, "notes.txt") == "written by hand\n"
+    } }
+}
+
+test "a_failed_undo_changes_nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        make_dir(join(root, "z"))
+        put(join(root, "z/locked.txt"), "base\n")
+        commit_all(root)
+        put(join(root, "a.txt"), "before\n")
+        let _ = captured(root, "s", 1)
+        put(join(root, "a.txt"), "after\n")
+        put(join(root, "new.txt"), "turn\n")
+        put(join(root, "z/locked.txt"), "after\n")
+        chmod(join(root, "z"), 0o555)
+        let error = match try undo(root, "s", 1) {
+            .Ok(_) => ""
+            .Err(error) => error.message.clone()
+        }
+        assert error.starts_with("Undo changed nothing. z/locked.txt: ")
+        chmod(join(root, "z"), 0o755)
+        // Nothing was undone, so there is nothing for `/undo back` to bring back.
+        assert ok(try recoveries(root, "s")).is_empty()
+        assert read(root, "a.txt") == "after\n"
+        assert read(root, "new.txt") == "turn\n"
+        assert read(root, "z/locked.txt") == "after\n"
+        remove_all(root)
+    } }
+}
+
+test "empty_files_are_checkpointed_and_restored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "__init__.py"), "")
+        let _ = captured(root, "s", 1)
+        put(join(root, "__init__.py"), "x = 1\n")
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "__init__.py") == ""
+        remove_all(root)
+    } }
+}
+
+test "undo_turns_a_directory_back_into_the_file_it_was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "config"), "one\n")
+        commit_all(root)
+        put(join(root, "tracked.txt"), "before\n")
+        let _ = captured(root, "s", 1)
+        remove_file(join(root, "config"))
+        make_dirs(join(root, "config/sub"))
+        put(join(root, "config/sub/a.toml"), "two\n")
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "config") == "one\n"
+        remove_all(root)
+    } }
+}
+
+test "undo_turns_a_file_back_into_the_directory_it_was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        make_dirs(join(root, "config/sub"))
+        put(join(root, "config/sub/a.toml"), "one\n")
+        commit_all(root)
+        put(join(root, "tracked.txt"), "before\n")
+        let _ = captured(root, "s", 1)
+        remove_all(join(root, "config"))
+        put(join(root, "config"), "two\n")
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "config/sub/a.toml") == "one\n"
+        remove_all(root)
+    } }
+}
+
+test "undo_keeps_private_file_permissions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "private.txt"), "before\n")
+        chmod(join(root, "private.txt"), 0o600)
+        let _ = captured(root, "s", 1)
+        put(join(root, "private.txt"), "after\n")
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "private.txt") == "before\n"
+        assert mode_at(join(root, "private.txt")) & 0o777 == 0o600
+        remove_all(root)
+    } }
+}
+
+test "old_checkpoints_and_recovery_points_make_room_for_new_ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        for seq in 1u32..=31 {
+            put(join(root, "tracked.txt"), "turn $seq\n")
+            let _ = captured(root, "s", seq)
+        }
+        let saved = listed(root, "s")
+        assert saved.len() == 30
+        assert saved[0].seq == 2
+        assert saved[saved.len() - 1].seq == 31
+        for n in 0..MAX_PER_SESSION {
+            let old = "$PREFIX/s/pre-undo-1-${hex8(n.to_u32())}"
+            assert (try update_ref(root, old, saved[0].commit_sha)) is .Ok(_)
+        }
+        put(join(root, "tracked.txt"), "edit\n")
+        let _ = undo_to(root, "s", 31)
+        let refs = git_text(root, ["for-each-ref", "--format=%(refname)", PREFIX.clone()])
+        let count: u64 = 0
+        for r in typo.text.lines(refs) {
+            if r.contains("/pre-undo-") { count += 1 }
+        }
+        assert count == 30
+        assert !refs.contains("pre-undo-1-00000000")
+        remove_all(root)
+    } }
+}
+
+test "every_undo_stays_reachable_after_the_next_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let file = join(root, "tracked.txt")
+        put(file, "one\n")
+        let _ = captured(root, "s", 1)
+        put(file, "two\n")
+        let _ = captured(root, "s", 2)
+        put(file, "latest\n")
+        let _ = undo_to(root, "s", 2)
+        let _ = undo_to(root, "s", 1)
+        // One back is what the second undo replaced, two back what the first one did.
+        let _ = undo_to(root, "s", BEFORE_LAST_UNDO + 1)
+        assert read(root, "tracked.txt") == "latest\n"
+        remove_all(root)
+    } }
+}
+
+test "many_changed_files_and_odd_names_are_saved_together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let names: Vec<str> = ["f$n.txt" for n in 0..40u64]
+        names.append_cloned(["new\nline.txt", "\"quoted\".txt", "cr.txt\r"])
+        for name in names { put(join(root, name), "$name\r\nbefore\r\n") }
+        let _ = captured(root, "s", 1)
+        for name in names { put(join(root, name), "after\n") }
+        let _ = undo_to(root, "s", 1)
+        for name in names { assert read(root, name) == "$name\r\nbefore\r\n" }
+        remove_all(root)
+    } }
+}
+
+test "a_file_too_large_is_not_retried_until_it_shrinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let big = join(root, "big.bin")
+        put(big, "")
+        set_len(big, MAX_FILE_BYTES + 1)
+        let first = capture_error(root, "s", 1)
+        // A content filter would be reported by any real attempt.
+        let _ = git_text(root, ["config", "filter.x.clean", "cat"])
+        assert capture_error(root, "s", 1) == first
+        set_len(big, 1)
+        let second = capture_error(root, "s", 1)
+        assert second.contains("content filter")
+        remove_all(root)
+    } }
+}
+
+test "too_many_files_are_not_retried_until_something_changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        for n in 0..=MAX_FILES { put(join(root, "f$n"), "") }
+        let first = capture_error(root, "s", 1)
+        let _ = git_text(root, ["config", "filter.x.clean", "cat"])
+        assert capture_error(root, "s", 1) == first
+        let _ = git_text(root, ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-qm", "next"])
+        let second = capture_error(root, "s", 1)
+        assert second.contains("content filter")
+        remove_all(root)
+    } }
+}
+
+test "a_slow_snapshot_is_retried_once_then_only_after_a_change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "a"), "a")
+        let message = "Checkpoint operation exceeded its time limit."
+        let first = blocked_new(root, message.clone(), 1)
+        assert first.strikes < first.allowed
+        let second = blocked_new(root, message.clone(), 2)
+        assert second.strikes >= second.allowed && still_holds(second, root)
+        remove_file(join(root, "a"))
+        assert !still_holds(second, root)
+        remove_all(root)
+    } }
+}
+
+test "a_folder_without_git_is_saved_privately_and_restored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = plain_folder()
+        put(join(root, "one.txt"), "one\n")
+        put(join(root, ".env"), "KEY=before\n")
+        let _ = captured(root, "s", 1)
+        put(join(root, "one.txt"), "two\n")
+        put(join(root, "added.txt"), "new\n")
+        put(join(root, ".env"), "KEY=after\n")
+        let said = previewed(root, "s", 1).summary.clone()
+        assert said.contains("Not covered by undo, left as they are: .env")
+        let (_, result) = undo_to(root, "s", 1)
+        assert result.written == ["one.txt"]
+        assert result.removed == ["added.txt"]
+        assert read(root, "one.txt") == "one\n"
+        assert read(root, ".env") == "KEY=after\n"
+        assert !exists(join(root, "added.txt"))
+        let _ = undo_to(root, "s", BEFORE_LAST_UNDO)
+        assert read(root, "one.txt") == "two\n"
+        assert read(root, "added.txt") == "new\n"
+        assert !exists(join(root, ".git"))
+        let store = some(private_dir(root))
+        assert file_mode(store) == .Some(0o700)
+        let left: Vec<str> = [some((try std.path.parent(store)).ok())]
+        while (try left.pop()).ok() is .Some(path) {
+            assert mode_at(path) & 0o077 == 0
+            if is_dir(path) {
+                assert (try std.sys.Fs.list(path)) is .Ok(_)
+                if (try std.sys.Fs.list(path)) is .Ok(entries) {
+                    for entry in entries { left.push(join(path, entry.name)) }
+                }
+            }
+        }
+        // The secret never entered the store.
+        let all = git_text(root, ["cat-file", "--batch-all-objects", "--batch"])
+        assert !all.contains("KEY=before") && !all.contains("KEY=after")
+        // `git init` in the middle of a session: what was saved can still be undone.
+        assert git_status(root, ["init", "-q"])
+        put(join(root, "one.txt"), "three\n")
+        let _ = captured(root, "s", 2)
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "one.txt") == "one\n"
+        assert exists(join(root, ".git/HEAD"))
+        // From the next start the project's own repository takes over.
+        PRIVATE.with { mut private => let _ = private.remove(root) }
+        assert listed(root, "s").is_empty()
+        assert private_dir(root).is_none()
+        let _ = captured(root, "s", 1)
+        remove_all(store)
+        remove_all(root)
+    } }
+}
+
+test "a_folder_without_git_names_nested_projects_and_heavy_folders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = plain_folder()
+        for dir in ["sub", "node_modules"] {
+            make_dir(join(root, dir))
+            put(join(join(root, dir), "x.txt"), "before\n")
+        }
+        assert git_status(join(root, "sub"), ["init", "-q"])
+        put(join(root, "a.txt"), "a\n")
+        let _ = captured(root, "s", 1)
+        for name in ["a.txt", "sub/x.txt", "node_modules/x.txt"] { put(join(root, name), "after\n") }
+        let said = previewed(root, "s", 1).summary.clone()
+        assert said.contains("left as they are: node_modules/, sub/")
+        let _ = undo_to(root, "s", 1)
+        assert read(root, "a.txt") == "a\n"
+        assert read(root, "sub/x.txt") == "after\n"
+        assert read(root, "node_modules/x.txt") == "after\n"
+        remove_all(some(private_dir(root)))
+        remove_all(root)
+    } }
+}
+
+test "month_old_private_copies_are_dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = plain_folder()
+        put(join(root, "a"), "a")
+        let first = captured(root, "old", 1)
+        let env: Vec<(str, str)> = [("GIT_COMMITTER_DATE", "@1000000000 +0000"), ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")]
+        let old = ok(try run_git(root, ["commit-tree", first.tree_sha.clone(), "-m", "old"], env, Option.None, TWO_SECS))
+        assert (try update_ref(root, first.reference, typo.text.trim(typo.rt.lossy(old)))) is .Ok(_)
+        let _ = captured(root, "new", 1)
+        assert listed(root, "old").is_empty()
+        assert listed(root, "new").len() == 1
+        remove_all(some(private_dir(root)))
+        remove_all(root)
+    } }
+}
+
+test "the_home_folder_is_never_saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        TESTING.store(true)
+        let home = some(typo.path_input.home_dir())
+        for folder in [home.clone(), "/"] {
+            if git_project(folder).is_some() { continue }
+            assert some(unavailable(folder)).contains("home folder")
+            assert capture_error(folder, "s", 1).contains("home folder")
+        }
+    } }
+}
+
+test "undo_puts_back_the_exact_bytes_of_files_git_converts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let _ = git_text(root, ["config", "core.autocrlf", "true"])
+        put(join(root, ".gitattributes"), "*.lf eol=crlf\n*.id ident\n*.u16 working-tree-encoding=UTF-16LE\n")
+        let files: Vec<(str, str)> = [
+            ("win.txt", "a\r\nb\r\n"),
+            ("attr.lf", "a\r\nb\r\n"),
+            ("v.id", "$$Id$$\r\n"),
+            ("wide.u16", "a\0\n\0"),
+        ]
+        for (name, bytes) in files { put(join(root, name), bytes) }
+        commit_all(root)
+        // Check them out again, so the disk holds what Git would write.
+        for (name, _) in files { remove_file(join(root, name)) }
+        let _ = git_text(root, ["checkout", "-q", "--", "."])
+        let before: Vec<Vec<u8>> = [read_bytes(join(root, name)) for (name, _) in files]
+        assert before[0].contains('\r') && typo.rt.lossy(before[2].clone()).starts_with("$$Id: ")
+        let _ = captured(root, "bytes", 1)
+        for (name, _) in files { put(join(root, name), "changed\n") }
+        let _ = undo_to(root, "bytes", 1)
+        for i in 0..files.len() {
+            let (name, _) = files[i].clone()
+            assert read_bytes(join(root, name)) == before[i]
+        }
+    } }
+}
+
+test "an_unreadable_file_is_left_out_and_named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for root in [temp_repo(), plain_folder()] {
+            put(join(root, "locked.txt"), "no\n")
+            chmod(join(root, "locked.txt"), 0)
+            put(join(root, "open.txt"), "one\n")
+            let _ = captured(root, "locked", 1)
+            put(join(root, "open.txt"), "two\n")
+            let (summary, _) = undo_to(root, "locked", 1)
+            assert summary.contains("Not covered by undo, left as they are: locked.txt")
+            assert read(root, "open.txt") == "one\n"
+            assert exists(join(root, "locked.txt"))
+        }
+    } }
+}
+
+test "a_folder_that_became_a_link_is_left_alone_and_named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for root in [temp_repo(), plain_folder()] {
+            let outside = plain_folder()
+            make_dir(join(root, "dir"))
+            put(join(root, "dir/a.txt"), "inside\n")
+            put(join(root, "other.txt"), "one\n")
+            put(join(outside, "a.txt"), "outside\n")
+            let _ = captured(root, "link", 1)
+            remove_all(join(root, "dir"))
+            symlink(outside, join(root, "dir"))
+            put(join(root, "other.txt"), "two\n")
+            let (summary, _) = undo_to(root, "link", 1)
+            assert summary.contains("Not covered by undo, left as they are: dir/")
+            assert read(root, "other.txt") == "one\n"
+            assert read(outside, "a.txt") == "outside\n"
+            assert is_link(join(root, "dir"))
+        }
+    } }
+}
+
+test "converted_files_there_is_no_time_to_read_are_named_and_read_later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = ok(try typo.rt.canonicalize(temp_repo()))
+        let _ = git_text(root, ["config", "core.autocrlf", "true"])
+        put(join(root, "win.txt"), "a\r\n")
+        commit_all(root)
+        let minute = typo.rt.secs(60)
+        assert skipped_after(root, minute, typo.rt.Duration.ZERO).contains("win.txt")
+        assert skipped_after(root, minute, minute).is_empty()
+        // Saved once, it is not read again, so no time is needed.
+        assert skipped_after(root, minute, typo.rt.Duration.ZERO).is_empty()
+    } }
+}
+
+test "a_stale_ref_lock_does_not_stop_later_checkpoints" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let _ = captured(root, "locked", 1)
+        put(join(join(join(root, ".git"), PREFIX), "locked/0002.lock"), "")
+        put(join(root, "tracked.txt"), "second\n")
+        assert some(ok(try save(root, "locked", Option.None, now()))).seq == 3
+        remove_all(root)
+    } }
+}
+
+test "checkpoints_go_on_when_every_saved_one_is_damaged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let first = captured(root, "ruined", 1)
+        put(join(root, "tracked.txt"), "second\n")
+        let second = captured(root, "ruined", 2)
+        for sha in [first.commit_sha.clone(), second.commit_sha.clone()] {
+            let object = join(join(join(root, ".git/objects"), sha[..2].clone()), sha[2..].clone())
+            remove_file(object)
+            put(object, "")
+        }
+        assert listed(root, "ruined").is_empty()
+        // The same files in the same second would be the damaged commit itself.
+        put(join(root, "tracked.txt"), "third\n")
+        assert some(ok(try save(root, "ruined", Option.None, now()))).seq == 3
+        remove_all(root)
+    } }
+}
+
+test "an_executable_bit_git_ignores_does_not_stop_undo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        git_ok(root, ["config", "core.filemode", "false"])
+        chmod(join(root, "tracked.txt"), 0o755)
+        put(join(root, "tracked.txt"), "edited\n")
+        let _ = captured(root, "mode", 1)
+        put(join(root, "tracked.txt"), "base\n")
+        let _ = undo_to(root, "mode", 1)
+        assert read(root, "tracked.txt") == "edited\n"
+        assert mode_at(join(root, "tracked.txt")) & 0o111 == 0o111
+        remove_all(root)
+    } }
+}
+
+test "putting_files_back_goes_on_past_one_that_fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "a.txt"), "a\n")
+        put(join(root, "b.txt"), "b\n")
+        put(join(root, "c.txt"), "c\n")
+        let checkpoint = captured(root, "back", 1)
+        let expected = ok(try read_tree_files(root, checkpoint.reference))
+        for name in ["a.txt", "b.txt", "c.txt"] { remove_file(join(root, name)) }
+        // Something now stands where one of them goes.
+        make_dirs(join(root, "b.txt/full"))
+        let touched: Vec<str> = ["a.txt", "b.txt", "c.txt"]
+        let none: std.BTreeMap<str, u32> = std.BTreeMap.new()
+        assert (try roll_back(root, expected, none, touched)) is .Err(_)
+        assert read(root, "a.txt") == "a\n" && read(root, "c.txt") == "c\n"
+        remove_all(root)
+    } }
+}
+
+test "a_globally_ignored_file_is_left_alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // The global ignore file is found through `HOME`. Rust runs this in a child test process;
+        // here each test has its own copy of the environment, so it is changed in place.
+        let root = temp_repo()
+        let home = "$root.home"
+        make_dirs(home)
+        put(join(home, "ignore"), "*.local\n")
+        put(join(home, ".gitconfig"), "[core]\n\texcludesFile = ~/ignore\n")
+        typo.rt.with_world { mut w =>
+            w.env.insert("HOME", home.clone())
+            let _ = w.env.remove("XDG_CONFIG_HOME")
+            let _ = w.env.remove("GIT_CONFIG_GLOBAL")
+        }
+        let _ = captured(root, "ignore", 1)
+        put(join(root, "notes.local"), "mine\n")
+        put(join(root, "tracked.txt"), "later\n")
+        let _ = undo_to(root, "ignore", 1)
+        assert read(root, "notes.local") == "mine\n"
+        remove_all(root)
+        remove_all(home)
+    } }
+}
+
+test "undo_back_removes_a_file_restored_where_a_tracked_link_was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        symlink("tracked.txt", join(root, "link"))
+        commit_all(root)
+        remove_file(join(root, "link"))
+        put(join(root, "link"), "a file now\n")
+        let _ = captured(root, "link", 1)
+        remove_file(join(root, "link"))
+        let _ = undo_to(root, "link", 1)
+        assert is_file(join(root, "link"))
+        let _ = undo_to(root, "link", BEFORE_LAST_UNDO)
+        assert (try std.os.lstat(join(root, "link"))) is .Err(_)
+        remove_all(root)
+    } }
+}
+
+test "undo_back_removes_a_restored_file_that_is_ignored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, ".gitignore"), "*.cfg\n")
+        put(join(root, "app.cfg"), "settings\n")
+        git_ok(root, ["add", "-f", ".gitignore", "app.cfg"])
+        git_ok(root, ["commit", "-qm", "cfg"])
+        let _ = captured(root, "ignored", 1)
+        git_ok(root, ["rm", "-q", "app.cfg"])
+        git_ok(root, ["commit", "-qm", "gone"])
+        let _ = undo_to(root, "ignored", 1)
+        assert exists(join(root, "app.cfg"))
+        let _ = undo_to(root, "ignored", BEFORE_LAST_UNDO)
+        assert !exists(join(root, "app.cfg"))
+        let _ = undo_to(root, "ignored", BEFORE_LAST_UNDO)
+        assert read(root, "app.cfg") == "settings\n"
+        remove_all(root)
+    } }
+}
+
+test "a_file_the_undone_ignore_rule_uncovers_is_named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        let _ = captured(root, "uncover", 1)
+        put(join(root, "local.cfg"), "new\n")
+        put(join(root, ".gitignore"), "ignored.txt\nlocal.cfg\n")
+        let said = previewed(root, "uncover", 1).summary.clone()
+        assert said.contains("local.cfg")
+        remove_all(root)
+    } }
+}
+
+test "restoring_one_file_clears_the_folder_that_took_its_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "d"), "file\n")
+        let _ = captured(root, "one", 1)
+        remove_file(join(root, "d"))
+        make_dir(join(root, "d"))
+        put(join(root, "d/x"), "inside\n")
+        put(join(root, "tracked.txt"), "later\n")
+        let shown = previewed(root, "one", 1)
+        let _ = ok(try restore(root, "one", 1, shown.current_tree_sha, .Some("d")))
+        assert read(root, "d") == "file\n"
+        assert read(root, "tracked.txt") == "later\n"
+        remove_all(root)
+    } }
+}
+
+test "an_ignored_file_under_a_tracked_file_path_is_left_alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_repo()
+        put(join(root, "sub"), "a file\n")
+        commit_all(root)
+        remove_file(join(root, "sub"))
+        make_dir(join(root, "sub"))
+        put(join(root, "sub/h"), "old\n")
+        let _ = captured(root, "under", 1)
+        put(join(root, ".gitignore"), "sub/\n")
+        put(join(root, "sub/h"), "new\n")
+        let _ = undo_to(root, "under", 1)
+        assert read(root, "sub/h") == "new\n"
+        assert read(root, ".gitignore") == "ignored.txt\n"
+        remove_all(root)
+    } }
+}

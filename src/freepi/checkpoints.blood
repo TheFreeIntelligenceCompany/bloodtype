@@ -1,4 +1,43 @@
+/// Explicit, reversible snapshots of non-ignored project files between turns.
+///
+/// A Git project keeps them in its own repository. A folder no Git project holds
+/// gets a private bare repository under the agent directory; nothing is added to
+/// the folder itself.
 namespace typo.freepi.checkpoints
+
+const PREFIX: str = "refs/freepi/checkpoints/v1"
+/// Starts the commit message line that records what a snapshot does not cover.
+const RECORD: str = "freepi-paths: "
+const MAX_PER_SESSION: u64 = 30
+const MAX_FILES: u64 = 10_000
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024
+const RESTORE_SNAPSHOT_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 120_000_000_000 }
+const MAX_GIT_OUTPUT: u64 = 8 * 1024 * 1024
+/// How long a private repository keeps a checkpoint, or itself when unused.
+const PRIVATE_KEEP_SECS: u64 = 30 * 24 * 60 * 60
+/// How long the check for a change may hold up a message.
+const RECHECK_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 300_000_000 }
+const TWO_SECS: typo.rt.Duration = typo.rt.Duration { ns: 2_000_000_000 }
+const FIVE_SECS: typo.rt.Duration = typo.rt.Duration { ns: 5_000_000_000 }
+const FIFTEEN_SECS: typo.rt.Duration = typo.rt.Duration { ns: 15_000_000_000 }
+
+/// Rust's `cfg(test)`: the unit tests set it, for longer time limits and a private folder of their own.
+pub const TESTING: typo.rt.Flag = typo.world.FREEPI_CHECKPOINTS_TESTING
+
+/// How the running checkpoint ended, until `settle` takes it.
+pub const RESULT: typo.world.CellOptionResultTypoError = typo.world.FREEPI_CHECKPOINTS_RESULT
+
+/// The ignore file the user's settings name, for each folder; empty for none.
+pub const EXCLUDES: typo.world.CellMapStrStr = typo.world.FREEPI_CHECKPOINTS_EXCLUDES
+
+/// Whether Git can be run, once asked.
+pub const GIT: typo.world.CellOptionBool = typo.world.FREEPI_CHECKPOINTS_GIT
+
+priv fn capture_timeout() -> typo.rt.Duration needs { typo.rt.Rt } { typo.rt.secs(if TESTING.load() { 60 } else { 2 }) }
+
+/// What opening the `/undo` list may spend counting files.
+priv fn count_budget() -> typo.rt.Duration needs { typo.rt.Rt } { typo.rt.secs(if TESTING.load() { 60 } else { 1 }) }
 
 pub const TEMP_ID: typo.rt.Counter = typo.world.FREEPI_CHECKPOINTS_TEMP_ID
 
@@ -34,13 +73,128 @@ pub const ENDED: typo.world.CellOptionResultTypoError = typo.world.FREEPI_CHECKP
 
 /// Start the next checkpoint beside the request, which takes longer to answer than this to finish.
 /// Whatever may change files calls `settle` first.
-pub fn begin(cwd: str, session_id: str) needs { typo.Sys } { typo.todo() }
+pub fn begin(cwd: str, session_id: str) needs { typo.Sys } {
+    settle()
+    RESULT.set(Option.None)
+    let task = typo.rt.spawn(typo.jobs.Job.FreepiCheckpoint(cwd.clone(), session_id.clone(), now()))
+    RUNNING.set(.Some(task))
+}
 
 /// Wait until the checkpoint that `begin` started is made.
-pub fn settle() needs { typo.Sys } { typo.todo() }
+pub fn settle() needs { typo.Sys } {
+    // Held while waiting: a second caller must not go on before the checkpoint is made.
+    RUNNING.with { mut running =>
+        if running is .Some(task) {
+            running = Option.None
+            task.join()
+            let ended: Result<(), typo.Error> = RESULT.get() ?? .Err(typo.Error.new("Saving the files stopped unexpectedly."))
+            ENDED.set(.Some(ended))
+        }
+    }
+}
 
 /// How the last checkpoint ended, once.
-pub fn take_ended() -> Option<Result<(), typo.Error>> needs { typo.Sys } { typo.todo() }
+pub fn take_ended() -> Option<Result<(), typo.Error>> needs { typo.Sys } {
+    ENDED.with { mut ended => std.mem.replace(mut ended, Option.None) }
+}
+
+/// The thread body of `begin`.
+pub fn run_job(cwd: str, session_id: str, at: i64) needs { typo.Sys } {
+    let ended: Result<(), typo.Error> = match try save(cwd, session_id, Option.None, at) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error.clone())
+    }
+    RESULT.set(.Some(ended))
+}
+
+/// Save the files as checkpoint `seq`, or as the next one. `at` is its time in seconds:
+/// `/undo list` names a checkpoint by the first message sent from then on.
+priv fn save(cwd: str, session_id: str, seq: Option<u32>, at: i64) -> Option<Checkpoint> needs { typo.Sys } fails { typo.Error } {
+    if seq == .Some(0) { fail typo.Error.new("Checkpoint sequence numbers start at one.") }
+    let root = repo_root(cwd)?
+    let session = safe_session(session_id)
+    // A damaged one keeps its number: it is not listed, and not written over.
+    let (existing, highest) = readable(root, session_id)?
+    let chosen = seq.is_some()
+    let number: u32 = seq ?? (if highest == std.u32.MAX { highest } else { highest + 1 })
+    let reference = checkpoint_ref(session, number)
+    for item in existing {
+        if item.seq == number { fail typo.Error.new("Checkpoint sequence already exists.") }
+    }
+    if highest == 0 && private_dir(root).is_some() { expire_private(root) }
+    let key = (root.clone(), session.clone())
+    let earlier: Option<Blocked> = BLOCKED.with { mut all => all.remove(key) }
+    if earlier is .Some(before) && before.strikes >= before.allowed && still_holds(before, root) {
+        let message = before.message.clone()
+        remember(key, before.clone())
+        fail typo.Error.new(message)
+    }
+    let snapshot = match try snapshot_tree(root, capture_timeout()) {
+        .Ok(snapshot) => snapshot
+        .Err(error) => {
+            let message = error.message.clone()
+            if message.contains("limit") || message.contains("timed out") {
+                let strikes: u32 = (if earlier is .Some(before) { before.strikes } else { 0 }) + 1
+                remember(key, blocked_new(root, message, strikes))
+            }
+            fail error.clone()
+        }
+    }
+    if !existing.is_empty() {
+        let last = existing[existing.len() - 1].clone()
+        if last.tree_sha == snapshot.tree_sha && (read_record(root, last.commit_sha)? is .Some(record) && record == snapshot.record) {
+            // Nothing changed since: move its time to now, so /undo list names the request
+            // about to run and not an earlier one that changed nothing.
+            let commit = make_commit(root, snapshot, "Typo turn checkpoint", at)?
+            // Only its time would change, so a lock left on it does not matter.
+            match try update_ref(root, last.reference, commit) {
+                .Err(error) => if !is_locked(error) { fail error.clone() }
+                .Ok(_) => {}
+            }
+            return .None
+        }
+    }
+    let commit = make_commit(root, snapshot, "Typo turn checkpoint", at)?
+    let passed: u32 = 0
+    while true {
+        match try update_ref(root, reference, commit) {
+            .Ok(_) => { break }
+            .Err(error) => {
+                // A Git that was killed leaves its lock behind for good: take the next number.
+                if chosen || passed == 100 || !is_locked(error) { fail error.clone() }
+                passed += 1
+                if number < std.u32.MAX { number += 1 }
+                reference = checkpoint_ref(session, number)
+            }
+        }
+    }
+    let total = existing.len() + 1
+    let excess = if total > MAX_PER_SESSION { total - MAX_PER_SESSION } else { 0 }
+    for i in 0..excess { delete_ref(root, existing[i].reference, existing[i].commit_sha) }
+    .Some(Checkpoint { seq: number, commit_sha: commit, tree_sha: snapshot.tree_sha.clone(), reference, created_at: at })
+}
+
+priv fn checkpoint_ref(session: str, seq: u32) -> str { "$PREFIX/$session/${pad4(seq)}" }
+
+/// `{:04}`
+priv fn pad4(n: u32) -> str {
+    let out = "$n"
+    while out.len() < 4 { out = "0$out" }
+    out
+}
+
+priv fn remember(key: (str, str), move blocked: Blocked) needs { typo.rt.Rt } {
+    BLOCKED.with { mut all => all.insert(key.clone(), blocked.clone()) }
+}
+
+/// Size and times of a converted file, to see that it is the one already saved.
+/// Objects already holding the bytes of clean converted files are in `RAW`, so each is read once a run.
+priv fn stamp(metadata: std.sys.CStat) -> (u64, Option<typo.rt.SystemTime>, i64) {
+    let modified = std.sys.stat_mtime(metadata)
+    let ctime = std.sys.stat_ctime(metadata)
+    let changed: i64 = ctime.nsec + 1_000_000_000 * ctime.sec
+    (std.sys.stat_size(metadata).to_u64(), .Some(typo.rt.SystemTime { ns: modified.sec * 1_000_000_000 + modified.nsec }), changed)
+}
 
 pub const RAW: typo.world.CellMapStrU64OptionTypoRtSystemTimeI64Str = typo.world.FREEPI_CHECKPOINTS_RAW
 
@@ -61,22 +215,293 @@ pub enum Cause {
     Project { head: str, changed: u64 }
 }
 
-pub fn list(cwd: str, session_id: str) -> Vec<typo.freepi.checkpoints.Checkpoint> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn blocked_new(root: str, move message: str, strikes: u32) -> Blocked needs { typo.Sys } {
+    // A slow first run is often a cold disk cache, so time gets one retry.
+    let slow = message.contains("time limit") || message.contains("timed out")
+    let cause = match typo.text.split_once(message, "size limit: ") {
+        .Some((_, path)) => Cause.File(path.clone())
+        .None => {
+            let (head, changed) = project_state(root)
+            Cause.Project { head: head.clone(), changed: changed ?? 0 }
+        }
+    }
+    Blocked { message: move message, strikes, allowed: if slow { 2 } else { 1 }, cause: move cause }
+}
 
-// TODO const BEFORE_LAST_UNDO: u32 = 1 << 31
+priv fn still_holds(blocked: Blocked, root: str) -> bool needs { typo.Sys } {
+    match blocked.cause {
+        .File(path) => (try std.os.lstat(std.path.join(root, path))) is .Ok(meta) && std.sys.stat_size(meta).to_u64() > MAX_FILE_BYTES
+        .Project { head, changed } => {
+            let (now_head, now_changed) = project_state(root)
+            now_head == head && (if now_changed is .Some(count) { count >= changed } else { true })
+        }
+    }
+}
+
+/// HEAD and the number of changed files, or `None` when counting is too slow.
+priv fn project_state(root: str) -> (str, Option<u64>) needs { typo.Sys } {
+    let head = resolve_head(root) ?? ""
+    let changed: Option<u64> = match try run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], [], Option.None, RECHECK_TIMEOUT) {
+        .Ok(out) => .Some(records(out).len())
+        .Err(_) => .None
+    }
+    (head, changed)
+}
+
+priv fn resolve_head(root: str) -> Option<str> needs { typo.Sys } {
+    let bytes = (try run_git(root, ["rev-parse", "--verify", "HEAD"], [], Option.None, TWO_SECS)).ok()?
+    let text = (try typo.rt.utf8(bytes)).ok()?
+    let oid = typo.text.trim(text)
+    if valid_oid(oid) { .Some(oid) } else { .None }
+}
+
+/// The non-empty pieces between `sep` bytes.
+priv fn split_records(bytes: Vec<u8>, sep: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == sep {
+            if i > from { out.push(bytes[from..i].to_vec()) }
+            from = i + 1
+        }
+    }
+    if bytes.len() > from { out.push(bytes[from..].to_vec()) }
+    out
+}
+priv fn records(bytes: Vec<u8>) -> Vec<Vec<u8>> { split_records(bytes, 0) }
+
+pub fn list(cwd: str, session_id: str) -> Vec<typo.freepi.checkpoints.Checkpoint> needs { typo.Sys } fails { typo.Error } {
+    let (entries, _) = readable(cwd, session_id)?
+    entries.clone()
+}
+
+priv struct FoundRef {
+    seq: u32
+    reference: str
+    sha: str
+}
+
+priv fn log_commits(root: str, shas: Vec<str>) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let args: Vec<str> = ["log", "--no-walk=unsorted", "--format=%H %T %ct"]
+    args.append_cloned(shas)
+    run_git(root, args, [], Option.None, TWO_SECS)?
+}
+
+/// The checkpoints Git can still read, and the highest number any has.
+priv fn readable(cwd: str, session_id: str) -> (Vec<Checkpoint>, u32) needs { typo.Sys } fails { typo.Error } {
+    let root = repo_root(cwd)?
+    let session = safe_session(session_id)
+    let prefix = "$PREFIX/$session/"
+    let output = run_git(root, ["for-each-ref", "--sort=refname", "--format=%(refname) %(objectname)", prefix.clone()], [], Option.None, TWO_SECS)?
+    let refs: Vec<FoundRef> = []
+    let highest: u32 = 0
+    for line in typo.text.lines(typo.rt.lossy(output)) {
+        let .Some((reference, sha)) = typo.text.split_once(line, " ") else { continue }
+        let .Some(rest) = typo.text.strip_prefix(reference, prefix) else { continue }
+        let .Some(seq) = parse_u32(rest) else { continue }
+        if reference != "$prefix${pad4(seq)}" { continue }
+        if valid_oid(sha) {
+            if seq > highest { highest = seq }
+            refs.push(FoundRef { seq, reference: reference.clone(), sha: sha.clone() })
+        }
+    }
+    let entries: Vec<Checkpoint> = []
+    if refs.is_empty() { return (entries, highest) }
+    let shas: Vec<str> = []
+    for one in refs { shas.push(one.sha.clone()) }
+    // One damaged commit fails them all: then ask for each and leave that one out.
+    let commits: Vec<u8> = match try log_commits(root, shas) {
+        .Ok(commits) => commits.clone()
+        .Err(error) => {
+            let each: Vec<u8> = []
+            for one in refs {
+                if (try log_commits(root, [one.sha.clone()])) is .Ok(found) { each.append_copy(found) }
+            }
+            // All of them damaged is no reason to stop saving new ones; a Git too slow to say is.
+            if each.is_empty() && error.message.contains("timed out") { fail error.clone() }
+            each
+        }
+    }
+    let metadata: std.BTreeMap<str, (str, i64)> = std.BTreeMap.new()
+    for line in typo.text.lines(typo.rt.lossy(commits)) {
+        let fields = typo.text.words(line)
+        if fields.len() == 3 && valid_oid(fields[0]) && valid_oid(fields[1]) {
+            metadata.insert(fields[0].clone(), (fields[1].clone(), parse_time(fields[2])))
+        }
+    }
+    for one in refs {
+        let .Some(found) = metadata.get_cloned(one.sha) else { continue }
+        let (tree_sha, created_at) = found
+        entries.push(Checkpoint { seq: one.seq, commit_sha: one.sha.clone(), tree_sha: tree_sha.clone(), reference: one.reference.clone(), created_at })
+    }
+    entries.sort_by { a, b => std.Ord.cmp(a.seq, b.seq) }
+    (entries, highest)
+}
+
+priv fn parse_time(text: str) -> i64 {
+    let time: Option<i64> = try std.num.parse_i64(text)
+    time ?? 0
+}
+
+priv fn parse_u32(text: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let n = parsed?
+    if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// The number that stands for the files the last undo replaced; the one before it is this plus one, and so on.
+pub const BEFORE_LAST_UNDO: u32 = 2147483648
 
 /// What each undo replaced, newest first, saved by `restore` under `pre-undo-*`.
-pub fn recoveries(cwd: str, session_id: str) -> Vec<typo.freepi.checkpoints.Checkpoint> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn recoveries(cwd: str, session_id: str) -> Vec<typo.freepi.checkpoints.Checkpoint> needs { typo.Sys } fails { typo.Error } {
+    let root = repo_root(cwd)?
+    let output = run_git(root, ["for-each-ref", "--sort=-refname", "--format=%(refname) %(objectname) %(tree) %(committerdate:unix)", "$PREFIX/${safe_session(session_id)}/pre-undo-*"], [], Option.None, TWO_SECS)?
+    let found: Vec<Checkpoint> = []
+    let seq: u32 = BEFORE_LAST_UNDO
+    for line in typo.text.lines(typo.rt.lossy(output)) {
+        let fields = typo.text.words(line)
+        if fields.len() != 4 || !valid_oid(fields[1]) || !valid_oid(fields[2]) { continue }
+        found.push(Checkpoint {
+            seq,
+            commit_sha: fields[1].clone(),
+            tree_sha: fields[2].clone(),
+            reference: fields[0].clone(),
+            created_at: parse_time(fields[3]),
+        })
+        if seq == std.u32.MAX { break }
+        seq += 1
+    }
+    found
+}
 
-pub fn preview(cwd: str, session_id: str, seq: u32) -> Option<typo.freepi.checkpoints.RestorePreview> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn find(root: str, session_id: str, seq: u32) -> Checkpoint needs { typo.Sys } fails { typo.Error } {
+    let all = if seq >= BEFORE_LAST_UNDO { recoveries(root, session_id)? } else { list(root, session_id)? }
+    for item in all {
+        if item.seq == seq { return item.clone() }
+    }
+    fail typo.Error.new("Checkpoint not found.")
+}
+
+priv fn named(names: Vec<str>) -> str {
+    let shown: u64 = 10
+    let said = ""
+    let i: u64 = 0
+    while i < names.len() && i < shown {
+        if i > 0 { said.push(", ") }
+        said.push(names[i])
+        i += 1
+    }
+    if names.len() > shown { said.push(", and ${names.len() - shown} more") }
+    said
+}
+
+priv fn heavy_dir(path: str) -> bool {
+    let .Some(dir) = typo.text.strip_suffix(path, "/") else { return false }
+    let name = match typo.text.rsplit_once(dir, "/") {
+        .Some((_, name)) => name.clone()
+        .None => dir.clone()
+    }
+    heavy_name(name)
+}
+
+/// Generated folders that a private repository does not save.
+priv fn heavy() -> Vec<str> { ["node_modules", "target", ".venv", "venv", "__pycache__", ".cache", ".next", "dist"] }
+priv fn heavy_name(name: str) -> bool { heavy().contains(name) }
+
+pub fn preview(cwd: str, session_id: str, seq: u32) -> Option<typo.freepi.checkpoints.RestorePreview> needs { typo.Sys } fails { typo.Error } {
+    let root = repo_root(cwd)?
+    let checkpoint = find(root, session_id, seq)?
+    // The user asked and is waiting: a large turn must not time out here.
+    let current = snapshot_against(root, RESTORE_SNAPSHOT_TIMEOUT, checkpoint)?
+    let plan = make_plan(root, checkpoint, current)?
+    if plan.writes.is_empty() && plan.removals.is_empty() && plan.not_covered.is_empty() && plan.blocked.is_empty() { return .None }
+    // Said with the rest, but no reason on its own to ask anything.
+    let not_covered = plan.not_covered.clone()
+    for name in submodules(root) { let _ = not_covered.insert(name.clone()) }
+    if private_dir(root).is_some() {
+        for path in current.record.kept.to_vec_cloned() {
+            if heavy_dir(path) { let _ = not_covered.insert(path.clone()) }
+        }
+    }
+    let writes = plan.writes.keys_cloned()
+    let parts: Vec<str> = []
+    say(mut parts, "Restore", writes)
+    say(mut parts, "Remove", plan.removals)
+    say(mut parts, "Not restored, something else is in the way (move it, then /undo again)", plan.blocked.to_vec_cloned())
+    say(mut parts, "Not covered by undo, left as they are", not_covered.to_vec_cloned())
+    let files = writes.clone()
+    files.append_cloned(plan.removals)
+    .Some(RestorePreview {
+        files: move files,
+        checkpoint: checkpoint.clone(),
+        current_tree_sha: current.tree_sha.clone(),
+        summary: std.text.join(parts, "\n"),
+    })
+}
+
+priv fn say(mut parts: Vec<str>, what: str, names: Vec<str>) {
+    if !names.is_empty() { parts.push("$what: ${named(names)}") }
+}
+
+priv fn submodules_within(root: str, prefix: str, mut found: Vec<str>) needs { typo.Sys } {
+    let .Ok(files) = try run_git(root, ["ls-files", "--stage", "-z"], [], Option.None, TWO_SECS) else { return }
+    for bytes in records(files) {
+        let entry = typo.rt.lossy(bytes)
+        if !entry.starts_with("160000 ") { continue }
+        let .Some((_, path)) = typo.text.split_once(entry, "\t") else { continue }
+        let name = "$prefix$path/"
+        // A conflicted one is listed once for each side.
+        if found.contains(name) { continue }
+        found.push(name.clone())
+        // Without its own `.git`, Git would list this project again.
+        let inner = std.path.join(root, path)
+        if safe_relative(path) && !is_link(inner) && exists(std.path.join(inner, ".git")) {
+            submodules_within(inner, name, mut found)
+        }
+    }
+}
 
 /// The Git submodules of the project, checked out or not, and those inside them, as `dir/`. Undo saves
 /// nothing in them. Only their lists of files are read.
-pub fn submodules(cwd: str) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn submodules(cwd: str) -> Vec<str> needs { typo.Sys } {
+    let found: Vec<str> = []
+    if (try repo_root(cwd)) is .Ok(root) && private_dir(root).is_none() { submodules_within(root, "", mut found) }
+    found.sort()
+    found
+}
 
 /// How many files restoring each checkpoint would write or remove, for the list to say.
 /// One snapshot serves every row. A row the time does not reach says nothing.
-pub fn change_counts(cwd: str, checkpoints: Vec<typo.freepi.checkpoints.Checkpoint>) -> Vec<Option<u64>> needs { typo.Sys } { typo.todo() }
+pub fn change_counts(cwd: str, checkpoints: Vec<typo.freepi.checkpoints.Checkpoint>) -> Vec<Option<u64>> needs { typo.Sys } {
+    let budget = count_budget()
+    let deadline = typo.rt.Instant.now().plus(budget)
+    let counts: Vec<Option<u64>> = []
+    for _checkpoint in checkpoints { counts.push(Option.None) }
+    let .Ok(root) = try repo_root(cwd) else { return counts }
+    let .Ok(current) = try snapshot_tree(root, budget) else { return counts }
+    for i in 0..checkpoints.len() {
+        if typo.rt.Instant.now() >= deadline { break }
+        counts[i] = count_one(root, checkpoints[i], current)
+    }
+    counts
+}
+
+priv fn count_one(root: str, checkpoint: Checkpoint, current: Snapshot) -> Option<u64> needs { typo.Sys } {
+    // Taking back an undo that created files has to read them, ignored or not.
+    let created = checkpoint.seq >= BEFORE_LAST_UNDO
+        && ((try read_record(root, checkpoint.commit_sha)) is .Ok(.Some(r)) && !r.created.is_empty())
+    if created {
+        if (try snapshot_against(root, count_budget(), checkpoint)) is .Ok(own) { return count_plan(root, checkpoint, own) }
+    }
+    count_plan(root, checkpoint, current)
+}
+
+priv fn count_plan(root: str, checkpoint: Checkpoint, current: Snapshot) -> Option<u64> needs { typo.Sys } {
+    match try make_plan(root, checkpoint, current) {
+        .Ok(plan) => .Some(plan.writes.len() + plan.removals.len())
+        .Err(_) => .None
+    }
+}
 
 pub struct Plan {
     /// The pre-undo tree, saved in the recovery commit.
@@ -90,7 +515,325 @@ pub struct Plan {
     modes: std.BTreeMap<str, u32>
 }
 
-pub fn restore(cwd: str, session_id: str, seq: u32, expected_current_tree: str, move only: Option<str>) -> typo.freepi.checkpoints.RestoreResult needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Decide every change before making any. A file is left alone when either
+/// snapshot lacks its content, or when the checkpoint cannot show that it did
+/// not exist then.
+priv fn make_plan(root: str, checkpoint: Checkpoint, current: Snapshot) -> Plan needs { typo.Sys } fails { typo.Error } {
+    let record = read_record(root, checkpoint.commit_sha)?
+    let expected = read_tree_files_from_tree(root, current.tree_sha)?
+    let target = read_tree_files(root, checkpoint.reference)?
+    let not_covered = current.record.skipped.clone()
+    if record is .Some(record) {
+        for path in record.skipped.to_vec_cloned() { let _ = not_covered.insert(path.clone()) }
+    }
+    let skipped = not_covered.clone()
+    let writes: std.BTreeMap<str, TreeFile> = std.BTreeMap.new()
+    for (path, entry) in target.entries_cloned() {
+        let previous = expected.get_cloned(path)
+        if covers(skipped, path) || (previous is .Some(p) && p.oid == entry.oid && p.executable == entry.executable) { continue }
+        // There now but not saved, such as one ignored now: the recovery commit would not
+        // have its content. Git does not always list it, as under a path it tracks as a file.
+        if previous.is_none()
+            && ((try std.os.lstat(std.path.join(root, path))) is .Ok(meta) && !stat_is_dir(meta))
+            && (covers(current.record.kept, path)
+                // A rename that only changes case looks the same on some disks.
+                || !has_name_ignoring_case(expected, path))
+        {
+            let _ = not_covered.insert(path.clone())
+            continue
+        }
+        writes.insert(path.clone(), entry.clone())
+    }
+    let removals: Vec<str> = []
+    for path in expected.keys_cloned() {
+        if target.contains(path) || covers(skipped, path) { continue }
+        // It may have existed at the checkpoint without being saved.
+        let unsure = if record is .Some(r) { covers(r.kept, path) } else { true }
+        if unsure { let _ = not_covered.insert(path.clone()) } else { removals.push(path.clone()) }
+    }
+    // A folder that is a link now is never written through: it is left as it is and named.
+    let folders: std.BTreeSet<str> = std.BTreeSet.new()
+    let listed = writes.keys_cloned()
+    listed.append_move(not_covered.to_vec_cloned())
+    for path in listed {
+        if linked(root, path) is .Some(folder) { let _ = folders.insert(folder.clone()) }
+    }
+    for folder in folders.to_vec_cloned() {
+        let inside = "$folder/"
+        for path in writes.keys_cloned() {
+            if path.starts_with(inside) { let _ = writes.remove(path) }
+        }
+        for path in not_covered.to_vec_cloned() {
+            if path == folder || path.starts_with(inside) { let _ = not_covered.remove(path) }
+        }
+        let _ = not_covered.insert(inside.clone())
+    }
+    // A new file that only a rule being undone ignores is left behind: say which.
+    let touched = writes.keys_cloned()
+    touched.append_cloned(removals)
+    let rules = false
+    for path in touched {
+        if base_name(path) == ".gitignore" { rules = true }
+    }
+    if rules && (record is .Some(_)) {
+        if record is .Some(record) {
+            for path in current.record.kept.to_vec_cloned() {
+                if !record.kept.contains(path) { let _ = not_covered.insert(path.clone()) }
+            }
+        }
+    }
+    let gone: std.BTreeSet<str> = std.BTreeSet.new()
+    for path in removals { let _ = gone.insert(path.clone()) }
+    let blocked: std.BTreeSet<str> = std.BTreeSet.new()
+    for path in writes.keys_cloned() {
+        if in_the_way(root, path, gone) { let _ = blocked.insert(path.clone()) }
+    }
+    for path in blocked.to_vec_cloned() { let _ = writes.remove(path) }
+    let modes: std.BTreeMap<str, u32> = if record is .Some(record) { record.modes.clone() } else { std.BTreeMap.new() }
+    Plan { expected, writes, removals, not_covered, blocked, modes }
+}
+
+priv fn has_name_ignoring_case(expected: std.BTreeMap<str, TreeFile>, path: str) -> bool {
+    let lower = std.text.lower(path)
+    for old in expected.keys_cloned() {
+        if std.text.lower(old) == lower { return true }
+    }
+    false
+}
+
+/// The outermost folder above `path` that is a link.
+priv fn linked(root: str, path: str) -> Option<str> needs { typo.Sys } {
+    let found: Option<str> = .None
+    for dir in parent_dirs(path) {
+        if is_link(std.path.join(root, dir)) { found = .Some(dir.clone()) }
+    }
+    found
+}
+
+/// The folders above a relative path, nearest first.
+priv fn parent_dirs(path: str) -> Vec<str> {
+    let parts = components(path)
+    let out: Vec<str> = []
+    let count = parts.len()
+    while count > 1 {
+        count -= 1
+        out.push(std.text.join(parts[..count].to_vec(), "/"))
+    }
+    out
+}
+
+priv fn components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { out.push(part.clone()) }
+    }
+    out
+}
+
+/// `Path::starts_with`: whole components only.
+priv fn path_starts_with(path: str, base: str) -> bool {
+    if path.starts_with("/") != base.starts_with("/") { return false }
+    let long = components(path)
+    let short = components(base)
+    if short.len() > long.len() { return false }
+    for i in 0..short.len() {
+        if long[i] != short[i] { return false }
+    }
+    true
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = components(path)
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn stat_kind(meta: std.sys.CStat) -> u16 { std.sys.stat_mode(meta) & 0o170000u16 }
+priv fn stat_is_dir(meta: std.sys.CStat) -> bool { stat_kind(meta) == 0o040000u16 }
+priv fn stat_is_file(meta: std.sys.CStat) -> bool { stat_kind(meta) == 0o100000u16 }
+priv fn stat_is_link(meta: std.sys.CStat) -> bool { stat_kind(meta) == 0o120000u16 }
+priv fn is_link(path: str) -> bool needs { std.os.Libc } { (try std.os.lstat(path)) is .Ok(meta) && stat_is_link(meta) }
+/// `Path::exists`: follows links.
+priv fn exists(path: str) -> bool needs { std.os.Libc } { (try std.os.stat_bytes(std.bytes.of_str(path))) is .Ok(_) }
+priv fn is_dir(path: str) -> bool needs { std.os.Libc } { (try std.os.stat_bytes(std.bytes.of_str(path))) is .Ok(meta) && stat_is_dir(meta) }
+priv fn is_file(path: str) -> bool needs { std.os.Libc } { (try std.os.stat_bytes(std.bytes.of_str(path))) is .Ok(meta) && stat_is_file(meta) }
+priv fn lstat(path: str) -> std.sys.CStat needs { std.os.Libc } fails { typo.Error } {
+    std.os.lstat(path) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+
+/// Whether writing `path` would meet something the removals do not clear away: a file where
+/// a folder must be, a link, or a folder that holds something.
+priv fn in_the_way(root: str, path: str, gone: std.BTreeSet<str>) -> bool needs { typo.Sys } {
+    for dir in parent_dirs(path) {
+        if !gone.contains(dir) && ((try std.os.lstat(std.path.join(root, dir))) is .Ok(meta) && !stat_is_dir(meta)) { return true }
+    }
+    match try std.os.lstat(std.path.join(root, path)) {
+        .Ok(meta) => if stat_is_dir(meta) { !only_removed(root, path, gone) } else { !stat_is_file(meta) }
+        .Err(_) => false
+    }
+}
+
+/// Whether the folder holds nothing but empty folders and files the undo removes.
+priv fn only_removed(root: str, folder: str, gone: std.BTreeSet<str>) -> bool needs { typo.Sys } {
+    let .Ok(entries) = try std.sys.Fs.list(std.path.join(root, folder)) else { return false }
+    for entry in entries {
+        let path = "$folder/${entry.name}"
+        let ok = if is_dir_entry(std.path.join(root, path)) { only_removed(root, path, gone) } else { gone.contains(path) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// A folder itself, not a link to one.
+priv fn is_dir_entry(path: str) -> bool needs { std.os.Libc } { (try std.os.lstat(path)) is .Ok(meta) && stat_is_dir(meta) }
+
+/// Remove `folder` and the folders in it that are empty. `remove_dir` refuses one that holds
+/// anything, and links are not followed.
+priv fn remove_empty_folders(folder: str) needs { typo.Sys } {
+    if !is_dir_entry(folder) { return }
+    if (try std.sys.Fs.list(folder)) is .Ok(entries) {
+        for entry in entries { remove_empty_folders(std.path.join(folder, entry.name)) }
+    }
+    let _ = try std.os.rmdir(folder)
+}
+
+/// Whether `set` names this path or a directory (`dir/`) above it.
+priv fn covers(set: std.BTreeSet<str>, path: str) -> bool {
+    if set.contains(path) { return true }
+    for i in 0..path.len() {
+        if path.byte(i) == '/' && set.contains(path[..i + 1].clone()) { return true }
+    }
+    false
+}
+
+pub fn restore(cwd: str, session_id: str, seq: u32, expected_current_tree: str, move only: Option<str>) -> typo.freepi.checkpoints.RestoreResult needs { typo.Sys } fails { typo.Error } {
+    let root = repo_root(cwd)?
+    let checkpoint = find(root, session_id, seq)?
+    let current = snapshot_against(root, RESTORE_SNAPSHOT_TIMEOUT, checkpoint)?
+    if current.tree_sha != expected_current_tree {
+        fail typo.Error.new("Files changed after the undo preview. Review the changes again before undoing.")
+    }
+    let plan = make_plan(root, checkpoint, current)?
+    if only is .Some(only) {
+        for path in plan.writes.keys_cloned() {
+            if path != only { let _ = plan.writes.remove(path) }
+        }
+        // Along with what has to go for it to be put back.
+        plan.removals.retain { path => path == only || path_starts_with(path, only) || path_starts_with(only, path) }
+    }
+    // Check everything up front so an unsafe path stops the undo untouched.
+    let checked = plan.removals.clone()
+    checked.append_move(plan.writes.keys_cloned())
+    for path in checked {
+        if plan.expected.get_cloned(path) is .Some(expected) {
+            verify_unchanged_since_preview(root, path, .Some(expected.clone())) catch {
+                typo.Error { message, .. } => fail typo.Error.new("Undo changed nothing. $message")
+            }
+        }
+    }
+    // Saved only once nothing stands in the way: the newest such ref is what
+    // `/undo back` restores, and a refused undo must not take that over.
+    let created: std.BTreeSet<str> = std.BTreeSet.new()
+    for path in plan.writes.keys_cloned() {
+        if !plan.expected.contains(path) { let _ = created.insert(path.clone()) }
+    }
+    current.record.created = move created
+    let pre_commit = make_commit(root, current, "Typo recovery checkpoint before undo", now())?
+    let pre_ref = "$PREFIX/${safe_session(session_id)}/pre-undo-${now()}-${hex8((TEMP_ID.add(1).to_u64() & 0xffffffff).to_u32())}"
+    update_ref(root, pre_ref, pre_commit)?
+    prune_recovery_refs(root, safe_session(session_id))?
+    let modes: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    for path in plan.expected.keys_cloned() {
+        if file_mode(std.path.join(root, path)) is .Some(mode) { modes.insert(path.clone(), mode) }
+    }
+    let touched: Vec<str> = []
+    let removed = match try apply(root, plan, mut touched) {
+        .Ok(removed) => removed.clone()
+        .Err(error) => {
+            match try roll_back(root, plan.expected, modes, touched) {
+                .Ok(_) => {
+                    delete_ref(root, pre_ref, pre_commit)
+                    fail typo.Error.new("Undo changed nothing. ${error.message}")
+                }
+                .Err(failed) => fail typo.Error.new("Undo stopped part way: ${error.message} Putting files back also failed: ${failed.message} Every earlier file is in $pre_ref")
+            }
+        }
+    }
+    RestoreResult { restored: checkpoint.clone(), pre_undo_ref: pre_ref, written: plan.writes.keys_cloned(), removed }
+}
+
+priv fn hex8(n: u32) -> str {
+    let out = ""
+    for i in 0..8u32 { out.push(std.text.from_scalar(std.enc.hex_digit_lower(((n >> ((7 - i) * 4)) & 15).to_u64()).to_u32())) }
+    out
+}
+
+priv fn apply(root: str, plan: Plan, mut touched: Vec<str>) -> Vec<str> needs { typo.Sys } fails { typo.Error } {
+    let removed: Vec<str> = []
+    for path in plan.removals {
+        let reservation = typo.file_mutation.reserve(std.path.join(root, path))?
+        defer reservation.dispose()
+        reservation.wait()
+        verify_unchanged_since_preview(root, path, plan.expected.get_cloned(path))?
+        let gone = remove_regular_file(root, path) catch { typo.Error { message, .. } => fail typo.Error.new("$path: $message") }
+        if gone {
+            touched.push(path.clone())
+            removed.push(path.clone())
+            remove_empty_parents(root, path)
+        }
+    }
+    for (path, entry) in plan.writes.entries_cloned() {
+        let reservation = typo.file_mutation.reserve(std.path.join(root, path))?
+        defer reservation.dispose()
+        reservation.wait()
+        verify_unchanged_since_preview(root, path, plan.expected.get_cloned(path))?
+        let target = std.path.join(root, path)
+        // A folder left empty where the file was, such as after a module became a package.
+        remove_empty_folders(target)
+        // A file that is there keeps its own permissions; one that is gone gets the saved ones.
+        let mode: Option<u32> = if file_mode(target).is_some() { Option.None } else { plan.modes.get_cloned(path) }
+        restore_blob(root, path, entry, mode) catch { typo.Error { message, .. } => fail typo.Error.new("$path: $message") }
+        touched.push(path.clone())
+        verify_unchanged_since_preview(root, path, .Some(entry.clone()))?
+    }
+    removed
+}
+
+/// Return every file `apply` touched to its recovery commit content.
+priv fn roll_back(root: str, expected: std.BTreeMap<str, TreeFile>, modes: std.BTreeMap<str, u32>, touched: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    // Newest change first, so that what was written makes room for what was removed, and
+    // on past a failure, so that one file does not keep the others from coming back.
+    let failed: Option<typo.Error> = .None
+    for path in touched {
+        if expected.contains(path) { continue }
+        match try remove_regular_file(root, path) {
+            .Ok(_) => remove_empty_parents(root, path)
+            .Err(error) => if failed.is_none() { failed = .Some(error.clone()) }
+        }
+    }
+    let i = touched.len()
+    while i > 0 {
+        i -= 1
+        let path = touched[i].clone()
+        if expected.get_cloned(path) is .Some(entry) {
+            if (try restore_blob(root, path, entry, modes.get_cloned(path))) is .Err(error) {
+                if failed.is_none() { failed = .Some(error.clone()) }
+            }
+        }
+    }
+    if failed is .Some(error) { fail error.clone() }
+}
+
+/// `remove_dir` refuses a directory that still holds anything.
+priv fn remove_empty_parents(root: str, relative: str) needs { typo.Sys } {
+    for parent in parent_dirs(relative) {
+        if (try std.os.rmdir(std.path.join(root, parent))) is .Err(_) { break }
+    }
+}
+
+priv fn restore_blob(root: str, path: str, entry: TreeFile, mode: Option<u32>) needs { typo.Sys } fails { typo.Error } {
+    let bytes = run_git_limited(root, ["cat-file", "blob", entry.oid.clone()], [], Option.None, FIFTEEN_SECS, MAX_FILE_BYTES)?
+    write_project_file(root, path, bytes, entry.executable, mode)?
+}
 
 pub struct Snapshot {
     tree_sha: str
@@ -115,21 +858,1110 @@ pub struct TreeFile {
     executable: bool
 }
 
+/// The folder holding a `.git`, at or above `cwd`.
+priv fn git_project(cwd: str) -> Option<str> needs { std.os.Libc } {
+    let dir = cwd.clone()
+    while true {
+        if exists(std.path.join(dir, ".git")) { return .Some(dir) }
+        let .Ok(parent) = try std.path.parent(dir) else { break }
+        if parent == dir || parent.is_empty() { break }
+        dir = parent.clone()
+    }
+    .None
+}
+
+priv fn git_installed() -> bool needs { typo.Sys } {
+    if !std.os.linux() {
+        // Without Apple's developer tools, starting the built-in `git` opens their
+        // install window. `xcode-select -p` only answers.
+        if typo.rt.var("PATH") is .Some(path) {
+            let first: Option<str> = .None
+            for dir in path.split(":") {
+                let git = std.path.join(dir, "git")
+                if is_file(git) {
+                    first = .Some(git)
+                    break
+                }
+            }
+            if first is .Some(git) && git == "/usr/bin/git" && !succeeds("/usr/bin/xcode-select", "-p") { return false }
+        }
+    }
+    succeeds("git", "--version")
+}
+
+priv fn succeeds(program: str, arg: str) -> bool needs { typo.Sys } {
+    let command = typo.rt.Command.new(program)
+    command.args = [arg.clone()]
+    command.stdin = .Null
+    command.stdout = .Null
+    command.stderr = .Null
+    (try command.status()) is .Ok(status) && status.success()
+}
+
 /// Why no checkpoint can be made in this folder, in words for the user.
-pub fn unavailable(cwd: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn unavailable(cwd: str) -> Option<str> needs { typo.Sys } {
+    let cwd = (try typo.rt.canonicalize(cwd)).ok() ?? cwd.clone()
+    match git_project(cwd) {
+        .Some(project) => if project != cwd {
+            return .Some("Undo needs Typo started in the top folder of this Git project.")
+        }
+        .None => {
+            let home: Option<str> = match typo.path_input.home_dir() {
+                .Some(home) => (try typo.rt.canonicalize(home)).ok()
+                .None => .None
+            }
+            // On Windows the top of a second drive is not above the home folder.
+            if cwd == "/" || (home is .Some(home) && path_starts_with(home, cwd)) {
+                return .Some("Undo is not available in your home folder, above it, or at the top of a disk. Start Typo in a project folder.")
+            }
+        }
+    }
+    let installed = match GIT.get() {
+        .Some(installed) => installed
+        .None => {
+            let installed = git_installed()
+            GIT.set(.Some(installed))
+            installed
+        }
+    }
+    if installed { .None } else { .Some("Undo needs Git, which is not installed. Install Git, then start Typo again.") }
+}
 
 /// Whether this folder's checkpoints live in a private repository.
-pub fn outside_git(cwd: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn outside_git(cwd: str) -> bool needs { typo.Sys } {
+    (try typo.rt.canonicalize(cwd)) is .Ok(cwd) && git_project(cwd).is_none()
+}
+
+priv fn private_dir(root: str) -> Option<str> needs { typo.rt.Rt } { PRIVATE.with { mut all => (try all.get(root)).ok() } }
+
+priv fn repo_root(cwd: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let cwd = typo.rt.canonicalize(cwd)?
+    // `git init` during a session, often by the model, must not lose what is saved already:
+    // the private copies stay in use until the next start.
+    if git_project(cwd).is_none() || private_dir(cwd).is_some() {
+        if unavailable(cwd) is .Some(reason) { fail typo.Error.new(reason.clone()) }
+        open_private(cwd)?
+        return cwd.clone()
+    }
+    let output = run_git(cwd, ["rev-parse", "--show-toplevel"], [], Option.None, TWO_SECS)?
+    let text = typo.rt.utf8(output) catch { typo.Error { .. } => fail typo.Error.new("Git returned an invalid worktree path") }
+    let root = typo.rt.canonicalize(typo.text.trim(text))?
+    if !is_dir(root) { fail typo.Error.new("Git worktree is unavailable.") }
+    root
+}
+
+priv fn private_base() -> str needs { typo.Sys } fails { typo.Error } {
+    // Unit tests leave the developer's own agent folder alone.
+    let agent = if TESTING.load() {
+        std.path.join(temp_root(), "typo-agent-${std.sys.Process.pid()}")
+    } else {
+        typo.resources.agent_dir()?
+    }
+    std.path.join(agent, "checkpoints")
+}
+
+/// `std::env::temp_dir`.
+priv fn temp_root() -> str needs { typo.rt.Rt } {
+    let dir = typo.rt.var("TMPDIR") ?? "/tmp"
+    if dir.len() > 1 && dir.ends_with("/") { dir[..dir.len() - 1].clone() } else { dir.clone() }
+}
+
+priv fn mkdir_private(dir: str) needs { typo.Sys } fails { typo.Error } {
+    if is_dir(dir) { return }
+    if (try std.path.parent(dir)) is .Ok(parent) && !parent.is_empty() && parent != dir { mkdir_private(parent)? }
+    if (try std.os.mkdir(dir, 0o700)) is .Err(error) && !is_dir(dir) { fail typo.Error.os(error.code) }
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { typo.Sys } fails { typo.Error } {
+    std.sys.Fs.write(path, bytes.clone()) catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+}
+
+priv fn set_mode(path: str, mode: u32) needs { typo.Sys } fails { typo.Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail typo.Error.of("InvalidInput", "file name contained an unexpected NUL byte") }
+        let _ = typo.rt.Posix.chmod(name, mode) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    }
+}
+
+/// Create or reopen the private repository of `root`, a canonical folder.
+priv fn open_private(root: str) needs { typo.Sys } fails { typo.Error } {
+    let base = private_base()?
+    let name = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(root)))
+    let dir = std.path.join(base, name)
+    if !exists(std.path.join(dir, "HEAD")) {
+        mkdir_private(dir)?
+        remove_unused_private(base, dir)
+        let _ = run_git(root, ["init", "-q", "--bare", "--shared=0600", "--template=", dir.clone()], [], Option.None, FIVE_SECS)?
+    }
+    let exclude = ""
+    for name in heavy() { exclude.push("$name/\n") }
+    // Typo's own folder, kept inside this one, must not be saved into itself, and
+    // undo must not rewind a conversation.
+    if (try std.path.parent(base)) is .Ok(parent) && (try typo.rt.canonicalize(parent)) is .Ok(agent) && path_starts_with(agent, root) {
+        let parts = components(agent)
+        let skip = components(root).len()
+        let inside = std.text.join(parts[skip..].to_vec(), "/")
+        if inside.is_empty() {
+            exclude.push("/checkpoints/\n/sessions/\n")
+        } else {
+            let literal = ""
+            for c in inside.chars() {
+                if c == '\\' || c == '[' || c == ']' || c == '*' || c == '?' { literal.push("\\") }
+                literal.push(std.text.from_scalar(c))
+            }
+            exclude.push("/$literal/\n")
+        }
+    }
+    let info = std.path.join(dir, "info")
+    std.os.mkdir_all(info) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    write_file(std.path.join(info, "exclude"), std.bytes.of_str(exclude))?
+    // Its time says when the folder was last used.
+    write_file(std.path.join(dir, "folder"), std.bytes.of_str(root))?
+    set_mode(info, 0o700)?
+    set_mode(std.path.join(info, "exclude"), 0o600)?
+    set_mode(std.path.join(dir, "folder"), 0o600)?
+    PRIVATE.with { mut all => all.insert(root.clone(), dir.clone()) }
+}
+
+/// Delete private repositories of folders not used for a month. Only a directory
+/// this module named and marked is removed.
+priv fn remove_unused_private(base: str, keep: str) needs { typo.Sys } {
+    let .Ok(entries) = try std.sys.Fs.list(base) else { return }
+    for entry in entries {
+        let path = std.path.join(base, entry.name)
+        let ours = valid_oid(entry.name)
+        let unused = (try std.os.stat_bytes(std.bytes.of_str(std.path.join(path, "folder")))) is .Ok(meta)
+            && unused_since(std.sys.stat_mtime(meta).sec)
+        if ours && unused && path != keep { let _ = try std.sys.Fs.remove_tree(path) }
+    }
+}
+
+priv fn unused_since(used: i64) -> bool needs { std.sys.Clock } { now() - used > PRIVATE_KEEP_SECS.to_i64() }
+
+/// Drop month-old checkpoints of every session and the objects only they held.
+/// Failing only leaves them for the next session.
+priv fn expire_private(root: str) needs { typo.Sys } {
+    let .Ok(output) = try run_git(root, ["for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", PREFIX.clone()], [], Option.None, TWO_SECS) else { return }
+    let oldest = now() - PRIVATE_KEEP_SECS.to_i64()
+    for line in typo.text.lines(typo.rt.lossy(output)) {
+        let fields = line.split(" ")
+        if fields.len() != 3 { continue }
+        let time: Option<i64> = try std.num.parse_i64(fields[2])
+        if time is .Some(time) && time < oldest { delete_ref(root, fields[0], fields[1]) }
+    }
+    let _ = try run_git(root, ["prune", "--expire=1.day.ago"], [], Option.None, TWO_SECS)
+}
+
+priv fn snapshot_tree(root: str, budget: typo.rt.Duration) -> Snapshot needs { typo.Sys } fails { typo.Error } {
+    let none: std.BTreeSet<str> = std.BTreeSet.new()
+    snapshot_reading(root, budget, typo.rt.Duration { ns: budget.ns / 3 }, none)?
+}
+
+/// The files as they are, for going back to `target`: what an undo created is read too.
+priv fn snapshot_against(root: str, budget: typo.rt.Duration, target: Checkpoint) -> Snapshot needs { typo.Sys } fails { typo.Error } {
+    let also: std.BTreeSet<str> = std.BTreeSet.new()
+    if target.seq >= BEFORE_LAST_UNDO {
+        if read_record(root, target.commit_sha)? is .Some(record) { also = record.created.clone() }
+    }
+    snapshot_reading(root, budget, typo.rt.Duration { ns: budget.ns / 3 }, also)?
+}
+
+priv struct Staged {
+    mode: str
+    relative: str
+    stamp: Option<(u64, Option<typo.rt.SystemTime>, i64)>
+}
+
+priv fn drop_entry(mut updates: Vec<u8>, index_entries: std.BTreeMap<str, IndexFile>, path: str) {
+    if index_entries.get_cloned(path) is .Some(entry) { append_index_remove(mut updates, path, entry.oid) }
+}
+
+priv fn too_many() -> typo.Error { typo.Error.new("Working tree exceeds checkpoint file count limit.") }
+priv fn too_big() -> typo.Error { typo.Error.new("Working tree exceeds the 512 MiB checkpoint size limit.") }
+
+priv fn mode_of(metadata: std.sys.CStat) -> str { if is_executable(metadata) { "100755" } else { "100644" } }
+
+/// `converted_time` is how much of `budget` may pass while clean converted files are still read.
+priv fn snapshot_reading(root: str, budget: typo.rt.Duration, converted_time: typo.rt.Duration, also: std.BTreeSet<str>) -> Snapshot needs { typo.Sys } fails { typo.Error } {
+    let index = temp_index()?
+    defer index.dispose()
+    let start = typo.rt.Instant.now()
+    let deadline = start.plus(budget)
+    let env: Vec<(str, str)> = [("GIT_INDEX_FILE", index.path.clone())]
+    reject_configured_content_filters(root, deadline)?
+    let head: Option<str> = match try run_git_before(root, ["rev-parse", "--verify", "HEAD"], [], Option.None, deadline) {
+        .Ok(bytes) => {
+            let text = typo.rt.utf8(bytes.clone()) catch { typo.Error { .. } => fail typo.Error.new("Git returned an invalid HEAD id") }
+            .Some(typo.text.trim(text))
+        }
+        .Err(error) => {
+            if !error.message.contains("Needed a single revision") { fail error.clone() }
+            .None
+        }
+    }
+    let read_tree: Vec<str> = if head is .Some(head) { ["read-tree", head.clone()] } else { ["read-tree", "--empty"] }
+    let _ = run_git_before(root, read_tree, env, Option.None, deadline)?
+    let base_output = run_git_before(root, ["ls-files", "--stage", "-z"], env, Option.None, deadline)?
+    let index_entries = parse_index_entries(base_output)?
+    if index_entries.len() > MAX_FILES { fail too_many() }
+    let status = run_git_before(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"], [], Option.None, deadline)?
+    let dirty = parse_status_paths(status)?
+    let flags = run_git_before(root, ["ls-files", "-v", "-z"], [], Option.None, deadline)?
+    for path in parse_flagged_paths(flags)?.to_vec_cloned() { let _ = dirty.insert(path.clone()) }
+    for path in also.to_vec_cloned() { let _ = dirty.insert(path.clone()) }
+    // Git calls a converted file clean, but its HEAD blob is not the bytes on disk.
+    // Read after the real changes, and only while there is time for it.
+    let converted = converted_paths(root, index_entries, deadline)?
+    for path in converted.to_vec_cloned() {
+        if dirty.contains(path) { let _ = converted.remove(path) }
+    }
+    // Refuse before reading thousands of files, not after.
+    if dirty.len() > MAX_FILES { fail too_many() }
+    let skipped: std.BTreeSet<str> = std.BTreeSet.new()
+    let kept: std.BTreeSet<str> = std.BTreeSet.new()
+    let ignored = run_git_before(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], [], Option.None, deadline)?
+    for path in records(ignored) {
+        // A non-UTF-8 name can never match a saved path.
+        let _ = kept.insert(typo.rt.lossy(path))
+    }
+    let updates: Vec<u8> = []
+    // Accepted bytes wait in the private directory to be hashed in one go,
+    // so Git stores exactly what was checked.
+    let staged: Vec<Staged> = []
+    let staged_list: Vec<u8> = []
+    let staged_bytes: u64 = 0
+    for (path, entry) in index_entries.entries_cloned() {
+        let plain = entry.mode == "100644" || entry.mode == "100755"
+        if protected_path(path) || !safe_relative(path) || !plain { append_index_remove(mut updates, path, entry.oid) }
+        // A link or submodule that is there now; a plain file or nothing in its place
+        // is undone like any other.
+        let meta = try std.os.lstat(std.path.join(root, path))
+        if !plain {
+            if meta is .Ok(meta) && (stat_is_link(meta) || stat_is_dir(meta)) { let _ = kept.insert(path.clone()) }
+        } else if !dirty.contains(path) && !protected_path(path) && safe_relative(path) {
+            if meta is .Ok(meta) && stat_is_file(meta) && is_executable(meta) != (entry.mode == "100755") {
+                // Git can be told to ignore this bit and call the file clean.
+                append_index_update(mut updates, mode_of(meta), entry.oid, path)
+            }
+        }
+    }
+    let work: Vec<(str, bool)> = []
+    for path in dirty.to_vec_cloned() { work.push((path.clone(), false)) }
+    for path in converted.to_vec_cloned() { work.push((path.clone(), true)) }
+    for (relative, clean) in work {
+        if typo.rt.Instant.now() >= deadline { fail typo.Error.new("Checkpoint operation exceeded its time limit.") }
+        // A name with a backslash cannot be restored safely: that file alone is left out.
+        if protected_path(relative) || !safe_relative(relative) {
+            let _ = skipped.insert(relative.clone())
+            drop_entry(mut updates, index_entries, relative)
+            continue
+        }
+        let path = std.path.join(root, relative)
+        // Fails for a link that points at itself, or below one.
+        let reservation = try typo.file_mutation.reserve(path)
+        defer release(move reservation)
+        if reservation is .Ok(held) { held.wait() }
+        // One file or folder nobody may read is left out, not the whole project.
+        let locked = unreadable(path)
+        if locked || reservation.is_err() {
+            let _ = skipped.insert(relative.clone())
+            drop_entry(mut updates, index_entries, relative)
+            continue
+        }
+        let metadata = match try std.os.lstat(path) {
+            .Ok(metadata) => {
+                if !stat_is_file(metadata) {
+                    // A directory that replaced a tracked file is listed file by
+                    // file. `dir/` is a nested repository, which is not saved.
+                    if !stat_is_dir(metadata) || relative.ends_with("/") { let _ = skipped.insert(relative.clone()) }
+                    drop_entry(mut updates, index_entries, relative)
+                    continue
+                }
+                metadata
+            }
+            .Err(error) => {
+                if error.code == std.os.ENOENT || error.code == std.os.ENOTDIR {
+                    drop_entry(mut updates, index_entries, relative)
+                    continue
+                }
+                fail typo.Error.os(error.code)
+            }
+        }
+        if has_symlink_parent(root, relative) {
+            let _ = skipped.insert(relative.clone())
+            drop_entry(mut updates, index_entries, relative)
+            continue
+        }
+        let seen = stamp(metadata)
+        if clean {
+            let saved: Option<str> = RAW.with { mut all =>
+                match all.lookup(path) {
+                    .Some((before, oid)) => if before == seen { .Some(oid.clone()) } else { .None }
+                    .None => .None
+                }
+            }
+            if saved is .Some(oid) {
+                append_index_update(mut updates, mode_of(metadata), oid, relative)
+                continue
+            }
+            // A checkout where Git converted everything is too much to read at once.
+            // What is left is named, and read before a later message.
+            if start.elapsed() >= converted_time {
+                let _ = skipped.insert(relative.clone())
+                drop_entry(mut updates, index_entries, relative)
+                continue
+            }
+        }
+        let size = std.sys.stat_size(metadata).to_u64()
+        if size > MAX_FILE_BYTES { fail typo.Error.new("File exceeds checkpoint size limit: $relative") }
+        let bytes = read_file(root, relative)?
+        if bytes.len() != size { fail typo.Error.new("File changed during checkpoint capture: $relative") }
+        let text = typo.rt.lossy(bytes)
+        if holds_secret(relative, text) {
+            let _ = skipped.insert(relative.clone())
+            drop_entry(mut updates, index_entries, relative)
+            continue
+        }
+        staged_bytes += bytes.len()
+        if staged_bytes > MAX_TOTAL_BYTES { fail too_big() }
+        let copy = std.path.join(index.dir, "${staged.len()}")
+        write_file(copy, bytes)?
+        staged_list.append_copy(std.bytes.of_str(copy))
+        staged_list.push('\n')
+        let remembered: Option<(u64, Option<typo.rt.SystemTime>, i64)> = if clean { .Some(seen) } else { Option.None }
+        staged.push(Staged { mode: mode_of(metadata), relative: relative.clone(), stamp: remembered })
+    }
+    if !staged.is_empty() {
+        // One Git process for all files, allowed the whole remaining budget.
+        let output = run_git_limited(root, ["hash-object", "-w", "--no-filters", "--stdin-paths"], [], .Some(staged_list), deadline.since(typo.rt.Instant.now()), MAX_GIT_OUTPUT)?
+        let oids = typo.text.lines(typo.rt.lossy(output))
+        let valid = true
+        for oid in oids {
+            if !valid_oid(oid) { valid = false }
+        }
+        if oids.len() != staged.len() || !valid { fail typo.Error.new("Git returned an invalid checkpoint object id.") }
+        for i in 0..staged.len() {
+            let oid = oids[i].clone()
+            if staged[i].stamp is .Some(seen) {
+                let path = std.path.join(root, staged[i].relative)
+                RAW.with { mut saved => saved.insert(path.clone(), (seen, oid.clone())) }
+            }
+            append_index_update(mut updates, staged[i].mode, oid, staged[i].relative)
+        }
+    }
+    if !updates.is_empty() {
+        let updates = deduplicate_index_info(updates)?
+        let _ = run_git_before(root, ["update-index", "--add", "-z", "--index-info"], env, .Some(updates), deadline)?
+    }
+    let index_entries = parse_index_entries(run_git_before(root, ["ls-files", "--stage", "-z"], env, Option.None, deadline)?)?
+    if index_entries.len() > MAX_FILES { fail too_many() }
+    let object_ids: Vec<u8> = []
+    for (_, entry) in index_entries.entries_cloned() {
+        object_ids.append_copy(std.bytes.of_str(entry.oid))
+        object_ids.push('\n')
+    }
+    let sizes = run_git_before(root, ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"], [], .Some(object_ids), deadline)?
+    let total: u64 = 0
+    for line in split_records(sizes, '\n') {
+        let text = typo.rt.utf8(line) catch { typo.Error { .. } => fail typo.Error.new("Git returned invalid object metadata") }
+        let fields = typo.text.words(text)
+        if fields.len() != 3 || fields[1] != "blob" { fail typo.Error.new("Checkpoint tree contains an invalid object.") }
+        let size = std.num.parse_u64(fields[2]) catch {
+            std.Malformed { .. } => fail typo.Error.new("Git returned an invalid blob size")
+            std.Overflow { .. } => fail typo.Error.new("Git returned an invalid blob size")
+        }
+        if size > MAX_FILE_BYTES { fail typo.Error.new("Checkpoint contains a file above the per-file size limit.") }
+        total += size
+        if total > MAX_TOTAL_BYTES { fail too_big() }
+    }
+    let modes: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    for path in index_entries.keys_cloned() {
+        if file_mode(std.path.join(root, path)) is .Some(mode) && mode & 0o044 != 0o044 { modes.insert(path.clone(), mode) }
+    }
+    let tree = run_git_before(root, ["write-tree"], env, Option.None, deadline)?
+    let tree_sha = typo.text.trim(typo.rt.lossy(tree))
+    if !valid_oid(tree_sha) { fail typo.Error.new("Git returned an invalid checkpoint tree.") }
+    let created: std.BTreeSet<str> = std.BTreeSet.new()
+    Snapshot { tree_sha, record: Record { skipped, kept, modes, created } }
+}
+
+priv fn release(move reservation: Result<typo.file_mutation.Reservation, typo.Error>) needs { typo.Sys } {
+    if move reservation is .Ok(held) { held.dispose() }
+}
+
+/// A file that nobody may open, or a path below a folder nobody may search.
+priv fn unreadable(path: str) -> bool needs { typo.Sys } {
+    match try std.os.lstat(path) {
+        .Err(error) => error.code == std.os.EACCES || error.code == std.os.EPERM
+        .Ok(meta) => {
+            if !stat_is_file(meta) { return false }
+            match try typo.rt.File.open(path) {
+                .Ok(file) => {
+                    file.close()
+                    false
+                }
+                .Err(error) => error.kind == "PermissionDenied"
+            }
+        }
+    }
+}
 
 pub struct IndexFile {
     mode: str
     oid: str
 }
 
+/// Checkpoints name files in text, so a project with another kind of name has none.
+priv fn utf8_name(bytes: Vec<u8>) -> str needs { typo.Sys } fails { typo.Error } {
+    match try typo.rt.utf8(bytes.clone()) {
+        .Ok(name) => name.clone()
+        .Err(_) => {
+            let name = debug_quoted(typo.interactive.printable(typo.rt.lossy(bytes)))
+            fail typo.Error.new("No undo here: the file name $name is not UTF-8. Rename that file to save checkpoints.")
+        }
+    }
+}
+
+/// `{name:?}` of text that holds no control characters but newlines and tabs.
+priv fn debug_quoted(text: str) -> str {
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
+}
+
+priv fn position(bytes: Vec<u8>, wanted: u8) -> Option<u64> {
+    for i in 0..bytes.len() {
+        if bytes[i] == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_index_entries(bytes: Vec<u8>) -> std.BTreeMap<str, IndexFile> needs { typo.Sys } fails { typo.Error } {
+    let entries: std.BTreeMap<str, IndexFile> = std.BTreeMap.new()
+    for record in records(bytes) {
+        let .Some(tab) = position(record, '\t') else { fail typo.Error.new("Invalid Git index entry") }
+        let header = typo.rt.utf8(record[..tab].to_vec()) catch { typo.Error { .. } => fail typo.Error.new("Invalid Git index entry") }
+        let path = utf8_name(record[tab + 1..].to_vec())?
+        let fields = typo.text.words(header)
+        if fields.len() < 3 { fail typo.Error.new("Invalid Git index entry") }
+        if fields[2] != "0" || !valid_oid(fields[1]) { fail typo.Error.new("Unmerged or invalid index entries cannot be checkpointed.") }
+        entries.insert(path, IndexFile { mode: fields[0].clone(), oid: fields[1].clone() })
+    }
+    entries
+}
+
+priv fn parse_status_paths(bytes: Vec<u8>) -> std.BTreeSet<str> needs { typo.Sys } fails { typo.Error } {
+    let paths: std.BTreeSet<str> = std.BTreeSet.new()
+    for record in records(bytes) {
+        if record.len() < 4 || record[2] != ' ' { fail typo.Error.new("Invalid Git status output.") }
+        if record[0] == 'U' || record[1] == 'U' || (record[0] == 'A' && record[1] == 'A') || (record[0] == 'D' && record[1] == 'D') {
+            fail typo.Error.new("Unmerged files cannot be checkpointed safely.")
+        }
+        let _ = paths.insert(utf8_name(record[3..].to_vec())?)
+    }
+    paths
+}
+
+/// Tracked files whose bytes on disk can differ from their blob: a different size
+/// (line endings, `ident`), or an attribute that rewrites content.
+priv fn converted_paths(root: str, entries: std.BTreeMap<str, IndexFile>, deadline: typo.rt.Instant) -> std.BTreeSet<str> needs { typo.Sys } fails { typo.Error } {
+    let paths: std.BTreeSet<str> = std.BTreeSet.new()
+    if entries.is_empty() { return paths }
+    let names: Vec<u8> = []
+    for path in entries.keys_cloned() {
+        names.append_copy(std.bytes.of_str(path))
+        names.push(0)
+    }
+    let attributes = run_git_before(root, ["check-attr", "-z", "--stdin", "filter", "ident", "working-tree-encoding"], [], .Some(names), deadline)?
+    let fields: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..attributes.len() {
+        if attributes[i] == 0 {
+            fields.push(typo.rt.lossy(attributes[from..i].to_vec()))
+            from = i + 1
+        }
+    }
+    fields.push(typo.rt.lossy(attributes[from..].to_vec()))
+    let at: u64 = 0
+    while at + 2 < fields.len() {
+        if fields[at + 2] != "unspecified" && fields[at + 2] != "unset" { let _ = paths.insert(fields[at].clone()) }
+        at += 3
+    }
+    // Line endings always change the size. `core.autocrlf` cannot be asked about, because
+    // global settings are kept from these Git commands, and reading every file to compare
+    // endings is too slow for a large project.
+    let files: Vec<str> = []
+    let ids: Vec<u8> = []
+    for (path, entry) in entries.entries_cloned() {
+        if entry.mode == "100644" || entry.mode == "100755" {
+            files.push(path.clone())
+            ids.append_copy(std.bytes.of_str(entry.oid))
+            ids.push('\n')
+        }
+    }
+    let output = run_git_before(root, ["cat-file", "--batch-check=%(objectsize)"], [], .Some(ids), deadline)?
+    let sizes = typo.rt.lossy(output).split("\n")
+    let i: u64 = 0
+    while i < files.len() && i < sizes.len() {
+        let size: Option<u64> = try std.num.parse_u64(sizes[i])
+        if size is .Some(size) && ((try std.os.lstat(std.path.join(root, files[i]))) is .Ok(meta) && stat_is_file(meta) && std.sys.stat_size(meta).to_u64() != size) {
+            let _ = paths.insert(files[i].clone())
+        }
+        i += 1
+    }
+    paths
+}
+
+priv fn reject_configured_content_filters(root: str, deadline: typo.rt.Instant) needs { typo.Sys } fails { typo.Error } {
+    let keys = run_git_before(root, ["config", "--null", "--name-only", "--local", "--list"], [], Option.None, deadline)?
+    for record in records(keys) {
+        let key = typo.rt.utf8(record) catch { typo.Error { .. } => fail typo.Error.new("Invalid local Git configuration key") }
+        let key = std.text.ascii_lower_str(key)
+        if key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")) {
+            fail typo.Error.new("Checkpoint capture is disabled because this project configures a Git content filter.")
+        }
+    }
+}
+
+priv fn parse_flagged_paths(bytes: Vec<u8>) -> std.BTreeSet<str> fails { typo.Error } {
+    let paths: std.BTreeSet<str> = std.BTreeSet.new()
+    for record in records(bytes) {
+        if record.len() < 3 || record[1] != ' ' { fail typo.Error.new("Invalid Git index flag output.") }
+        let flag = record[0]
+        if (flag >= 'a' && flag <= 'z') || flag == 'S' || flag == 's' {
+            let path = typo.rt.utf8(record[2..].to_vec()) catch { typo.Error { .. } => fail typo.Error.new("Project contains a non-UTF8 flagged path") }
+            let _ = paths.insert(path)
+        }
+    }
+    paths
+}
+
+priv fn append_index_remove(mut output: Vec<u8>, path: str, previous_oid: str) {
+    output.append_copy(std.bytes.of_str("0 $previous_oid 0\t$path\0"))
+}
+
+priv fn append_index_update(mut output: Vec<u8>, mode: str, oid: str, path: str) {
+    output.append_copy(std.bytes.of_str("$mode $oid 0\t$path\0"))
+}
+
+priv fn deduplicate_index_info(input: Vec<u8>) -> Vec<u8> fails { typo.Error } {
+    let latest: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    for record in records(input) {
+        let .Some(tab) = position(record, '\t') else { fail typo.Error.new("Invalid temporary index update") }
+        let path = typo.rt.utf8(record[tab + 1..].to_vec()) catch { typo.Error { .. } => fail typo.Error.new("Changed path is not UTF-8") }
+        latest.insert(path, record.clone())
+    }
+    let output: Vec<u8> = []
+    for (_, record) in latest.entries_cloned() {
+        output.append_copy(record)
+        output.push(0)
+    }
+    output
+}
+
+priv fn read_record(root: str, commit: str) -> Option<Record> needs { typo.Sys } fails { typo.Error } {
+    let output = run_git(root, ["cat-file", "commit", commit.clone()], [], Option.None, FIVE_SECS)?
+    let line: Option<str> = .None
+    for found in typo.text.lines(typo.rt.lossy(output)) {
+        if typo.text.strip_prefix(found, RECORD) is .Some(rest) {
+            line = .Some(rest.clone())
+            break
+        }
+    }
+    let .Some(line) = line else { return .None }
+    let value = typo.json.parse(line)?
+    let modes: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    for (path, mode) in value.at("modes").entries() {
+        if mode.as_u32() is .Some(mode) { modes.insert(path.clone(), mode) }
+    }
+    .Some(Record { skipped: string_set(value, "skipped"), kept: string_set(value, "kept"), created: string_set(value, "created"), modes })
+}
+
+priv fn string_set(value: typo.json.Value, name: str) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in value.at(name).members() {
+        if item.as_str() is .Some(text) { let _ = out.insert(text.clone()) }
+    }
+    out
+}
+
+priv fn make_commit(root: str, snapshot: Snapshot, title: str, at: i64) -> str needs { typo.Sys } fails { typo.Error } {
+    let head = resolve_head(root)
+    let args: Vec<str> = ["-c", "commit.gpgsign=false", "commit-tree", snapshot.tree_sha.clone(), "-F", "-"]
+    if head is .Some(head) {
+        args.push("-p")
+        args.push(head.clone())
+    }
+    let env: Vec<(str, str)> = [
+        ("GIT_AUTHOR_NAME", "Typo Checkpoints"),
+        ("GIT_AUTHOR_EMAIL", "checkpoints@typo.invalid"),
+        ("GIT_COMMITTER_NAME", "Typo Checkpoints"),
+        ("GIT_COMMITTER_EMAIL", "checkpoints@typo.invalid"),
+        ("GIT_COMMITTER_DATE", "@$at +0000"),
+    ]
+    let modes = typo.json.object()
+    for (path, mode) in snapshot.record.modes.entries_cloned() { modes.put(path, mode) }
+    let record = typo.json.object()
+    record.put("skipped", typo.json.array(snapshot.record.skipped.to_vec_cloned()))
+    record.put("kept", typo.json.array(snapshot.record.kept.to_vec_cloned()))
+    record.put("modes", move modes)
+    record.put("created", typo.json.array(snapshot.record.created.to_vec_cloned()))
+    let message = std.bytes.of_str("$title\n\n$RECORD${record.dump()}\n")
+    let output = run_git(root, args, env, .Some(message), FIVE_SECS)?
+    let sha = typo.text.trim(typo.rt.lossy(output))
+    if !valid_oid(sha) { fail typo.Error.new("Could not create checkpoint commit.") }
+    sha
+}
+
+priv fn is_locked(error: typo.Error) -> bool { error.message.contains("cannot lock ref") }
+
+priv fn update_ref(root: str, reference: str, oid: str) needs { typo.Sys } fails { typo.Error } {
+    if !reference.starts_with("$PREFIX/") || reference.contains("..") || !valid_oid(oid) { fail typo.Error.new("Invalid checkpoint reference.") }
+    let _ = run_git(root, ["update-ref", "--no-deref", reference.clone(), oid.clone()], [], Option.None, TWO_SECS)?
+}
+
+/// A ref that fails to delete only leaves one extra checkpoint behind.
+priv fn delete_ref(root: str, reference: str, oid: str) needs { typo.Sys } {
+    let _ = try run_git(root, ["update-ref", "--no-deref", "-d", reference.clone(), oid.clone()], [], Option.None, TWO_SECS)
+}
+
+/// Recovery ref names start with their time, so name order is age order.
+priv fn prune_recovery_refs(root: str, session: str) needs { typo.Sys } fails { typo.Error } {
+    let output = run_git(root, ["for-each-ref", "--sort=refname", "--format=%(refname) %(objectname)", "$PREFIX/$session/pre-undo-*"], [], Option.None, TWO_SECS)?
+    let refs: Vec<(str, str)> = []
+    for line in typo.text.lines(typo.rt.lossy(output)) {
+        if typo.text.split_once(line, " ") is .Some(pair) { refs.push(pair.clone()) }
+    }
+    let excess = if refs.len() > MAX_PER_SESSION { refs.len() - MAX_PER_SESSION } else { 0 }
+    for i in 0..excess {
+        let (reference, oid) = refs[i].clone()
+        delete_ref(root, reference, oid)
+    }
+}
+
+priv fn resolve_ref(root: str, reference: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if !reference.starts_with("$PREFIX/") || reference.contains("..") { fail typo.Error.new("Invalid checkpoint reference.") }
+    let output = run_git(root, ["rev-parse", "--verify", reference.clone()], [], Option.None, TWO_SECS)?
+    let oid = typo.text.trim(typo.rt.lossy(output))
+    if !valid_oid(oid) { fail typo.Error.new("Checkpoint ref is invalid.") }
+    oid
+}
+
+priv fn read_tree_files(root: str, reference: str) -> std.BTreeMap<str, TreeFile> needs { typo.Sys } fails { typo.Error } {
+    let oid = resolve_ref(root, reference)?
+    read_tree_files_from_tree(root, oid)?
+}
+
+priv fn read_tree_files_from_tree(root: str, oid: str) -> std.BTreeMap<str, TreeFile> needs { typo.Sys } fails { typo.Error } {
+    let output = run_git(root, ["ls-tree", "-r", "-z", "--full-tree", oid.clone()], [], Option.None, FIVE_SECS)?
+    let result: std.BTreeMap<str, TreeFile> = std.BTreeMap.new()
+    for entry in records(output) {
+        let .Some(tab) = position(entry, '\t') else { continue }
+        let header = typo.rt.utf8(entry[..tab].to_vec()) catch { typo.Error { .. } => fail typo.Error.new("Invalid checkpoint tree entry") }
+        let relative = typo.rt.utf8(entry[tab + 1..].to_vec()) catch { typo.Error { .. } => fail typo.Error.new("Checkpoint contains a non-UTF8 path") }
+        let fields = typo.text.words(header)
+        if fields.len() < 3 { continue }
+        if fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") || !safe_relative(relative) || protected_path(relative) { continue }
+        result.insert(relative.clone(), TreeFile { oid: fields[2].clone(), executable: fields[0] == "100755" })
+        if result.len() > MAX_FILES { fail typo.Error.new("Checkpoint contains too many files.") }
+    }
+    result
+}
+
+priv fn verify_unchanged_since_preview(root: str, relative: str, expected: Option<TreeFile>) needs { typo.Sys } fails { typo.Error } {
+    let target = std.path.join(root, relative)
+    if expected.is_some() && has_symlink_parent(root, relative) { fail typo.Error.new("Restore refused a linked or changed path: $relative") }
+    match expected {
+        .Some(expected) => {
+            let before = lstat(target)?
+            let bytes = read_file(root, relative)?
+            if std.sys.stat_size(before).to_u64() != bytes.len() || is_executable(before) != expected.executable {
+                fail typo.Error.new("File changed after undo preview: $relative")
+            }
+            let oid = run_git(root, ["hash-object", "--stdin"], [], .Some(bytes), FIFTEEN_SECS)?
+            if typo.text.trim(typo.rt.lossy(oid)) != expected.oid { fail typo.Error.new("File changed after undo preview: $relative") }
+        }
+        // The write itself refuses a linked parent and creates a missing one.
+        .None => if (try std.os.lstat(target)) is .Ok(meta) && !stat_is_dir(meta) {
+            fail typo.Error.new("A new file appeared after undo preview: $relative")
+        }
+    }
+}
+
+priv fn safe_session(raw: str) -> str {
+    let clean = ""
+    let taken: u64 = 0
+    for c in raw.chars() {
+        if taken == 48 { break }
+        if (c < 128 && std.text.is_ascii_alnum(c.to_u8())) || c == '-' || c == '_' {
+            clean.push(std.text.from_scalar(c))
+            taken += 1
+        }
+    }
+    if clean == raw && !clean.is_empty() { return clean }
+    // Ids that differ only in what a ref name cannot hold keep their own checkpoints (FNV-1a).
+    let hash: u32 = 0x811c9dc5
+    for byte in std.bytes.of_str(raw) { hash = (hash ^ byte.to_u32()).wrapping_mul(0x01000193) }
+    "$clean-${hex8(hash)}"
+}
+
+priv fn safe_relative(path: str) -> bool {
+    if path.is_empty() || path.contains("\0") || path.contains("\\") { return false }
+    if path.starts_with("/") || path == "." || path.starts_with("./") { return false }
+    for part in path.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+priv fn protected_path(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    let parts = lower.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part == ".env" || part == ".envrc" || part.starts_with(".env.") { return true }
+        if i + 1 < parts.len() && (part == ".typo" || part == ".pi" || part == ".free-pi") && (parts[i + 1] == "agent" || parts[i + 1] == "timp") { return true }
+        if part == "vault" || part == ".vault" || part == ".secrets" || part == ".timp" { return true }
+        if part == "credentials.json" || part == "auth.json" || part == "byo-credentials.json" || part == "secrets.json"
+            || part == ".netrc" || part == "_netrc" || part == ".pgpass" || part == ".git-credentials" || part == "id_rsa"
+            || part == "id_ecdsa" || part == "id_ed25519" { return true }
+    }
+    lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") || lower.ends_with(".pfx")
+}
+
+/// Read a project file. The shared media reader refuses empty files.
+priv fn read_file(root: str, relative: str) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    if std.sys.stat_size(lstat(std.path.join(root, relative))?) == 0 { return [] }
+    let (_, file) = typo.media_file.open(root, relative, MAX_FILE_BYTES)?
+    typo.media_file.read(file, MAX_FILE_BYTES)?
+}
+
+/// Whether a changed file looks like it holds a secret. Such content must not be
+/// written into Git's object store.
+priv fn holds_secret(path: str, text: str) -> bool needs { typo.Sys } {
+    let code_kinds: Vec<str> = [
+        "c", "cc", "cjs", "cpp", "cs", "dart", "ex", "exs", "go", "h", "hpp", "java", "js", "jsx",
+        "kt", "lua", "m", "mjs", "mm", "php", "py", "rb", "rs", "scala", "svelte", "swift", "ts",
+        "tsx", "vue",
+    ]
+    let code = extension(path) is .Some(e) && code_kinds.contains(std.text.ascii_lower_str(e))
+    let redacted = if code { typo.freepi.ads.redact_secrets_in_code(text) } else { typo.freepi.ads.redact_secrets(text) }
+    redacted != text
+}
+
+/// `Path::extension`: what follows the last dot of the name, unless that dot starts it.
+priv fn extension(path: str) -> Option<str> {
+    let name = base_name(path)
+    let at: Option<u64> = .None
+    for i in 1..name.len() {
+        if name.byte(i) == '.' { at = .Some(i) }
+    }
+    if name == ".." { return .None }
+    if at is .Some(at) { .Some(name[at + 1..].clone()) } else { .None }
+}
+
+priv fn has_symlink_parent(root: str, relative: str) -> bool needs { typo.Sys } {
+    if relative.is_empty() || relative == "/" { return true }
+    let parts = components(relative)
+    if relative.starts_with("/") || relative.starts_with("./") { return true }
+    let current = root.clone()
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if parts[i] == ".." { return true }
+        current = std.path.join(current, parts[i])
+        match try std.os.lstat(current) {
+            .Ok(meta) => if !stat_is_dir(meta) { return true }
+            .Err(_) => return true
+        }
+        i += 1
+    }
+    (try std.os.lstat(std.path.join(root, relative))) is .Ok(meta) && !stat_is_file(meta)
+}
+
+priv fn ensure_safe_parent(root: str, relative: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if !safe_relative(relative) { fail typo.Error.new("Checkpoint path is unsafe.") }
+    let parent = root.clone()
+    let parts = components(relative)
+    for index in 0..parts.len() {
+        parent = std.path.join(parent, parts[index])
+        if index + 1 < parts.len() {
+            match try std.os.lstat(parent) {
+                .Ok(meta) => if !stat_is_dir(meta) { fail typo.Error.new("Restore refused to traverse a linked or blocked directory.") }
+                .Err(error) => {
+                    if error.code != std.os.ENOENT { fail typo.Error.os(error.code) }
+                    std.os.mkdir(parent, 0o777) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+                }
+            }
+        }
+    }
+    if !path_starts_with(parent, root) { fail typo.Error.new("Checkpoint path escapes the project.") }
+    parent
+}
+
+priv fn write_project_file(root: str, relative: str, bytes: Vec<u8>, executable: bool, previous_mode: Option<u32>) needs { typo.Sys } fails { typo.Error } {
+    let target = ensure_safe_parent(root, relative)?
+    if (try std.os.lstat(target)) is .Ok(meta) && !stat_is_file(meta) {
+        fail typo.Error.new("Restore refused to replace a linked or non-file path: $relative. Move it, then /undo again.")
+    }
+    // Git keeps only the executable bit: keep the rest of the file's own mode.
+    let own: Option<u32> = if previous_mode.is_some() { previous_mode } else { file_mode(target) }
+    let mode: u32 = match own {
+        .Some(mode) => {
+            if executable == (mode & 0o111 != 0) { mode } else if executable { mode | ((mode & 0o444) >> 2) } else { mode & (0o7777 ^ 0o111) }
+        }
+        .None => if executable { 0o755 } else { 0o644 }
+    }
+    let parent = std.path.parent(target) catch { std.NotFound { .. } => fail typo.Error.new("Invalid restore destination") }
+    let temp = std.path.join(parent, ".typo-restore-${std.sys.Process.pid()}-${TEMP_ID.add(1)}.tmp")
+    let fd = std.os.Libc.open(temp, 1 | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    let file = typo.rt.File { fd }
+    let written = try file.write_all(bytes)
+    file.close()
+    if written is .Err(error) {
+        let _ = try std.os.unlink(temp)
+        fail error.clone()
+    }
+    std.sys.Fs.rename(temp, target) catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+    // The umask narrowed the mode at creation.
+    set_mode(target, mode)?
+}
+
+priv fn file_mode(path: str) -> Option<u32> needs { std.os.Libc } {
+    match try std.os.lstat(path) {
+        .Ok(meta) => .Some(std.sys.stat_mode(meta).to_u32() & 0o7777)
+        .Err(_) => .None
+    }
+}
+
+priv fn remove_regular_file(root: str, relative: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    if !safe_relative(relative) || has_symlink_parent(root, relative) { return false }
+    let target = std.path.join(root, relative)
+    if (try std.os.lstat(target)) is .Ok(meta) && stat_is_file(meta) {
+        std.os.unlink(target) catch { std.os.Errno { code } => fail typo.Error.os(code) }
+        return true
+    }
+    false
+}
+
+priv fn is_executable(metadata: std.sys.CStat) -> bool { std.sys.stat_mode(metadata) & 0o111u16 != 0u16 }
+
+priv fn valid_oid(oid: str) -> bool {
+    if oid.len() != 40 && oid.len() != 64 { return false }
+    for b in std.bytes.of_str(oid) {
+        if !std.text.is_ascii_hexdigit(b) { return false }
+    }
+    true
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { typo.rt.SystemTime.now().unix().as_secs().to_i64() }
+
 pub struct TempIndex {
     dir: str
     path: str
 }
 
-pub fn TempIndex.dispose(mut this: typo.freepi.checkpoints.TempIndex) needs { typo.Sys } { typo.todo() }
+pub fn TempIndex.dispose(mut this: typo.freepi.checkpoints.TempIndex) needs { typo.Sys } {
+    // Private to this snapshot: the index, its lock and the staged copies.
+    let _ = try std.sys.Fs.remove_tree(this.dir)
+}
 
+
+priv fn temp_index() -> TempIndex needs { typo.Sys } fails { typo.Error } {
+    for _ in 0..8u64 {
+        let dir = std.path.join(temp_root(), "typo-index-${std.sys.Process.pid()}-${TEMP_ID.add(1)}")
+        match try std.os.mkdir(dir, 0o700) {
+            .Ok(_) => { return TempIndex { path: std.path.join(dir, "index"), dir: dir.clone() } }
+            .Err(error) => if error.code != std.os.EEXIST { fail typo.Error.os(error.code) }
+        }
+    }
+    fail typo.Error.new("Could not allocate a private checkpoint index.")
+}
+
+priv fn run_git(root: str, args: Vec<str>, extra_env: Vec<(str, str)>, move input: Option<Vec<u8>>, timeout: typo.rt.Duration) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    run_git_limited(root, args, extra_env, move input, timeout, MAX_GIT_OUTPUT)?
+}
+
+priv fn run_git_before(root: str, args: Vec<str>, extra_env: Vec<(str, str)>, move input: Option<Vec<u8>>, deadline: typo.rt.Instant) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let remaining = deadline.since(typo.rt.Instant.now())
+    if remaining.ns == 0 { fail typo.Error.new("Checkpoint operation exceeded its time limit.") }
+    let limit = if remaining.ns < TWO_SECS.ns { remaining } else { TWO_SECS }
+    run_git_limited(root, args, extra_env, move input, limit, MAX_GIT_OUTPUT)?
+}
+
+/// The ignore file the user's own settings name. The checkpoint commands do not read those
+/// settings, so without this a file ignored that way would be saved and removed like any other.
+priv fn user_excludes(root: str) -> Option<str> needs { typo.Sys } {
+    let found: Option<str> = EXCLUDES.with { mut all => (try all.get(root)).ok() }
+    let path = match found {
+        .Some(path) => path.clone()
+        .None => {
+            let path = read_excludes(root) ?? ""
+            EXCLUDES.with { mut all => all.insert(root.clone(), path.clone()) }
+            path
+        }
+    }
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+priv fn read_excludes(root: str) -> Option<str> needs { typo.Sys } {
+    let command = typo.rt.Command.new("git")
+    command.args = ["config", "--path", "--get", "core.excludesFile"]
+    command.cwd = .Some(root.clone())
+    command.env = [("GIT_DIR", Option.None)]
+    command.stdin = .Null
+    command.stderr = .Null
+    let output = (try command.output()).ok()?
+    if !output.status.success() { return .None }
+    let path = (try typo.rt.utf8(output.stdout.clone())).ok()?
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '\r' || path.byte(end - 1) == '\n') { end -= 1 }
+    .Some(path[..end].clone())
+}
+
+/// One of Git's two output pipes.
+priv struct Stream {
+    open: Option<typo.rt.File>
+    bytes: Vec<u8> = []
+    limit: u64
+    failed: Option<typo.Error> = .None
+}
+
+priv fn Stream.close(mut this: Stream) needs { typo.rt.Posix } {
+    if this.open is .Some(file) {
+        file.close()
+        this.open = .None
+    }
+}
+
+/// Reads once from a pipe that has something to say, as `read_bounded` does.
+priv fn read_bounded(mut stream: Stream) needs { typo.Sys } {
+    let .Some(file) = stream.open else { return }
+    match try file.read(8192) {
+        .Ok(part) => {
+            if part.is_empty() {
+                stream.close()
+            } else if stream.bytes.len() + part.len() > stream.limit {
+                stream.failed = .Some(typo.Error.new("Git checkpoint output exceeded its limit."))
+                stream.close()
+            } else {
+                stream.bytes.append_copy(part)
+            }
+        }
+        .Err(error) => {
+            stream.failed = .Some(error.clone())
+            stream.close()
+        }
+    }
+}
+
+priv fn run_git_limited(root: str, args: Vec<str>, extra_env: Vec<(str, str)>, move input: Option<Vec<u8>>, timeout: typo.rt.Duration, output_limit: u64) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let command = typo.rt.Command.new("git")
+    command.args = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.hooksPath=/dev/null"]
+    if private_dir(root) is .Some(dir) {
+        command.args.push("--git-dir")
+        command.args.push(dir.clone())
+        command.args.push("--work-tree")
+        command.args.push(root.clone())
+        // Git reads the user's ignore and attribute files even without their config.
+        for key in ["core.excludesFile", "core.attributesFile"] {
+            command.args.push("-c")
+            command.args.push("$key=/dev/null")
+        }
+    } else if user_excludes(root) is .Some(excludes) {
+        command.args.push("-c")
+        command.args.push("core.excludesFile=$excludes")
+    }
+    command.args.append_cloned(args)
+    command.cwd = .Some(root.clone())
+    let env: Vec<(str, Option<str>)> = [
+        ("GIT_CONFIG_NOSYSTEM", .Some("1")),
+        ("GIT_CONFIG_GLOBAL", .Some("/dev/null")),
+        ("GIT_OPTIONAL_LOCKS", .Some("0")),
+        ("GIT_TERMINAL_PROMPT", .Some("0")),
+        ("GIT_PAGER", .Some("cat")),
+    ]
+    for name in [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH",
+        "GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
+        "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
+    ] {
+        env.push((name.clone(), Option.None))
+    }
+    for (key, value) in extra_env { env.push((key.clone(), .Some(value.clone()))) }
+    command.env = move env
+    command.stdin = if input.is_some() { typo.rt.Stdio.Piped } else { typo.rt.Stdio.Null }
+    command.stdout = .Piped
+    command.stderr = .Piped
+    let child = command.spawn()?
+    let .Some(stdout) = child.stdout else { fail typo.Error.new("Could not read Git output") }
+    let .Some(stderr) = child.stderr else { fail typo.Error.new("Could not read Git errors") }
+    let out = Stream { open: .Some(stdout), limit: output_limit }
+    let err = Stream { open: .Some(stderr), limit: 64 * 1024 }
+    let writer = child.stdin
+    child.stdin = .None
+    let pending: Vec<u8> = input ?? []
+    if writer is .Some(file) {
+        // Never block on a full pipe while Git blocks on a full output.
+        let _ = try std.os.Libc.fcntl(file.fd, 4, std.os.O_NONBLOCK)
+    }
+    let written: u64 = 0
+    let write_failed: Option<typo.Error> = .None
+    let status: Option<typo.rt.ExitStatus> = .None
+    let deadline = typo.rt.Instant.now().plus(timeout)
+    // One thread does what the Rust readers and writer threads do: it feeds the input
+    // and drains both outputs while it watches for the end.
+    while status.is_none() || out.open.is_some() || err.open.is_some() || writer.is_some() {
+        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+        if out.open is .Some(f) { batch.items[0] = std.os.PollFd { fd: f.fd, events: std.os.POLLIN, revents: 0 } }
+        if err.open is .Some(f) { batch.items[1] = std.os.PollFd { fd: f.fd, events: std.os.POLLIN, revents: 0 } }
+        if writer is .Some(f) { batch.items[2] = std.os.PollFd { fd: f.fd, events: std.os.POLLOUT, revents: 0 } }
+        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(3), 1)
+        if out.open.is_some() && batch.items[0].revents != 0 { read_bounded(mut out) }
+        if err.open.is_some() && batch.items[1].revents != 0 { read_bounded(mut err) }
+        if writer is .Some(f) && (batch.items[2].revents != 0 || status.is_some() || written == pending.len()) {
+            if written < pending.len() {
+                match try std.os.Libc.write(f.fd, pending[written..]) {
+                    .Ok(n) => written += n.to_u64()
+                    .Err(error) => if error.code != std.os.EINTR && error.code != std.os.EAGAIN {
+                        write_failed = .Some(typo.Error.os(error.code))
+                        written = pending.len()
+                    }
+                }
+            }
+            if written == pending.len() {
+                f.close()
+                writer = .None
+            }
+        }
+        if status.is_none() {
+            match try child.try_wait() {
+                .Ok(ended) => status = ended
+                .Err(error) => {
+                    stop(mut child, mut out, mut err, writer)
+                    fail error.clone()
+                }
+            }
+            if status.is_none() && typo.rt.Instant.now() >= deadline {
+                stop(mut child, mut out, mut err, writer)
+                fail typo.Error.new("Git checkpoint command timed out.")
+            }
+        }
+    }
+    if writer is .Some(f) { f.close() }
+    if out.failed is .Some(error) { fail error.clone() }
+    if err.failed is .Some(error) { fail error.clone() }
+    if !(status is .Some(ended) && ended.success()) {
+        fail typo.Error.new("Git checkpoint command failed: ${typo.text.trim(typo.rt.lossy(err.bytes))}")
+    }
+    if write_failed is .Some(error) { fail error.clone() }
+    out.bytes.clone()
+}
+
+priv fn stop(mut child: typo.rt.Child, mut out: Stream, mut err: Stream, writer: Option<typo.rt.File>) needs { typo.Sys } {
+    child.kill()
+    let _ = try child.wait()
+    if writer is .Some(f) { f.close() }
+    out.close()
+    err.close()
+}
