@@ -1,18 +1,85 @@
+/// A delegated child asks its parent's user before a call that needs approval.
+/// The child writes `permission_request` on its RPC stdout and waits for
+/// `permission_response` on stdin. Anything but an explicit yes is a denial.
 namespace typo.subagent.ask
 
 /// Set only for a child whose parent has a user to ask.
 pub const ENV_SUBAGENT_ASK: str = "TYPO_SUBAGENT_ASK"
 
+/// Child side: questions waiting for an answer; `None` once the parent is gone.
 pub const WAITING: typo.world.CellOptionVecStrTypoWorldChanPermissionsPromptChoice = typo.world.SUBAGENT_ASK_WAITING
 
-pub fn choice_word(move choice: typo.permissions.PromptChoice) -> str needs { typo.Sys } { typo.todo() }
+pub fn choice_word(move choice: typo.permissions.PromptChoice) -> str needs { typo.Sys } {
+    match choice {
+        .AllowOnce => "allow"
+        .AllowSession => "session"
+        .Deny => "deny"
+    }
+}
+
+priv fn parse_choice(word: typo.json.Value) -> typo.permissions.PromptChoice {
+    if word.is("allow") { return .AllowOnce }
+    if word.is("session") { return .AllowSession }
+    .Deny
+}
 
 /// Take an answer off stdin. True when the line was one.
-pub fn deliver(line: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn deliver(line: str) -> bool needs { typo.Sys } {
+    if !line.contains("permission_response") { return false }
+    let .Ok(reply) = try typo.json.parse(line) else { return false }
+    if !reply.at("type").is("permission_response") { return false }
+    let found: Option<typo.world.ChanPermissionsPromptChoice> = WAITING.with { mut waiting =>
+        let answer: Option<typo.world.ChanPermissionsPromptChoice> = Option.None
+        if std.mem.replace(mut waiting, Option.None) is .Some(list) {
+            for i in 0..list.len() {
+                if reply.at("id").is(list[i].0) {
+                    if (try list.remove(i)) is .Ok(entry) { answer = .Some(entry.1) }
+                    break
+                }
+            }
+            waiting = .Some(move list)
+        }
+        answer
+    }
+    if found is .Some(answer) {
+        let _ = answer.send(parse_choice(reply.at("choice").value()))
+        answer.close()
+    }
+    true
+}
 
 /// Stdin closed: nobody can answer, so every question is denied.
-pub fn parent_gone() needs { typo.Sys } { typo.todo() }
+pub fn parent_gone() needs { typo.Sys } {
+    let list: Option<Vec<(str, typo.world.ChanPermissionsPromptChoice)>> = WAITING.with { mut waiting => std.mem.replace(mut waiting, Option.None) }
+    if list is .Some(entries) { for entry in entries { entry.1.close() } }
+}
 
 /// The child's approval prompt (the closure of Rust's `child_prompter`).
-pub fn ask_parent(tool: str, arguments: typo.json.Value, reason: str, cancel: typo.provider.Cancellation) -> typo.permissions.PromptChoice needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
+pub fn ask_parent(tool: str, arguments: typo.json.Value, reason: str, cancel: typo.provider.Cancellation) -> typo.permissions.PromptChoice needs { typo.Sys } fails { typo.Error } {
+    let id = typo.session.uuid_v4()?
+    let answer = typo.world.ChanPermissionsPromptChoice.new()
+    let listening = WAITING.with { mut waiting =>
+        match std.mem.replace(mut waiting, Option.None) {
+            .Some(list) => {
+                list.push((id.clone(), answer))
+                waiting = .Some(move list)
+                true
+            }
+            .None => false
+        }
+    }
+    if !listening { return .Deny }
+    let request = typo.json.object()
+    request.put("type", "permission_request")
+    request.put("id", move id)
+    request.put("toolName", tool.clone())
+    request.put("args", arguments.clone())
+    request.put("reason", reason.clone())
+    if (try typo.rpc.write(move request)) is .Err(_) { return .Deny }
+    loop {
+        match answer.recv_timeout(100_000_000) {
+            .Ok(choice) => { return choice.clone() }
+            .Err(error) => { if !(error == typo.rt.TryRecv.Empty && !cancel.aborted()) { return .Deny } }
+        }
+    }
+}

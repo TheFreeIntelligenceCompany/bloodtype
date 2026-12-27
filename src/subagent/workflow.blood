@@ -1,6 +1,6 @@
 namespace typo.subagent.workflow
 
-// TODO const TEXT_LIMIT: u64 = 16 * 1024
+pub const TEXT_LIMIT: u64 = 16 * 1024
 
 @derive(Eq, Show) pub enum Request {
     Single
@@ -18,23 +18,261 @@ namespace typo.subagent.workflow
     read_only: bool
 }
 
-// TODO const LIMIT_KEYS: [str; 2] = ["timeout_secs" , "max_turns"]
+/// Top-level keys a grouped request applies to every child.
+pub const LIMIT_KEYS: [str; 2] = ["timeout_secs", "max_turns"]
+
+priv const ROLES: [str; 4] = ["scout", "planner", "worker", "reviewer"]
+
+priv fn invalid(move message: str) -> typo.Error { typo.Error.of("Other", move message) }
+
+priv const EXAMPLE: str = "{\"tasks\":[{\"agent\":\"scout\",\"task\":\"...\"}]}"
+
+priv fn blank(value: typo.json.Value) -> bool {
+    match value {
+        .Null => true
+        .Array(items) => items.is_empty()
+        .Object(_) => {
+            for entry in value.entries() { if !blank(entry.1) { return false } }
+            true
+        }
+        _ => value.is("")
+    }
+}
 
 /// Cheap models fill unused parameters with null, "" or []. Drop those before
 /// anything reads the arguments. `tools: []` stays: it is an empty allowlist.
-pub fn tidy(args: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn tidy(args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let tidy = args.clone()
+    for entry in args.entries() {
+        if blank(entry.1) && (entry.0 != "tools" || entry.1.is_null()) { let _ = tidy.remove(entry.0) }
+    }
+    // An `agent` beside a list is meant for each entry that names none.
+    for list in ["tasks", "chain"] {
+        if tidy.at("agent").is_string() && tidy.at(list).is_array() && all_objects(tidy, list) {
+            let agent = tidy.remove("agent")
+            tidy.edit(list) { mut tasks =>
+                tasks.edit_each() { mut task =>
+                    if blank(task.at("agent").value()) { task.put("agent", agent.clone()) }
+                }
+            }
+        }
+    }
+    // The same single task sent in every form at once is that one task.
+    // A form that limits the agent is kept, and so refused: dropping it would drop the limit.
+    if tidy.at("tasks").len() == 1 {
+        let only = tidy.at("tasks").idx(0).value()
+        let task = only.at("task").value()
+        if tidy.at("chain").len() == 1 && tidy.at("chain").idx(0).at("task").value() == task
+            && same_form(tidy.at("chain").idx(0).value(), only) {
+            let _ = tidy.remove("chain")
+        }
+        if task.is_string() && tidy.at("workflow").at("goal").value() == task && same_form(tidy.at("workflow").value(), only) {
+            let _ = tidy.remove("workflow")
+        }
+        if task.is_string() && tidy.at("task").value() == task { let _ = tidy.remove("task") }
+    }
+    tidy
+}
+
+priv fn all_objects(args: typo.json.Value, list: str) -> bool {
+    for member in args.at(list).members() { if !member.is_object() { return false } }
+    true
+}
+
+priv fn same_form(form: typo.json.Value, only: typo.json.Value) -> bool {
+    form == only || !(restricted(form) || form.at("tools").is_array())
+}
+
+/// Whether the caller limits a child to reading. Without this, a child has the
+/// same rights as its parent.
+priv fn restricted(args: typo.json.Value) -> bool {
+    args.at("read_only").as_bool() == .Some(true) || args.at("mode").is("read_only")
+}
+
+/// Extra keys that a group accepts: they cannot widen what a subagent may do.
+priv fn harmless(key: str, value: typo.json.Value) -> bool {
+    match key {
+        "handle" | "role" | "label" | "name" | "description" | "background" => true
+        "persistent" => value.as_bool() == .Some(false)
+        "read_only" => value.is_boolean()
+        "mode" => value.is("coding") || value.is("read_only")
+        _ => blank(value) && key != "tools"
+    }
+}
+
+priv fn bounded_text(value: typo.json.Value, field: str) -> str fails { typo.Error } {
+    let .Some(text) = value.as_str() else { fail invalid(field.clone()) }
+    if text.len() > TEXT_LIMIT { fail invalid("Each group task or workflow goal must fit in 16 KiB.") }
+    let trimmed = typo.text.trim(text)
+    if trimmed.is_empty() { fail invalid(field.clone()) }
+    trimmed
+}
+
+/// Independent tasks in one call. Steps of a chain and tasks of a plan stay few.
+priv const MAX_TASKS: u64 = 100
+
+priv fn parse_tasks(value: typo.json.Value, most: u64, read_only: bool) -> Vec<typo.subagent.workflow.Task> needs { typo.Sys } fails { typo.Error } {
+    if !value.is_array() || value.is_empty() || value.len() > most {
+        fail invalid("Subagent task list must contain 1 to $most tasks.")
+    }
+    let out: Vec<typo.subagent.workflow.Task> = []
+    for item in value.members() {
+        let extra: Option<str> = Option.None
+        for entry in item.entries() {
+            if entry.0 != "agent" && entry.0 != "task" && !harmless(entry.0, entry.1) {
+                extra = .Some(entry.0.clone())
+                break
+            }
+        }
+        if extra.is_some() || !item.is_object() || !item.has_key("agent") || !item.has_key("task") {
+            let remove = ""
+            if extra is .Some(key) {
+                remove = if key == "timeout_secs" || key == "max_turns" { " Put `$key` next to `tasks`, not inside a task." }
+                else { " Remove `$key`." }
+            }
+            fail invalid("Each subagent task takes agent, task and optional read_only.$remove Send $EXAMPLE.")
+        }
+        let .Some(agent) = item.at("agent").as_str() else { fail invalid("Subagent task agent must be a string.") }
+        if !is_role(agent) { fail invalid("Unknown subagent role `$agent`. Use scout, planner, worker or reviewer.") }
+        let title: Option<str> = Option.None
+        if item.at("role").as_str() is .Some(role) {
+            let role = typo.text.trim(role)
+            if !role.is_empty() { title = .Some(typo.text.take_chars(role, 60)) }
+        }
+        let task = bounded_text(item.at("task").value(), "Subagent task must be nonempty text.")?
+        out.push(Task { agent, title, task, read_only: read_only || restricted(item.to_owned()) })
+    }
+    out
+}
+
+priv fn is_role(name: str) -> bool {
+    for role in ROLES { if role == name { return true } }
+    false
+}
 
 /// Said when a chain or workflow was asked to run in the background: its steps wait for
 /// each other, so it cannot.
 pub const FOREGROUND: str = "This ran in the foreground: `background` applies to `tasks` and to a single agent, not to `chain` or `workflow`."
 
 /// `background: true` on the call, or on every task of a parallel group.
-pub fn wants_background(args: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn wants_background(args: typo.json.Value) -> bool needs { typo.Sys } {
+    if args.at("background").as_bool() == .Some(true) { return true }
+    if args.at("tasks").is_empty() { return false }
+    for t in args.at("tasks").members() { if t.at("background").as_bool() != .Some(true) { return false } }
+    true
+}
 
 /// Validate exactly one FreePi subagent request mode before any work starts.
-pub fn parse(args: typo.json.Value) -> typo.subagent.workflow.Request needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn parse(args: typo.json.Value) -> typo.subagent.workflow.Request needs { typo.Sys } fails { typo.Error } {
+    if !args.is_object() { fail invalid("Subagent arguments must be an object.") }
+
+    let args = tidy(args)
+    let modes: Vec<str> = []
+    for key in ["tasks", "chain", "workflow"] { if args.has_key(key) { modes.push(key.clone()) } }
+
+    if !modes.is_empty() {
+        let mode = modes[0].clone()
+        let names: Vec<str> = []
+        for entry in args.entries() {
+            if entry.0 != mode && entry.0 != "timeout_secs" && entry.0 != "max_turns" && !harmless(entry.0, entry.1) {
+                names.push("`${entry.0}`")
+            }
+        }
+        let extra = std.text.join(names, ", ")
+        if !extra.is_empty() {
+            fail invalid("A grouped request takes one of `tasks`, `chain` or `workflow`, plus optional `read_only`, `timeout_secs` and `max_turns`. Remove $extra and send $EXAMPLE, or drop `$mode` and send {\"task\":\"...\"} for one agent.")
+        }
+        if mode == "tasks" {
+            return Request.Parallel(parse_tasks(args.at("tasks").value(), MAX_TASKS, restricted(args))?)
+        }
+        if mode == "chain" {
+            return Request.Chain(parse_tasks(args.at("chain").value(), typo.freepi.choice.MAX_PLAN_TASKS, restricted(args))?)
+        }
+        let workflow = args.at("workflow").value()
+        let wrong = false
+        for entry in workflow.entries() { if entry.0 != "goal" && !harmless(entry.0, entry.1) { wrong = true } }
+        if !workflow.is_object() || !workflow.has_key("goal") || wrong {
+            fail invalid("Send {\"workflow\":{\"goal\":\"...\"}} with nothing else.")
+        }
+        let goal = bounded_text(workflow.at("goal").value(), "Workflow goal must be nonempty text.")?
+        return Request.Workflow { goal, read_only: restricted(args) || restricted(workflow) }
+    }
+
+    let .Some(task) = args.at("task").as_str() else {
+        fail invalid("Send {\"task\":\"...\"} for one agent, or $EXAMPLE for several.")
+    }
+    if typo.text.trim(task).is_empty() { fail invalid("Single subagent task must be nonempty.") }
+    if args.has_key("agent") {
+        let named = if args.at("agent").as_str() is .Some(agent) { !typo.text.trim(agent).is_empty() } else { false }
+        if !named { fail invalid("Single subagent agent must be nonempty text.") }
+    }
+    Request.Single
+}
 
 /// Extend the existing single-subagent function parameters with the FreePi
 /// group modes. The caller passes `function.parameters`, not the outer schema.
-pub fn extend_schema(mut parameters: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn extend_schema(mut parameters: typo.json.Value) needs { typo.Sys } {
+    let max_plan = typo.freepi.choice.MAX_PLAN_TASKS
+    parameters.edit("properties") { mut props =>
+        props.put("tasks", task_list_schema("Parallel mode: independent tasks run concurrently.", MAX_TASKS))
+        props.put("chain", task_list_schema("Chain mode: each task receives the previous step's final text as {previous}.", max_plan))
+        props.put("workflow", workflow_schema())
+    }
 
+    let required: Vec<typo.json.Value> = []
+    for name in parameters.at("required").members() {
+        if !name.is("task") { required.push(name.to_owned()) }
+    }
+    parameters.put("required", typo.json.array(move required))
+}
+
+priv fn workflow_schema() -> typo.json.Value {
+    let goal = typo.json.object()
+    goal.put("type", "string")
+    goal.put("minLength", 1u64)
+    goal.put("maxLength", TEXT_LIMIT)
+    goal.put("description", "The workflow goal.")
+    let properties = typo.json.object()
+    properties.put("goal", move goal)
+    let out = typo.json.object()
+    out.put("type", "object")
+    out.put("description", "Workflow mode: a planner splits the goal into parallel tasks, then a reviewer checks the result.")
+    out.put("properties", move properties)
+    out.put("required", typo.json.array<str>(["goal"]))
+    out.put("additionalProperties", false)
+    out
+}
+
+priv fn typed(kind: str, description: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("type", kind.clone())
+    out.put("description", description.clone())
+    out
+}
+
+priv fn task_list_schema(description: str, most: u64) -> typo.json.Value {
+    let agent = typo.json.object()
+    agent.put("type", "string")
+    agent.put("enum", typo.json.array<str>(["scout", "planner", "worker", "reviewer"]))
+    agent.put("description", "scout | planner | worker | reviewer")
+    let task = typo.json.object()
+    task.put("type", "string")
+    task.put("minLength", 1u64)
+    task.put("maxLength", TEXT_LIMIT)
+    task.put("description", "The task for this agent.")
+    let properties = typo.json.object()
+    properties.put("agent", move agent)
+    properties.put("role", typed("string", "Short 2-4 word title the user sees for this agent, different for each one (e.g. 'Web page', 'API tests')."))
+    properties.put("task", move task)
+    properties.put("read_only", typed("boolean", "Limit this agent to reading: it has no shell, so it cannot run commands or tests. Leave it out to give it your own rights."))
+    let items = typo.json.object()
+    items.put("type", "object")
+    items.put("properties", move properties)
+    items.put("required", typo.json.array<str>(["agent", "task"]))
+    items.put("additionalProperties", false)
+    let out = typed("array", description)
+    out.put("minItems", 1u64)
+    out.put("maxItems", most)
+    out.put("items", move items)
+    out
+}

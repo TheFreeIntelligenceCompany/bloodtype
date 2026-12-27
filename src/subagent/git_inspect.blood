@@ -1,8 +1,45 @@
+/// `git_inspect`: read-only git for read-only subagents, which have no shell.
+///
+/// `git` is started by argv with a fixed set of operations. Nothing the model sends can become an
+/// option: revisions are resolved to commit ids first and paths only follow `--`. Settings that
+/// would run a program or write (external diff, textconv, clean/smudge filters, fsmonitor,
+/// hooks, signature checks, lazy fetch) are switched off. File contents are shown only for files
+/// the `read` tool may open under the same permission policy.
 namespace typo.subagent.git_inspect
 
 pub const NAME: str = "git_inspect"
 
-pub fn definition() -> typo.json.Value { typo.todo() }
+priv const MAX_BYTES: u64 = 50 * 1024
+priv const TIMEOUT_SECS: u64 = 30
+
+pub fn definition() -> typo.json.Value {
+    let function = typo.json.object()
+    function.put("name", NAME.clone())
+    function.put("description", "Read-only git inspection of this repository. status lists staged, unstaged and untracked files (read untracked files with the read tool). diff shows unstaged changes, or staged ones with staged=true, or compares a revision or range such as main...HEAD. log lists commits, show prints one commit, blame annotates one file.")
+    function.put("parameters", parameters())
+    let out = typo.json.object()
+    out.put("type", "function")
+    out.put("function", move function)
+    out
+}
+
+priv fn parameters() -> typo.json.Value {
+    let source = """
+        {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["status", "diff", "log", "show", "blame"]},
+                "staged": {"type": "boolean", "description": "diff: show staged changes."},
+                "revision": {"type": "string", "description": "A commit, branch or tag; diff and log also take a..b or a...b."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Repository paths relative to the working directory. blame needs exactly one."},
+                "limit": {"type": "integer", "minimum": 1, "description": "log: number of commits (default 30, at most 200)."}
+            },
+            "required": ["operation"],
+            "additionalProperties": false
+        }
+        """
+    (try typo.json.parse(source)).ok() ?? typo.json.Value.Null
+}
 
 pub struct Git {
     cwd: str
@@ -10,15 +47,221 @@ pub struct Git {
     filters: Vec<str>
 }
 
-pub fn Git.run(this: typo.subagent.git_inspect.Git, args: Vec<str>, limit: u64) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Git.command(this: typo.subagent.git_inspect.Git) -> typo.rt.Command needs { typo.Sys } {
+    let cmd = typo.process_env.command("git")
+    cmd.cwd = .Some(this.cwd.clone())
+    cmd.args.push("--no-pager")
+    cmd.args.push("--no-optional-locks")
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_EXTERNAL_DIFF", "GIT_CONFIG_PARAMETERS"] {
+        cmd.env.push((key.clone(), Option.None))
+    }
+    set_env(mut cmd, "GIT_OPTIONAL_LOCKS", "0")
+    set_env(mut cmd, "GIT_TERMINAL_PROMPT", "0")
+    set_env(mut cmd, "GIT_LITERAL_PATHSPECS", "1")
+    set_env(mut cmd, "GIT_NO_LAZY_FETCH", "1")
+    set_env(mut cmd, "GIT_ALLOW_PROTOCOL", "")
+    let config: Vec<(str, str)> = [
+        ("core.fsmonitor", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.quotePath", "false"),
+        ("diff.external", ""),
+        // Names must be relative to the repository root for the permission check.
+        ("diff.relative", "false"),
+        ("diff.submodule", "short"),
+        ("log.showSignature", "false"),
+    ]
+    for key in this.filters {
+        let value = if key.ends_with(".required") { "false" } else { "" }
+        config.push((key.clone(), value))
+    }
+    // Passed through the environment so a key may contain `=`.
+    set_env(mut cmd, "GIT_CONFIG_COUNT", "${config.len()}")
+    for n in 0..config.len() {
+        set_env(mut cmd, "GIT_CONFIG_KEY_$n", config[n].0)
+        set_env(mut cmd, "GIT_CONFIG_VALUE_$n", config[n].1)
+    }
+    cmd.group = true
+    cmd
+}
+
+priv fn set_env(mut cmd: typo.rt.Command, name: str, value: str) {
+    cmd.env.push((name.clone(), .Some(value.clone())))
+}
+
+priv fn capture(move cmd: typo.rt.Command, limit: u64) -> typo.proc.Captured needs { typo.Sys } fails { typo.Error } {
+    match try typo.proc.capture(move cmd, "", typo.rt.secs(TIMEOUT_SECS), limit) {
+        .Ok(out) => out.clone()
+        .Err(error) => fail typo.Error.new("git ${error.message}")
+    }
+}
+
+pub fn Git.run(this: typo.subagent.git_inspect.Git, args: Vec<str>, limit: u64) -> str needs { typo.Sys } fails { typo.Error } {
+    let cmd = this.command()
+    for arg in args { cmd.args.push(arg.clone()) }
+    let out = capture(move cmd, limit)?
+    if out.code != .Some(0) { fail typo.Error.new("git failed: ${typo.text.trim(out.stderr)}") }
+    out.stdout.clone()
+}
 
 /// Run from the top of the repository, where the paths git prints are valid.
-pub fn Git.at_root(cwd: str) -> (typo.subagent.git_inspect.Git, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Git.at_root(cwd: str) -> (typo.subagent.git_inspect.Git, str) needs { typo.Sys } fails { typo.Error } {
+    let opened = Git.open(cwd)?
+    let root = opened.1.clone()
+    (Git { cwd: root.clone(), filters: opened.0.filters.clone() }, root)
+}
 
-pub fn Git.open(cwd: str) -> (typo.subagent.git_inspect.Git, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Git.open(cwd: str) -> (typo.subagent.git_inspect.Git, str) needs { typo.Sys } fails { typo.Error } {
+    let git = Git { cwd: cwd.clone(), filters: [] }
+    let root = git.run(["rev-parse", "--show-toplevel"], MAX_BYTES)?
+    let cmd = git.command()
+    for arg in ["config", "--null", "--name-only", "--get-regexp", "^filter\\."] { cmd.args.push(arg.clone()) }
+    let found = capture(move cmd, 1 << 20)?
+    // Exit 1 means no filter is configured.
+    if found.code != .Some(0) && found.code != .Some(1) { fail typo.Error.new("git config failed: ${typo.text.trim(found.stderr)}") }
+    git.filters = split_terminator_nul(found.stdout)
+    while root.ends_with("\n") || root.ends_with("\r") { root = root[0..root.len() - 1].clone() }
+    (move git, root)
+}
+
+priv fn split_terminator_nul(text: str) -> Vec<str> {
+    let parts = text.split("\0")
+    if !parts.is_empty() && parts[parts.len() - 1].is_empty() { let _ = try parts.pop() }
+    parts
+}
 
 /// Resolve to a commit id, so a revision can neither be an option nor name a file's blob.
-pub fn Git.commit(this: typo.subagent.git_inspect.Git, revision: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Git.commit(this: typo.subagent.git_inspect.Git, revision: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let invalid = "Not a commit: $revision"
+    if revision.starts_with("-") || revision.contains(":") { fail typo.Error.new(move invalid) }
+    let spec = "$revision^{commit}"
+    match try this.run(["rev-parse", "--verify", "--quiet", "--end-of-options", spec], 256) {
+        .Ok(id) => typo.text.trim(id)
+        .Err(_) => fail typo.Error.new(invalid.clone())
+    }
+}
 
-pub fn execute(args: typo.json.Value, cwd: str, policy: typo.permissions.PermissionPolicy) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// A commit, `a..b` or `a...b`, with each end resolved.
+priv fn Git.range(this: typo.subagent.git_inspect.Git, revision: str) -> str needs { typo.Sys } fails { typo.Error } {
+    for dots in ["...", ".."] {
+        if typo.text.split_once(revision, dots) is .Some(ends) {
+            let from = this.commit(if ends.0.is_empty() { "HEAD" } else { ends.0 })?
+            let to = this.commit(if ends.1.is_empty() { "HEAD" } else { ends.1 })?
+            return "$from$dots$to"
+        }
+    }
+    this.commit(revision)?
+}
 
+/// `options`, then the revision, then the paths, so neither can be read as an option.
+priv fn with(move options: Vec<str>, move revision: Option<str>, paths: Vec<str>) -> Vec<str> {
+    options.push("--end-of-options")
+    if revision is .Some(r) { options.push(r.clone()) }
+    options.push("--")
+    for path in paths { options.push(path.clone()) }
+    options
+}
+
+priv fn readable(policy: typo.permissions.PermissionPolicy, path: str) -> bool needs { typo.Sys } {
+    let call = typo.json.object()
+    call.put("path", path.clone())
+    let allowed = match policy.evaluate_static("read", call) { .Allow => true, _ => false }
+    let cwd = if policy.cwd is .Some(cwd) { cwd.clone() } else { path.clone() }
+    allowed && !typo.permissions.hidden_from_search(policy.deny, path, cwd)
+}
+
+pub fn execute(args: typo.json.Value, cwd: str, policy: typo.permissions.PermissionPolicy) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let operation = args.at("operation").as_str() ?? ""
+    let revision: Option<str> = Option.None
+    if args.at("revision").as_str() is .Some(r) && !r.is_empty() { revision = .Some(r.clone()) }
+    let paths: Vec<str> = []
+    for item in args.at("paths").members() {
+        let .Some(path) = item.as_str() else { fail typo.Error.new("paths entries must be strings") }
+        // Outside the repository `git diff` compares arbitrary files.
+        if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") {
+            fail typo.Error.new("Path must be relative and inside the repository: $path")
+        }
+        paths.push(path.clone())
+    }
+    let opened = Git.open(cwd)?
+    let root = opened.1.clone()
+    let filters = opened.0.filters.clone()
+    let git = Git { cwd: cwd.clone(), filters: filters.clone() }
+    let text = match operation {
+        "status" => {
+            let cmd: Vec<str> = ["status", "--porcelain=v1", "--branch", "--untracked-files=all", "--ignore-submodules=all", "--"]
+            for path in paths { cmd.push(path.clone()) }
+            git.run(cmd, MAX_BYTES + 1)?
+        }
+        "log" => {
+            let limit = "--max-count=${std.num.clamp(args.at("limit").as_u64() ?? 30, 1, 200)}"
+            let range: Option<str> = Option.None
+            if revision is .Some(r) { range = .Some(git.range(r)?) }
+            let cmd: Vec<str> = ["log", limit, "--date=short", "--format=%h %ad %an: %s", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--end-of-options"]
+            if range is .Some(r) { cmd.push(r.clone()) }
+            cmd.push("--")
+            for path in paths { cmd.push(path.clone()) }
+            git.run(cmd, MAX_BYTES + 1)?
+        }
+        "diff" | "show" => {
+            let show = operation == "show"
+            let range: Option<str> = Option.None
+            if show { range = .Some(git.commit(revision ?? "HEAD")?) }
+            else if revision is .Some(r) { range = .Some(git.range(r)?) }
+            // `--no-renames` keeps a protected file's old content out of a renamed file's diff.
+            let base: Vec<str> = [operation.clone(), "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=all", "--no-color"]
+            if show {
+                base.push("--diff-merges=first-parent")
+                base.push("--no-show-signature")
+            }
+            else if args.at("staged").as_bool() == .Some(true) { base.push("--cached") }
+            let list = base.clone()
+            list.push("--name-only")
+            list.push("-z")
+            list.push("--format=")
+            let names = git.run(with(move list, range.clone(), paths), 1 << 20)?
+            let open: Vec<str> = []
+            let closed: Vec<str> = []
+            for part in names.split("\0") {
+                let name = part.clone()
+                while name.starts_with("\n") { name = name[1..name.len()].clone() }
+                if name.is_empty() { continue }
+                if readable(policy, std.path.join(root, name)) { open.push(move name) }
+                else { closed.push(move name) }
+            }
+            let out = ""
+            if closed.is_empty() { out = git.run(with(move base, move range, paths), MAX_BYTES + 1)? }
+            else {
+                // Names from git are relative to the repository root.
+                let from_root = Git { cwd: root.clone(), filters: filters.clone() }
+                let cmd = move base
+                if show && open.is_empty() { cmd.push("--no-patch") }
+                if show || !open.is_empty() { out = from_root.run(with(move cmd, move range, open), MAX_BYTES + 1)? }
+                out = "[Left out by permission rules: ${std.text.join(closed, ", ")}]\n$out"
+            }
+            out
+        }
+        "blame" => {
+            if paths.len() != 1 { fail typo.Error.new("blame needs exactly one path") }
+            let path = paths[0].clone()
+            if !readable(policy, std.path.join(cwd, path)) { fail typo.Error.new("Permission denied: $path may not be read") }
+            let cmd: Vec<str> = ["blame", "--no-textconv", "--date=short"]
+            if revision is .Some(r) { cmd.push(git.commit(r)?) }
+            cmd.push("--")
+            cmd.push(move path)
+            git.run(cmd, MAX_BYTES + 1)?
+        }
+        _ => fail typo.Error.new("operation must be status, diff, log, show or blame")
+    }
+    if text.len() > MAX_BYTES {
+        let end = MAX_BYTES
+        while !text.is_char_boundary(end) { end -= 1 }
+        text = "${text[0..end]}\n[Output cut at 50 KB. Narrow it with paths, a revision or a smaller limit.]"
+    }
+    else if typo.text.trim(text).is_empty() { text = "(no changes)" }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", move text)
+    let out = typo.json.object()
+    out.put("content", typo.json.array<typo.json.Value>([move block]))
+    out
+}
