@@ -29,7 +29,7 @@ Today's agent harnesses are not built for that world:
 People often argue that harness speed doesn't matter because LLM latency dominates. **We believe that assumption is temporary.** As inference speeds approach ordinary API latency and models emit dense, rapid decision streams, harness overhead becomes the bottleneck — especially when spinning up ephemeral agents across embedded devices, cloud sandboxes, and high-density servers.
 
 **Typo is built for that future:**
-- **v1 (Now):** A complete, fast, low-memory coding agent in Blood, compatible with Pi 1.0.0 — for macOS and Linux, with ~4 ms startup, full-screen themed TUI (`blood` default + `obsidian`, `ember`, `nord`, `paper`, `freepi`, `freepi-day`, `dark`, `light`, `system`), interactive `/provider` setup for API keys, custom endpoints and models, several keys per provider, plus guided key repair, and an **embeddable in-process Rust library SDK** (`typo::AgentBuilder`, `typo::AgentSession`, `typo::CustomTool`).
+- **v1 (Now):** A complete, fast, low-memory coding agent in Blood, compatible with Pi 1.0.0 — for macOS and Linux, with ~3 ms startup, full-screen themed TUI (`blood` default + `obsidian`, `ember`, `nord`, `paper`, `freepi`, `freepi-day`, `dark`, `light`, `system`), interactive `/provider` setup for API keys, custom endpoints and models, several keys per provider, plus guided key repair, and an **embeddable in-process Rust library SDK** (`typo::AgentBuilder`, `typo::AgentSession`, `typo::CustomTool`).
 - **Next on the Roadmap:**
   - **Native peer-to-peer harness messaging:** Transparent harness-to-harness communication across sandbox infrastructure and separate machines so swarms of Typo instances can coordinate large bodies of work directly.
   - **Cross-language native bindings:** Thin `napi-rs` (Node/Bun/TS), `PyO3` (Python), and C FFI bindings alongside today's `--mode rpc` process embedding.
@@ -39,7 +39,7 @@ People often argue that harness speed doesn't matter because LLM latency dominat
 
 ## Key Capabilities
 
-- **Single native binary:** Written in Blood. 32 MB on disk, 3.8 ms from start to exit for `typo --version`, 4.7 MiB of memory.
+- **Single native binary:** Written in Blood. 31 MB on disk, 2.9 ms from start to exit for `typo --version`, 4.7 MiB of memory.
 - **Five execution modes + MCP server:** Fullscreen & regular interactive TUI, single-shot `-p` print mode, `--mode json` event stream, `--mode rpc` duplex JSONL server, **`typo acp` / `--mode acp`** (inbound Agent Client Protocol JSON-RPC 2.0 server for Zed/JetBrains/Neovim), and **`typo mcp serve`** (general-purpose inbound stdio MCP server).
 - **Multi-provider out of the box:** **FreePi (`free-pi`, `free-pi-defense`, `free-pi-private`)**, OpenAI Responses & Codex WebSocket, OpenAI-compatible Chat Completions, Anthropic Messages, Google Gemini & Vertex AI, Amazon Bedrock ConverseStream, Azure OpenAI Responses, Mistral, OpenRouter, Cloudflare Workers AI, OpenCode, GitHub Copilot, Kimi, xAI, Meta, and Radius. See [docs/FREEPI.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md) for FreePi API auth, credits, ads, server-backed tools, and slash commands.
 - **[Terminal media](docs/GETTING_STARTED.md#in-terminal-media-preview)** lets you compare images, inspect video frames, play audio with a waveform and rotate OBJ or STL models. Run `typo preview` on a project file or use `/preview` in chat. See the [FreePi feature list and parity checks](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI_PARITY.md).
@@ -171,14 +171,15 @@ Release builds of the same version in Blood and in Rust, alternating runs on an 
 
 | Workload | Runs | Blood | Rust |
 |---|---:|---:|---:|
-| `--version` | 40 | **3.78 ms** | 7.13 ms |
-| `--help` | 40 | **4.08 ms** | 7.49 ms |
-| `--describe` | 30 | **4.28 ms** | 7.56 ms |
-| `--list-models` | 30 | **6.77 ms** | 8.19 ms |
-| Open the interface | 20 | 127 ms | **113 ms** |
-| Export a 12 MB session to HTML | 15 | 216 ms | **105 ms** |
-| Open a 12 MB session | 12 | 835 ms | **270 ms** |
-| Binary size | | **32 MB** | 42 MB |
+| `--version` | 40 | **2.86 ms** | 5.21 ms |
+| `--help` | 40 | **2.92 ms** | 5.09 ms |
+| `--describe` | 40 | **3.13 ms** | 5.35 ms |
+| `--list-models` (no accounts set up) | 40 | **3.24 ms** | 5.55 ms |
+| Open the interface | 20 | 119.5 ms | **113.1 ms** |
+| Export a 12 MB session to HTML | 20 | **64.7 ms** | 94.2 ms |
+| Open a 12 MB session | 20 | **261 ms** | 266 ms |
+| Memory with that session open | 20 | 125 MB | **114 MB** |
+| Binary size | | **31 MB** | 42 MB |
 
 ---
 
