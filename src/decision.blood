@@ -1,31 +1,469 @@
 namespace typo.decision
 
-pub fn is_decision_tool(name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn is_decision_tool(name: str) -> bool needs { typo.Sys } {
+    name == "classify"
+}
 
-pub fn tool_definition() -> typo.json.Value { typo.todo() }
+pub fn tool_definition() -> typo.json.Value {
+    typo.json.parse(r#"{
+        "type": "function",
+        "function": {
+            "name": "classify",
+            "description": "Run a fast System-1 decision/classifier model (e.g. TypeSafe `typesafe/jev` or local `llama-cpp`) on a single JSON `state` or a parallel batch of `items`. Ideal for triaging, scoring, routing, or filtering many items without bloating chat context. For huge datasets (>100 items), pipe JSONL or plain lines through `typo classify --questions '<json>'` from a script.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "model": {
+                        "type": "string",
+                        "description": "Optional classifier model `provider/id` (defaults to `defaultClassifierModel` or first available classifier)."
+                    },
+                    "state": {
+                        "type": "object",
+                        "description": "Single structured state object to classify (mutually exclusive with `items`)."
+                    },
+                    "items": {
+                        "type": "array",
+                        "description": "Batch of state objects (or strings, auto-wrapped as `{text}`) to classify in parallel.",
+                        "items": {}
+                    },
+                    "questions": {
+                        "type": "object",
+                        "description": "Map of question_id -> { type: \"bool\"|\"choice\"|\"score\", instructions: \"...\", criteria?: ... }."
+                    },
+                    "concurrency": {
+                        "type": "integer",
+                        "description": "Parallel worker count for batch classification (default: 4, max: 16)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional per-item timeout in milliseconds."
+                    }
+                },
+                "required": ["questions"]
+            }
+        }
+    }"#) ?? typo.json.Value.Null
+}
 
 /// Normalize ergonomic LLM/CLI question definitions into strict Pi System-1
 /// classifier schema (`bool` / `choice` / `score` with required `criteria`).
-pub fn normalize_questions(raw: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn normalize_questions(raw: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if !raw.is_object() || raw.is_empty() {
+        fail typo.Error.new("`questions` must be a non-empty JSON object mapping question IDs to definitions")
+    }
+    let normalized = typo.json.object()
+    for (id, q) in raw.entries() {
+        if !q.is_object() { fail typo.Error.new("questions.$id must be an object") }
+        let found = q.at("instructions").as_str()
+        if found.is_none() { found = q.at("question").as_str() }
+        let instructions = found ?? ""
+        if typo.text.trim(instructions).is_empty() {
+            fail typo.Error.new("questions.$id.instructions must be a non-empty string")
+        }
+        let raw_type = std.text.ascii_lower_str(typo.text.trim(q.at("type").as_str() ?? "bool"))
+        let kind = ""
+        if raw_type == "bool" || raw_type == "boolean" || raw_type == "noul" { kind = "bool" }
+        else if raw_type == "choice" || raw_type == "enum" || raw_type == "category" { kind = "choice" }
+        else if raw_type == "score" || raw_type == "rating" { kind = "score" }
+        else { fail typo.Error.new("questions.$id.type `$raw_type` must be \"bool\", \"choice\", or \"score\"") }
+        let criteria = typo.json.Value.Null
+        if kind == "bool" {
+            if q.at("criteria").is_object() && q.at("criteria").at("true").is_string() && q.at("criteria").at("false").is_string() {
+                criteria = q.at("criteria").value()
+            } else {
+                criteria = typo.json.object()
+                criteria.put("true", "Yes, true")
+                criteria.put("false", "No, false")
+            }
+        } else if kind == "choice" {
+            let map = typo.json.object()
+            if q.at("criteria").is_object() {
+                for (key, v) in q.at("criteria").entries() {
+                    let k = typo.text.trim(key)
+                    let desc = typo.text.trim(v.as_str() ?? "")
+                    if !k.is_empty() && !desc.is_empty() { map.put(k, desc) }
+                }
+            } else if q.at("criteria").is_array() {
+                add_labels(mut map, q.at("criteria").value())
+            } else if q.at("choices").is_array() {
+                add_labels(mut map, q.at("choices").value())
+            }
+            if map.is_empty() {
+                fail typo.Error.new("questions.$id (choice) requires a non-empty `criteria` object or `choices` string array")
+            }
+            criteria = map
+        } else {
+            if q.at("criteria").is_array() {
+                let labels: Vec<str> = []
+                for item in q.at("criteria").members() {
+                    let s = typo.text.trim(item.as_str() ?? "")
+                    if !s.is_empty() { labels.push(s) }
+                }
+                if labels.is_empty() {
+                    fail typo.Error.new("questions.$id (score) `criteria` array must contain non-empty string labels")
+                }
+                criteria = typo.json.array(move labels)
+            } else if q.at("criteria").is_null() {
+                let defaults: Vec<str> = ["Low", "Medium", "High"]
+                criteria = typo.json.array(move defaults)
+            } else {
+                fail typo.Error.new("questions.$id (score) `criteria` must be an array of string labels")
+            }
+        }
+        let entry = typo.json.object()
+        entry.put("type", kind)
+        entry.put("instructions", instructions)
+        entry.put("criteria", move criteria)
+        normalized.put(id.clone(), move entry)
+    }
+    normalized
+}
 
 /// Parse `"provider/id"` into `(provider, id)`.
-pub fn parse_model_ref(raw: str) -> Option<(str, str)> needs { typo.Sys } { typo.todo() }
+pub fn parse_model_ref(raw: str) -> Option<(str, str)> needs { typo.Sys } {
+    let trimmed = typo.text.trim(raw)
+    let .Some((provider, id)) = typo.text.split_once(trimmed, "/") else { return .None }
+    if provider.is_empty() || id.is_empty() { return .None }
+    .Some((provider.clone(), id.clone()))
+}
 
 /// Resolve the classifier model descriptor from an explicit ref, configured
 /// `defaultClassifierModel`, or the first available authenticated classifier.
-pub fn resolve_classifier_model(move explicit: Option<str>, move default_setting: Option<str>, providers: typo.catalog.ProviderRegistrations) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn resolve_classifier_model(move explicit: Option<str>, move default_setting: Option<str>, providers: typo.catalog.ProviderRegistrations) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let target = typo.text.trim(explicit ?? "")
+    if target.is_empty() { target = typo.text.trim(default_setting ?? "") }
 
-pub fn list_classifiers(authenticated_only: bool, providers: typo.catalog.ProviderRegistrations) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+    if !target.is_empty() {
+        let spec = target
+        if parse_model_ref(spec) is .Some((prov, id)) {
+            let found = typo.catalog.script_models("classifier", .Some(prov.clone()), .Some(id.clone()), false, providers)?
+            if (try found.pop()).ok() is .Some(model) { return move model }
+            fail typo.Error.new("Classifier model `$spec` not found. Run `typo classify --list` to inspect available classifiers.")
+        }
+        // Match by bare model ID across available classifiers
+        let all = typo.catalog.script_models("classifier", .None, .Some(spec.clone()), false, providers)?
+        if all.get_cloned(0) is .Some(model) { return move model }
+        fail typo.Error.new("Classifier model `$spec` not found. Use `provider/id` format (e.g. `typesafe/jev`).")
+    }
+
+    let available = typo.catalog.script_models("classifier", .None, .None, true, providers)?
+    if available.get_cloned(0) is .Some(model) { return move model }
+    fail typo.Error.new("No classifier/decision model is currently authenticated. Configure `TYPESAFE_API_KEY` (TypeSafe `typesafe/jev`), `CLOUDFLARE_API_KEY`, or a local `llama-cpp` classifier, or set `defaultClassifierModel` in settings.json.")
+}
+
+pub fn list_classifiers(authenticated_only: bool, providers: typo.catalog.ProviderRegistrations) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    typo.catalog.script_models("classifier", .None, .None, authenticated_only, providers)?
+}
 
 /// Classify a single `state` object using `model` and normalized `questions`.
-pub fn classify_one(model: typo.json.Value, state: typo.json.Value, questions: typo.json.Value, move timeout_ms: Option<u64>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn classify_one(model: typo.json.Value, state: typo.json.Value, questions: typo.json.Value, move timeout_ms: Option<u64>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let state_obj = if state.is_object() {
+        state.clone()
+    } else {
+        let wrapped = typo.json.object()
+        wrapped.put("text", state.clone())
+        wrapped
+    }
+    let opts = typo.json.object()
+    if timeout_ms is .Some(ms) { opts.put("timeoutMs", ms) }
+    let ctx = typo.json.object()
+    ctx.put("state", move state_obj)
+    ctx.put("questions", questions.clone())
+    let which = typo.json.object()
+    which.put("provider", model.at("provider").value())
+    which.put("id", model.at("id").value())
+    let parts: Vec<typo.json.Value> = [which, ctx, opts]
+    let args = typo.json.array(move parts)
+    let req = typo.model_call.Request.prepare("models.classify", args, providers)?
+    req.execute(cancel, .None)
+}
 
 /// Execute parallel batch classification across `items`, preserving input order.
-pub fn classify_batch(model: typo.json.Value, items: Vec<typo.json.Value>, questions: typo.json.Value, concurrency: u64, move timeout_ms: Option<u64>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn classify_batch(model: typo.json.Value, items: Vec<typo.json.Value>, questions: typo.json.Value, concurrency: u64, move timeout_ms: Option<u64>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    if items.is_empty() { return [] }
+    let workers = std.num.min<u64>(std.num.clamp(concurrency, 1, 16), items.len())
+    let next = typo.rt.Counter.new(0)
+    let results = [typo.world.CellOptionTypoJsonValue.new(.None) for _item in items]
+
+    let handles: Vec<typo.rt.JoinHandle> = []
+    for _ in 0..workers {
+        let job = typo.decision.Job {
+            model: model.clone(),
+            items: items.clone(),
+            questions: questions.clone(),
+            timeout_ms: timeout_ms,
+            providers: providers.clone(),
+            cancel: cancel.clone(),
+            next,
+            results: results.clone(),
+        }
+        handles.push(typo.rt.spawn(typo.jobs.Job.Decision(move job)))
+    }
+    for handle in handles { handle.join() }
+
+    let out: Vec<typo.json.Value> = []
+    for slot in results {
+        match slot.get() {
+            .Some(value) => out.push(value.clone())
+            .None => out.push(failed("aborted", "Classification aborted"))
+        }
+    }
+    out
+}
 
 /// Execute the native `classify` agent tool.
-pub fn execute_tool(arguments: typo.json.Value, move default_classifier: Option<str>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn execute_tool(arguments: typo.json.Value, move default_classifier: Option<str>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let questions = normalize_questions(arguments.at("questions").value())?
+    let model = resolve_classifier_model(arguments.at("model").as_str(), default_classifier, providers)?
+    let timeout_ms = arguments.at("timeout_ms").as_u64()
+    let concurrency = arguments.at("concurrency").as_u64() ?? 4
+    let model_label = "${model.at("provider")}/${model.at("id")}"
+
+    if arguments.at("items").is_array() {
+        let items: Vec<typo.json.Value> = []
+        for item in arguments.at("items").members() { items.push(item.to_owned()) }
+        if items.len() > 500 {
+            fail typo.Error.new("Batch size ${items.len()} exceeds inline tool limit (500). Pipe JSONL through `typo classify` from a script for larger datasets.")
+        }
+        let outcomes = classify_batch(model, items, questions, concurrency, timeout_ms, providers, cancel)?
+        let out_items: Vec<typo.json.Value> = []
+        let ok_count: u64 = 0
+        let err_count: u64 = 0
+        for idx in 0..outcomes.len() {
+            if outcomes[idx].at("stopReason").is("stop") { ok_count += 1 } else { err_count += 1 }
+            let row = typo.json.object()
+            row.put("index", idx)
+            row.put("stopReason", outcomes[idx].at("stopReason").value())
+            row.put("answers", outcomes[idx].at("answers").value())
+            row.put("errorMessage", outcomes[idx].at("errorMessage").value())
+            out_items.push(move row)
+        }
+        let payload = typo.json.object()
+        payload.put("model", model_label)
+        payload.put("count", items.len())
+        payload.put("succeeded", ok_count)
+        payload.put("failed", err_count)
+        payload.put("results", typo.json.array(move out_items))
+        return tool_result(ok_count == 0 && err_count > 0, move payload)
+    }
+
+    if arguments.at("state").is_null() {
+        fail typo.Error.new("classify requires either `state` (object) or `items` (array)")
+    }
+    let res = classify_one(model, arguments.at("state").value(), questions, timeout_ms, providers, cancel)?
+    let is_err = !res.at("stopReason").is("stop")
+    let payload = typo.json.object()
+    payload.put("model", model_label)
+    payload.put("stopReason", res.at("stopReason").value())
+    payload.put("answers", res.at("answers").value())
+    payload.put("usage", res.at("usage").value())
+    payload.put("errorMessage", res.at("errorMessage").value())
+    tool_result(is_err, move payload)
+}
 
 /// Entry point for `typo classify [...]` CLI subcommand.
-pub fn run_cli(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_cli(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let list_only = false
+    let json_mode = false
+    let model_arg: Option<str> = .None
+    let questions_raw: Option<str> = .None
+    let questions_file: Option<str> = .None
+    let concurrency: u64 = 4
+    let timeout_ms: Option<u64> = .None
 
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            say("Usage:\n  typo classify --list [--json]\n  cat items.jsonl | typo classify --questions '<json>' [--model provider/id] [--concurrency N] [--timeout-ms MS]\n  cat items.jsonl | typo classify --questions-file rubric.json [--model provider/id]\n\nReads JSON objects (or plain text lines, wrapped as {\"text\": line}) from stdin\nand writes one JSONL classification result per line to stdout.")?
+            return 0
+        } else if arg == "--list" {
+            list_only = true
+        } else if arg == "--json" {
+            json_mode = true
+        } else if arg == "--model" || arg == "-m" {
+            i += 1
+            model_arg = .Some(value_of(args, i, "--model requires a `provider/id` value")?)
+        } else if arg == "--questions" || arg == "-q" {
+            i += 1
+            questions_raw = .Some(value_of(args, i, "--questions requires a JSON object")?)
+        } else if arg == "--questions-file" || arg == "-f" {
+            i += 1
+            questions_file = .Some(value_of(args, i, "--questions-file requires a path")?)
+        } else if arg == "--concurrency" || arg == "-c" {
+            i += 1
+            let text = value_of(args, i, "--concurrency requires an integer")?
+            let .Some(n) = parse_uint(text) else { fail typo.Error.new("--concurrency must be a positive integer") }
+            concurrency = n
+        } else if arg == "--timeout-ms" {
+            i += 1
+            let text = value_of(args, i, "--timeout-ms requires an integer")?
+            let .Some(n) = parse_uint(text) else { fail typo.Error.new("--timeout-ms must be an integer") }
+            timeout_ms = .Some(n)
+        } else {
+            fail typo.Error.new("Unknown argument `$arg` for `typo classify`. Run `typo classify --help`.")
+        }
+        i += 1
+    }
+
+    let cwd = typo.rt.current_dir()?
+    let resources = typo.resources.Resources.load(cwd, .None)?
+    let providers = resources.providers()
+    let default_classifier = resources.setting("defaultClassifierModel").as_str()
+
+    if list_only {
+        let all = list_classifiers(false, providers)?
+        let authed = list_classifiers(true, providers)?
+        let authed_keys: Set<str> = Set.new()
+        for m in authed { let _ = authed_keys.insert("${m.at("provider")}/${m.at("id")}") }
+        if json_mode {
+            let arr: Vec<typo.json.Value> = []
+            for m in all {
+                let key = "${m.at("provider")}/${m.at("id")}"
+                let row = typo.json.object()
+                row.put("provider", m.at("provider").value())
+                row.put("id", m.at("id").value())
+                row.put("api", m.at("api").value())
+                row.put("available", authed_keys.contains(key))
+                row.put("isDefault", default_classifier == .Some(key.clone()))
+                arr.push(move row)
+            }
+            let out = typo.json.object()
+            out.put("defaultClassifierModel", default_classifier.clone())
+            out.put("classifiers", typo.json.array(move arr))
+            say(out.dump())?
+        } else if all.is_empty() {
+            say("No classifier models found in catalog.")?
+        } else {
+            for m in all {
+                let key = "${m.at("provider")}/${m.at("id")}"
+                let avail = if authed_keys.contains(key) { "ready" } else { "needs auth" }
+                let def = if default_classifier == .Some(key.clone()) { " (default)" } else { "" }
+                say("$key  [$avail]$def")?
+            }
+        }
+        return 0
+    }
+
+    let q_str = ""
+    if questions_file is .Some(path) {
+        let unread = "Failed to read questions file `$path`:"
+        q_str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail typo.Error.new("$unread ${typo.rt.io_error(std.sys.IoError { kind, path: at }).message}")
+            std.Malformed { .. } => fail typo.Error.new("$unread stream did not contain valid UTF-8")
+        }
+    } else if questions_raw is .Some(raw) {
+        q_str = raw.clone()
+    } else {
+        fail typo.Error.new("`typo classify` requires `--questions '<json>'`, `--questions-file <path>`, or `--list`.")
+    }
+    let parsed_q = match try typo.json.parse(q_str) {
+        .Ok(v) => v.clone()
+        .Err(e) => fail typo.Error.new("Invalid JSON in questions: ${e.message}")
+    }
+    let questions = normalize_questions(parsed_q)?
+    let model = resolve_classifier_model(model_arg.clone(), default_classifier.clone(), providers)?
+
+    let stdin = typo.rt.stdin()
+    let items: Vec<typo.json.Value> = []
+    while stdin.until(10)? is .Some(bytes) {
+        let line = typo.rt.utf8(bytes)?
+        let trimmed = typo.text.trim(line)
+        if trimmed.is_empty() { continue }
+        let val = (try typo.json.parse(trimmed)).ok() ?? typo.json.Value.Null
+        if !val.is_object() {
+            val = typo.json.object()
+            val.put("text", trimmed)
+        }
+        items.push(move val)
+    }
+
+    let cancel = typo.provider.Cancellation.new()
+    let outcomes = classify_batch(model, items, questions, concurrency, timeout_ms, providers, cancel)?
+    let any_error = false
+    for idx in 0..items.len() {
+        if !outcomes[idx].at("stopReason").is("stop") { any_error = true }
+        let row = typo.json.object()
+        row.put("index", idx)
+        row.put("model", "${model.at("provider")}/${model.at("id")}")
+        row.put("stopReason", outcomes[idx].at("stopReason").value())
+        row.put("answers", outcomes[idx].at("answers").value())
+        row.put("input", items[idx].clone())
+        row.put("errorMessage", outcomes[idx].at("errorMessage").value())
+        say(row.dump())?
+    }
+    if any_error { 1 } else { 0 }
+}
+
+
+/// One worker of `classify_batch`.
+pub struct Job {
+    model: typo.json.Value
+    items: Vec<typo.json.Value>
+    questions: typo.json.Value
+    timeout_ms: Option<u64>
+    providers: typo.catalog.ProviderRegistrations
+    cancel: typo.provider.Cancellation
+    next: typo.rt.Counter
+    results: Vec<typo.world.CellOptionTypoJsonValue>
+}
+
+pub fn run_job(move job: typo.decision.Job) needs { typo.Sys } {
+    loop {
+        if job.cancel.aborted() { break }
+        let idx = job.next.add(1).to_u64()
+        if idx >= job.items.len() { break }
+        let res = match try classify_one(job.model, job.items[idx], job.questions, job.timeout_ms, job.providers, job.cancel) {
+            .Ok(v) => v.clone()
+            .Err(e) => failed("error", e.message)
+        }
+        job.results[idx].set(.Some(move res))
+    }
+}
+
+/// The outcome of an item that got no answer from the model.
+priv fn failed(reason: str, message: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("stopReason", reason.clone())
+    out.put("errorMessage", message.clone())
+    out.put("answers", typo.json.object())
+    out
+}
+
+priv fn add_labels(mut map: typo.json.Value, items: typo.json.Value) {
+    for item in items.members() {
+        let label = typo.text.trim(item.as_str() ?? "")
+        if !label.is_empty() { map.put(label, label.clone()) }
+    }
+}
+
+priv fn tool_result(is_error: bool, move payload: typo.json.Value) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", payload.dump())
+    let out = typo.json.object()
+    out.put("isError", is_error)
+    let content: Vec<typo.json.Value> = [block]
+    out.put("content", typo.json.array(move content))
+    out.put("details", move payload)
+    out
+}
+
+priv fn value_of(args: Vec<str>, i: u64, missing: str) -> str fails { typo.Error } {
+    if i >= args.len() { fail typo.Error.new(missing.clone()) }
+    args[i].clone()
+}
+
+/// Rust's `str::parse` of an unsigned number, which also takes a leading `+`.
+priv fn parse_uint(text: str) -> Option<u64> {
+    let digits = typo.text.strip_prefix(text, "+") ?? text.clone()
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// `println!`
+priv fn say(text: str) needs { std.sys.Stdio } fails { typo.Error } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) {
+        .Ok(_) => {}
+        .Err(e) => fail typo.rt.io_error(e)
+    }
+}
