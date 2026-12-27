@@ -1194,7 +1194,7 @@ pub struct LocalUdsBusServer {
     hub: typo.world.CellBusUnixUdsUdsHubState
     local_mailbox: typo.bus.Mailbox
     seq: typo.rt.Counter
-    /// Held from numbering a message until it is accepted: a lower number arriving second is refused as a replay.
+    /// Held from numbering a message until it is admitted, not while it is written out: an abort must not wait for a slow reader.
     sending: typo.world.Cell
     accept_thread: typo.world.CellOptionTypoRtJoinHandle
 }
@@ -1308,12 +1308,13 @@ pub fn LocalUdsBusServer.update_peer_status(this: typo.bus.unix_uds.LocalUdsBusS
 }
 
 pub fn LocalUdsBusServer.send_from_coordinator(this: typo.bus.unix_uds.LocalUdsBusServer, move to: typo.bus.Recipient, move kind: typo.bus.MessageKind, move topic: Option<str>, move reply_to: Option<str>, move payload: typo.json.Value) -> typo.bus.MessageEnvelope needs { typo.Sys } fails { typo.Error } {
-    this.sending.take_forever()
-    defer this.sending.give_back(())
     let env = typo.bus.MessageEnvelope.new(
-        this.coordinator_addr.clone(), move to, kind, this.next_seq(), move topic, move reply_to, move payload)?
-    env.sign(this.key)
-    match try route_uds_envelope(this.hub, this.key, env.clone()) {
+        this.coordinator_addr.clone(), move to, kind, 0, move topic, move reply_to, move payload)?
+    let route = match move try number_and_admit(this, mut env) {
+        .Ok(found) => found
+        .Err(e) => fail typo.bus.bus_failure(e)
+    }
+    match try deliver_uds(move route, env) {
         .Ok(_) => {}
         .Err(e) => fail typo.bus.bus_failure(e)
     }
@@ -1649,8 +1650,6 @@ pub fn WorkspacePeerBus.list_peers(this: typo.bus.unix_uds.WorkspacePeerBus) -> 
 }
 
 pub fn WorkspacePeerBus.send_text(this: typo.bus.unix_uds.WorkspacePeerBus, move to: typo.bus.Recipient, move topic: Option<str>, text: str) -> u64 needs { typo.Sys } fails { typo.Error } {
-    this.sending.take_forever()
-    defer this.sending.give_back(())
     let addr = typo.bus.AgentAddress {
         node_id: "local",
         session_id: this.session_id.clone(),
@@ -1694,6 +1693,8 @@ pub fn WorkspacePeerBus.send_envelope(this: typo.bus.unix_uds.WorkspacePeerBus, 
 
     // Re-sign under workspace key with workspace_peer trust tier so
     // peer session verifies authenticity cleanly.
+    this.sending.take_forever()
+    defer this.sending.give_back(())
     let outbound = envelope.clone()
     outbound.r#from.node_id = this.node_id.clone()
     outbound.r#from.session_id = this.session_id.clone()
@@ -1780,7 +1781,27 @@ pub fn accept_tree(listener: typo.rt.File, hub: typo.world.CellBusUnixUdsUdsHubS
     }
 }
 
+/// Who gets an admitted envelope.
+priv enum UdsRoute {
+    Peers(typo.bus.unix_uds.WorkspacePeerBus, Option<typo.bus.BusObserver>)
+    /// The coordinator's mailbox, connected agents, how many starting agents it was queued for.
+    Tree(Option<typo.bus.Mailbox>, Vec<typo.world.CellRtFile>, u64, Option<typo.bus.BusObserver>)
+}
+
 priv fn route_uds_envelope(hub: typo.world.CellBusUnixUdsUdsHubState, key: Vec<u8>, move envelope: typo.bus.MessageEnvelope) -> u64 needs { typo.Sys } fails { typo.bus.BusError } {
+    let route = admit_uds(hub, key, envelope)?
+    deliver_uds(move route, envelope)?
+}
+
+priv fn number_and_admit(server: typo.bus.unix_uds.LocalUdsBusServer, mut env: typo.bus.MessageEnvelope) -> typo.bus.unix_uds.UdsRoute needs { typo.Sys } fails { typo.bus.BusError } {
+    server.sending.take_forever()
+    defer server.sending.give_back(())
+    env.seq = server.next_seq()
+    env.sign(server.key)
+    admit_uds(server.hub, server.key, env)?
+}
+
+priv fn admit_uds(hub: typo.world.CellBusUnixUdsUdsHubState, key: Vec<u8>, envelope: typo.bus.MessageEnvelope) -> typo.bus.unix_uds.UdsRoute needs { typo.Sys } fails { typo.bus.BusError } {
     envelope.verify(key)?
     let now = typo.rt.Instant.now()
     if envelope.to is .WorkspaceSession(_) | .WorkspaceBroadcast {
@@ -1792,34 +1813,44 @@ priv fn route_uds_envelope(hub: typo.world.CellBusUnixUdsUdsHubState, key: Vec<u
         let .Some(ws) = ws else {
             fail typo.bus.BusError.PeerNotFound("workspace peer bus is disabled (enable with --peer-bus or /peers on)")
         }
-        if observer is .Some(obs) { obs.call(envelope) }
-        match try ws.send_envelope(envelope.to, envelope) {
-            .Ok(sent) => { return sent }
-            .Err(e) => fail typo.bus.BusError.Io(e.message.clone())
-        }
+        return .Peers(ws, observer)
     }
-
     let locked = hub.with { mut st => try admit_tree(mut st, envelope, now) }
-    let (deliver_coord, writers, buffered, observer) = match move locked {
-        .Ok(found) => found
+    match move locked {
+        .Ok(found) => {
+            let (deliver_coord, writers, buffered, observer) = found
+            .Tree(deliver_coord, writers, buffered, observer)
+        }
         .Err(e) => fail e.clone()
     }
+}
 
-    if observer is .Some(obs) { obs.call(envelope) }
-
-    let delivered = buffered
-    if deliver_coord is .Some(mb) {
-        typo.bus.deliver(mb, envelope.clone())
-        delivered += 1
+priv fn deliver_uds(move route: typo.bus.unix_uds.UdsRoute, envelope: typo.bus.MessageEnvelope) -> u64 needs { typo.Sys } fails { typo.bus.BusError } {
+    match move route {
+        .Peers(ws, observer) => {
+            if observer is .Some(obs) { obs.call(envelope) }
+            match try ws.send_envelope(envelope.to, envelope) {
+                .Ok(sent) => sent
+                .Err(e) => fail typo.bus.BusError.Io(e.message.clone())
+            }
+        }
+        .Tree(deliver_coord, writers, buffered, observer) => {
+            if observer is .Some(obs) { obs.call(envelope) }
+            let delivered = buffered
+            if deliver_coord is .Some(mb) {
+                typo.bus.deliver(mb, envelope.clone())
+                delivered += 1
+            }
+            let frame = deliver_frame(envelope)
+            for writer in writers {
+                if (try typo.bus.write_locked(writer, frame, CLIENT_WRITE_TIMEOUT)) is .Ok(_) { delivered += 1 }
+            }
+            if delivered == 0 && envelope.to is .Agent(_) | .Coordinator {
+                fail typo.bus.BusError.Io("message not delivered: ${envelope.to.display_label()} is not reading")
+            }
+            delivered
+        }
     }
-    let frame = deliver_frame(envelope)
-    for writer in writers {
-        if (try typo.bus.write_locked(writer, frame, CLIENT_WRITE_TIMEOUT)) is .Ok(_) { delivered += 1 }
-    }
-    if delivered == 0 && envelope.to is .Agent(_) | .Coordinator {
-        fail typo.bus.BusError.Io("message not delivered: ${envelope.to.display_label()} is not reading")
-    }
-    delivered
 }
 
 priv fn admit_remote(mut st: typo.bus.unix_uds.UdsHubState, envelope: typo.bus.MessageEnvelope, now: typo.rt.Instant) -> (Option<typo.bus.unix_uds.WorkspacePeerBus>, Option<typo.bus.BusObserver>) fails { typo.bus.BusError } {
