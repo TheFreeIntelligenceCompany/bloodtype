@@ -1,0 +1,77 @@
+/// Lets one thread watch SIGHUP, SIGINT, SIGQUIT or SIGTERM on Linux.
+///
+/// Rust installs a handler for the whole process. `std.sys.Signals` reads a `signalfd` there, which
+/// gets a signal only when no thread can take it the ordinary way, and typo's threads start before
+/// anything watches. So every thread starts with these signals blocked, and one thread, `taker`,
+/// leaves them unblocked: a signal nobody watches still ends the program. `hold` makes that thread
+/// step aside for the signals being watched and `release` brings it back. macOS needs none of this.
+namespace typo.stop_signals
+
+pub const CHANGED: typo.rt.Signal = typo.world.STOP_SIGNALS_CHANGED
+pub const APPLIED: typo.rt.Signal = typo.world.STOP_SIGNALS_APPLIED
+/// Whether the taker runs. A test's threads start outside `run_main`, so there it does not.
+pub const RUNNING: typo.rt.Flag = typo.world.STOP_SIGNALS_RUNNING
+
+const ALL: [i32; 4] = [std.os.SIGHUP, std.os.SIGINT, std.os.SIGQUIT, std.os.SIGTERM]
+
+priv fn bit(signal: i32) -> u64 { 1u64 << (signal - 1).to_u64() }
+
+priv fn mask(how: i32, bits: u64) needs { std.sys.ProcSys } {
+    let set = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = bits
+    let _ = std.sys.ProcSys.sigmask(how, mut set, mut old)
+}
+
+/// Called on the main thread before any other starts: they all inherit the blocked signals.
+pub fn block_all() needs { std.sys.ProcSys } {
+    if !std.os.linux() { return }
+    let bits: u64 = 0
+    for signal in ALL { bits = bits | bit(signal) }
+    mask(std.sys.SIG_BLOCK, bits)
+}
+
+/// The taker's thread.
+pub fn take() needs { typo.Sys } {
+    while true {
+        let seen = CHANGED.epoch()
+        let watched = typo.rt.with_world { mut w => w.stop_watchers.clone() }
+        let blocked: u64 = 0
+        let open: u64 = 0
+        for i in 0..4u64 {
+            if watched[i] > 0 { blocked = blocked | bit(ALL[i]) } else { open = open | bit(ALL[i]) }
+        }
+        mask(std.sys.SIG_BLOCK, blocked)
+        mask(std.os.SIG_UNBLOCK, open)
+        typo.rt.with_world { mut w => w.stop_applied = seen }
+        APPLIED.notify()
+        let _ = CHANGED.wait(seen, typo.rt.FOREVER)
+    }
+}
+
+priv fn count(kinds: Vec<i32>, by: i64) needs { typo.Sys } {
+    typo.rt.with_world { mut w =>
+        for i in 0..4u64 { if kinds.contains(ALL[i]) { w.stop_watchers[i] += by } }
+    }
+    CHANGED.notify()
+}
+
+/// Before `std.sys.Signals.open`: returns once no thread takes these signals the ordinary way.
+pub fn hold(kinds: Vec<i32>) needs { typo.Sys } {
+    if !std.os.linux() || !RUNNING.load() { return }
+    count(kinds, 1)
+    let wanted = CHANGED.epoch()
+    loop {
+        let seen = APPLIED.epoch()
+        let applied = typo.rt.with_world { mut w => w.stop_applied }
+        if applied >= wanted { return }
+        let _ = APPLIED.wait(seen, typo.rt.FOREVER)
+    }
+}
+
+/// After `std.sys.Signals.close`. This thread may do other work next, so it keeps them blocked.
+pub fn release(kinds: Vec<i32>) needs { typo.Sys } {
+    if !std.os.linux() || !RUNNING.load() { return }
+    block_all()
+    count(kinds, -1)
+}

@@ -18,14 +18,6 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "../src/clipboard_command.rs"]
-#[allow(dead_code)]
-mod clipboard_command;
-
-#[path = "../src/clipboard_native_linux.rs"]
-#[allow(dead_code)]
-mod clipboard_native_linux;
-
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -36,9 +28,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const FIXTURE_SOURCE: &str = "tests/fixtures/upstream-tui/test/fixtures/clipboard-x11-test.c";
-const CHILD_TEST: &str = "read_selection_child";
 
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+
+/// The Blood program that makes one clipboard read with typo's ported code:
+/// `blood build typo.clipboard_test_child.main -o clip-child`.
+fn child_program() -> Option<std::ffi::OsString> {
+    std::env::var_os("TYPO_CLIPBOARD_CHILD_BIN")
+}
 
 fn required() -> bool {
     std::env::var_os("PI_CLIPBOARD_ACCEPTANCE_REQUIRED").is_some()
@@ -76,6 +73,9 @@ fn supported_architecture() -> bool {
 }
 
 fn x11_dependencies(reason: &str) -> bool {
+    if child_program().is_none() {
+        return skip(&format!("{reason}: TYPO_CLIPBOARD_CHILD_BIN is not set"));
+    }
     if !supported_architecture() {
         return skip(&format!("{reason}: unsupported Linux architecture"));
     }
@@ -91,6 +91,9 @@ fn x11_dependencies(reason: &str) -> bool {
 }
 
 fn wayland_dependencies(reason: &str) -> bool {
+    if child_program().is_none() {
+        return skip(&format!("{reason}: TYPO_CLIPBOARD_CHILD_BIN is not set"));
+    }
     if !supported_architecture() {
         return skip(&format!("{reason}: unsupported Linux architecture"));
     }
@@ -283,9 +286,8 @@ fn read_through_child(
     environment: &[(&str, &str)],
 ) -> ChildRead {
     let _ = fs::remove_file(output);
-    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    let mut command = Command::new(child_program().expect("checked by the caller"));
     command
-        .args(["--ignored", "--exact", CHILD_TEST, "--nocapture"])
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("XDG_RUNTIME_DIR")
@@ -857,61 +859,4 @@ fn wayland_external_commands_read_private_selections_without_native_x11() {
     drop(weston);
     drop(xvfb);
     let _ = fs::remove_dir_all(work);
-}
-
-/// Child-process entry point. The parent sets `DISPLAY` (or Wayland variables)
-/// and runs this exact ignored test so environment changes never race with
-/// other tests in the same process.
-#[test]
-#[ignore = "invoked as a subprocess by the display acceptance tests"]
-fn read_selection_child() {
-    let Ok(mode) = std::env::var("PI_CLIPBOARD_CHILD") else {
-        return;
-    };
-    println!(
-        "AVAILABLE:{}",
-        u8::from(clipboard_native_linux::available())
-    );
-    let output = std::env::var_os("PI_CLIPBOARD_OUT").expect("child output path");
-    let output = PathBuf::from(output);
-    let result = match mode.as_str() {
-        "text" => clipboard_native_linux::read_text().map(|text| text.map(String::into_bytes)),
-        "image" => clipboard_native_linux::read_image(),
-        "wayland-text" => clipboard_command::run(
-            "wl-paste",
-            &["--no-newline", "--type", "text"],
-            Duration::from_secs(3),
-        )
-        .map(Some)
-        .ok_or_else(|| "wl-paste failed".to_owned()),
-        "wayland-image" => read_wayland_image(),
-        other => panic!("unknown child mode: {other}"),
-    };
-    if matches!(mode.as_str(), "text" | "image") {
-        let children = fs::read_to_string("/proc/thread-self/children")
-            .expect("read clipboard caller's children before exit");
-        assert!(children.trim().is_empty(), "clipboard read left children: {children}");
-    }
-    match result {
-        Ok(Some(bytes)) => {
-            fs::write(&output, &bytes).expect("write child clipboard bytes");
-            println!("RESULT:ok");
-        }
-        Ok(None) => println!("RESULT:empty"),
-        Err(error) => println!("RESULT:error:{}", error.replace('\n', " ")),
-    }
-}
-
-fn read_wayland_image() -> Result<Option<Vec<u8>>, String> {
-    let types = clipboard_command::run("wl-paste", &["--list-types"], Duration::from_secs(3))
-        .ok_or_else(|| "wl-paste --list-types failed".to_owned())?;
-    let types = String::from_utf8_lossy(&types);
-    if !types.lines().any(|line| line.trim() == "image/png") {
-        return Ok(None);
-    }
-    Ok(clipboard_command::run(
-        "wl-paste",
-        &["--no-newline", "--type", "image/png"],
-        Duration::from_secs(3),
-    ))
 }
