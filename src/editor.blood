@@ -1,31 +1,553 @@
 namespace typo.editor
 
-// TODO static MARKER: typo.world.CellRxRegex
+priv fn dictionary_word(c: u32) -> bool {
+    if c < 128 { return false }
+    typo.crates.unicode.is_ideographic(c)
+        || typo.crates.unicode.is_script_hiragana(c)
+        || typo.crates.unicode.is_word_break_katakana(c)
+        || (typo.crates.unicode.is_alphabetic(c) && typo.crates.unicode.is_line_break_complex_context(c))
+}
 
-// TODO static IMAGE_MARKER: typo.world.CellRxRegex
+/// `char::is_ascii_punctuation`, without `_`.
+priv fn punctuation(c: u32) -> bool {
+    ((c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)) && c != '_'
+}
 
-// TODO static DROPPED_IMAGE_MARKER: typo.world.CellRxRegex
+priv fn has_whitespace(s: str) -> bool {
+    for c in s.chars() {
+        if typo.ecmascript_whitespace(c) { return true }
+    }
+    false
+}
 
+// Count the UTF-8 bytes traversed on one line by a word motion.
+pub fn word_bytes(text: str, backward: bool) -> u64 {
+    let pieces = text.split("\n")
+    let line = if pieces.is_empty() { "" } else if backward { pieces[pieces.len() - 1].clone() } else { pieces[0].clone() }
+    if line.is_empty() { return if text.is_empty() { 0 } else { 1 } }
+    let parts: Vec<(str, bool)> = []
+    let start: u64 = 0
+    let boundaries = typo.crates.unicode.word_segments(line)
+    for i in 1..boundaries.len() {
+        let end = boundaries[i].0
+        let segment = line[start..end].clone()
+        start = end
+        // ICU4X can tag the final word of a dictionary run as None when
+        // its cache empties at a punctuation boundary.
+        let word_like = boundaries[i].1
+        for c in segment.chars() {
+            if dictionary_word(c) { word_like = true }
+        }
+        parts.push((segment, word_like))
+    }
+    if backward { parts = [parts[parts.len() - 1 - i].clone() for i in 0..parts.len()] }
+    let bytes: u64 = 0
+    for i in 0..parts.len() {
+        let segment = parts[i].0.clone()
+        if has_whitespace(segment) {
+            bytes += segment.len()
+            continue
+        }
+        if parts[i].1 {
+            // The run next to the cursor, up to the nearest punctuation.
+            let run: u64 = 0
+            for c in segment.chars() {
+                if punctuation(c) {
+                    if !backward { break }
+                    run = 0
+                } else {
+                    run += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+                }
+            }
+            bytes += run
+        } else {
+            bytes += segment.len()
+            for j in i + 1..parts.len() {
+                if parts[j].1 || has_whitespace(parts[j].0) { break }
+                bytes += parts[j].0.len()
+            }
+        }
+        break
+    }
+    bytes
+}
+
+priv const MARKER: str = r"\[paste #([1-9][0-9]*)((?: (?:\+[0-9]+ lines|[0-9]+ chars))?)\]"
+priv const IMAGE_MARKER: str = r"\[Image #([1-9][0-9]*)\]"
+priv const DROPPED_IMAGE_MARKER: str = r"\[image ([1-9][0-9]*)\]"
+
+/// Process-local registry of dragged/dropped local image file paths shown as
+/// compact `[image 1]` chips in the prompt editor (never deletes user files).
 pub const DROPPED_IMAGES: typo.world.CellVecStr = typo.world.EDITOR_DROPPED_IMAGES
 
-pub const DRAFT_THUMB_CACHE: typo.world.CellMapStrU83VecStr = typo.world.EDITOR_DRAFT_THUMB_CACHE
+priv fn is_image_extension(path: str) -> bool {
+    let name = ""
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { name = part.clone() }
+    }
+    if name == ".." { return false }
+    let dots = name.split(".")
+    // No dot, or only the leading one of a hidden file: no extension.
+    if dots.len() < 2 || (dots.len() == 2 && dots[0].is_empty()) { return false }
+    let ext = std.text.ascii_lower_str(dots[dots.len() - 1])
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif" || ext == "bmp"
+        || ext == "heic" || ext == "heif" || ext == "tif" || ext == "tiff"
+}
+
+priv fn unescape_dropped_path(raw: str) -> str {
+    let trimmed = typo.text.trim(raw)
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with("'") && trimmed.ends_with("'"))
+            || (trimmed.starts_with("\"") && trimmed.ends_with("\""))) {
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    let out = ""
+    let escaped = false
+    for c in trimmed.chars() {
+        if !escaped && c == '\\' {
+            escaped = true
+        } else {
+            out.push_char(c)
+            escaped = false
+        }
+    }
+    if escaped { out.push("\\") }
+    out
+}
+
+/// `std::fs::metadata`: follows links.
+priv fn metadata(path: str) -> Option<std.sys.Stat> needs { typo.Sys } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn parse_dropped_image_path(raw: str) -> Option<str> needs { typo.Sys } {
+    if raw.contains("\n") || raw.contains("\r") { return .None }
+    let trimmed = typo.text.trim(raw)
+    if trimmed.is_empty() { return .None }
+    let candidate = unescape_dropped_path(trimmed)
+    if !is_image_extension(candidate) { return .None }
+    let meta = metadata(candidate)?
+    if meta.kind is .File { .Some(candidate) } else { .None }
+}
+
+priv fn register_dropped_image_path(raw: str) -> Option<u64> needs { typo.Sys } {
+    let path = parse_dropped_image_path(raw)?
+    .Some(DROPPED_IMAGES.with { mut known =>
+        let found: u64 = 0
+        for i in 0..known.len() {
+            if found == 0 && known[i] == path { found = i + 1 }
+        }
+        if found == 0 {
+            known.push(path.clone())
+            found = known.len()
+        }
+        found
+    })
+}
+
+priv fn dropped_image_path(id: u64) -> Option<str> needs { typo.Sys } {
+    if id == 0 { return .None }
+    DROPPED_IMAGES.with { mut known => known.get_cloned(id - 1) }
+}
+
+/// Cached 24-bit half-block thumbnails keyed by `(path, backdrop_rgb)` so
+/// redrawing the prompt on every keystroke never re-decodes image files.
+pub const DRAFT_THUMB_CACHE: typo.world.CellMapStrVecStr = typo.world.EDITOR_DRAFT_THUMB_CACHE
+
+priv const DRAFT_THUMB_COLS: u64 = 16
+priv const DRAFT_THUMB_ROWS: u64 = 4
+
+pub fn cached_draft_thumbnail(path: str, bg_rgb: [u8; 3]) -> Option<Vec<str>> needs { typo.Sys } {
+    let key = "${bg_rgb[0]},${bg_rgb[1]},${bg_rgb[2]}:$path"
+    let hit = DRAFT_THUMB_CACHE.with { mut cache => cache.lookup(key) }
+    if hit is .Some(rows) { return .Some(rows.clone()) }
+    let meta = metadata(path)?
+    if !(meta.kind is .File) || meta.len == 0 || meta.len > 14 * 1024 * 1024 { return .None }
+    let bytes = (try std.sys.Fs.read(path)).ok()?
+    let img = typo.image_render.decode_rgba(bytes)?
+    let rendered = typo.image_render.render_half_block(img, DRAFT_THUMB_COLS, DRAFT_THUMB_ROWS, bg_rgb)
+    if rendered.is_empty() { return .None }
+    DRAFT_THUMB_CACHE.with { mut cache =>
+        if cache.len() >= 16 { cache = Map.new() }
+        cache.insert(key.clone(), rendered.clone())
+    }
+    .Some(rendered)
+}
+
+/// Every `[image N]`-style marker of `draft` with its number, as `(start, text, id)`.
+priv fn marker_hits(pattern: str, draft: str) -> Vec<(u64, str, u64)> needs { typo.Sys } {
+    let found: Vec<(u64, str, u64)> = []
+    for cap in typo.rx.captures_iter(typo.rx.cached_lite(pattern), draft) {
+        if cap.get(0) is .Some(m) && parse_id(cap.at(1)) is .Some(id) {
+            found.push((m.start(), m.as_str(), id))
+        }
+    }
+    found
+}
+
+priv fn parse_id(text: str) -> Option<u64> {
+    let id: Option<u64> = try std.num.parse_u64(text)
+    id
+}
+
+pub fn draft_image_refs(draft: str, freepi_mode: bool) -> Vec<(str, str)> needs { typo.Sys } {
+    if !draft.contains("[image ") && (!freepi_mode || !draft.contains("[Image #")) { return [] }
+    let found: Vec<(u64, str, str)> = []
+    if draft.contains("[image ") {
+        for hit in marker_hits(DROPPED_IMAGE_MARKER, draft) {
+            if dropped_image_path(hit.2) is .Some(path) { found.push((hit.0, hit.1.clone(), path.clone())) }
+        }
+    }
+    if freepi_mode && draft.contains("[Image #") {
+        for hit in marker_hits(IMAGE_MARKER, draft) {
+            if typo.media_file.pasted_image_path(hit.2) is .Some(path) { found.push((hit.0, hit.1.clone(), path.clone())) }
+        }
+    }
+    found.sort_by_key { item => item.0 }
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for item in found {
+        if seen.insert(item.1.clone()) { out.push((item.1.clone(), item.2.clone())) }
+    }
+    out
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count
+}
+
+/// Build compact right-aligned thumbnail card(s) pinned directly above the chat
+/// input box whenever the current prompt draft references `[image N]` or `[Image #N]`.
+priv fn render_draft_image_thumbnails(draft: str, freepi_mode: bool, width: u64, height: u64) -> Vec<str> needs { typo.Sys } {
+    let no_color = if typo.rt.var("NO_COLOR") is .Some(v) { !v.is_empty() } else { false }
+    if width < 32 || height < 14 || no_color || !typo.terminal_image.get_capabilities().true_color { return [] }
+    let refs = draft_image_refs(draft, freepi_mode)
+    if refs.is_empty() { return [] }
+    let bg_rgb = typo.canvas.image_backdrop_rgb()
+    let max_cards = std.num.clamp(std.u64.saturating_sub(width, 4) / (DRAFT_THUMB_COLS + 3), 1, 3)
+    let start = std.u64.saturating_sub(refs.len(), max_cards)
+    let cards: Vec<(u64, Vec<str>)> = []
+    for i in start..refs.len() {
+        let label = refs[i].0.clone()
+        let .Some(thumb) = cached_draft_thumbnail(refs[i].1, bg_rgb) else { continue }
+        let widest: u64 = 0
+        for r in thumb { widest = std.num.max(widest, typo.width.visible_width(r)) }
+        if thumb.is_empty() { widest = DRAFT_THUMB_COLS }
+        let inner_w = std.num.min(std.num.max(widest, char_count(label) + 3), DRAFT_THUMB_COLS)
+        let card_w = inner_w + 2
+        let card: Vec<str> = []
+        card.push(typo.canvas.border_accent("╭${std.text.repeat("─", inner_w)}╮"))
+        for row in thumb {
+            let vis = typo.width.visible_width(row)
+            let pad_l = std.u64.saturating_sub(inner_w, vis) / 2
+            let pad_r = std.u64.saturating_sub(inner_w, vis + pad_l)
+            let left = typo.canvas.border_accent("│")
+            let right = typo.canvas.border_accent("│")
+            card.push("$left${std.text.repeat(" ", pad_l)}$row${std.text.repeat(" ", pad_r)}$right")
+        }
+        let clipped_label = typo.session_picker.clipped_ellipsis(label, std.u64.saturating_sub(inner_w, 3))
+        let label_w = typo.width.visible_width(clipped_label)
+        let dashes = std.u64.saturating_sub(inner_w, label_w + 3)
+        let head = typo.canvas.border_accent("╰─")
+        let name = typo.canvas.muted(clipped_label)
+        let tail = typo.canvas.border_accent("${std.text.repeat("─", dashes)}╯")
+        card.push("$head $name $tail")
+        cards.push((card_w, move card))
+    }
+    if cards.is_empty() { return [] }
+    let max_h: u64 = 0
+    let total_w = cards.len() - 1
+    for i in 0..cards.len() {
+        max_h = std.num.max(max_h, cards[i].1.len())
+        total_w += cards[i].0
+    }
+    let left_pad = std.text.repeat(" ", std.u64.saturating_sub(width, total_w + 1))
+    let rows: Vec<str> = []
+    for r in 0..max_h {
+        let line = left_pad.clone()
+        for i in 0..cards.len() {
+            if i > 0 { line.push(" ") }
+            let offset = max_h - cards[i].1.len()
+            if r >= offset {
+                line.push(cards[i].1[r - offset])
+            } else {
+                line.push(std.text.repeat(" ", cards[i].0))
+            }
+        }
+        rows.push(line)
+    }
+    rows
+}
 
 pub struct Pastes {
     v0: Vec<str>
     v1: bool
 }
 
-pub fn Pastes.units(this: typo.editor.Pastes, text: str) -> Vec<(u64, str)> needs { typo.Sys } { typo.todo() }
+pub fn Pastes.default() -> typo.editor.Pastes { typo.editor.Pastes { v0: [], v1: false } }
 
-pub fn Pastes.snap(this: typo.editor.Pastes, text: str, pos: u64) -> u64 needs { typo.Sys } { typo.todo() }
+/// Move the registry out for undo. The FreePi paste rules stay.
+pub fn Pastes.take(mut this: typo.editor.Pastes) -> typo.editor.Pastes {
+    typo.editor.Pastes { v0: std.mem.take(mut this.v0), v1: this.v1 }
+}
 
-pub fn Pastes.motion(this: typo.editor.Pastes, text: str, back: bool, word: bool) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn Pastes.insert(mut this: typo.editor.Pastes, move text: str) -> str needs { typo.Sys } {
+    let trimmed = typo.text.trim(text)
+    let start = text.len() - typo.text.trim_start(text).len()
+    let end = typo.text.trim_end(text).len()
+    if typo.media_file.pasted_image_id_for_path(trimmed) is .Some(id) {
+        if this.v1 { return "${text[..start]}[Image #$id]${text[end..]}" }
+        return text
+    }
+    if register_dropped_image_path(trimmed) is .Some(id) { return "${text[..start]}[image $id]${text[end..]}" }
+    let lines = text.split("\n").len()
+    let chars: u64 = 0
+    for c in text.chars() { chars += if c >= 0x10000 { 2 } else { 1 } }
+    let size = if this.v1 && lines >= 4 {
+        "+$lines lines"
+    } else if this.v1 && chars > 400 {
+        "$chars chars"
+    } else if lines > 10 {
+        "+$lines lines"
+    } else if chars > 1000 {
+        "$chars chars"
+    } else {
+        return text
+    }
+    this.v0.push(move text)
+    "[paste #${this.v0.len()} $size]"
+}
+
+pub fn Pastes.prepare_paste(this: typo.editor.Pastes, text: str, before: str, after: str) -> str needs { typo.Sys } {
+    let clipboard_image = typo.media_file.pasted_image_id_for_path(typo.text.trim(text)).is_some()
+    if clipboard_image && !this.v1 { return text.clone() }
+    let dropped_image = !clipboard_image && parse_dropped_image_path(text).is_some()
+    let image = dropped_image || (this.v1 && clipboard_image)
+    if !this.v1 && !dropped_image { return text.clone() }
+    let head = typo.text.trim_start(text)
+    let windows_path = head.len() >= 3
+        && ((head.byte(0) >= 'a' && head.byte(0) <= 'z') || (head.byte(0) >= 'A' && head.byte(0) <= 'Z'))
+        && head.byte(1) == ':'
+        && (head.byte(2) == '\\' || head.byte(2) == '/')
+    if !image && (!windows_path || text.contains("\n") || text.contains("\r")) { return text.clone() }
+    let prepared = ""
+    if !before.is_empty() && !has_unicode_space(before[before.floor_char_boundary(before.len() - 1)..]) { prepared.push(" ") }
+    prepared.push(text)
+    if image && !after.is_empty() && !has_unicode_space(after[0..std.text.decode_char(after, 0).len]) { prepared.push(" ") }
+    prepared
+}
+
+/// Whether a one-character string is `char::is_whitespace`.
+priv fn has_unicode_space(c: str) -> bool { typo.text.trim(c).is_empty() }
+
+pub fn Pastes.content(this: typo.editor.Pastes, captures: typo.rx.Captures) -> Option<str> {
+    let id = parse_id(captures.at(1))?
+    if id == 0 { return .None }
+    this.v0.get_cloned(id - 1)
+}
+
+priv fn Pastes.image_path(this: typo.editor.Pastes, captures: typo.rx.Captures) -> Option<str> needs { typo.Sys } {
+    if !this.v1 { return .None }
+    let id = parse_id(captures.at(1))?
+    typo.media_file.pasted_image_path(id)
+}
+
+priv fn Pastes.dropped_image_path(this: typo.editor.Pastes, captures: typo.rx.Captures) -> Option<str> needs { typo.Sys } {
+    let id = parse_id(captures.at(1))?
+    dropped_image_path(id)
+}
+
+/// Byte ranges `(start, end)` of the markers that stand for something.
+priv fn Pastes.marker_spans(this: typo.editor.Pastes, text: str) -> Vec<(u64, u64)> needs { typo.Sys } {
+    if (this.v0.is_empty() || !text.contains("[paste #"))
+        && (!this.v1 || !text.contains("[Image #"))
+        && !text.contains("[image ") {
+        return []
+    }
+    let spans: Vec<(u64, u64)> = []
+    for c in typo.rx.captures_iter(typo.rx.cached_lite(MARKER), text) {
+        if this.content(c).is_some() && c.get(0) is .Some(m) { spans.push((m.start(), m.end())) }
+    }
+    if this.v1 {
+        for c in typo.rx.captures_iter(typo.rx.cached_lite(IMAGE_MARKER), text) {
+            if this.image_path(c).is_some() && c.get(0) is .Some(m) { spans.push((m.start(), m.end())) }
+        }
+    }
+    if text.contains("[image ") {
+        for c in typo.rx.captures_iter(typo.rx.cached_lite(DROPPED_IMAGE_MARKER), text) {
+            if this.dropped_image_path(c).is_some() && c.get(0) is .Some(m) { spans.push((m.start(), m.end())) }
+        }
+    }
+    spans.sort_by_key { span => span.0 }
+    spans
+}
+
+/// The graphemes of `text[from..to]`, at their offsets in `text`.
+priv fn push_graphemes(text: str, from: u64, to: u64, mut out: Vec<(u64, str)>) {
+    let part = text[from..to].clone()
+    let at: u64 = 0
+    while at < part.len() {
+        let end = std.text.next_grapheme(part, at)
+        out.push((from + at, part[at..end].clone()))
+        at = end
+    }
+}
+
+pub fn Pastes.units(this: typo.editor.Pastes, text: str) -> Vec<(u64, str)> needs { typo.Sys } {
+    let result: Vec<(u64, str)> = []
+    let pos: u64 = 0
+    for span in this.marker_spans(text) {
+        push_graphemes(text, pos, span.0, mut result)
+        result.push((span.0, text[span.0..span.1].clone()))
+        pos = span.1
+    }
+    push_graphemes(text, pos, text.len(), mut result)
+    result
+}
+
+pub fn Pastes.snap(this: typo.editor.Pastes, text: str, pos: u64) -> u64 needs { typo.Sys } {
+    for span in this.marker_spans(text) {
+        if span.0 < pos && pos < span.1 { return span.0 }
+    }
+    pos
+}
+
+/// The chip followed by ` (path)`. A sent message recalled from history already names the file.
+priv fn named_chip(c: typo.rx.Captures, text: str, path: str) -> str {
+    let named_path = " ($path)"
+    let named = if c.get(0) is .Some(chip) { text[chip.end()..].starts_with(named_path) } else { false }
+    let chip = c.at(0)
+    if named { chip } else { "$chip$named_path" }
+}
+
+pub fn Pastes.expand(this: typo.editor.Pastes, text: str) -> str needs { typo.Sys } {
+    let expanded = typo.rx.replace_all_with(typo.rx.cached_lite(MARKER), text) { c => this.content(c) ?? c.at(0) }
+    if this.v1 {
+        let next = typo.rx.replace_all_with(typo.rx.cached_lite(IMAGE_MARKER), expanded) { c =>
+            match this.image_path(c) {
+                .Some(path) => named_chip(c, expanded, path)
+                .None => c.at(0)
+            }
+        }
+        expanded = next
+    }
+    if expanded.contains("[image ") {
+        let next = typo.rx.replace_all_with(typo.rx.cached_lite(DROPPED_IMAGE_MARKER), expanded) { c =>
+            match this.dropped_image_path(c) {
+                .Some(path) => named_chip(c, expanded, path)
+                .None => c.at(0)
+            }
+        }
+        expanded = next
+    }
+    expanded
+}
+
+pub fn Pastes.contains_id(text: str, target: u64) -> bool needs { typo.Sys } {
+    if !text.contains("[paste #") { return false }
+    for c in typo.rx.captures_iter(typo.rx.cached_lite(MARKER), text) {
+        if parse_id(c.at(1)) is .Some(id) && id == target { return true }
+    }
+    false
+}
+
+pub fn Pastes.marker_id(marker: str) -> Option<u64> {
+    let rest = typo.text.strip_prefix(marker, "[paste #")?
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != ' ' && rest.byte(end) != ']' { end += 1 }
+    if end == rest.len() { return .None }
+    parse_id(rest[..end])
+}
+
+pub fn Pastes.renumber_after_removal(mut text: str, removed: u64) needs { typo.Sys } {
+    if text.contains("[paste #") {
+        let updated = typo.rx.replace_all_with(typo.rx.cached_lite(MARKER), text) { c =>
+            let id = parse_id(c.at(1)) ?? 0
+            if id > removed {
+                let size = c.at(2)
+                "[paste #${id - 1}$size]"
+            } else {
+                c.at(0)
+            }
+        }
+        text = updated
+    }
+}
+
+pub fn Pastes.motion(this: typo.editor.Pastes, text: str, back: bool, word: bool) -> u64 needs { typo.Sys } {
+    let plain = text.clone()
+    let spans = this.marker_spans(text)
+    if !spans.is_empty() {
+        let marker = if back { spans[spans.len() - 1] } else { spans[0] }
+        plain = if back { text[marker.1..].clone() } else { text[..marker.0].clone() }
+        if plain.is_empty() || (word && !plain.contains("\n") && all_whitespace(plain)) {
+            return plain.len() + (marker.1 - marker.0)
+        }
+    }
+    if word { return word_bytes(plain, back) }
+    if plain.is_empty() { return 0 }
+    if back { plain.len() - std.text.prev_grapheme(plain, plain.len()) } else { std.text.next_grapheme(plain, 0) }
+}
+
+priv fn all_whitespace(s: str) -> bool {
+    for c in s.chars() {
+        if !typo.ecmascript_whitespace(c) { return false }
+    }
+    true
+}
 
 /// One kill-ring entry. It owns the contents of the paste markers it holds, so a
 /// yank still works after the draft's registry was cleared or renumbered.
 pub struct Kill {
     text: str
     pastes: Vec<((u64, u64), str)>
+}
+
+pub fn Kill.new(move text: str, pastes: typo.editor.Pastes) -> typo.editor.Kill needs { typo.Sys } {
+    let found: Vec<((u64, u64), str)> = []
+    for captures in typo.rx.captures_iter(typo.rx.cached_lite(MARKER), text) {
+        if pastes.content(captures) is .Some(content) && captures.get(0) is .Some(m) {
+            found.push(((m.start(), m.end()), content.clone()))
+        }
+    }
+    typo.editor.Kill { text: move text, pastes: found }
+}
+
+pub fn Kill.append(mut this: typo.editor.Kill, move other: typo.editor.Kill) {
+    let offset = this.text.len()
+    this.text.push(other.text)
+    for item in other.pastes {
+        this.pastes.push(((item.0.0 + offset, item.0.1 + offset), item.1.clone()))
+    }
+}
+
+/// The text to insert, with its markers renumbered into `pastes`.
+pub fn Kill.restore(this: typo.editor.Kill, mut pastes: typo.editor.Pastes) -> str {
+    let restored = ""
+    let copied: u64 = 0
+    for item in this.pastes {
+        let id: u64 = 0
+        for i in 0..pastes.v0.len() {
+            if id == 0 && pastes.v0[i] == item.1 { id = i + 1 }
+        }
+        if id == 0 {
+            pastes.v0.push(item.1.clone())
+            id = pastes.v0.len()
+        }
+        // Keep the size label: everything after the id.
+        let span = item.0
+        let label = this.text[span.0..span.1].clone()
+        while label.starts_with("[paste #") { label = label[8..].clone() }
+        let digits: u64 = 0
+        while digits < label.len() && label.byte(digits) >= '0' && label.byte(digits) <= '9' { digits += 1 }
+        restored.push(this.text[copied..span.0])
+        restored.push("[paste #$id${label[digits..]}")
+        copied = span.1
+    }
+    restored.push(this.text[copied..])
+    restored
 }
 
 @derive(Eq) pub enum Action {
@@ -36,12 +558,173 @@ pub struct Kill {
     Yank(str)
 }
 
+pub fn split_editor_command(command: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let current = ""
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let token_started = false
+    for ch in command.chars() {
+        if escaped {
+            current.push_char(ch)
+            escaped = false
+            token_started = true
+            continue
+        }
+        if in_single {
+            if ch == '\'' { in_single = false } else { current.push_char(ch) }
+            continue
+        }
+        if in_double {
+            if ch == '"' { in_double = false } else if ch == '\\' { escaped = true } else { current.push_char(ch) }
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+            token_started = true
+        } else if ch == '\'' {
+            in_single = true
+            token_started = true
+        } else if ch == '"' {
+            in_double = true
+            token_started = true
+        } else {
+            let one = ""
+            one.push_char(ch)
+            if has_unicode_space(one) {
+                if token_started {
+                    args.push(std.mem.take(mut current))
+                    token_started = false
+                }
+            } else {
+                current.push_char(ch)
+                token_started = true
+            }
+        }
+    }
+    if escaped { current.push("\\") }
+    if token_started { args.push(move current) }
+    args
+}
+
+pub fn run_external_editor(command: str, path: str) -> typo.rt.ExitStatus needs { typo.Sys } fails { typo.Error } {
+    let parts = split_editor_command(command)
+    let child = typo.process_env.command(if parts.is_empty() { "" } else { parts[0].clone() })
+    for i in 1..parts.len() { child.args.push(parts[i].clone()) }
+    child.args.push(path.clone())
+    // The terminal sends Ctrl+C to the editor and to Typo. It may end the editor, not Typo and
+    // the draft in it: while the signal is watched it does not end this program.
+    provide { std.sys.Signals.Live } {
+        match try std.sys.Signals.open([std.sys.Signal.Int]) {
+            .Ok(watcher) => {
+                let status = try child.status()
+                let _ = try std.sys.Signals.close(move watcher)
+                status?
+            }
+            .Err(_) => child.status()?
+        }
+    }
+}
+
+pub fn external_edit(command: str, content: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let random = match try std.sys.Random.bytes(16) {
+        .Ok(bytes) => bytes
+        .Err(e) => fail typo.Error.new("$e")
+    }
+    // `u128::from_ne_bytes` in hex: the bytes backwards on a little-endian machine.
+    let reversed = [random[15 - i] for i in 0..16]
+    let temp = typo.rt.var("TMPDIR") ?? "/tmp"
+    let directory = std.path.join(temp, "pi-editor-${std.enc.hex_str(reversed)}")
+    if (try std.os.mkdir(directory, 0o700)) is .Err(e) { fail typo.Error.os(e.code) }
+    let result = try edit_in(directory, command, content)
+    let _ = try std.sys.Fs.remove_tree(directory)
+    result?
+}
+
+priv fn edit_in(directory: str, command: str, content: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let path = std.path.join(directory, "prompt.md")
+    if (try std.sys.write_text(path, content)) is .Err(e) { fail typo.rt.io_error(e) }
+    let out = typo.rt.stdout()
+    out.write("Launching external editor: $command\ntypo will resume when the editor exits.\n")?
+    out.flush()?
+    let status = run_external_editor(command, path)?
+    if !status.success() { fail typo.Error.new(status.display()) }
+    // A byte that is not UTF-8 costs that character, never the whole edit.
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(e) => fail typo.rt.io_error(e)
+    }
+    let text = typo.rt.lossy(bytes)
+    if text.starts_with("\u{feff}") { text = text[3..].clone() }
+    if text.ends_with("\n") { text = text[..text.len() - 1].clone() }
+    let normal = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    let clean = ""
+    for c in normal.chars() {
+        if c == '\n' || !(c < 32 || (c >= 127 && c < 160)) { clean.push_char(c) }
+    }
+    clean
+}
+
+priv fn normalize_editor_text(move text: str) -> str {
+    if text.contains("\r") || text.contains("\t") {
+        text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    } else {
+        text
+    }
+}
+
 pub enum PasteUndo {
     Truncate(u64)
     Restore(typo.editor.Pastes)
     Reinsert { index: u64, content: str }
 }
 
+/// How to undo replacing the draft `old_before` + `old_after` with `text`.
+/// Queued messages are restored in front of the draft, whose paste markers
+/// are then still on screen and keep their contents.
+priv fn replaced_pastes(text: str, old_before: str, old_after: str, mut pastes: typo.editor.Pastes) -> typo.editor.PasteUndo {
+    let draft = "$old_before$old_after"
+    if !draft.is_empty() && text.ends_with(draft) {
+        .Truncate(pastes.v0.len())
+    } else {
+        .Restore(pastes.take())
+    }
+}
+
+pub fn apply_changes(move changes: Vec<typo.events.EditorChange>, mut before: str, mut after: str, mut pastes: typo.editor.Pastes, mut undo: Vec<(str, str, typo.editor.PasteUndo)>) needs { typo.Sys } {
+    for change in move changes {
+        match move change {
+            .Set(raw) => {
+                let text = normalize_editor_text(move raw)
+                if text.starts_with(before) && text[before.len()..] == after {
+                    before.push(after)
+                    after = ""
+                    continue
+                }
+                let paste_undo = replaced_pastes(text, before, after, mut pastes)
+                let old_before = std.mem.replace(mut before, move text)
+                let old_after = std.mem.take(mut after)
+                undo.push((old_before, old_after, move paste_undo))
+            }
+            .Paste(text) => {
+                if text.is_empty() { continue }
+                undo.push((before.clone(), after.clone(), typo.editor.PasteUndo.Truncate(pastes.v0.len())))
+                let prepared = pastes.prepare_paste(text, before, after)
+                let inserted = pastes.insert(move prepared)
+                before.push(inserted)
+            }
+            .Restore { text, cursor } => {
+                let paste_undo = replaced_pastes(text, before, after, mut pastes)
+                let old_before = std.mem.replace(mut before, text[..cursor].clone())
+                let old_after = std.mem.replace(mut after, text[cursor..].clone())
+                undo.push((old_before, old_after, move paste_undo))
+            }
+        }
+    }
+}
+
+// The same editing session spans a provider turn and the idle prompt that follows.
 pub struct EditingState {
     before: str
     after: str
@@ -55,6 +738,243 @@ pub struct EditingState {
     menu: typo.editor_completion.Menu
 }
 
+pub fn EditingState.new(history_index: u64) -> typo.editor.EditingState needs { typo.Sys } {
+    typo.editor.EditingState {
+        before: "",
+        after: "",
+        pastes: Pastes.default(),
+        undo: [],
+        action: .Other,
+        preferred: .None,
+        jump_forward: .None,
+        history_draft: ("", ""),
+        history_index,
+        menu: typo.editor_completion.Menu.default(),
+    }
+}
+
+// The provider suite harness, which the tests of this module drive.
+
+pub enum SuiteCommand {
+    Set(str)
+    Padding(u64)
+    Width(u64)
+    Height(u64)
+    BorderColor(Option<(str, str)>)
+    Provider(typo.editor_completion.AutocompleteProvider)
+    Tick(u64)
+    Reset { width: u64, height: u64, padding: u64 }
+    History(str)
+    InsertText(str)
+    Observe(str)
+    ReadKey(Vec<u8>)
+}
+
+pub struct SuiteSnapshot {
+    kind: str
+    text: str
+    cursor: u64
+    expanded: str
+    rows: Vec<str>
+    autocomplete: bool
+}
+
+/// Replays the provider calls recorded from the upstream editor suite. This is
+/// a harness for the `AutocompleteProvider` seam only; production extension
+/// completion still goes through the JavaScript host RPC in `Menu::update`.
+/// Its mutable state is in shared handles, so every copy sees the same calls.
+pub struct ReplayProvider {
+    triggers: Vec<str>
+    interactions: Vec<typo.editor.ReplayInteraction>
+    consumed: Vec<typo.rt.Flag>
+    unexpected: typo.world.CellVecStr
+    /// The index of the request waiting to be cancelled, or -1.
+    pending_abort: typo.rt.Counter
+    aborts: typo.rt.Counter
+    expected_aborts: u64
+}
+
+pub enum ReplayInteraction {
+    Suggest { lines: Vec<str>, line: u64, column: u64, force: bool, result: Option<typo.json.Value>, aborted: bool }
+    Apply { lines: Vec<str>, line: u64, column: u64, item: typo.json.Value, prefix: str, result: typo.json.Value }
+    Should { lines: Vec<str>, line: u64, column: u64, result: bool }
+}
+
+priv fn replay_lines(value: typo.json.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in value.value().members() {
+        if line.as_str() is .Some(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+pub fn replay_provider(value: typo.json.Value) -> typo.editor_completion.AutocompleteProvider needs { typo.Sys } {
+    let triggers: Vec<str> = []
+    for trigger in value.at("triggers").value().members() {
+        if trigger.as_str() is .Some(text) { triggers.push(text.clone()) }
+    }
+    let interactions: Vec<typo.editor.ReplayInteraction> = []
+    for interaction in value.at("interactions").value().members() {
+        let .Some(kind) = interaction.at("kind").as_str() else { continue }
+        let lines = replay_lines(interaction.at("lines"))
+        let line = interaction.at("line").value().as_u64() ?? 0
+        let column = interaction.at("column").value().as_u64() ?? 0
+        if kind == "suggest" {
+            let result = interaction.at("result").value()
+            let kept: Option<typo.json.Value> = if result.is_object() || result.is_array() { .Some(move result) } else { .None }
+            interactions.push(typo.editor.ReplayInteraction.Suggest {
+                lines, line, column,
+                force: interaction.at("force").value().as_bool() == .Some(true),
+                result: kept,
+                aborted: interaction.at("aborted").value().as_bool() == .Some(true),
+            })
+        } else if kind == "apply" {
+            interactions.push(typo.editor.ReplayInteraction.Apply {
+                lines, line, column,
+                item: interaction.at("item").value(),
+                prefix: interaction.at("prefix").value().as_str() ?? "",
+                result: interaction.at("result").value(),
+            })
+        } else if kind == "should" {
+            interactions.push(typo.editor.ReplayInteraction.Should {
+                lines, line, column,
+                result: interaction.at("result").value().as_bool() == .Some(true),
+            })
+        }
+    }
+    let consumed = [typo.rt.Flag.new(false) for _i in 0..interactions.len()]
+    typo.editor_completion.AutocompleteProvider.Replay(typo.editor.ReplayProvider {
+        triggers,
+        interactions,
+        consumed,
+        unexpected: typo.world.CellVecStr.new([]),
+        pending_abort: typo.rt.Counter.new(-1),
+        aborts: typo.rt.Counter.new(0),
+        expected_aborts: value.at("aborts").value().as_u64() ?? 0,
+    })
+}
+
+pub fn ReplayProvider.trigger_characters(this: typo.editor.ReplayProvider) -> Vec<str> { this.triggers.clone() }
+
+pub fn ReplayProvider.should_trigger_file_completion(this: typo.editor.ReplayProvider, lines: Vec<str>, line: u64, column: u64) -> bool needs { typo.Sys } {
+    let any = false
+    for index in 0..this.interactions.len() {
+        if this.interactions[index] is .Should { lines: expected_lines, line: expected_line, column: expected_column, result } {
+            any = true
+            if !this.consumed[index].load() && expected_lines == lines && expected_line == line && expected_column == column {
+                this.consumed[index].store(true)
+                return result
+            }
+        }
+    }
+    if any {
+        this.unexpected.with { mut list => list.push("should_trigger_file_completion(${std.text.show(lines)}, $line, $column)") }
+    }
+    true
+}
+
+pub fn ReplayProvider.get_suggestions(this: typo.editor.ReplayProvider, lines: Vec<str>, line: u64, column: u64, force: bool) -> Option<typo.json.Value> needs { typo.Sys } {
+    for index in 0..this.interactions.len() {
+        if this.consumed[index].load() { continue }
+        if this.interactions[index] is .Suggest { lines: expected_lines, line: expected_line, column: expected_column, force: expected_force, result, aborted } {
+            if expected_lines == lines && expected_line == line && expected_column == column && expected_force == force {
+                if aborted {
+                    this.pending_abort.store(index.to_i64())
+                    return .None
+                }
+                this.consumed[index].store(true)
+                return result.clone()
+            }
+        }
+    }
+    this.unexpected.with { mut list => list.push("get_suggestions(${std.text.show(lines)}, $line, $column, force=$force)") }
+    .None
+}
+
+pub fn ReplayProvider.apply_completion(this: typo.editor.ReplayProvider, lines: Vec<str>, line: u64, column: u64, item: typo.json.Value, prefix: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    for index in 0..this.interactions.len() {
+        if this.consumed[index].load() { continue }
+        if this.interactions[index] is .Apply { lines: expected_lines, line: expected_line, column: expected_column, item: expected_item, prefix: expected_prefix, result } {
+            if expected_lines == lines && expected_line == line && expected_column == column && expected_item == item && expected_prefix == prefix {
+                this.consumed[index].store(true)
+                return result.clone()
+            }
+        }
+    }
+    this.unexpected.with { mut list => list.push("apply_completion(${std.text.show(lines)}, $line, $column, ${item.dump()}, ${std.text.show(prefix)})") }
+    fail typo.Error.new("unexpected autocomplete apply")
+}
+
+pub fn ReplayProvider.awaiting_abort(this: typo.editor.ReplayProvider) -> bool needs { typo.Sys } { this.pending_abort.load() >= 0 }
+
+pub fn ReplayProvider.cancel_current(this: typo.editor.ReplayProvider) needs { typo.Sys } {
+    let pending = this.pending_abort.swap(-1)
+    if pending >= 0 {
+        this.consumed[pending.to_u64()].store(true)
+        let _ = this.aborts.add(1)
+    }
+}
+
+pub fn ReplayProvider.finish(this: typo.editor.ReplayProvider) needs { typo.Sys } fails { typo.Error } {
+    let missing: Vec<str> = []
+    for index in 0..this.interactions.len() {
+        if this.consumed[index].load() { continue }
+        missing.push(match this.interactions[index] {
+            .Suggest { lines, line, column, force, result: _, aborted: _ } => "missing get_suggestions #$index(${std.text.show(lines)}, $line, $column, force=$force)"
+            .Apply { lines: _, line, column, item: _, prefix, result: _ } => "missing apply_completion #$index($line, $column, ${std.text.show(prefix)})"
+            .Should { lines: _, line, column, result: _ } => "missing should_trigger #$index($line, $column)"
+        })
+    }
+    let unexpected = this.unexpected.get()
+    let aborts = this.aborts.load()
+    let expected = this.expected_aborts
+    let abort_problem: Option<str> = if aborts != expected.to_i64() { .Some("aborts $aborts != $expected") } else { .None }
+    if !missing.is_empty() || !unexpected.is_empty() || abort_problem.is_some() {
+        let abort = match abort_problem {
+            .Some(problem) => "Some(${std.text.show(problem)})"
+            .None => "None"
+        }
+        fail typo.Error.new("missing=${std.text.show(missing)} unexpected=${std.text.show(unexpected)} abort=$abort")
+    }
+}
+
+pub struct SuiteState {
+    commands: std.VecDeque<typo.editor.SuiteCommand>
+    snapshots: Vec<typo.editor.SuiteSnapshot>
+    providers: Vec<typo.editor_completion.AutocompleteProvider>
+}
+
+pub fn SuiteState.default() -> typo.editor.SuiteState {
+    typo.editor.SuiteState { commands: std.VecDeque.new(), snapshots: [], providers: [] }
+}
+
+/// DEC synchronized output (mode 2026) brackets around each presented frame.
+pub const SYNC_BEGIN: str = "\u{1b}[?2026h"
+pub const SYNC_END: str = "\u{1b}[?2026l"
+/// Largest frame buffer kept between frames. A rare huge frame (a long
+/// transcript replay or a large image) is freed after it is sent instead of
+/// holding its allocation for the rest of the session.
+pub const PAINT_RETAIN: u64 = 1048576
+
+/// Empty `paint` for the next frame, keeping its allocation unless it grew
+/// past `PAINT_RETAIN`.
+pub fn reset_paint(mut paint: Vec<u8>) {
+    if paint.len() > PAINT_RETAIN {
+        paint = std.bytes.of_str(SYNC_BEGIN)
+    } else {
+        paint.truncate(SYNC_BEGIN.len())
+    }
+}
+
+// A live inline status would otherwise be printed at the draft's caret.
+pub fn inline_notice(event: typo.terminal.EditorEvent, live: bool, viewing: bool) -> bool {
+    !viewing && (event is .Dequeue
+        || (live && (event is .ToggleThinking || event is .ExpandTools)))
+}
+
+pub const ESC_OFFER: str = "Press Esc again to stop"
+pub const ESC_CONFIRM: typo.rt.Duration = typo.rt.Duration { ns: 5000000000 }
+
 @derive(Copy, Eq, Show) pub enum AgentEsc {
     /// Nothing to protect: Esc does what it always did.
     NoAgents
@@ -62,15 +982,44 @@ pub struct EditingState {
     Stop
 }
 
+pub fn agent_esc(mut offered: Option<typo.rt.Instant>, running: u64, now: typo.rt.Instant) -> typo.editor.AgentEsc {
+    let asked = std.mem.replace(mut offered, Option.None)
+    let recent = if asked is .Some(at) { now.since(at).ns < ESC_CONFIRM.ns } else { false }
+    if running == 0 {
+        .NoAgents
+    } else if recent {
+        .Stop
+    } else {
+        offered = .Some(now)
+        .Offer
+    }
+}
+
+/// Warnings and notices that stay above the prompt, at any window size, until the next
+/// message is sent. Global: the renderer of a running reply adds to it too.
 pub const PINNED: typo.world.CellVecStr = typo.world.EDITOR_PINNED
 
-pub fn pin_notice(text: str) needs { typo.Sys } { typo.todo() }
+priv fn notice_kind(line: str) -> str {
+    let parts = line.split(" ")
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+pub fn pin_notice(text: str) needs { typo.Sys } {
+    let added = typo.width.normalize_terminal_text(text)
+    PINNED.with { mut pinned =>
+        // A newer notice of the same kind takes the place of the last one.
+        pinned.retain { old => notice_kind(old) != notice_kind(text) }
+        pinned.push(added.clone())
+    }
+}
 
 /// The reply this warning was about is over.
-pub fn unpin_exit_notice() needs { typo.Sys } { typo.todo() }
+pub fn unpin_exit_notice() needs { typo.Sys } {
+    PINNED.with { mut pinned => pinned.retain { line => !line.starts_with("Exiting") } }
+}
 
 /// The screen now shows another conversation or another point in it.
-pub fn unpin_notices() needs { typo.Sys } { typo.todo() }
+pub fn unpin_notices() needs { typo.Sys } { PINNED.set([]) }
 
 pub struct Editor {
     markdown: Option<typo.interactive.markdown.Markdown>
@@ -149,131 +1098,1139 @@ pub struct Editor {
     /// The cursor sits at the top of a released inline turn frame whose rows
     /// are still on screen; erase them before anything is written there.
     erase_pending: bool
+    /// Set by the tests of the upstream editor suite.
+    suite: Option<typo.editor.SuiteState>
 }
 
-pub fn Editor.open(move mode: typo.terminal.Mode) -> typo.editor.Editor needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// What leaving now would stop.
+priv fn Editor.running_work(this: typo.editor.Editor) -> Option<str> needs { typo.Sys } {
+    let agents: u64 = 0
+    if this.subagents is .Some(manager) { agents = manager.running_agents() }
+    typo.interactive.running_work(agents, typo.background_shells.manager().running_count())
+}
 
-pub fn Editor.query_terminal_colors(mut this: typo.editor.Editor) fails { typo.Error } { typo.todo() }
+priv fn starts_command(source: str) -> bool { source.starts_with("/") || source.starts_with("!") }
 
-pub fn Editor.wait_for_terminal_colors(mut this: typo.editor.Editor) fails { typo.Error } { typo.todo() }
+priv fn opens_overlay(cmd: str) -> bool {
+    cmd == "/settings" || cmd == "/model" || cmd == "/theme" || cmd == "/panel" || cmd == "/tasks"
+        || cmd == "/subagents" || cmd == "/scoped-models" || cmd == "/favorites" || cmd == "/favourites"
+        || cmd == "/resume" || cmd == "/tree" || cmd == "/fork" || cmd == "/thinking" || cmd == "/trust"
+        || cmd == "/provider" || cmd == "/setup" || cmd == "/login" || cmd == "/logout" || cmd == "/peers"
+}
 
-pub fn Editor.set_padding_x(mut this: typo.editor.Editor, padding_x: u64) needs { typo.Sys } { typo.todo() }
+/// `frame.clear(&mut self.term.output)`.
+priv fn Editor.clear_frame(mut this: typo.editor.Editor, frame: typo.editor_layout.Frame) needs { typo.Sys } fails { typo.Error } {
+    let out = this.term.output.writer()
+    frame.clear(mut out)?
+    out.flush()?
+}
 
-pub fn Editor.set_bottom_margin(mut this: typo.editor.Editor, bottom_margin: u64) needs { typo.Sys } { typo.todo() }
+/// Clears the frame and echoes the rendered message in its place.
+priv fn Editor.echo_prompt(mut this: typo.editor.Editor, frame: typo.editor_layout.Frame, rendered: str) needs { typo.Sys } fails { typo.Error } {
+    this.clear_frame(frame)?
+    this.term.output.write_str("$rendered\n")?
+}
 
-pub fn Editor.set_subagents(mut this: typo.editor.Editor, move subagents: typo.subagent.SubagentManager) { typo.todo() }
+priv fn Editor.finish_prompt(mut this: typo.editor.Editor, frame: typo.editor_layout.Frame, source: str) needs { typo.Sys } fails { typo.Error } {
+    if this.dialog.is_some() { return }
+    if this.turn.is_some() {
+        // A live turn renders the queued message in its own rows. Printing
+        // the prompt here would duplicate the injected user message.
+        this.clear_frame(frame)?
+        return
+    }
+    if this.viewport.is_some() && !starts_command(source) {
+        // The turn repaints every row. Until it starts, a question about this message
+        // may open, and the prompt area must not disappear behind it.
+        return
+    }
+    if this.markdown is .Some(markdown) && !starts_command(source) {
+        let rendered = markdown.render(source, typo.interactive.terminal_width(), "user", false)
+        this.echo_prompt(frame, rendered)?
+        return
+    }
+    // Clear the editor frame before opening an interactive overlay slash
+    // command. Inline, closing the overlay would otherwise leave a stale
+    // bordered `/settings` box in scrollback; fullscreen, the submitted
+    // `/model` text and its cursor would stay visible under the dialog.
+    let words = typo.text.words(source)
+    let cmd = if words.is_empty() { "" } else { words[0].clone() }
+    if opens_overlay(cmd) {
+        this.clear_frame(frame)?
+        return
+    }
+    // Other slash commands and `!` commands echo as a `❯` line like prompts, instead of
+    // leaving the editor frame (and its cursor block) behind in scrollback.
+    if this.markdown is .Some(markdown) && starts_command(source) && !this.term.is_fullscreen() {
+        let rendered = markdown.render(typo.text.trim(source), typo.interactive.terminal_width(), "user", false)
+        this.echo_prompt(frame, rendered)?
+        return
+    }
+    let out = this.term.output.writer()
+    frame.finish(mut out)?
+    out.flush()?
+}
 
-pub fn Editor.set_aside(mut this: typo.editor.Editor, move aside: typo.aside.AsideManager) { typo.todo() }
+/// `read_dialog`'s draft, in the shared modal box.
+priv fn Editor.draw_dialog(mut this: typo.editor.Editor, dialog: (str, str, bool), text: str, cursor: u64, pastes: typo.editor.Pastes) needs { typo.Sys } fails { typo.Error } {
+    let title = dialog.0.clone()
+    let description = dialog.1.clone()
+    let single = dialog.2
+    let layout = typo.modal.Layout.of(this.term)
+    let w = layout.width
+    let draft = typo.editor_layout.Layout.new(text, cursor, std.num.max(std.u64.saturating_sub(w, 3), 1), pastes)
+    let ranges = draft.row_ranges()
+    let upto: u64 = 0
+    while upto < ranges.len() && ranges[upto].0 <= cursor { upto += 1 }
+    let current = std.u64.saturating_sub(upto, 1)
+    let rows: Vec<str> = []
+    if typo.width.visible_width(title) + 2 > w {
+        rows = typo.modal.text(title, w) { s => typo.session_picker.plain(s) }
+    }
+    for row in (typo.modal.text(description, w) { s => typo.canvas.muted(s) }) { rows.push(row.clone()) }
+    // A multi-line editor keeps a few rows, so the box does not grow with every line.
+    // They give way to the description, down to two.
+    let reserved: u64 = if single { 1 } else { std.num.clamp(std.u64.saturating_sub(layout.rows, rows.len() + 1), 2, 6) }
+    let room = std.u64.saturating_sub(layout.rows, reserved + 1)
+    if rows.len() > room {
+        rows.truncate(std.u64.saturating_sub(room, 1))
+        if room > 0 { rows.push(typo.canvas.muted("…")) }
+    }
+    if !rows.is_empty() { rows.push("") }
+    let above = rows.len()
+    let height = std.num.max(std.u64.saturating_sub(layout.rows, above), 1)
+    let start = std.u64.saturating_sub(current + 1, height)
+    for i in start..std.num.min(ranges.len(), start + height) {
+        let range = ranges[i]
+        let source = text[range.0..range.1].clone()
+        let line = if i == current {
+            let at = std.num.min(std.u64.saturating_sub(cursor, range.0), source.len())
+            let end = std.num.min(at + pastes.motion(text[cursor..], false, false), source.len())
+            let under = typo.editor_layout.drawable(source[at..end])
+            if under.is_empty() { under = " " }
+            "${typo.editor_layout.drawable(source[..at])}\u{1b}[7m$under\u{1b}[27m${typo.editor_layout.drawable(source[end..])}"
+        } else {
+            typo.editor_layout.drawable(source)
+        }
+        let prompt = if i == 0 { typo.canvas.accent("> ") } else { "  " }
+        rows.push("$prompt$line")
+    }
+    let verb = if title == "Report a bug" { "next" } else { "save" }
+    let hint = this.term.selection_hint(verb, false)
+    if !single {
+        // Arrows, Enter, other keys, Esc.
+        let longer = if typo.text.split_once(hint, "   ") is .Some(halves) {
+            "${halves.0}   Shift+Enter new line   ${halves.1}"
+        } else {
+            hint.clone()
+        }
+        if typo.width.visible_width(longer) <= w { hint = longer }
+    }
+    let modal = typo.modal.Modal.new(title.clone())
+    modal.min_rows = above + reserved
+    modal.rows = rows
+    modal.hint = hint
+    modal.draw(mut this.term)?
+}
+
+priv fn default_catalog() -> typo.editor_completion.Catalog needs { typo.Sys } {
+    typo.editor_completion.Catalog {
+        entries: [],
+        immediate: [],
+        limit: 0,
+        cwd: "",
+        registry: .None,
+        scoped: [],
+        thinking: [],
+        agents: [],
+        coordinators: [],
+        models: typo.world.CellOptionVecTypoJsonValue.new(Option.None),
+        login: typo.world.CellOptionVecStrStrStr.new(Option.None),
+    }
+}
+
+priv fn default_widgets() -> typo.editor_layout.Widgets {
+    typo.editor_layout.Widgets { suggestions: [], editor: .None, editor_cursor: .None, above: [], below: [] }
+}
+
+priv fn default_frame() -> typo.editor_layout.Frame {
+    typo.editor_layout.Frame { cursor_row: 0, rows: 0, width: 0, above: [], col: 0 }
+}
+
+priv fn default_display() -> typo.interactive.transcript.Display {
+    typo.interactive.transcript.Display { expanded: false, hidden_label: .None, freepi: false, endpoint: .None, attempts: 0, pins_notices: false }
+}
+
+priv fn Editor.with_terminal(move term: typo.terminal.Terminal, move suite: Option<typo.editor.SuiteState>) -> typo.editor.Editor needs { typo.Sys } {
+    typo.editor.Editor {
+        term: move term,
+        dialog: .None,
+        commands: default_catalog(),
+        markdown: .None,
+        turn: .None,
+        continued_input: .None,
+        binary_watch: typo.hot_reload.dev_reload_watch(),
+        room_notices: [],
+        room_prompt: .None,
+        exe_fingerprint: typo.hot_reload.BinaryFingerprint.capture_current(),
+        update_notified: false,
+        submitted_follow_up: false,
+        widget_host: .None,
+        widget_revision: 0,
+        shown_working: 0,
+        completion_pending: false,
+        header_changed: false,
+        last_display: default_display(),
+        last_input: typo.rt.Instant.now(),
+        widget_data: typo.json.Value.Null,
+        footer: .None,
+        widgets: default_widgets(),
+        freepi_ad_hovered: false,
+        freepi_ad_rows: .None,
+        freepi_ui_revision: 0,
+        media_images: typo.interactive.transcript.Images.default(),
+        freepi_mode: false,
+        viewport: .None,
+        viewport_pending: false,
+        scrollbar: .Auto,
+        scrollbar_styles: typo.editor_viewport.ScrollbarStyles { track: "", thumb: "", indicator: "" },
+        search_styles: typo.editor_viewport.SearchStyles.default(),
+        history: std.VecDeque.new(),
+        padding_x: 0,
+        bottom_margin: 0,
+        show_hardware_cursor: false,
+        copy_on_select: true,
+        wheel: typo.wheel_scroll.WheelScrollAccelerator.new(typo.wheel_scroll.WheelScrollLines.default()),
+        kills: [],
+        last_interrupt: .None,
+        last_empty_escape: .None,
+        stop_agents_offered: .None,
+        held_lines: [],
+        scroll: 0,
+        drawn_draft: "",
+        border_color: .None,
+        autocomplete_provider: .None,
+        subagents: .None,
+        aside: .None,
+        todos: .None,
+        goal: .None,
+        crons: .None,
+        last_subagent_fp: (0, 0, 0, 0),
+        next_subagent_frame: typo.rt.Instant.now(),
+        paint: std.bytes.of_str(SYNC_BEGIN),
+        staging: false,
+        erase_pending: false,
+        suite: move suite,
+    }
+}
+
+pub fn Editor.open(move mode: typo.terminal.Mode) -> typo.editor.Editor needs { typo.Sys } fails { typo.Error } {
+    Editor.with_terminal(typo.terminal.Terminal.open(move mode)?, Option.None)
+}
+
+pub fn Editor.query_terminal_colors(mut this: typo.editor.Editor) needs { typo.Sys } fails { typo.Error } { this.term.query_terminal_colors()? }
+
+pub fn Editor.wait_for_terminal_colors(mut this: typo.editor.Editor) needs { typo.Sys } fails { typo.Error } { this.term.wait_for_terminal_colors()? }
+
+pub fn Editor.for_suite(move term: typo.terminal.Terminal) -> typo.editor.Editor needs { typo.Sys } {
+    Editor.with_terminal(move term, Option.Some(SuiteState.default()))
+}
+
+pub fn Editor.set_padding_x(mut this: typo.editor.Editor, padding_x: u64) needs { typo.Sys } {
+    if this.padding_x != padding_x {
+        this.padding_x = padding_x
+        this.rebuild_widgets()
+    }
+}
+
+pub fn Editor.set_bottom_margin(mut this: typo.editor.Editor, bottom_margin: u64) needs { typo.Sys } {
+    if this.bottom_margin != bottom_margin {
+        this.bottom_margin = bottom_margin
+        this.rebuild_widgets()
+        if this.term.is_fullscreen() { this.viewport_pending = true }
+    }
+}
+
+pub fn Editor.set_subagents(mut this: typo.editor.Editor, move subagents: typo.subagent.SubagentManager) { this.subagents = .Some(move subagents) }
+
+pub fn Editor.set_aside(mut this: typo.editor.Editor, move aside: typo.aside.AsideManager) { this.aside = .Some(move aside) }
 
 /// End the goal at once (`/goal clear` typed during a run). False if none was set.
-pub fn Editor.clear_goal(this: typo.editor.Editor) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Editor.clear_goal(this: typo.editor.Editor) -> bool needs { typo.Sys } {
+    if this.todos is .Some(todos) && this.goal is .Some(goal) { return typo.tasks_loop.cancel_goal(todos, goal) }
+    false
+}
 
-pub fn Editor.footer_cost(this: typo.editor.Editor) -> Option<f64> needs { typo.Sys } { typo.todo() }
+pub fn Editor.footer_cost(this: typo.editor.Editor) -> Option<f64> needs { typo.Sys } {
+    if this.footer is .Some(footer) { .Some(footer.cost()) } else { .None }
+}
 
-pub fn Editor.set_tasks_and_crons(mut this: typo.editor.Editor, move todos: typo.world.CellTasksLoopTodoList, move goal: typo.world.CellOptionTypoTasksLoopGoalState, move crons: typo.world.CellTasksLoopCronScheduler) { typo.todo() }
+pub fn Editor.set_tasks_and_crons(mut this: typo.editor.Editor, move todos: typo.world.CellTasksLoopTodoList, move goal: typo.world.CellOptionTypoTasksLoopGoalState, move crons: typo.world.CellTasksLoopCronScheduler) {
+    this.todos = .Some(todos)
+    this.goal = .Some(goal)
+    this.crons = .Some(crons)
+}
 
 /// Install the completion source used by the prompt. Passing a new
 /// provider cancels the current request and replaces any custom trigger
 /// characters, matching the component API.
-pub fn Editor.set_autocomplete_provider(mut this: typo.editor.Editor, move provider: typo.editor_completion.AutocompleteProvider) needs { typo.Sys } { typo.todo() }
+pub fn Editor.set_autocomplete_provider(mut this: typo.editor.Editor, move provider: typo.editor_completion.AutocompleteProvider) needs { typo.Sys } {
+    this.autocomplete_provider = .Some(provider.clone())
+    let continued = std.mem.replace(mut this.continued_input, Option.None)
+    if move continued is .Some(state) {
+        state.menu.set_provider(provider.clone())
+        this.continued_input = .Some(move state)
+    }
+    let taken = std.mem.replace(mut this.suite, Option.None)
+    if move taken is .Some(suite) {
+        suite.providers.push(move provider)
+        this.suite = .Some(move suite)
+    }
+}
 
 /// Attach (or detach) the live-turn hooks that let a running model turn
 /// keep the prompt interactive.
-pub fn Editor.set_turn(mut this: typo.editor.Editor, move turn: Option<typo.turn_input.Hooks>) { typo.todo() }
+pub fn Editor.set_turn(mut this: typo.editor.Editor, move turn: Option<typo.turn_input.Hooks>) {
+    // Also at the idle prompt: a background agent's approval takes the keys there.
+    this.term.live_reader = true
+    this.turn = move turn
+    this.submitted_follow_up = false
+}
 
-pub fn Editor.finish_turn_input(mut this: typo.editor.Editor, mut draft: typo.events.Draft, move queued: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.finish_turn_input(mut this: typo.editor.Editor, mut draft: typo.events.Draft, move queued: str) needs { typo.Sys } {
+    let taken = std.mem.replace(mut this.continued_input, Option.None)
+    let state = match move taken {
+        .Some(state) => state
+        .None => EditingState.new(this.history.len())
+    }
+    state.pastes.v1 = this.freepi_mode
+    apply_changes(std.mem.take(mut draft.changes), mut state.before, mut state.after, mut state.pastes, mut state.undo)
+    if !queued.is_empty() {
+        let current = "${state.before}${state.after}"
+        let combined = typo.turn_input.restored_editor_text(move queued, current)
+        apply_changes([typo.events.EditorChange.Set(combined)], mut state.before, mut state.after, mut state.pastes, mut state.undo)
+        this.scroll = 0
+        state.menu.dismiss()
+        state.action = .Other
+    }
+    draft.before = state.pastes.expand(state.before)
+    draft.after = state.pastes.expand(state.after)
+    this.continued_input = .Some(move state)
+}
 
-pub fn Editor.turn_key_label(this: typo.editor.Editor, move key: typo.terminal.Key, fallback: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn Editor.turn_key_label(this: typo.editor.Editor, move key: typo.terminal.Key, fallback: str) -> str needs { typo.Sys } {
+    this.term.key_label(move key, fallback)
+}
+
+/// Place finished lines from a live turn. A fullscreen transcript view owns
+/// the screen, so they join it and survive repaints, scrolling and
+/// selection. Otherwise they join the frame being drawn, ahead of the prompt.
+priv fn Editor.write_turn_output(mut this: typo.editor.Editor, bytes: Vec<u8>) needs { typo.Sys } {
+    if bytes.is_empty() { return }
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        viewport.append(typo.rt.lossy(bytes))
+        this.viewport_pending = true
+        this.viewport = .Some(move viewport)
+    } else {
+        this.take_erase()
+        this.paint.append_cloned(bytes)
+    }
+}
+
+/// The frame buffer as a writer, for the layout and the view; `keep_paint` takes it back.
+priv fn Editor.paint_writer(mut this: typo.editor.Editor) -> typo.rt.Writer {
+    typo.rt.Writer { sink: .Memory, buf: std.mem.take(mut this.paint) }
+}
+
+priv fn Editor.keep_paint(mut this: typo.editor.Editor, move out: typo.rt.Writer) {
+    this.paint = std.mem.take(mut out.buf)
+}
+
+/// `viewport.draw(self.term.width, height, None, &mut self.paint)`; false without a view.
+priv fn Editor.draw_viewport(mut this: typo.editor.Editor, height: u64) -> bool needs { typo.Sys } fails { typo.Error } {
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        let out = this.paint_writer()
+        let drawn = try viewport.draw(this.term.width, height, Option.None, mut out)
+        this.keep_paint(move out)
+        this.viewport = .Some(move viewport)
+        return drawn?
+    }
+    false
+}
+
+/// Send the drawn frame in one write, wrapped in DEC synchronized output
+/// (`?2026h` … `?2026l`), so the terminal never shows an erased prompt or
+/// transcript before its repaint. Terminals without the mode ignore it.
+/// `paint` always starts with `SYNC_BEGIN`; an empty frame is not sent.
+/// While `staging`, the frame is kept for the prompt draw that follows.
+priv fn Editor.present(mut this: typo.editor.Editor) needs { typo.Sys } fails { typo.Error } {
+    if this.staging { return }
+    if this.paint.len() <= SYNC_BEGIN.len() { return }
+    if typo.modal.take_stale() {
+        // A dialog is still on screen: clear it inside this frame, not before it.
+        let frame = this.paint.slice(0, SYNC_BEGIN.len())
+        frame.append_cloned(std.bytes.of_str(typo.canvas.clear_screen_seq()))
+        frame.append_cloned(this.paint.slice(SYNC_BEGIN.len(), this.paint.len()))
+        this.paint = frame
+    }
+    this.paint.append_cloned(std.bytes.of_str(SYNC_END))
+    let result = try this.term.output.write_all(this.paint)
+    reset_paint(mut this.paint)
+    let failed = result.is_err()
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        // Some callers log and ignore this error, so repaint the whole view
+        // next time, re-sending any image the lost frame carried.
+        if failed { viewport.presentation_failed() } else { viewport.presentation_succeeded() }
+        this.viewport = .Some(move viewport)
+    }
+    // Best effort: a partly written frame must not leave the terminal holding its display.
+    if failed { let _ = try this.term.output.write_str(SYNC_END) }
+    result?
+}
 
 /// Publish the last transcript update before the terminal progress indicator
 /// clears. The editor will lay out the idle prompt on its next read.
-pub fn Editor.finish_turn_output(mut this: typo.editor.Editor, turn: typo.turn_input.Hooks) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Editor.finish_turn_output(mut this: typo.editor.Editor, turn: typo.turn_input.Hooks) needs { typo.Sys } fails { typo.Error } {
+    this.apply_turn_output(turn, true)
+    if this.viewport is .Some(viewport) {
+        let height = viewport.height()
+        let _ = this.draw_viewport(height)?
+    }
+    this.present()?
+}
+
+priv fn Editor.apply_turn_output(mut this: typo.editor.Editor, turn: typo.turn_input.Hooks, finish: bool) needs { typo.Sys } {
+    typo.interactive.transcript.VIEWPORT_ACTIVE.store(this.viewport.is_some())
+    let (rewind, output) = turn.take_output(this.viewport.is_some(), finish)
+    if rewind > 0 {
+        let taken = std.mem.replace(mut this.viewport, Option.None)
+        if move taken is .Some(viewport) {
+            viewport.rewind_output(rewind)
+            this.viewport = .Some(move viewport)
+        }
+    }
+    this.write_turn_output(output)
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        for note in turn.take_notes() { viewport.remember_note(note) }
+        if finish {
+            if viewport.clear_live_tail() { this.viewport_pending = true }
+        } else {
+            let tail = turn.live_tail_text()
+            if viewport.set_live_tail(tail) { this.viewport_pending = true }
+        }
+        this.viewport = .Some(move viewport)
+    }
+}
 
 /// The echo printed on submit lies outside the transcript view, so give the
 /// view its own copy of the prompt that starts a turn.
-pub fn Editor.show_turn_prompt(mut this: typo.editor.Editor, source: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.show_turn_prompt(mut this: typo.editor.Editor, source: str) needs { typo.Sys } {
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        if this.markdown is .Some(markdown) {
+            viewport.append_prompt(markdown.render(source, typo.interactive.terminal_width(), "user", false))
+        } else {
+            viewport.append_prompt(source)
+        }
+        this.viewport = .Some(move viewport)
+        this.viewport_pending = true
+    }
+}
 
 /// Report a failure that happened outside the turn's own output.
-pub fn Editor.show_turn_error(mut this: typo.editor.Editor, error: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.show_turn_error(mut this: typo.editor.Editor, error: str) needs { typo.Sys } {
+    typo.interactive.tool_rows.interrupt()
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        viewport.append(error)
+        this.viewport_pending = true
+        this.viewport = .Some(move viewport)
+    } else {
+        this.flush_erase()
+        std.sys.Stdio.eprintln(error)
+    }
+}
 
 /// Esc never stops running agents at once: the first press says what a second
 /// one would do, and leaves the turn running.
-pub fn Editor.escape_agents(mut this: typo.editor.Editor) -> typo.editor.AgentEsc needs { typo.Sys } { typo.todo() }
+pub fn Editor.escape_agents(mut this: typo.editor.Editor) -> typo.editor.AgentEsc needs { typo.Sys } {
+    let .Some(manager) = this.subagents else { return .NoAgents }
+    let subagents = manager.clone()
+    let running = subagents.running_agents()
+    let answer = agent_esc(mut this.stop_agents_offered, running, typo.rt.Instant.now())
+    let agents = if running == 1 { "agent" } else { "agents" }
+    match answer {
+        .NoAgents => {}
+        .Offer => this.show_status_replacing(ESC_OFFER, "$ESC_OFFER $running $agents")
+        .Stop => {
+            let _ = typo.rt.spawn(typo.jobs.Job.AbortSubagents(move subagents))
+            this.show_status_replacing(ESC_OFFER, "Stopped $running $agents")
+        }
+    }
+    answer
+}
 
-pub fn Editor.show_dequeue_status(mut this: typo.editor.Editor, count: u64) needs { typo.Sys } { typo.todo() }
+/// The offer must not outlive the time in which a second Esc would act on it.
+priv fn Editor.withdraw_stop_offer(mut this: typo.editor.Editor) needs { typo.Sys } {
+    let offered = std.mem.replace(mut this.stop_agents_offered, Option.None)
+    if offered.is_some() { this.drop_status(ESC_OFFER) }
+}
+
+pub fn Editor.show_dequeue_status(mut this: typo.editor.Editor, count: u64) needs { typo.Sys } {
+    if count == 0 {
+        this.show_status("No queued messages to restore")
+    } else if count == 1 {
+        this.show_status("Restored 1 queued message to editor")
+    } else {
+        this.show_status("Restored $count queued messages to editor")
+    }
+}
 
 /// Append a status line to the transcript, like upstream `showStatus`, so a
 /// repaint cannot erase it. Inline mode prints it, where terminal scrollback
 /// already keeps it above the next prompt.
 /// Take back a notice that no longer holds. Inline output is already in the scrollback.
-pub fn Editor.drop_status(mut this: typo.editor.Editor, marker: str) { typo.todo() }
+pub fn Editor.drop_status(mut this: typo.editor.Editor, marker: str) needs { typo.Sys } {
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        viewport.drop_status(marker)
+        this.viewport_pending = true
+        this.viewport = .Some(move viewport)
+    }
+}
 
-pub fn Editor.show_status(mut this: typo.editor.Editor, text: str) needs { typo.Sys } { typo.todo() }
+/// `text` dimmed, unless it brings its own colours.
+priv fn Editor.dimmed(this: typo.editor.Editor, text: str) -> str needs { typo.Sys } {
+    if text.contains("\u{1b}") { return text.clone() }
+    if this.markdown is .Some(markdown) { markdown.paint("dim", text) } else { text.clone() }
+}
+
+pub fn Editor.show_status(mut this: typo.editor.Editor, text: str) needs { typo.Sys } {
+    typo.interactive.tool_rows.interrupt()
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        let styled = this.dimmed(text)
+        let note = if styled.contains(typo.interactive.HELP_MARK) || styled.contains(typo.interactive.TIP_MARK) {
+            " $styled"
+        } else {
+            "${typo.interactive.NOTE_MARK}$styled"
+        }
+        viewport.append_note("\n$note\n")
+        this.viewport_pending = true
+        this.viewport = .Some(move viewport)
+    } else {
+        this.print_line(typo.interactive.notice_block(text))
+    }
+}
+
+/// `show_status` while the prompt waits for a key. Inline, a line printed at once would push
+/// the drawn rows down and leave the first one behind, so the next draw prints it.
+priv fn Editor.show_status_later(mut this: typo.editor.Editor, text: str) needs { typo.Sys } {
+    if this.viewport.is_some() {
+        this.show_status(text)
+    } else {
+        this.held_lines.push(typo.interactive.notice_block(text))
+    }
+}
 
 /// Like `show_status`, but replaces the trailing status line in-place when
 /// it already matches `marker` (e.g. repeated `Shift+Tab` thinking cycles).
-pub fn Editor.show_status_replacing(mut this: typo.editor.Editor, marker: str, text: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.show_status_replacing(mut this: typo.editor.Editor, marker: str, text: str) needs { typo.Sys } {
+    typo.interactive.tool_rows.interrupt()
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        let line = this.dimmed(text)
+        viewport.replace_or_append_status(marker, "\n${typo.interactive.NOTE_MARK}$line\n")
+        this.viewport_pending = true
+        this.viewport = .Some(move viewport)
+    } else {
+        this.print_line(text)
+    }
+}
 
 /// Print a line through the frame buffer, so inline output from an app
 /// event lands after the transcript it follows and before the prompt
 /// redrawn below it, all in one frame.
 /// With no staged frame and no pending erase it prints directly.
-pub fn Editor.print_line(mut this: typo.editor.Editor, text: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.print_line(mut this: typo.editor.Editor, text: str) needs { typo.Sys } {
+    typo.interactive.tool_rows.interrupt()
+    if !this.staging && !this.erase_pending {
+        let out = typo.rt.stdout()
+        let _ = try out.write("$text\n")
+        let _ = try out.flush()
+        return
+    }
+    this.queue_line(text)
+    let _ = try this.present()
+}
 
 /// Include inline output in the next prompt draw, without an erase-only frame.
-pub fn Editor.queue_line(mut this: typo.editor.Editor, text: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.queue_line(mut this: typo.editor.Editor, text: str) needs { typo.Sys } {
+    this.take_erase()
+    this.paint.append_cloned(std.bytes.of_str("$text\n"))
+}
 
 /// Print an app event's error to stderr after sending the frame drawn so
 /// far, so the error follows the erase and transcript it came after.
-pub fn Editor.print_error(mut this: typo.editor.Editor, text: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.print_error(mut this: typo.editor.Editor, text: str) needs { typo.Sys } {
+    let staging = std.mem.replace(mut this.staging, false)
+    this.take_erase()
+    let _ = try this.present()
+    this.staging = staging
+    std.sys.Stdio.eprintln(text)
+}
 
-pub fn Editor.has_viewport(this: typo.editor.Editor) -> bool { typo.todo() }
+pub fn Editor.has_viewport(this: typo.editor.Editor) -> bool { this.viewport.is_some() }
+
+/// Hand back a live turn's prompt frame as the turn ends, without sending
+/// a frame that only erases the prompt: the cursor just returns to the
+/// frame's top. Inline, the old rows are erased from there only when
+/// something is written over them (the turn's last lines, a status or
+/// error line); otherwise the next prompt draw erases and redraws them in
+/// one frame. A transcript view repaints its own rows.
+priv fn Editor.release_turn_frame(mut this: typo.editor.Editor, frame: typo.editor_layout.Frame) needs { typo.Sys } fails { typo.Error } {
+    let out = this.paint_writer()
+    let moved = try frame.move_to_top(mut out)
+    this.keep_paint(move out)
+    moved?
+    this.erase_pending = this.viewport.is_none()
+}
+
+/// Erase a released turn frame's rows before writing over them.
+priv fn Editor.take_erase(mut this: typo.editor.Editor) {
+    if std.mem.replace(mut this.erase_pending, false) {
+        this.paint.append_cloned(std.bytes.of_str("\u{1b}[J"))
+    }
+}
 
 /// Send a pending erase before a line printed outside the frame buffer.
-pub fn Editor.flush_erase(mut this: typo.editor.Editor) needs { typo.Sys } { typo.todo() }
+pub fn Editor.flush_erase(mut this: typo.editor.Editor) needs { typo.Sys } {
+    if this.erase_pending {
+        this.take_erase()
+        let _ = try this.present()
+    }
+}
+
+/// Move the turn's pending lines above the prompt frame. Returns whether the
+/// transcript view received them and needs to be drawn.
+priv fn Editor.absorb_turn_output(mut this: typo.editor.Editor, mut frame: typo.editor_layout.Frame) -> bool needs { typo.Sys } fails { typo.Error } {
+    let turn = match this.turn {
+        .Some(turn) => turn.clone()
+        .None => return false
+    }
+    if !turn.needs_flush() { return false }
+    let viewing = this.viewport.is_some()
+    if !viewing {
+        frame.narrowed(this.term.width)
+        let out = this.paint_writer()
+        let cleared = try frame.clear(mut out)
+        this.keep_paint(move out)
+        cleared?
+    }
+    this.apply_turn_output(turn, false)
+    if !viewing { frame = default_frame() }
+    viewing
+}
+
+/// Rows the live turn owns above the prompt: the unterminated streamed
+/// line, the working line, and the pending message queue. When idle, also
+/// displays Kimi's graphical subagent panel if background subagents are
+/// running or have recently completed.
+priv fn Editor.turn_rows(this: typo.editor.Editor, width: u64, height: u64) -> Vec<str> needs { typo.Sys } {
+    let rows = this.turn_work_rows(width, height)
+    // Below the reply and the working line, so it does not scroll away.
+    for notice in PINNED.get() {
+        rows.push("")
+        for line in typo.wrap.wrap_text_with_ansi(notice, std.num.max(std.u64.saturating_sub(width, 2), 1)) {
+            rows.push(" ${typo.canvas.warning(line)}")
+        }
+    }
+    for row in render_draft_image_thumbnails(this.drawn_draft, this.freepi_mode, width, height) { rows.push(row.clone()) }
+    rows
+}
+
+priv fn Editor.turn_work_rows(this: typo.editor.Editor, width: u64, height: u64) -> Vec<str> needs { typo.Sys } {
+    let rows: Vec<str> = []
+    if this.todos is .Some(todos) {
+        let lines = todos.with { mut list =>
+            let goal: Option<typo.tasks_loop.GoalState> = Option.None
+            if this.goal is .Some(cell) { goal = cell.get() }
+            list.panel_lines(move goal)
+        }
+        for line in lines { rows.push(typo.editor_layout.status_line(line, width)) }
+    }
+    if this.turn is .Some(turn) {
+        for row in turn.rows_for(width, height, this.viewport.is_none()) { rows.push(row.clone()) }
+        return rows
+    }
+    if this.aside is .Some(aside) {
+        let _ = aside.take_dirty()
+        for row in aside.render_panel_lines(width) { rows.push(typo.editor_layout.status_line(row, width)) }
+    }
+    if this.subagents is .Some(subagents) {
+        let records = subagents.live_panel_records()
+        for row in typo.interactive.tasks.render_live_panel(records, width, true) {
+            rows.push(typo.editor_layout.status_line(row, width))
+        }
+    }
+    rows
+}
+
+/// Draw the prompt frame, keeping a live turn's rows and streamed output in
+/// the right order: streamed lines first, then the turn rows, then the
+/// prompt and its widgets.
+priv fn Editor.draw_draft(mut this: typo.editor.Editor, text: str, cursor: u64, pastes: typo.editor.Pastes, mut frame: typo.editor_layout.Frame, widgets: Option<typo.editor_layout.Widgets>) needs { typo.Sys } fails { typo.Error } {
+    if this.dialog is .Some(open) {
+        let dialog = open.clone()
+        this.draw_dialog(dialog, text, cursor, pastes)?
+        return
+    }
+    typo.session_picker.DRAFT_HELD.store(!text.is_empty())
+    this.drawn_draft = text.clone()
+    let width = this.layout_width()
+    if this.absorb_turn_output(mut frame)? {
+        let rows = typo.editor_layout.Layout.new(text, cursor, width, pastes).row_count()
+        let height = this.layout_viewport_height(rows)
+        if this.draw_viewport(height)? { frame = default_frame() }
+    }
+    let extra = this.turn_rows(this.term.width, this.term.height)
+    // An ad counts as seen only when at least half of its card fits on screen.
+    let ad_seen = false
+    if widgets.is_none() && this.freepi_ad_rows is .Some(ad) {
+        let half = (std.u64.saturating_sub(ad.1, ad.0) + 1) / 2
+        ad_seen = extra.len() + ad.0 + half <= std.u64.saturating_sub(this.term.height, 4)
+    }
+    let shown = match widgets {
+        .Some(given) => given.clone()
+        .None => this.widgets.clone()
+    }
+    if !extra.is_empty() { shown = shown.prepend_above(move extra) }
+    let border = this.frame_border(text)
+    // The prompt draw erases from the cursor down itself.
+    this.erase_pending = false
+    let layout = typo.editor_layout.Layout.new(text, cursor, width, pastes)
+    let out = this.paint_writer()
+    let drawn = try layout.draw(text, cursor, this.term.width, this.term.height, shown, this.padding_x, mut frame, mut this.scroll, move border, mut out)
+    this.keep_paint(move out)
+    drawn?
+    if ad_seen { typo.freepi.ads.banner_drawn() }
+    if this.viewport is .Some(viewport) {
+        if viewport.search_cursor() is .Some(at) {
+            this.paint.append_cloned(std.bytes.of_str("\u{1b}[${at.0 + 1};${at.1 + 1}H"))
+        }
+    }
+    this.paint.append_cloned(std.bytes.of_str(if this.show_hardware_cursor { "\u{1b}[?25h" } else { "\u{1b}[?25l" }))
+    this.present()?
+}
 
 /// Upstream `ui.setShowHardwareCursor`: the terminal cursor stays parked on
 /// the caret cell after every layout draw; this only shows or hides it.
-pub fn Editor.set_show_hardware_cursor(mut this: typo.editor.Editor, show: bool) needs { typo.Sys } { typo.todo() }
+pub fn Editor.set_show_hardware_cursor(mut this: typo.editor.Editor, show: bool) needs { typo.Sys } {
+    if this.show_hardware_cursor == show { return }
+    this.show_hardware_cursor = show
+    let _ = try this.term.output.write_str(if show { "\u{1b}[?25h" } else { "\u{1b}[?25l" })
+}
 
 /// Upstream `setCopyOnSelect` on the fullscreen renderer.
-pub fn Editor.set_copy_on_select(mut this: typo.editor.Editor, r#copy: bool) needs { typo.Sys } { typo.todo() }
+pub fn Editor.set_copy_on_select(mut this: typo.editor.Editor, r#copy: bool) needs { typo.Sys } { this.copy_on_select = r#copy }
 
 /// Upstream `setWheelScrollLines` on the fullscreen renderer.
-pub fn Editor.set_wheel_scroll_lines(mut this: typo.editor.Editor, move lines: typo.wheel_scroll.WheelScrollLines) needs { typo.Sys } { typo.todo() }
+pub fn Editor.set_wheel_scroll_lines(mut this: typo.editor.Editor, move lines: typo.wheel_scroll.WheelScrollLines) needs { typo.Sys } {
+    this.wheel.set_lines(move lines)
+}
 
-pub fn Editor.viewport_flash_pending(this: typo.editor.Editor) -> Option<typo.rt.Duration> needs { typo.Sys } { typo.todo() }
+priv fn Editor.set_search_key(mut this: typo.editor.Editor, mut key: typo.terminal.Key, raw: Option<Vec<u8>>) -> bool needs { typo.Sys } fails { typo.Error } {
+    if this.viewport.is_none() || !this.term.is_fullscreen() { return false }
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    let handled = false
+    if move taken is .Some(viewport) {
+        let result = try this.search_key(mut viewport, mut key, raw)
+        this.viewport = .Some(move viewport)
+        handled = result?
+    }
+    handled
+}
 
-pub fn Editor.expire_viewport_flashes_if_due(mut this: typo.editor.Editor) -> bool needs { typo.Sys } { typo.todo() }
+priv fn Editor.binding(this: typo.editor.Editor, raw: Option<Vec<u8>>, action: str) -> bool needs { typo.Sys } {
+    if raw is .Some(bytes) { this.term.matches_binding(bytes, action) } else { false }
+}
 
-pub fn Editor.scrolled_transcript(this: typo.editor.Editor) -> Option<Vec<str>> needs { typo.Sys } { typo.todo() }
+/// `set_search_key` with the view taken out of the editor.
+priv fn Editor.search_key(mut this: typo.editor.Editor, mut viewport: typo.editor_viewport.Viewport, mut key: typo.terminal.Key, raw: Option<Vec<u8>>) -> bool needs { typo.Sys } fails { typo.Error } {
+    let refresh = typo.terminal.Key.Edit(typo.terminal.EditKey.RefreshWidgets)
+    let open = viewport.search_open()
+    let toggle = this.binding(raw, "tui.altScreen.search") || key == typo.terminal.Key.Edit(typo.terminal.EditKey.Search)
+    if !open {
+        if !toggle { return false }
+        let (previous, next) = this.term.search_binding_labels()
+        viewport.set_search_labels(move previous, move next)
+        viewport.open_search()
+        key = move refresh
+        return true
+    }
+    if toggle || this.binding(raw, "tui.altScreen.searchClose") || key is .Cancel {
+        viewport.close_search()
+        key = move refresh
+        return true
+    }
+    if this.binding(raw, "tui.altScreen.searchNext") || key is .Enter {
+        viewport.search_navigate(true)
+        key = move refresh
+        return true
+    }
+    if this.binding(raw, "tui.altScreen.searchPrevious") || key == typo.terminal.Key.Edit(typo.terminal.EditKey.FollowUp) {
+        viewport.search_navigate(false)
+        key = move refresh
+        return true
+    }
+    if key is .PageUp || key is .PageDown {
+        viewport.search_page(key is .PageDown)
+        key = move refresh
+        return true
+    }
+    let handled = true
+    match key {
+        .Paste => {
+            let bytes = this.term.paste_bytes()?
+            viewport.search_insert(typo.terminal.Terminal.normalize_paste(bytes))
+        }
+        .Text(character) => viewport.search_insert(std.text.from_scalar(character))
+        .Erase => viewport.search_backspace()
+        .Delete => viewport.search_delete_forward()
+        .WordErase => viewport.search_erase_word()
+        .Clear => viewport.search_clear()
+        .Edit(edit) => match edit {
+            .KillEnd => viewport.search_kill_end()
+            .DeleteForward => viewport.search_delete_forward()
+            .WordLeft => viewport.search_word_left()
+            .WordRight => viewport.search_word_right()
+            .RefreshWidgets => { handled = false }
+            _ => {}
+        }
+        .Left => viewport.search_move_left()
+        .Right => viewport.search_move_right()
+        .Home => viewport.search_home()
+        .End => viewport.search_end()
+        .Interrupt => { handled = false }
+        .Resize => { handled = false }
+        .Release => { handled = false }
+        .Eof => { handled = false }
+        .Mouse(_) => { handled = false }
+        _ => {}
+    }
+    if handled {
+        viewport.search_touch()
+        key = move refresh
+    }
+    handled
+}
 
-pub fn Editor.dimensions(this: typo.editor.Editor) -> (u64, u64) { typo.todo() }
+/// Upstream `pendingSelectionAutoScroll`-free subset of the fullscreen mouse
+/// handling: wheel scrolling, search navigation and drag selection.
+priv fn Editor.handle_mouse(mut this: typo.editor.Editor, move mouse: typo.terminal.Mouse) needs { typo.Sys } fails { typo.Error } {
+    let live_rows: u64 = 0
+    if this.freepi_ad_rows.is_some() { live_rows = this.turn_rows(this.term.width, this.term.height).len() }
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        let failure = this.pointer(mut viewport, mouse, live_rows)
+        this.viewport = .Some(move viewport)
+        if failure is .Some(message) { this.show_status(typo.interactive.strip_ansi_and_controls(message, false)) }
+    }
+}
 
-pub fn Editor.debug_rows(this: typo.editor.Editor, before: str, after: str) -> Vec<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `handle_mouse` with the view taken out of the editor. Returns a media player's failure.
+priv fn Editor.pointer(mut this: typo.editor.Editor, mut viewport: typo.editor_viewport.Viewport, move mouse: typo.terminal.Mouse, live_rows: u64) -> Option<str> needs { typo.Sys } {
+    if viewport.diff_pane_pointer(mouse) { return .None }
+    if mouse.wheel() is .Some(direction) {
+        let lines = this.wheel.next(direction, wheel_now_millis()).to_i64()
+        if mouse.alt() { lines = lines * 5 }
+        viewport.scroll_lines(direction.to_i64() * lines)
+        return .None
+    }
+    if viewport.search_pointer(mouse.x, mouse.y, mouse.button, mouse.release) {
+        viewport.search_touch()
+        return .None
+    }
+    if viewport.scrollbar_pointer(mouse) { return .None }
+    // Selection only starts on the primary button, like upstream. Other
+    // buttons and motion reports without a press are ignored.
+    let row = mouse.y
+    let column = mouse.x
+    let vp_height = viewport.height()
+    if this.freepi_ad_rows is .Some(ad) {
+        // A live turn draws its own rows between the transcript and the card.
+        let ad_start = vp_height + live_rows + ad.0
+        // Rows that do not fit above the prompt are not drawn.
+        let ad_end = vp_height + std.num.min(live_rows + ad.1, std.u64.saturating_sub(this.term.height, 4))
+        let over_ad = row >= ad_start && row < ad_end
+        if over_ad && mouse.left_press() {
+            if typo.freepi.ads.active_banner_url() is .Some(url) {
+                if typo.freepi.auth.open_browser(url) { typo.freepi.ads.banner_clicked() }
+            }
+            if this.freepi_ad_hovered {
+                this.freepi_ad_hovered = false
+                this.rebuild_widgets()
+            }
+            return .None
+        }
+        if !mouse.release && (mouse.button & 32 != 0 || over_ad != this.freepi_ad_hovered) {
+            if over_ad != this.freepi_ad_hovered {
+                this.freepi_ad_hovered = over_ad
+                this.rebuild_widgets()
+                return .None
+            }
+        }
+    }
+    match try viewport.media_pointer(mouse) {
+        .Ok(used) => if used { return .None }
+        .Err(error) => return .Some(error.display())
+    }
+    if mouse.left_press() && row < vp_height {
+        viewport.start_selection(row, column)
+    } else if viewport.selecting() {
+        if mouse.release && (mouse.button & 3 == 0 || mouse.button & 3 == 3) {
+            viewport.release_selection(row, column)
+            if this.copy_on_select { let _ = viewport.copy_selection() }
+        } else if mouse.drag() && mouse.button & 3 == 0 {
+            viewport.extend_selection(row, column)
+        }
+    }
+    if viewport.search_open() { viewport.search_touch() }
+    .None
+}
 
-pub fn Editor.model_cycle_label(this: typo.editor.Editor) -> str needs { typo.Sys } { typo.todo() }
+pub fn Editor.viewport_flash_pending(this: typo.editor.Editor) -> Option<typo.rt.Duration> needs { typo.Sys } {
+    if this.viewport is .Some(v) { v.pending_flash_hide() } else { .None }
+}
 
-pub fn Editor.set_widget_host(mut this: typo.editor.Editor, move host: Option<typo.extensions.Host>) { typo.todo() }
+pub fn Editor.expire_viewport_flashes_if_due(mut this: typo.editor.Editor) -> bool needs { typo.Sys } {
+    let now = typo.rt.Instant.now()
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    let expired = false
+    if move taken is .Some(v) {
+        expired = v.expire_flashes_if_due(now)
+        this.viewport = .Some(move v)
+    }
+    expired
+}
+
+priv fn Editor.layout_width(this: typo.editor.Editor) -> u64 { typo.editor_layout.metrics(this.term.width, this.padding_x).2 }
+
+pub fn Editor.scrolled_transcript(this: typo.editor.Editor) -> Option<Vec<str>> needs { typo.Sys } {
+    if this.viewport is .Some(v) { v.scrolled_rows() } else { .None }
+}
+
+pub fn Editor.dimensions(this: typo.editor.Editor) -> (u64, u64) { (this.term.width, this.term.height) }
+
+pub fn Editor.debug_rows(this: typo.editor.Editor, before: str, after: str) -> Vec<str> needs { typo.Sys } fails { typo.Error } {
+    let text = "$before$after"
+    let layout = typo.editor_layout.Layout.new(text, before.len(), this.layout_width(), Pastes.default())
+    let output = typo.rt.Writer.memory()
+    let scroll = this.scroll
+    let _ = layout.draw_contents(text, before.len(), this.term.width, this.term.height, this.widgets, this.padding_x, mut scroll, this.frame_border(text), mut output)?
+    typo.rt.utf8(output.buf)?.split("\r\n")
+}
+
+pub fn Editor.model_cycle_label(this: typo.editor.Editor) -> str needs { typo.Sys } {
+    this.term.key_label(typo.terminal.Key.Edit(typo.terminal.EditKey.App(typo.terminal.EditorEvent.CycleModel(typo.model_scope.Direction.Forward))), "Ctrl+P")
+}
+
+pub fn Editor.set_widget_host(mut this: typo.editor.Editor, move host: Option<typo.extensions.Host>) {
+    // `Arc::ptr_eq`: the same child process cell.
+    if this.widget_host is .Some(a) && host is .Some(b) && a.child == b.child { return }
+    this.header_changed = this.header_changed || this.widget_data.at("header").value().is_array()
+    this.widget_host = move host
+    this.widget_revision = 0
+    this.widget_data = typo.json.Value.Null
+    this.widgets = default_widgets()
+}
 
 /// The footer of a running turn after `Shift+Tab`; the turn's end rebuilds it.
-pub fn Editor.set_footer_thinking(mut this: typo.editor.Editor, level: str) needs { typo.Sys } { typo.todo() }
+pub fn Editor.set_footer_thinking(mut this: typo.editor.Editor, level: str) needs { typo.Sys } {
+    let taken = std.mem.replace(mut this.footer, Option.None)
+    if move taken is .Some(footer) {
+        footer.set_thinking(level)
+        this.footer = .Some(move footer)
+        this.rebuild_widgets()
+    }
+}
 
-pub fn Editor.set_footer(mut this: typo.editor.Editor, move footer: typo.footer.Footer) needs { typo.Sys } { typo.todo() }
+pub fn Editor.set_footer(mut this: typo.editor.Editor, move footer: typo.footer.Footer) needs { typo.Sys } {
+    this.footer = .Some(move footer)
+    this.rebuild_widgets()
+}
 
-pub fn Editor.sync_header(mut this: typo.editor.Editor) -> bool needs { typo.Sys } { typo.todo() }
+priv fn Editor.default_footer(this: typo.editor.Editor) -> Vec<str> needs { typo.Sys } {
+    if this.footer is .Some(footer) && this.markdown is .Some(theme) {
+        return footer.render_padded(this.term.width, this.padding_x, theme, this.widget_data.at("status").as_str())
+    }
+    []
+}
 
-pub fn Editor.update_header(mut this: typo.editor.Editor, move messages: Vec<(bool, str)>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Editor.rebuild_widgets(mut this: typo.editor.Editor) needs { typo.Sys } {
+    let footer = this.default_footer()
+    let widgets = typo.editor_layout.Widgets.new(this.widget_data, this.term.width, footer)
+    let freepi = false
+    if this.footer is .Some(f) { freepi = f.is_freepi() }
+    if freepi {
+        let (freepi_rows, ad_range) = typo.freepi.ads.render_above_editor_widget(this.term.width, this.freepi_ad_hovered)
+        this.freepi_ad_rows = move ad_range
+        if !freepi_rows.is_empty() { widgets = widgets.prepend_above(move freepi_rows) }
+    } else {
+        this.freepi_ad_rows = .None
+        this.freepi_ad_hovered = false
+    }
+    if this.term.is_fullscreen() && this.bottom_margin > 0 && this.term.height >= 12 {
+        widgets.append_below_margin(std.num.min(this.bottom_margin, 2))
+    }
+    this.widgets = move widgets
+}
 
-pub fn Editor.set_scrollbar(mut this: typo.editor.Editor, move scrollbar: typo.editor_viewport.Scrollbar, move styles: typo.editor_viewport.ScrollbarStyles) needs { typo.Sys } { typo.todo() }
+priv fn Editor.refresh_widgets(mut this: typo.editor.Editor) -> bool needs { typo.Sys } {
+    let changed = false
+    let freepi_rev = typo.freepi.ui_revision()
+    if freepi_rev != this.freepi_ui_revision {
+        this.freepi_ui_revision = freepi_rev
+        this.header_changed = true
+        changed = true
+    }
+    let layout: Option<(u64, typo.json.Value)> = Option.None
+    if this.widget_host is .Some(host) { layout = host.widget_layout(this.widget_revision) }
+    if layout is .Some(found) {
+        this.widget_revision = found.0
+        this.header_changed = this.header_changed || this.widget_data.at("header").value() != found.1.at("header").value()
+        this.widget_data = found.1.clone()
+        changed = true
+    }
+    if changed { this.rebuild_widgets() }
+    changed
+}
 
-pub fn Editor.set_search_styles(mut this: typo.editor.Editor, move styles: typo.editor_viewport.SearchStyles) needs { typo.Sys } { typo.todo() }
+pub fn Editor.sync_header(mut this: typo.editor.Editor) -> bool needs { typo.Sys } {
+    let _ = this.refresh_widgets()
+    std.mem.replace(mut this.header_changed, false)
+}
 
-pub fn Editor.viewport_hide_pending(this: typo.editor.Editor) -> Option<typo.rt.Duration> needs { typo.Sys } { typo.todo() }
+pub fn Editor.update_header(mut this: typo.editor.Editor, move messages: Vec<(bool, str)>) needs { typo.Sys } fails { typo.Error } {
+    if this.viewport.is_some() {
+        let height = this.viewport_height(1)
+        let taken = std.mem.replace(mut this.viewport, Option.None)
+        if move taken is .Some(viewport) {
+            viewport.replace_messages(move messages)
+            this.viewport = .Some(move viewport)
+        }
+        let _ = this.draw_viewport(height)?
+        this.present()?
+    } else {
+        this.redraw_transcript(move messages)?
+    }
+}
 
-pub fn Editor.hide_viewport_scrollbar_if_due(mut this: typo.editor.Editor) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Editor.set_scrollbar(mut this: typo.editor.Editor, move scrollbar: typo.editor_viewport.Scrollbar, move styles: typo.editor_viewport.ScrollbarStyles) needs { typo.Sys } {
+    this.scrollbar = scrollbar
+    this.scrollbar_styles = move styles
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        viewport.set_scrollbar(scrollbar)
+        viewport.set_styles(this.scrollbar_styles.clone())
+        this.viewport = .Some(move viewport)
+    }
+}
 
-pub fn Editor.show_initial_transcript(mut this: typo.editor.Editor, move messages: Vec<(bool, str)>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Editor.set_search_styles(mut this: typo.editor.Editor, move styles: typo.editor_viewport.SearchStyles) needs { typo.Sys } {
+    this.search_styles = move styles
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    if move taken is .Some(viewport) {
+        viewport.set_search_styles(this.search_styles.clone())
+        this.viewport = .Some(move viewport)
+    }
+}
+
+priv fn Editor.sync_search_labels(this: typo.editor.Editor, mut viewport: typo.editor_viewport.Viewport) needs { typo.Sys } {
+    let (previous, next) = this.term.search_binding_labels()
+    viewport.set_search_labels(move previous, move next)
+}
+
+pub fn Editor.viewport_hide_pending(this: typo.editor.Editor) -> Option<typo.rt.Duration> needs { typo.Sys } {
+    if this.viewport is .Some(v) { v.pending_hide() } else { .None }
+}
+
+pub fn Editor.hide_viewport_scrollbar_if_due(mut this: typo.editor.Editor) -> bool needs { typo.Sys } {
+    let taken = std.mem.replace(mut this.viewport, Option.None)
+    let hidden = false
+    if move taken is .Some(v) {
+        hidden = v.hide_scrollbar_if_due(typo.rt.Instant.now())
+        this.viewport = .Some(move v)
+    }
+    hidden
+}
+
+priv fn Editor.viewport_height(this: typo.editor.Editor, editor_rows: u64) -> u64 needs { typo.Sys } {
+    // A live turn draws its own rows between the transcript and the prompt.
+    let turn_rows = this.turn_rows(this.term.width, this.term.height).len()
+    std.num.max(std.u64.saturating_sub(this.term.height, 2 + editor_rows + turn_rows + this.widgets.height(this.term.height)), 1)
+}
+
+priv fn Editor.layout_viewport_height(this: typo.editor.Editor, rows: u64) -> u64 needs { typo.Sys } {
+    let limit = std.num.max(std.u64.saturating_sub(this.term.height, 3 + this.widgets.height(this.term.height)), 1)
+    this.viewport_height(std.num.min(std.num.min(rows, limit), typo.editor_layout.max_visible_lines(this.term.height)))
+}
+
+pub fn Editor.show_initial_transcript(mut this: typo.editor.Editor, move messages: Vec<(bool, str)>) needs { typo.Sys } fails { typo.Error } {
+    // On the alternate screen the prompt box is appended right below the
+    // transcript, so a viewport taller than the draw loop will use pushes
+    // the box past the last row: its line feeds scroll the frame, cutting
+    // off the top rows and shifting mouse coordinates until the next
+    // repaint. Inline mode appends the box on purpose and keeps its height.
+    let initial_height = if this.term.is_fullscreen() {
+        this.viewport_height(1)
+    } else {
+        std.u64.saturating_sub(this.term.height, 1)
+    }
+    this.take_erase()
+    let fresh = typo.editor_viewport.Viewport.new(move messages, this.scrollbar, this.scrollbar_styles.clone(), this.term.is_fullscreen())
+    let out = this.paint_writer()
+    let shown = try fresh.show_initial(this.term.width, initial_height, mut out)
+    this.keep_paint(move out)
+    let viewport = shown?
+    this.present()?
+    viewport.set_search_styles(this.search_styles.clone())
+    this.sync_search_labels(mut viewport)
+    this.viewport = .Some(move viewport)
+    this.viewport_pending = this.term.is_fullscreen()
+}
+
+/// A dialog is open and the terminal has a new size: give it the latest messages
+/// wrapped for that size, to show below its box.
+priv fn Editor.rewrap_under_dialog(this: typo.editor.Editor, mut painted_for: (u64, u64)) needs { typo.Sys } {
+    let size = this.term.size_now()
+    if size != painted_for && this.viewport.is_some() {
+        painted_for = size
+        typo.modal.set_backdrop(size, typo.modal.Source.Editor(this.under_dialog()).under(size))
+    }
+}
+
+/// What draws the latest messages, the message box and the footer for any terminal size,
+/// to stay in view below a dialog (`typo.modal.Source.Editor`).
+priv fn Editor.under_dialog(this: typo.editor.Editor) -> typo.modal.EditorBackdrop needs { typo.Sys } {
+    let viewport: Option<typo.editor_viewport.Recent> = Option.None
+    if this.viewport is .Some(v) { viewport = .Some(v.recent()) }
+    let draft = this.drawn_draft.clone()
+    let border = this.frame_border(draft)
+    typo.modal.EditorBackdrop {
+        viewport: move viewport,
+        footer: this.footer.clone(),
+        theme: this.markdown.clone(),
+        data: this.widget_data.dump(),
+        draft: move draft,
+        border: move border,
+        padding: this.padding_x,
+    }
+}
 
 pub fn Editor.mark_viewport_dirty(mut this: typo.editor.Editor) { typo.todo() }
 
