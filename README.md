@@ -61,6 +61,22 @@ People often argue that harness speed doesn't matter because LLM latency dominat
 
 Typo supports FreePi and personal accounts in one binary. On first launch, choose **Free models with FreePi** (conversations may be used for training) or **My own account or API key**. Use `/login free-pi` for FreePi or `/provider` for a personal account. Selecting a personal model keeps FreePi hosted tools and background refreshes out of that session, except web search: once you have signed in to Freepi with `/login`, [every model can search the web and look up docs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#web-search-with-any-model). Only the query is sent to Freepi. You can leave **Free Mode at startup** on. Change the default in `/settings` or switch the current session with `/free`. See [provider selection](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/CONFIGURATION.md#free-mode-at-startup).
 
+### Download
+
+Needs **`curl`** on `PATH`. For a Mac with Apple silicon (macOS 15 or newer):
+
+```sh
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-aarch64-apple-darwin.tar.gz | tar xz
+./typo-0.1.51-aarch64-apple-darwin/bin/typo
+```
+
+For Linux on x86-64 (glibc 2.35 or newer, such as Ubuntu 22.04, and a processor with AVX2):
+
+```sh
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-x86_64-unknown-linux-gnu.tar.gz | tar xz
+./typo-0.1.51-x86_64-unknown-linux-gnu/bin/typo
+```
+
 ### Build from Source
 
 Prerequisites: [Blood](https://blood-lang.org/) 0.0.24, **`curl`** on `PATH`, about 34 GB of free memory for the compiler, and *(optional)* **Node.js 24+** only if running JS/TS extensions or Code Mode scripts.
