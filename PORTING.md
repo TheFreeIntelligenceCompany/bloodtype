@@ -124,8 +124,8 @@ Use it instead of writing these again.
 - `std::env::current_exe` is `std.os.self_path()`.
 - `fs::canonicalize` is `typo.rt.canonicalize` and `env::current_dir` is `typo.rt.current_dir`. `Fs.resolve` also answers
   for a path that does not exist.
-- A function with `needs { typo.Sys }` cannot take a callback that `fails E`: every closure that can fail is refused
-  (`undeclared_failure`). Let the callback return a `Result`.
+- A callback that `fails E` is refused (`undeclared_failure`) by a function that needs `std.tasks.Tasks`, so `typo.Sys`
+  leaves that service out. Start threads with `typo.rt.spawn`; the few functions that `scope` or `fork` name it themselves.
 - `std.sys.Fs.stat` and `Fs.exists` do not follow links. Rust's `metadata`, `is_dir`, `is_file` and `exists` do: use
   `std.sys.Fs.stat_follow_os`.
 - `pub const`s hold no heap state. Zero-argument trailing closures are called `f() { ... }`.
