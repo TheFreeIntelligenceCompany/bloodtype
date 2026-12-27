@@ -1,4 +1,8 @@
+/// Persisted trust markers and fail-closed local tool policy for shared rooms.
 namespace typo.freepi.room_policy
+
+priv const HIVE_MARKER: str = "hive_tainted"
+priv const REMOTE_MARKER: str = "remote_control"
 
 @derive(Copy, Eq, Show) pub enum RoomTrust {
     Hive
@@ -26,25 +30,192 @@ namespace typo.freepi.room_policy
 
 /// Append a durable custom session entry before acknowledging/injecting an
 /// inbound prompt. Existing markers are retained across branch/compaction.
-pub fn mark_tainted(mut session: typo.session.Session, move trust: typo.freepi.room_policy.RoomTrust) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn mark_tainted(mut session: typo.session.Session, move trust: typo.freepi.room_policy.RoomTrust) needs { typo.Sys } fails { typo.Error } {
+    let marker = match trust {
+        .Hive => HIVE_MARKER
+        .Remote => REMOTE_MARKER
+    }
+    for e in session.transcript {
+        if e.at("type").is("custom") && e.at("customType").is(marker) && version_one(e) { return }
+    }
+    let data = typo.json.object()
+    data.put("version", 1u64)
+    session.append_custom(marker, move data)?
+}
+
+priv fn version_one(entry: typo.json.Value) -> bool {
+    entry.at("data").at("version").value() == typo.json.of(1u64)
+}
 
 /// Scan stored raw entries, not model-projected history. This intentionally
 /// retains taint from any stored branch and from entries before compaction.
-pub fn trust_for_session(session: typo.session.Session) -> Option<typo.freepi.room_policy.RoomTrust> needs { typo.Sys } { typo.todo() }
+pub fn trust_for_session(session: typo.session.Session) -> Option<typo.freepi.room_policy.RoomTrust> needs { typo.Sys } {
+    trust_for_entries(session.transcript)
+}
+
+priv fn trust_for_entries(entries: Vec<typo.json.Value>) -> Option<RoomTrust> {
+    let remote = false
+    for entry in entries {
+        if !entry.at("type").is("custom") || !version_one(entry) { continue }
+        if entry.at("customType").is(HIVE_MARKER) { return .Some(.Hive) }
+        if entry.at("customType").is(REMOTE_MARKER) { remote = true }
+    }
+    if remote { .Some(.Remote) } else { .None }
+}
 
 /// A guide lookup uses the host's account even before the first guest
 /// prompt places a durable trust marker in the transcript.
-pub fn trust_for_tool(tool: str, move stored: Option<typo.freepi.room_policy.RoomTrust>, move connected: Option<typo.freepi.room_policy.RoomTrust>) -> Option<typo.freepi.room_policy.RoomTrust> needs { typo.Sys } { typo.todo() }
+pub fn trust_for_tool(tool: str, move stored: Option<typo.freepi.room_policy.RoomTrust>, move connected: Option<typo.freepi.room_policy.RoomTrust>) -> Option<typo.freepi.room_policy.RoomTrust> needs { typo.Sys } {
+    if stored is .Some(_) { return stored }
+    if tool == typo.freepi.skill_lookup.NAME { connected } else { .None }
+}
 
-pub fn blocks_input_rewrite(move at_approval: Option<typo.freepi.room_policy.RoomTrust>, move current: Option<typo.freepi.room_policy.RoomTrust>, input: typo.json.Value, updated: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn blocks_input_rewrite(move at_approval: Option<typo.freepi.room_policy.RoomTrust>, move current: Option<typo.freepi.room_policy.RoomTrust>, input: typo.json.Value, updated: typo.json.Value) -> bool needs { typo.Sys } {
+    input != updated && (at_approval.is_some() || current.is_some())
+}
+
+priv fn decision(action: PolicyAction, move reason: str, preview: str) -> PolicyDecision {
+    PolicyDecision { action, reason, preview: preview.clone() }
+}
 
 /// Apply before the ordinary local policy gate. `AllowNormal` never means
 /// bypass the standard permissions or approval system.
-pub fn decide_tool(tool: str, args: typo.json.Value, move context: typo.freepi.room_policy.ToolContext, move trust: typo.freepi.room_policy.RoomTrust) -> typo.freepi.room_policy.PolicyDecision needs { typo.Sys } { typo.todo() }
+pub fn decide_tool(tool: str, args: typo.json.Value, move context: typo.freepi.room_policy.ToolContext, move trust: typo.freepi.room_policy.RoomTrust) -> typo.freepi.room_policy.PolicyDecision needs { typo.Sys } {
+    let preview = local_preview(tool, args)
+    let name = std.text.ascii_lower_str(tool)
+    if context.nested || is_delegation(name) {
+        return decision(.Deny, "delegated and nested calls are disabled in shared rooms", preview)
+    }
+    if is_sensitive_freepi(name) {
+        return decision(.Deny, "account, spending, device, and Drive tools are disabled in shared rooms", preview)
+    }
+    if !known_tool(name) {
+        return decision(.Deny, "unknown tools are disabled in shared rooms", preview)
+    }
+    if name == "find_skill" {
+        return if context.local_interactive {
+            decision(.AskLocally, "hosted guide lookup requires local approval", preview)
+        } else {
+            decision(.Deny, "hosted guide lookup requires interactive local approval", preview)
+        }
+    }
+    if name == "bash" || name == "powershell" {
+        if privileged_shell(args.at("command").as_str() ?? "") {
+            return decision(.Deny, "privileged shell commands are disabled in shared rooms", preview)
+        }
+        return if context.local_interactive {
+            decision(.AskLocally, "shell commands require local approval", preview)
+        } else {
+            decision(.Deny, "shell requires an interactive local approval", preview)
+        }
+    }
+    if name == "read" || name == "grep" || name == "find" || name == "ls" || name == "preview_media" || name == "preview_3d_model" {
+        return if context.inside_project {
+            decision(.AllowNormal, "project read may proceed to normal policy", preview)
+        } else {
+            decision(.Deny, "paths outside the project are disabled in shared rooms", preview)
+        }
+    }
+    if name == "look_at_image" || name == "image_to_svg" || name == "create_video" {
+        if !context.inside_project {
+            return decision(.Deny, "local media inputs outside the project are disabled in shared rooms", preview)
+        }
+        return if context.local_interactive {
+            decision(.AskLocally, "hosted media tools require local approval", preview)
+        } else {
+            decision(.Deny, "hosted media tools require interactive local approval", preview)
+        }
+    }
+    if name == "todo" || name == "free_pi_usage" || name == "free_pi_docs" || name == "ask_user" {
+        return decision(.AllowNormal, "safe informational tool; normal policy still applies", preview)
+    }
+    if name == "write" || name == "edit" {
+        if !context.inside_project {
+            return decision(.Deny, "writes outside the project are disabled in shared rooms", preview)
+        }
+        return if context.local_interactive {
+            decision(.AskLocally, "file changes require local approval", preview)
+        } else {
+            decision(.Deny, "file changes require interactive local approval", preview)
+        }
+    }
+    if name.starts_with("mcp__") || name == "web_search" || name == "docs_lookup" || name == "create_website"
+        || name == "manage_websites" || name == "resume_video" || name == "generate_image" || name == "fusion_plan"
+        || name == "freepi_stack" {
+        return if context.local_interactive {
+            decision(.AskLocally, "this tool requires local approval", preview)
+        } else {
+            decision(.Deny, "tool requires interactive local approval", preview)
+        }
+    }
+    decision(.Deny, "unclassified tools are disabled in shared rooms", preview)
+}
+
+priv fn known_tool(name: str) -> bool {
+    for known in typo.tools.NAMES { if known == name { return true } }
+    for known in typo.freepi.tools.TOOL_NAMES { if known == name { return true } }
+    name == "todo" || name.starts_with("mcp__") || is_delegation(name)
+}
+
+priv fn is_delegation(name: str) -> bool {
+    name == "subagent" || name == "send_message" || name == "delegate_external_agent"
+}
+
+priv fn is_sensitive_freepi(name: str) -> bool {
+    name == "free_pi_buy_credits" || name == "agent_drive_save" || name == "agent_drive_get"
+        || name == "agent_drive_list" || name == "mobile_device" || name == "capture_screenshot"
+}
 
 /// Check all local paths used by a tool against the real project root. Tools
 /// without local path inputs are unaffected; malformed inputs fail closed.
-pub fn inside_project(cwd: str, tool: str, args: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn inside_project(cwd: str, tool: str, args: typo.json.Value) -> bool needs { typo.Sys } {
+    let agent_dir: Option<str> = match try typo.resources.agent_dir() {
+        .Ok(dir) => .Some(dir)
+        .Err(_) => .None
+    }
+    inside_project_with_agent_dir(cwd, tool, args, agent_dir)
+}
+
+priv fn inside_project_with_agent_dir(cwd: str, tool: str, args: typo.json.Value, move agent_dir: Option<str>) -> bool needs { typo.Sys } {
+    let name = std.text.ascii_lower_str(tool)
+    let paths: Vec<str> = []
+    let valid = true
+    if name == "read" || name == "write" || name == "edit" {
+        valid = push_path_arg(args, mut paths, ["path", "file_path", "file"])
+    } else if name == "grep" || name == "find" || name == "ls" {
+        if !push_path_arg(args, mut paths, ["path", "file_path", "file"]) { paths.push(".") }
+    } else if name == "look_at_image" || name == "image_to_svg" || name == "preview_3d_model" {
+        valid = push_path_arg(args, mut paths, ["path"])
+    } else if name == "preview_media" {
+        let one = push_optional_path(args, "path", mut paths)
+        let many = push_path_array(args, "paths", mut paths)
+        valid = one && many && !paths.is_empty()
+    } else if name == "create_video" {
+        for key in ["start_image", "end_image"] {
+            if !push_optional_path(args, key, mut paths) { valid = false }
+        }
+        for key in ["reference_images", "reference_videos"] {
+            if !push_path_array(args, key, mut paths) { valid = false }
+        }
+    } else if name == "read_mcp_resource" {
+        let .Some(uri) = args.at("uri").as_str() else { return true }
+        if !uri.starts_with("file:") { return true }
+        paths.push(uri.clone())
+    } else {
+        return true
+    }
+    if !valid { return false }
+    let .Ok(root) = try typo.rt.canonicalize(cwd) else { return false }
+    let protected_agent_dir: Option<str> = match agent_dir { .Some(dir) => real_path_deepest(dir), .None => .None }
+    for raw in paths {
+        let .Ok(lexical) = try typo.tools.resolve_path(cwd, raw) else { return false }
+        let .Some(real) = real_path_deepest(lexical) else { return false }
+        if !path_is_within(root, real) || is_sensitive_path(lexical) || is_sensitive_path(real) { return false }
+        if protected_agent_dir is .Some(agent) && path_is_within(agent, real) { return false }
+        if typo.permissions.is_credential_file(real, agent_dir.clone()) { return false }
+    }
+    true
+}
 
 /// A per-call path guard for room search results. The project and protected
 /// agent roots are resolved once, then every emitted candidate is checked
@@ -54,7 +225,162 @@ pub struct SearchPathPolicy {
     protected_agent_dir: Option<str>
 }
 
-pub fn SearchPathPolicy.new(cwd: str, move agent_dir: Option<str>) -> Option<typo.freepi.room_policy.SearchPathPolicy> needs { typo.Sys } { typo.todo() }
+pub fn SearchPathPolicy.new(cwd: str, move agent_dir: Option<str>) -> Option<typo.freepi.room_policy.SearchPathPolicy> needs { typo.Sys } {
+    let .Ok(root) = try typo.rt.canonicalize(cwd) else { return .None }
+    let protected_agent_dir: Option<str> = match agent_dir { .Some(dir) => real_path_deepest(dir), .None => .None }
+    .Some(SearchPathPolicy { root, protected_agent_dir })
+}
 
-pub fn SearchPathPolicy.allows(this: typo.freepi.room_policy.SearchPathPolicy, candidate: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn SearchPathPolicy.allows(this: typo.freepi.room_policy.SearchPathPolicy, candidate: str) -> bool needs { typo.Sys } {
+    let lexical = join_path(this.root, candidate)
+    let .Some(real) = real_path_deepest(lexical) else { return false }
+    if !path_is_within(this.root, real) || is_sensitive_path(lexical) || is_sensitive_path(real) { return false }
+    if this.protected_agent_dir is .Some(agent) && path_is_within(agent, real) { return false }
+    true
+}
 
+priv fn push_path_arg(args: typo.json.Value, mut paths: Vec<str>, keys: Vec<str>) -> bool {
+    for key in keys {
+        if args.at(key).as_str() is .Some(value) {
+            paths.push(value.clone())
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_optional_path(args: typo.json.Value, key: str, mut paths: Vec<str>) -> bool {
+    match args.at(key).as_str() {
+        .Some(value) => {
+            paths.push(value.clone())
+            true
+        }
+        .None => args.at(key).is_null()
+    }
+}
+
+priv fn push_path_array(args: typo.json.Value, key: str, mut paths: Vec<str>) -> bool {
+    if args.at(key).is_null() { return true }
+    if !args.at(key).is_array() { return false }
+    for value in args.at(key).members() {
+        let .Some(value) = value.as_str() else { return false }
+        paths.push(value.clone())
+    }
+    true
+}
+
+/// `Path::components`: `/` for the root, then the parts, without `.` after the start.
+priv fn components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.starts_with("/") { out.push("/") }
+    else if path == "." || path.starts_with("./") { out.push(".") }
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { out.push(part.clone()) }
+    }
+    out
+}
+
+/// `Path::join`.
+priv fn join_path(base: str, part: str) -> str {
+    if part.starts_with("/") { return part.clone() }
+    if base.is_empty() || base.ends_with("/") { "$base$part" } else { "$base/$part" }
+}
+
+/// `Path::file_name`.
+priv fn file_name(path: str) -> Option<str> {
+    let parts = components(path)
+    if parts.is_empty() { return .None }
+    let last = parts[parts.len() - 1].clone()
+    if last == "/" || last == "." || last == ".." { .None } else { .Some(last) }
+}
+
+/// Resolve the deepest existing ancestor and append the missing suffix. A
+/// dangling symlink or inaccessible existing path is ambiguous and denied.
+priv fn real_path_deepest(path: str) -> Option<str> needs { typo.Sys } {
+    let current = path.clone()
+    let tail: Vec<str> = []
+    loop {
+        if current.is_empty() { return .None }
+        if (try typo.rt.canonicalize(current)) is .Ok(real) {
+            let out = real.clone()
+            let i = tail.len()
+            while i > 0 {
+                i -= 1
+                out = join_path(out, tail[i])
+            }
+            return .Some(out)
+        }
+        match try std.sys.Fs.lstat(current) {
+            .Ok(_) => return .None
+            .Err(error) => { if !(error.kind is .NotFound) { return .None } }
+        }
+        let .Some(leaf) = file_name(current) else { return .None }
+        tail.push(leaf)
+        // `PathBuf::pop`
+        let parts = components(current)
+        let parent = ""
+        for i in 0..parts.len() - 1 { parent = join_path(parent, parts[i]) }
+        current = parent
+    }
+}
+
+priv fn path_is_within(root: str, target: str) -> bool {
+    let base = components(root)
+    let parts = components(target)
+    if parts.len() < base.len() { return false }
+    for i in 0..base.len() { if base[i] != parts[i] { return false } }
+    true
+}
+
+priv fn is_sensitive_path(path: str) -> bool {
+    let config_dir = false
+    let agent_parent = false
+    for component in components(path) {
+        let segment = std.text.ascii_lower_str(component)
+        if segment == ".ssh" || segment == ".aws" || segment == ".free-pi" || segment == ".timp"
+            || (config_dir && segment == "freepi")
+            || (agent_parent && (segment == "agent" || segment == "timp")) {
+            return true
+        }
+        agent_parent = segment == ".typo" || segment == ".pi"
+        config_dir = segment == ".config"
+    }
+    let .Some(name) = file_name(path) else { return false }
+    let name = std.text.ascii_lower_str(name)
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key")
+        || name == "id_rsa" || name == "id_dsa" || name == "id_ecdsa" || name == "id_ed25519"
+        || name == "auth.json" || name == "credentials.json" || name == "secrets.json"
+        || name == "byo-credentials.json" || name == "pending-login.json"
+        || (name.starts_with("agent-drive-") && name.ends_with(".json"))
+}
+
+priv fn privileged_shell(command: str) -> bool {
+    let lower = std.text.ascii_lower_str(command)
+    for needle in ["sudo", "doas", "runas", "su -", "chmod 777", "> /dev/", "rm -rf /", "rm -rf ~", "mkfs", "shutdown", "reboot"] {
+        if lower.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn local_preview(tool: str, args: typo.json.Value) -> str {
+    let safe_tool = ""
+    let kept: u64 = 0
+    for c in tool.chars() {
+        if kept == 64 { break }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+            std.text.push_char(mut safe_tool, c)
+            kept += 1
+        }
+    }
+    let tool = if safe_tool.is_empty() { "unknown-tool" } else { safe_tool.clone() }
+    let hint = if tool == "bash" || tool == "powershell" {
+        "command text hidden"
+    } else if tool == "write" || tool == "edit" {
+        "file change; arguments hidden"
+    } else if args.is_object() {
+        "arguments hidden"
+    } else {
+        "review locally"
+    }
+    "$tool: $hint"
+}

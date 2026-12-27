@@ -1,0 +1,613 @@
+namespace typo.freepi.shield
+
+priv fn j(text: str) -> typo.json.Value {
+    match move try typo.json.parse(text) {
+        .Ok(value) => value
+        .Err(_) => typo.unreachable<typo.json.Value>()
+    }
+}
+
+priv fn fresh() -> SecretShield needs { typo.Sys } {
+    SecretShield.new(true) catch { typo.Error { .. } => typo.unreachable<SecretShield>() }
+}
+
+priv fn scrub(mut shield: SecretShield, text: str) -> str needs { typo.Sys } {
+    scrub_checked(mut shield, text) catch { typo.Error { .. } => typo.unreachable<str>() }
+}
+
+priv fn times(text: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * n)
+    for _i in 0..n { out.push_str(text) }
+    out.into_str_lossy()
+}
+
+priv fn one(move value: typo.json.Value) -> Vec<typo.json.Value> {
+    let out: Vec<typo.json.Value> = []
+    out.push(move value)
+    out
+}
+
+priv fn string(move text: str) -> typo.json.Value { typo.json.Value.Str(move text) }
+
+priv fn as_text(value: typo.json.Value) -> str { value.as_str() ?? "" }
+
+priv fn matches(text: str, part: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    while (try text.find_from(part, from)) is .Ok(at) {
+        n += 1
+        from = at + part.len()
+    }
+    n
+}
+
+/// One `{role, content}` message.
+priv fn message(role: str, content: str) -> typo.json.Value {
+    let m = typo.json.object()
+    m.put("role", role.clone())
+    m.put("content", content.clone())
+    m
+}
+
+/// An assistant message with one tool call carrying `arguments`.
+priv fn call_message(move arguments: typo.json.Value) -> typo.json.Value {
+    let function = typo.json.object()
+    function.put("arguments", move arguments)
+    let call = typo.json.object()
+    call.put("function", move function)
+    let m = typo.json.object()
+    m.put("role", "assistant")
+    m.put("tool_calls", typo.json.array(one(move call)))
+    m
+}
+
+priv fn request_of(move messages: Vec<typo.json.Value>) -> typo.json.Value {
+    let r = typo.json.object()
+    r.put("messages", typo.json.array(move messages))
+    r
+}
+
+priv fn scrub_request_of(mut shield: SecretShield, mut request: typo.json.Value) needs { typo.Sys } {
+    assert (try shield.scrub_request(mut request)) is .Ok(_)
+}
+
+priv fn request_error(mut shield: SecretShield, mut request: typo.json.Value) -> str needs { typo.Sys } {
+    match try shield.scrub_request(mut request) {
+        .Ok(_) => ""
+        .Err(e) => e.display()
+    }
+}
+
+priv fn value_error(mut shield: SecretShield, mut value: typo.json.Value) -> str needs { typo.Sys } {
+    match try shield.scrub_value(mut value) {
+        .Ok(_) => ""
+        .Err(e) => e.display()
+    }
+}
+
+priv fn looked_up(move session: Option<str>, text: str) -> bool needs { typo.Sys } {
+    lookup_contains_secret(session, text) catch { typo.Error { .. } => typo.unreachable<bool>() }
+}
+
+priv fn requested(session: str) -> typo.world.CellFreepiShieldSecretShield needs { typo.Sys } {
+    let found = for_request(Option.Some(session.clone())) catch { typo.Error { .. } => typo.unreachable<Option<typo.world.CellFreepiShieldSecretShield>>() }
+    found ?? typo.unreachable<typo.world.CellFreepiShieldSecretShield>()
+}
+
+priv fn registered(provider: str, session: str) -> typo.world.CellFreepiShieldSecretShield needs { typo.Sys } {
+    let found = for_provider(provider, Option.Some(session.clone())) catch { typo.Error { .. } => typo.unreachable<Option<typo.world.CellFreepiShieldSecretShield>>() }
+    found ?? typo.unreachable<typo.world.CellFreepiShieldSecretShield>()
+}
+
+test "all_builtin_secret_patterns_compile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert patterns().len() == 19
+        for (pattern, _) in patterns() { let _ = typo.rx.cached(pattern) }
+    } }
+}
+
+test "address_passwords_are_masked_and_restored_exactly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (text, password) in [
+            ("postgres://app:hunter2@db.local/main", "hunter2"),
+            ("DATABASE_URL=\"postgresql+asyncpg://app:p@ss/w#rd?1@db.local:5432/main\"", "p@ss/w#rd?1"),
+            ("postgres://admin@myserver:s3cret@myserver.postgres.database.azure.com/db", "s3cret"),
+            ("mongodb+srv://u:pa%40ss@a.example,b.example/db?w=majority", "pa%40ss"),
+            ("redis://:x@cache:6379/0", "x"),
+            ("{'url':'mysql://root:it's@db/x','n':1}", "it's"),
+            ("jdbc:postgresql://u:pä$$$$@db/x", "pä$$$$"),
+            ("amqp://guest:12345@mq:5672, amqp://guest:67890@mq2", "12345"),
+            ("https://bot:tok:en@github.com/@scope/pkg", "tok:en"),
+            ("root:pw@tcp(127.0.0.1:3306)/app", "pw"),
+            ("Server=db;User Id=sa;Password=Ab1;Encrypt=true", "Ab1"),
+            ("host=db user=app password=Ab1 dbname=x", "Ab1"),
+            ("jdbc:mysql://db/x?user=a&password=Ab1&ssl=true", "Ab1"),
+            ("Password=Ab1;Server=db", "Ab1"),
+            ("postgres://app:12#Secretpw@db/x", "12#Secretpw"),
+            ("redis://:1234&Secretpw@cache", "1234&Secretpw"),
+            ("mysql://root:2024/Secretpw@db/app", "2024/Secretpw"),
+            ("Driver=x;Pwd={abc;Secretpw};Server=y", "abc;Secretpw"),
+            ("https://u:p@ssSecret/w@host/x", "p@ssSecret/w"),
+        ] {
+            let shield = fresh()
+            let masked = scrub(mut shield, text)
+            assert !masked.contains(password)
+            let found = false
+            for v in shield.secrets.values_view() { if v.contains(password) { found = true } }
+            assert found
+            assert shield.restore(masked) == text
+            assert scrub(mut shield, text) == masked
+            assert scrub(mut shield, masked) == masked
+        }
+    } }
+}
+
+test "addresses_without_a_password_are_left_alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for text in [
+            "http://localhost:3000/@user and https://mastodon.example:443/@user",
+            "http://[::1]:8080/@x redis://cache:6379/0?db=1",
+            "postgres://app:$${DB_PASSWORD}@db/x postgres://app:$$DB_PASS@db postgres://u:{pw}@h mysql://u:<password>@h",
+            "postgres://app:{os.environ['PW']}@db ssh://git@github.com:22/a/b.git git@github.com:a/b.git",
+            "postgres://app@db/x https://example.com/a:b@c mailto:a@b.c",
+            r#"{"redis":"redis://cache:6379","mail":"a@b.c"}"#,
+        ] {
+            let shield = fresh()
+            assert scrub(mut shield, text) == text
+        }
+    } }
+}
+
+test "an_awkward_address_password_survives_the_trip_through_tool_arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = typo.world.CellFreepiShieldSecretShield.new(fresh())
+        let address = r"postgres://app:a\b'c@db/x"
+        let command = typo.json.object()
+        command.put("command", "psql $address\nls")
+        let args = command.dump()
+        let request = request_of([message("user", address), call_message(string(args.clone()))])
+        shield.with { mut s => scrub_request_of(mut s, mut request) }
+        let sent = as_text(request.at("messages").idx(1).at("tool_calls").idx(0).at("function").at("arguments").value())
+        assert !request.dump().contains("b'c")
+        assert shield.with { mut s => s.count() } == 1
+        // The model repeats the placeholder in a new call, streamed one character at a time.
+        let stream = StreamRestorer.new(shield)
+        let out = ""
+        for c in sent.chars() {
+            let one = ""
+            std.text.push_char(mut one, c)
+            out.push(stream.push_fragment(one, true))
+        }
+        out.push(stream.flush())
+        assert j(out) == j(args)
+    } }
+}
+
+test "tool_arguments_stay_valid_json_with_the_same_fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for text in [
+            r#"{"content":"url += \"&password=\" + pw","path":"a.js"}"#,
+            r#"{"url":"http://localhost:{port}","pkg":"@scope/pkg"}"#,
+            r#"{"q":"x password=hunter2hunter2","next":"y","list":["redis://c:6379","a@b.c"]}"#,
+        ] {
+            let args = j(text)
+            let shield = fresh()
+            let value = string(args.dump())
+            assert (try scrub_arguments(mut shield, mut value)) is .Ok(_)
+            let sent = as_text(value)
+            let parsed = j(sent)
+            assert parsed.len() == args.len()
+            assert j(shield.restore_fragment(sent, true)) == args
+        }
+    } }
+}
+
+test "a_placeholder_does_not_shelter_the_text_after_it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let masked = scrub(mut shield, "password=[[TYPOSHIELD:x]]&client_secret=Secretpw-value-123")
+        assert !masked.contains("Secretpw")
+    } }
+}
+
+test "many_addresses_are_checked_quickly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let started = typo.rt.Instant.now()
+        let text = times("a://b:", MAX_SCAN_BYTES / 6)
+        let shield = fresh()
+        assert scrub(mut shield, text) == text
+        assert started.elapsed().ns < 20000000000
+    } }
+}
+
+test "a_restored_password_is_masked_again_in_the_next_request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let masked = scrub(mut shield, "redis://app:Xk29vQ7pLm@cache/0")
+        let token = masked["redis://app:".len()..typo.text.find(masked, "@cache") ?? 0].clone()
+        let ran = shield.restore("redis-cli -h cache -a $token ping")
+        assert ran.contains("Xk29vQ7pLm")
+        let command = typo.json.object()
+        command.put("command", ran.clone())
+        let call = call_message(string(command.dump()))
+        call.edit("tool_calls") { mut calls => calls.edit_at(0) { mut c => c.edit("function") { mut f => f.put("name", "bash") } } }
+        let request = request_of([move call, message("tool", "AUTH failed for Xk29vQ7pLm")])
+        scrub_request_of(mut shield, mut request)
+        assert !request.dump().contains("Xk29vQ7pLm")
+        assert matches(request.dump(), token) == 2
+        // A secret that contains another one is masked whole.
+        let _ = scrub(mut shield, "redis://app:Xk29vQ7pLm99@cache/0")
+        assert !scrub(mut shield, "key Xk29vQ7pLm99 end").contains("99 end")
+    } }
+}
+
+test "an_ordinary_word_used_as_a_password_stays_readable_elsewhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let _ = scrub(mut shield, "postgres://postgres:postgres@localhost/x postgres://a:hunter2hunter2@h")
+        let args = j(r#"{"postgres":"postgres docs","q":"why hunter2hunter2"}"#)
+        assert (try shield.scrub_hosted_args(mut args)) is .Ok(_)
+        assert args.at("postgres").is("postgres docs")
+        assert !as_text(args.at("q").value()).contains("hunter2")
+    } }
+}
+
+test "lookup_secret_check_rejects_patterns_and_literal_placeholders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !looked_up(Option.None, "ordinary search text")
+        assert looked_up(Option.None, "[[TYPOSHIELD:literal-user-text]]")
+        assert looked_up(Option.None, "sk-ant-${times("A", 32)}")
+    } }
+}
+
+test "lookup_secret_check_rejects_url_json_and_case_insensitive_bearer_credentials" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for text in [
+            "https://guide-user:notARealUrlPassword123@example.invalid/settings",
+            "HTTPS://Guide-User:notARealUpperUrlPassword123@example.invalid/settings",
+            r#"{"password":"notARealJsonPassword123"}"#,
+            r#"{"PASSWORD":"notARealUpperJsonPassword123"}"#,
+            r#"{"PaSsWoRd":"notARealMixedJsonPassword123"}"#,
+            r#"{"password":"EXAMPLE"}"#,
+            r#"{"password":"x"}"#,
+            r#"{"db_passwd":"x"}"#,
+            r#"{"passwordAlias":"x"}"#,
+            r#"{"requestAuthorization":"x"}"#,
+            "bearer notARealBearerCredential123456",
+            "BEARER notARealUpperBearerCredential123456",
+            "bEaReR notARealMixedBearerCredential123456",
+            "https://discordapp.com/api/webhooks/123456789/notARealWebhookToken_123",
+        ] {
+            assert looked_up(Option.None, text)
+        }
+        for text in [
+            "Find examples of password fields and bearer authorization.",
+            "https://example.invalid/guide?topic=security",
+            r#"{"topic":"EXAMPLE"}"#,
+            "https://discord.com/developers/docs/webhooks",
+        ] {
+            assert !looked_up(Option.None, text)
+        }
+    } }
+}
+
+test "lookup_secret_check_matches_session_values_without_mutating_them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let session = "lookup-test-${typo.rt.Posix.getpid()}"
+        // This value is recognized only in context. The lookup must also
+        // detect it later when it appears on its own in a different query.
+        let secret = times("c", 64)
+        let shield = fresh()
+        let original = "private key $secret"
+        let masked = scrub(mut shield, original)
+        assert masked != original
+        assert !looked_up(Option.None, secret)
+        let shared = typo.world.CellFreepiShieldSecretShield.new(move shield)
+        SESSIONS.with { mut map => map.insert(session.clone(), shared) }
+        let found = looked_up(Option.Some(session.clone()), secret)
+        let restored = shared.with { mut s => s.restore(masked) }
+        clear_session(session)
+        assert found
+        assert restored == original
+    } }
+}
+
+test "masks_and_restores_multiline_pem_shaped_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let raw = "-----BEGIN RSA PRIVATE KEY-----\nExamplePlaceholderData\n-----END RSA PRIVATE KEY-----"
+        let masked = scrub(mut shield, raw)
+        assert !masked.contains("ExamplePlaceholderData")
+        assert shield.restore(masked) == raw
+    } }
+}
+
+test "masks_google_key_with_unicode_and_adjacent_separators" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let key = "AIza${times("g", 35)}"
+        let raw = "前($key),後"
+        let masked = scrub(mut shield, raw)
+        assert !masked.contains(key)
+        assert masked.starts_with("前(") && masked.ends_with("),後")
+        assert shield.restore(masked) == raw
+    } }
+}
+
+test "masks_jwt_with_unicode_and_adjacent_separators" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let jwt = "eyJHeaderAB.eyJPayloadAB.eyJSignatureAB"
+        let raw = "前($jwt),後"
+        let masked = scrub(mut shield, raw)
+        assert !masked.contains(jwt)
+        assert masked.starts_with("前(") && masked.ends_with("),後")
+        assert shield.restore(masked) == raw
+    } }
+}
+
+test "does_not_mask_jwt_with_oversized_signature" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let raw = "eyJHeaderAB.eyJPayloadAB.${times("S", 1025)}"
+        assert scrub(mut shield, raw) == raw
+    } }
+}
+
+test "enabled_shield_does_not_pass_oversized_secret_text_unchecked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let key = "ghp_${times("A", 40)}"
+        let raw = "${times("x", MAX_SCAN_BYTES)} $key"
+        let value = string(move raw)
+        let error = value_error(mut shield, mut value)
+        assert error.contains("2 MiB")
+        assert error.contains("Shorten or split")
+        assert !error.contains(key)
+    } }
+}
+
+test "shield_checks_text_at_the_scan_boundary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let key = "ghp_${times("A", 40)}"
+        let padding = MAX_SCAN_BYTES - key.len() - 1
+        let value = string("${times("x", padding)} $key")
+        assert as_text(value).len() == MAX_SCAN_BYTES
+        assert (try shield.scrub_value(mut value)) is .Ok(_)
+        let all = as_text(value)
+        let suffix = all[padding + 1..].clone()
+        assert !suffix.contains("ghp_")
+        assert shield.restore(suffix) == key
+    } }
+}
+
+test "oversized_text_is_rejected_in_message_parts_and_function_arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let key = "ghp_${times("B", 40)}"
+        let oversized = "${times("y", MAX_SCAN_BYTES)} $key"
+        let content = request_of([message("user", oversized)])
+        let part = typo.json.object()
+        part.put("type", "text")
+        part.put("text", oversized.clone())
+        let blocks = typo.json.object()
+        blocks.put("role", "user")
+        blocks.put("content", typo.json.array(one(move part)))
+        let parts = request_of([move blocks])
+        let arguments = request_of([call_message(string(oversized.clone()))])
+        for (label, request) in [("content", move content), ("parts", move parts), ("function arguments", move arguments)] {
+            let shield = fresh()
+            let copy = request.clone()
+            let error = request_error(mut shield, mut copy)
+            assert error.contains("2 MiB")
+            assert !error.contains(key)
+        }
+    } }
+}
+
+test "shield_checks_oversized_content_added_after_request_hooks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let key = "ghp_${times("C", 40)}"
+        let request = request_of([message("user", "initial")])
+        scrub_request_of(mut shield, mut request)
+        let large = "${times("z", MAX_SCAN_BYTES)} $key"
+        request.edit("messages") { mut messages => messages.edit_at(0) { mut m => m.put("content", large.clone()) } }
+        let error = request_error(mut shield, mut request)
+        assert error.contains("2 MiB")
+        assert !error.contains(key)
+        let disabled = SecretShield.new(false) catch { typo.Error { .. } => typo.unreachable<SecretShield>() }
+        scrub_request_of(mut disabled, mut request)
+        assert as_text(request.at("messages").idx(0).at("content").value()).ends_with(key)
+    } }
+}
+
+test "oversized_image_data_is_not_scanned_as_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let image = "${times("i", MAX_SCAN_BYTES)} ghp_${times("D", 40)}"
+        let block = typo.json.object()
+        block.put("type", "image")
+        block.put("data", image.clone())
+        let m = typo.json.object()
+        m.put("role", "user")
+        m.put("content", typo.json.array(one(move block)))
+        let request = request_of([move m])
+        scrub_request_of(mut shield, mut request)
+        assert request.at("messages").idx(0).at("content").idx(0).at("data").is(image)
+    } }
+}
+
+test "recognized_secret_match_over_the_secret_limit_is_rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let secret = "Basic ${times("Q", MAX_SECRET_BYTES + 1)}"
+        let value = string(secret.clone())
+        let error = value_error(mut shield, mut value)
+        assert error.contains("oversized sensitive value")
+        assert !error.contains(secret)
+    } }
+}
+
+test "recognized_secrets_past_the_span_limit_are_not_passed_unchecked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let joined = ""
+        let last_key = ""
+        for index in 0..=SPAN_LIMIT {
+            let hex: [u8; 2] = [((index >> 8) & 255).to_u8(), (index & 255).to_u8()]
+            last_key = "ghp_${times("0", 36)}${std.enc.hex_str(hex)}"
+            if index > 0 { joined.push(" ") }
+            joined.push(last_key)
+        }
+        let value = string(move joined)
+        let error = value_error(mut shield, mut value)
+        assert error.contains("too many sensitive values")
+        assert !error.contains(last_key)
+    } }
+}
+
+test "private_key_longer_than_pem_scan_cap_is_rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let pem = "-----BEGIN PRIVATE KEY-----${times("A", MAX_PEM_BODY_CHARS + 64)}-----END PRIVATE KEY-----"
+        let value = string(move pem)
+        assert (try shield.scrub_value(mut value)) is .Err(_)
+    } }
+}
+
+test "masks_and_restores_unicode_context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let s = fresh()
+        let original = "你好 sk-ant-${times("A", 32)} 世界"
+        let masked = scrub(mut s, original)
+        assert masked.contains("你好 ") && masked.contains(" 世界")
+        assert !masked.contains("sk-ant-")
+        assert s.restore(masked) == original
+    } }
+}
+
+test "masks_context_gated_recovery_phrase_without_changing_other_prose" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let s = fresh()
+        let phrase = "cabin ability absent absorb access accident account achieve acid acoustic acquire adapt"
+        let raw = "Seed phrase: $phrase. ordinary words remain."
+        let masked = scrub(mut s, raw)
+        assert !masked.contains(phrase)
+        assert masked.contains("ordinary words remain.")
+        assert s.restore(masked) == raw
+        let ordinary = "$phrase appears in documentation."
+        let other = fresh()
+        assert scrub(mut other, ordinary) == ordinary
+        // Once this session knows the phrase is a secret, it stays hidden.
+        assert !scrub(mut s, ordinary).contains(phrase)
+    } }
+}
+
+test "placeholder_like_user_text_is_not_resolved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let s = fresh()
+        let fake = "[[TYPOSHIELD:deadbeef:1:SECRET]]"
+        let value = "$fake ghp_${times("a", 40)}"
+        let masked = scrub(mut s, value)
+        assert masked.contains(fake)
+        assert s.restore(masked) == value
+    } }
+}
+
+test "placeholders_are_session_scoped_and_clearable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let a = fresh()
+        let b = fresh()
+        let raw = "sk-${times("x", 24)}"
+        let token = scrub(mut a, raw)
+        assert token != scrub(mut b, raw)
+        assert b.restore(token) == token
+        a.clear()
+        assert a.restore(token) == token
+    } }
+}
+
+test "disabled_is_exact_passthrough" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let s = SecretShield.new(false) catch { typo.Error { .. } => typo.unreachable<SecretShield>() }
+        let raw = "ghp_${times("a", 40)}"
+        assert scrub(mut s, raw) == raw
+        let v = string(raw.clone())
+        assert (try s.scrub_value(mut v)) is .Ok(_)
+        assert v.is(raw)
+    } }
+}
+
+test "stream_restores_tokens_split_across_chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let s = typo.world.CellFreepiShieldSecretShield.new(fresh())
+        let raw = "Bearer ${times("T", 24)}"
+        let token = s.with { mut shield => scrub(mut shield, raw) }
+        let r = StreamRestorer.new(s)
+        let cut = token.len() / 2
+        assert r.push_fragment(token[..cut], false) == ""
+        assert r.push_fragment(token[cut..], false) == raw
+        assert r.flush() == ""
+    } }
+}
+
+test "masks_short_strings_and_restored_values_inside_nested_tool_arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let secret = "Basic ${times("T", 12)}"
+        let placeholder = scrub(mut shield, secret)
+        let arguments = typo.json.object()
+        arguments.put("type", "image")
+        arguments.put("query", shield.restore(placeholder))
+        arguments.put("options", typo.json.array(one(string(secret.clone()))))
+        let request = request_of([message("user", secret), call_message(move arguments)])
+        scrub_request_of(mut shield, mut request)
+        assert request.at("messages").idx(0).at("content").is(placeholder)
+        let args = request.at("messages").idx(1).at("tool_calls").idx(0).at("function").at("arguments").value()
+        assert args.at("query").is(placeholder)
+        assert args.at("options").idx(0).is(placeholder)
+        assert args.at("type").is("image")
+    } }
+}
+
+test "scrubs_request_content_without_touching_ids_metadata_or_tool_schemas" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let shield = fresh()
+        let secret = "sk-ant-${times("A", 32)}"
+        let request = j("{\"messages\":[{\"id\":\"$secret\",\"role\":\"user\",\"content\":\"body $secret\"},{\"tool_calls\":[{\"function\":{\"arguments\":\"$secret\"}}]}],\"tools\":[{\"description\":\"$secret\"}],\"metadata\":{\"tag\":\"$secret\"}}")
+        scrub_request_of(mut shield, mut request)
+        assert request.at("messages").idx(0).at("id").is(secret)
+        assert request.at("tools").idx(0).at("description").is(secret)
+        assert request.at("metadata").at("tag").is(secret)
+        let masked = as_text(request.at("messages").idx(0).at("content").value())
+        assert !masked.contains("sk-ant-")
+        assert !as_text(request.at("messages").idx(1).at("tool_calls").idx(0).at("function").at("arguments").value()).contains("sk-ant-")
+        let response = j("{\"id\":\"$masked\",\"metadata\":\"$masked\",\"choices\":[{\"delta\":{\"content\":\"$masked\"}}]}")
+        shield.restore_value(mut response)
+        assert response.at("id").is(masked)
+        assert response.at("metadata").is(masked)
+        assert as_text(response.at("choices").idx(0).at("delta").at("content").value()).contains("sk-ant-")
+    } }
+}
+
+test "request_registry_is_session_scoped_clearable_and_opt_in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Only this test's sessions: `clear_all` would empty those of tests running beside it.
+        set_enabled(false)
+        assert (try for_request(Option.Some("shield-test-session"))) is .Ok(off) && off.is_none()
+        set_enabled(true)
+        assert (try for_provider("openai", Option.Some("shield-test-session"))) is .Ok(other) && other.is_none()
+        let freepi = registered(typo.freepi.PROVIDER_ID, "shield-test-session")
+        let a = requested("shield-test-session")
+        assert freepi == a
+        let b = requested("shield-other-session")
+        let raw = "ghp_${times("x", 40)}"
+        let token = a.with { mut s => scrub(mut s, raw) }
+        assert b.with { mut s => s.restore(token) } == token
+        clear_session("shield-test-session")
+        assert a.with { mut s => s.restore(token) } == token
+        clear_session("shield-other-session")
+        set_enabled(false)
+    } }
+}

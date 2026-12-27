@@ -1,36 +1,427 @@
+/// Session-local Secret Shield placeholders. No values are persisted.
 namespace typo.freepi.shield
+
+priv const PLACEHOLDER_PREFIX: str = "[[TYPOSHIELD:"
+priv const PLACEHOLDER_MAX: u64 = 96
+priv const SPAN_LIMIT: u64 = 2048
+priv const MAX_SCAN_BYTES: u64 = 2097152
+priv const MAX_SECRET_BYTES: u64 = 32768
+priv const MAX_SESSIONS: u64 = 64
+priv const MAX_SESSION_SECRETS: u64 = 4096
+priv const MAX_SESSION_SECRET_BYTES: u64 = 4194304
+priv const MAX_PEM_HEADER_BYTES: u64 = 256
+priv const MAX_PEM_BODY_CHARS: u64 = 20000
+/// Longest part of an address searched for its password.
+priv const MAX_ADDRESS_CHARS: u64 = 4096
 
 pub const ENABLED: typo.rt.Flag = typo.world.FREEPI_SHIELD_ENABLED
 
 pub const SESSIONS: typo.world.CellMapStrTypoWorldCellFreepiShieldSecretShield = typo.world.FREEPI_SHIELD_SESSIONS
 
-pub fn enabled() -> bool needs { typo.Sys } { typo.todo() }
+pub fn enabled() -> bool needs { typo.Sys } { ENABLED.load() }
 
-pub fn set_enabled(next: bool) needs { typo.Sys } { typo.todo() }
+pub fn set_enabled(next: bool) needs { typo.Sys } { ENABLED.store(next) }
 
-pub fn status() -> (bool, u64) needs { typo.Sys } { typo.todo() }
+pub fn status() -> (bool, u64) needs { typo.Sys } {
+    let count = SESSIONS.with { mut map =>
+        let sum: u64 = 0
+        for shield in map.values_view() { sum += shield.with { mut s => s.count() } }
+        sum
+    }
+    (enabled(), count)
+}
 
-pub fn clear_session(session: str) needs { typo.Sys } { typo.todo() }
+pub fn clear_session(session: str) needs { typo.Sys } {
+    SESSIONS.with { mut map =>
+        if map.shift_remove(session) is .Some(shield) { shield.with { mut s => s.clear() } }
+    }
+}
 
-pub fn clear_all() needs { typo.Sys } { typo.todo() }
+pub fn clear_all() needs { typo.Sys } {
+    SESSIONS.with { mut map =>
+        for shield in map.values_view() { shield.with { mut s => s.clear() } }
+        map = Map.new()
+    }
+}
 
-pub fn for_request(move session: Option<str>) -> Option<typo.world.CellFreepiShieldSecretShield> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// ponytail: a world cell is never freed, so a shield made without a session keeps its values until
+/// exit; give `world.blood` cells a release if that matters.
+pub fn for_request(move session: Option<str>) -> Option<typo.world.CellFreepiShieldSecretShield> needs { typo.Sys } fails { typo.Error } {
+    if !enabled() { return .None }
+    let .Some(session) = session else {
+        return .Some(typo.world.CellFreepiShieldSecretShield.new(SecretShield.new(true)?))
+    }
+    SESSIONS.with { mut map =>
+        if map.lookup(session) is .Some(shield) { return .Some(shield) }
+        if map.len() >= MAX_SESSIONS {
+            let oldest = map.keys_view()[0].clone()
+            if map.shift_remove(oldest) is .Some(shield) { shield.with { mut s => s.clear() } }
+        }
+        let shield = typo.world.CellFreepiShieldSecretShield.new(SecretShield.new(true)?)
+        map.insert(session.clone(), shield)
+        .Some(shield)
+    }?
+}
 
 /// `text` with its secrets masked for a third party, whether or not Secret Shield is on: its
 /// detections plus the stricter lookup ones. The text never comes back, so the session does not
 /// remember the values. An error means the text must not be sent.
-pub fn mask(text: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn mask(text: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let shield = SecretShield.new(true)?
+    let out = scrub_checked(mut shield, text)?
+    for pattern in lookup_patterns() {
+        out = typo.rx.replace_all(typo.rx.cached(pattern), out, " [redacted] ")
+    }
+    out
+}
 
-pub fn for_provider(provider: str, move session: Option<str>) -> Option<typo.world.CellFreepiShieldSecretShield> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn for_provider(provider: str, move session: Option<str>) -> Option<typo.world.CellFreepiShieldSecretShield> needs { typo.Sys } fails { typo.Error } {
+    if typo.freepi.is_freepi_provider(provider) { for_request(session)? } else { .None }
+}
+
+priv fn lookup_patterns() -> Vec<str> {
+    [
+        r"(?i)\b[a-z][a-z0-9+.-]{0,30}://[^\s/:@]{0,100}:[^\s/@]{3,200}@",
+        r#"(?i)(?:^|[^A-Za-z0-9_.-])["']?[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|passwd|password|private[_-]?key|authorization)[A-Za-z0-9_.-]{0,64}["']?\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']{8,})"#,
+        r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+",
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,512}",
+    ]
+}
 
 /// Check lookup text against Secret Shield's detections and this session's
 /// remembered values without changing the session or returning secret data.
-pub fn lookup_contains_secret(move session: Option<str>, text: str) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn lookup_contains_secret(move session: Option<str>, text: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    if text.len() > MAX_SCAN_BYTES {
+        fail typo.Error.new("Secret Shield cannot check text larger than 2 MiB. Shorten or split the text, then retry.")
+    }
+    if text.contains(PLACEHOLDER_PREFIX) || !spans(text)?.is_empty() { return true }
+    for pattern in lookup_patterns() {
+        if typo.rx.cached(pattern).is_match(text) { return true }
+    }
+    if session is .Some(session) {
+        let shield = SESSIONS.with { mut map => map.lookup(session) }
+        if shield is .Some(shield) {
+            let found = shield.with { mut s =>
+                let hit = false
+                for i in 0..s.secrets.len() {
+                    let token = s.secrets.keys_view()[i].clone()
+                    let secret = s.secrets.values_view()[i].clone()
+                    if text.contains(token) || (stands_alone(token, secret) && text.contains(secret)) {
+                        hit = true
+                        break
+                    }
+                }
+                hit
+            }
+            if found { return true }
+        }
+    }
+    // Lookup screening applies regardless of the ordinary masking toggle.
+    false
+}
 
 @derive(Show) pub struct Span {
     start: u64
     end: u64
     kind: str
+}
+
+priv fn patterns() -> Vec<(str, str)> {
+    [
+        (r"\bsk-ant-[A-Za-z0-9_-]{20,255}", "API_KEY"), (r"\bsk-or-v1-[A-Za-z0-9]{32,255}", "API_KEY"), (r"\bsk-[A-Za-z0-9_-]{20,255}", "API_KEY"),
+        (r"\bAIza[0-9A-Za-z_-]{35}", "API_KEY"), (r"\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,255}", "API_KEY"),
+        (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}", "API_KEY"), (r"\bgithub_pat_[A-Za-z0-9_]{22,255}", "API_KEY"),
+        (r"\bglpat-[A-Za-z0-9_-]{20,255}", "API_KEY"), (r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "API_KEY"),
+        (r"\bxox[baprs]-[A-Za-z0-9-]{10,255}", "API_KEY"), (r"\bhf_[A-Za-z0-9]{30,255}", "API_KEY"),
+        (r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,512}", "TOKEN"), (r"\bBasic\s+[A-Za-z0-9+/=]{8,}", "TOKEN"),
+        (r#"(?i)(?:api[_-]?key|secret|token|password|private[_-]?key)\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|[^\s,;]{8,})"#, "CREDENTIAL"),
+        (r"(?i)(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,8192}\.[A-Za-z0-9_-]{8,1024}", "TOKEN"),
+        (r"\b(?:nsec1[02-9ac-hj-np-z]{58}|AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|suiprivkey1[02-9ac-hj-np-z]{58,64})\b", "PRIVATE_KEY"),
+        (r"\b[xyzt]prv[1-9A-HJ-NP-Za-km-z]{100,115}\b", "PRIVATE_KEY"),
+        (r"\b[5KL9c][1-9A-HJ-NP-Za-km-z]{50,51}\b", "PRIVATE_KEY"),
+        (r"\b(?:0x)?[0-9a-fA-F]{64}\b", "PRIVATE_KEY"),
+    ]
+}
+
+priv fn crypto_context(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    for x in [
+        "private key", "priv key", "secret key", "wallet key", "signer", "deployer", "keystore",
+        "eth key", "evm key", "foundry", "hardhat", "mnemonic", "seed phrase", "recovery phrase",
+        "secret phrase", "wallet phrase", "bip39", "passphrase",
+    ] {
+        if low.contains(x) { return true }
+    }
+    false
+}
+
+priv fn pem_marker_end(text: str, marker: str) -> Option<u64> {
+    if !text.starts_with(marker) { return .None }
+    let from = marker.len()
+    let .Ok(at) = try text.find_from("-----", from) else { return .None }
+    let delimiter = at - from
+    if delimiter > MAX_PEM_HEADER_BYTES { return .None }
+    let header: view str = text[from..at]
+    if !header.ends_with("PRIVATE KEY") { return .None }
+    for i in 0..header.len() {
+        let b = header.byte(i)
+        if !(std.text.is_ascii_upper(b) || b == ' ') { return .None }
+    }
+    .Some(marker.len() + delimiter + 5)
+}
+
+priv fn push_span(mut found: Vec<Span>, move span: Span) fails { typo.Error } {
+    if found.len() >= SPAN_LIMIT {
+        fail typo.Error.new("Secret Shield could not check content with too many sensitive values.")
+    }
+    found.push(move span)
+}
+
+priv fn pem_spans(text: str) -> Vec<Span> fails { typo.Error } {
+    let found: Vec<Span> = []
+    let search: u64 = 0
+    while (try text.find_from("-----BEGIN ", search)) is .Ok(start) {
+        let .Some(header_end) = pem_marker_end(text[start..], "-----BEGIN ") else {
+            search = start + "-----BEGIN ".len()
+            continue
+        }
+        let body_start = start + header_end
+        let body_end = body_start
+        let chars: u64 = 0
+        while body_end < text.len() {
+            let d = std.text.decode_char(text, body_end)
+            let c = d.c
+            if !(std.text.is_whitespace(c) || is_ascii_word(c) && c != '_' && c != '-' || c == '+' || c == '/' || c == '=' || c == '\\') { break }
+            if chars == MAX_PEM_BODY_CHARS {
+                fail typo.Error.new("Secret Shield could not check an oversized private key.")
+            }
+            body_end += d.len
+            chars += 1
+        }
+        if pem_marker_end(text[body_end..], "-----END ") is .Some(end_len) {
+            push_span(mut found, Span { start, end: body_end + end_len, kind: "PRIVATE_KEY" })?
+            search = body_end + end_len
+        } else if chars >= 20 {
+            push_span(mut found, Span { start, end: body_end, kind: "PRIVATE_KEY" })?
+            search = body_end
+        } else {
+            search = body_start
+        }
+    }
+    found
+}
+
+/// ASCII letters, digits, `_` and `-`.
+priv fn is_ascii_word(c: std.text.Char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn word_byte_at(text: str, at: u64) -> bool {
+    at < text.len() && (std.text.is_ascii_alnum(text.byte(at)) || text.byte(at) == '_' || text.byte(at) == '-')
+}
+
+/// A variable or template stands in for the password, so there is nothing to hide.
+priv fn is_reference(value: str) -> bool needs { typo.Sys } {
+    typo.rx.cached(r#"^(?:\$[A-Z_][A-Z0-9_]*|\$?\{\{?\s?[\w.\[\]()'"]*\s?\}?\}|\$\([\w ./-]*\)|<[\w -]*>|\*+|\[\[TYPOSHIELD:[^\]]*\]\])$"#).is_match(value)
+}
+
+priv fn has_byte(s: str, set: str) -> Option<u64> {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        for j in 0..set.len() { if set.byte(j) == b { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn rfind_at(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '@' { return .Some(i) }
+    }
+    .None
+}
+
+/// The password in `rest`, the text after `scheme://user:`. Passwords are often pasted
+/// without the percent-encoding a URL needs, so an odd one hides too much rather than too little.
+priv fn address_password_len(web: bool, rest: str) -> Option<u64> {
+    let digits: u64 = 0
+    while digits < rest.len() && std.text.is_ascii_digit(rest.byte(digits)) { digits += 1 }
+    let ends = digits >= rest.len() || {
+        let c = std.text.decode_char(rest, digits).c
+        std.text.is_whitespace(c) || (c < 128 && has_byte("/?#,;)]}'\"`\\|&>", std.text.from_scalar(c)).is_some())
+    }
+    let port = digits >= 1 && digits <= 5 && ends
+    if web && port { return .None }
+    // The address normally ends at a quote. Only if that leaves no `@` is the quote part of the password.
+    for quotes in [true, false] {
+        let end: u64 = 0
+        let count: u64 = 0
+        while end < rest.len() && count < MAX_ADDRESS_CHARS {
+            let d = std.text.decode_char(rest, end)
+            if std.text.is_whitespace(d.c) || (quotes && (d.c == '"' || d.c == '\'' || d.c == '`')) { break }
+            end += d.len
+            count += 1
+        }
+        if (try rest[..end].find("://")) is .Ok(next) {
+            end = next // the next address in a list
+        }
+        let run: view str = rest[..end]
+        let host = has_byte(run, "/?#") ?? end
+        // Web paths may hold their own `@` (`https://u:p@host/@name`); database addresses rarely do.
+        let at: Option<u64> = if web {
+            match rfind_at(run[..host]) {
+                .Some(a) => .Some(a)
+                .None => typo.text.find(run, "@")
+            }
+        } else {
+            rfind_at(run)
+        }
+        while at is .Some(found) {
+            // `p@ss/w@host`: what follows this `@` is no host name, so the password goes on.
+            let after: view str = run[found + 1..]
+            let name: view str = after[..(has_byte(after, "/?#") ?? after.len())]
+            match try after.find("@") {
+                .Ok(next) => {
+                    if !name.contains(".") && !name.contains(":") && name != "localhost" {
+                        at = .Some(found + 1 + next)
+                    } else {
+                        return .Some(found)
+                    }
+                }
+                .Err(_) => return .Some(found)
+            }
+        }
+        if port { return .None }
+    }
+    .None
+}
+
+/// Passwords inside database and other addresses: `scheme://user:PASSWORD@host`, Go's
+/// `user:PASSWORD@tcp(host)`, and `Server=…;Password=…` or `host=… password=…` strings.
+priv fn address_spans(text: str, mut found: Vec<Span>) needs { typo.Sys } fails { typo.Error } {
+    let url = typo.rx.cached(r#"(?i)([a-z][a-z0-9+.-]{0,30})://[^\s/:?#"'`<>\\\[]{0,256}:"#)
+    let keyed = [
+        r#"[^\s:@/"'`]{1,128}:(\S{1,512}?)@(?:tcp[46]?|unix)\("#,
+        r#"(?i)(?:[;?&]\s?|\b(?:host|hostaddr|server|data source|user|username|user id|uid|dbname|database|port)\s?=\s?[^\s;=]+[;\s]\s?)(?:password|pwd|pass)\s?=\s?(\{[^}\r\n]*\}|"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&"']+)"#,
+        r#"(?i)\b(?:password|pwd)\s?=\s?(\{[^}\r\n]*\}|[^\s;"']+);\s?(?:host|server|data source|user|uid|database|initial catalog|port)\b"#,
+    ]
+    let ranges: Vec<(u64, u64)> = []
+    let addresses = typo.rx.captures_iter(url, text)
+    for i in 0..addresses.len() {
+        let limit = text.len()
+        if i + 1 < addresses.len() && addresses[i + 1].get(0) is .Some(next) { limit = next.start() }
+        let .Some(whole) = addresses[i].get(0) else { continue }
+        let start = whole.end()
+        let scheme = std.text.ascii_lower_str(addresses[i].at(1))
+        let web = scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss"
+            || scheme == "ssh" || scheme == "git" || scheme == "ftp" || scheme == "sftp"
+        if address_password_len(web, text[start..limit]) is .Some(len) {
+            ranges.push((start, start + len))
+        }
+    }
+    for pattern in keyed {
+        for m in typo.rx.captures_iter(typo.rx.cached(pattern), text) {
+            if m.get(1) is .Some(g) { ranges.push((g.start(), g.end())) }
+        }
+    }
+    for (start, end) in ranges {
+        if start < end && !is_reference(text[start..end]) {
+            push_span(mut found, Span { start, end, kind: "PASSWORD" })?
+        }
+    }
+}
+
+/// Whether `raw` is worth looking for on its own. A database password can be an ordinary word
+/// (`postgres`), which must not be blanked out of unrelated text.
+priv fn stands_alone(token: str, raw: str) -> bool {
+    if !token.ends_with(":PASSWORD]]") { return true }
+    if raw.len() < 8 { return false }
+    for c in raw.chars() { if !std.text.is_alphabetic(c) { return true } }
+    false
+}
+
+priv fn spans(text: str) -> Vec<Span> needs { typo.Sys } fails { typo.Error } {
+    let found = pem_spans(text)?
+    address_spans(text, mut found)?
+    for (pattern, kind) in patterns() {
+        if kind == "PRIVATE_KEY"
+            && (pattern.contains("[0-9a-fA-F]{64}") || pattern.contains("[xyzt]prv") || pattern.contains("[5KL9c]"))
+            && !crypto_context(text) {
+            continue
+        }
+        for m in typo.rx.find_iter(typo.rx.cached(pattern), text) {
+            if m.hi - m.lo > MAX_SECRET_BYTES {
+                fail typo.Error.new("Secret Shield could not check an oversized sensitive value.")
+            }
+            let value = text[m.lo..m.hi].clone()
+            // Text is checked again after request hooks. A label whose value is already masked stays.
+            if (try value.find(PLACEHOLDER_PREFIX)) is .Ok(at) {
+                let end = value.len()
+                while end > at && (value.byte(end - 1) == '"' || value.byte(end - 1) == '\'') { end -= 1 }
+                if is_reference(value[at..end]) { continue }
+            }
+            let start = m.lo
+            if pattern.contains("AIza") && word_byte_at(text, m.hi) { continue }
+            if pattern.contains("eyJ") {
+                if word_byte_at(text, m.hi) { continue }
+                start += typo.text.find(std.text.ascii_lower_str(value), "eyj") ?? 0
+            }
+            push_span(mut found, Span { start, end: m.hi, kind: kind.clone() })?
+        }
+    }
+    // Context-gated recovery phrases: only common lengths in nearby key/seed context.
+    for m in typo.rx.find_iter(typo.rx.cached(r"\b[a-z]{3,8}(?:[ \t]+[a-z]{3,8}){11,23}\b"), text) {
+        let count: u64 = 0
+        let in_word = false
+        for i in m.lo..m.hi {
+            let space = std.text.is_ascii_space(text.byte(i))
+            if !space && !in_word { count += 1 }
+            in_word = !space
+        }
+        // 120 characters before and after the phrase.
+        let lo = m.lo
+        let back: u64 = 0
+        while lo > 0 && back < 121 {
+            lo -= 1
+            if text.is_char_boundary(lo) { back += 1 }
+        }
+        if back < 121 { lo = 0 }
+        let hi = m.hi
+        let ahead: u64 = 0
+        while hi < text.len() {
+            if ahead == 120 { break }
+            hi += std.text.decode_char(text, hi).len
+            ahead += 1
+        }
+        if m.hi - m.lo <= MAX_SECRET_BYTES
+            && (count == 12 || count == 15 || count == 18 || count == 21 || count == 24)
+            && crypto_context(text[lo..hi]) {
+            push_span(mut found, Span { start: m.lo, end: m.hi, kind: "RECOVERY_PHRASE" })?
+        }
+    }
+    // By start, then longest first; the index keeps equal spans in the order found.
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..found.len() { order.push((found[i].start, found[i].end, i)) }
+    order.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) }
+    }
+    let out: Vec<Span> = []
+    for (_, _, i) in order {
+        let s = Span { start: found[i].start, end: found[i].end, kind: found[i].kind.clone() }
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if s.start < out[last].end {
+                if s.end > out[last].end {
+                    out[last].end = s.end
+                    out[last].kind = s.kind.clone()
+                }
+                continue
+            }
+        }
+        out.push(move s)
+    }
+    out
 }
 
 pub struct SecretShield {
@@ -41,39 +432,402 @@ pub struct SecretShield {
     secret_bytes: u64
 }
 
-pub fn SecretShield.new(enabled: bool) -> typo.freepi.shield.SecretShield needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn SecretShield.new(enabled: bool) -> typo.freepi.shield.SecretShield needs { typo.Sys } fails { typo.Error } {
+    let random = try std.sys.Random.bytes(16)
+    let .Ok(bytes) = move random else { fail typo.Error.of("Other", "Secret Shield initialization failed") }
+    SecretShield { enabled, nonce: std.enc.hex_str(bytes), next: 1, secrets: Map.new(), secret_bytes: 0 }
+}
 
-pub fn SecretShield.clear(mut this: typo.freepi.shield.SecretShield) { typo.todo() }
+pub fn SecretShield.clear(mut this: typo.freepi.shield.SecretShield) {
+    this.secrets = Map.new()
+    this.secret_bytes = 0
+}
 
-pub fn SecretShield.count(this: typo.freepi.shield.SecretShield) -> u64 { typo.todo() }
+pub fn SecretShield.count(this: typo.freepi.shield.SecretShield) -> u64 { this.secrets.len() }
 
-pub fn SecretShield.restore(this: typo.freepi.shield.SecretShield, text: str) -> str needs { typo.Sys } { typo.todo() }
+/// Mask secrets by pattern, then every secret this session already knows. History
+/// holds the real value a tool ran with, which may match no pattern on its own
+/// (`redis-cli -a PASSWORD`).
+priv fn scrub_checked(mut shield: SecretShield, text: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let out = scrub_patterns(mut shield, text)?
+    if shield.enabled {
+        let known: Vec<(str, str)> = []
+        for i in 0..shield.secrets.len() {
+            let token = shield.secrets.keys_view()[i].clone()
+            let raw = shield.secrets.values_view()[i].clone()
+            if stands_alone(token, raw) && out.contains(raw) { known.push((token, raw)) }
+        }
+        // Longest first, in case one secret contains another.
+        known.sort_by { a, b => b.1.len().cmp(a.1.len()) }
+        for (token, raw) in known { out = out.replace(raw, token) }
+    }
+    out
+}
 
-pub fn SecretShield.restore_fragment(this: typo.freepi.shield.SecretShield, text: str, json_escape: bool) -> str needs { typo.Sys } { typo.todo() }
+priv fn scrub_patterns(mut shield: SecretShield, text: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if !shield.enabled || text.is_empty() { return text.clone() }
+    if text.len() > MAX_SCAN_BYTES {
+        fail typo.Error.new("Secret Shield cannot check text larger than 2 MiB. Shorten or split the text, then retry.")
+    }
+    let list = spans(text)?
+    if list.is_empty() { return text.clone() }
+    let out = ""
+    let cursor: u64 = 0
+    for s in list {
+        if s.start < cursor || s.end > text.len() || !text.is_char_boundary(s.start) || !text.is_char_boundary(s.end) {
+            continue
+        }
+        out.push(text[cursor..s.start])
+        // Never keep a placeholder inside a secret: restoring is a single pass.
+        let piece = text[s.start..s.end].clone()
+        let raw = shield.restore(piece)
+        let token = ""
+        for i in 0..shield.secrets.len() {
+            if shield.secrets.values_view()[i] == raw {
+                token = shield.secrets.keys_view()[i].clone()
+                break
+            }
+        }
+        if token.is_empty() {
+            if shield.secrets.len() >= MAX_SESSION_SECRETS || shield.secret_bytes.saturating_add(raw.len()) > MAX_SESSION_SECRET_BYTES {
+                token = "${PLACEHOLDER_PREFIX}${shield.nonce}:REDACTED]]"
+            } else {
+                loop {
+                    token = "${PLACEHOLDER_PREFIX}${shield.nonce}:${shield.next}:${s.kind}]]"
+                    shield.next += 1
+                    if !text.contains(token) && !shield.secrets.contains(token) { break }
+                }
+                shield.secret_bytes += raw.len()
+                shield.secrets.insert(token.clone(), raw.clone())
+            }
+        }
+        out.push(token)
+        cursor = s.end
+    }
+    out.push(text[cursor..])
+    out
+}
+
+pub fn SecretShield.restore(this: typo.freepi.shield.SecretShield, text: str) -> str needs { typo.Sys } {
+    this.restore_fragment(text, false)
+}
+
+pub fn SecretShield.restore_fragment(this: typo.freepi.shield.SecretShield, text: str, json_escape: bool) -> str needs { typo.Sys } {
+    if text.is_empty() || text.len() > 1048576 || this.secrets.len() == 0 { return text.clone() }
+    let out = ""
+    let cursor: u64 = 0
+    while (try text.find_from(PLACEHOLDER_PREFIX, cursor)) is .Ok(start) {
+        out.push(text[cursor..start])
+        let .Ok(close) = try text.find_from("]]", start) else {
+            out.push(text[start..])
+            return out
+        }
+        let end = close + 2
+        let candidate: view str = text[start..end]
+        if this.secrets.get_view(candidate) is .Some(secret) {
+            if json_escape {
+                let quoted = typo.json.Value.Str(secret.to_owned()).dump()
+                out.push(quoted[1..quoted.len() - 1])
+            } else {
+                out.push(secret)
+            }
+        } else {
+            out.push(candidate)
+        }
+        cursor = end
+    }
+    out.push(text[cursor..])
+    out
+}
 
 /// Recursively scrub content passed by the caller; callers should pass message content only.
-pub fn SecretShield.scrub_value(mut this: typo.freepi.shield.SecretShield, mut value: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn SecretShield.scrub_value(mut this: typo.freepi.shield.SecretShield, mut value: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if !this.enabled { return }
+    match move std.mem.replace(mut value, typo.json.Value.Null) {
+        .Str(s) => {
+            let done = try scrub_checked(mut this, s)
+            match move done {
+                .Ok(out) => value = typo.json.Value.Str(move out)
+                .Err(e) => {
+                    value = typo.json.Value.Str(move s)
+                    fail e
+                }
+            }
+        }
+        .Array(a) => {
+            defer value = typo.json.Value.Array(move a)
+            for i in 0..a.len() { this.scrub_value(mut a[i])? }
+        }
+        .Object(o) => {
+            let whole = typo.json.Value.Object(move o)
+            defer value = move whole
+            if whole.at("type").is("image") || whole.at("type").is("image_url") { return }
+            let image = (whole.at("mimeType").as_str() ?? "").starts_with("image/")
+            for k in whole.keys() {
+                if image && k == "data" { continue }
+                if k == "arguments" || k == "input" {
+                    with_key(mut whole, k) { mut v => scrub_arguments(mut this, mut v)? }?
+                } else if content_key(k) {
+                    with_key(mut whole, k) { mut v => this.scrub_value(mut v)? }?
+                }
+            }
+        }
+        other => value = move other
+    }
+}
+
+/// `f` on `v[key]`; nothing when `v` is not an object or has no such key.
+priv fn with_key(mut v: typo.json.Value, key: str, f: (mut typo.json.Value) -> () from { f } fails E) fails E {
+    match move std.mem.replace(mut v, typo.json.Value.Null) {
+        .Object(o) => {
+            defer v = typo.json.Value.Object(move o)
+            if o.find(key) is .Some(i) { f(mut o.values[i])? }
+        }
+        other => v = move other
+    }
+}
+
+/// `f` on each member of an array.
+priv fn each_member(mut v: typo.json.Value, f: (mut typo.json.Value) -> () from { f } fails E) fails E {
+    match move std.mem.replace(mut v, typo.json.Value.Null) {
+        .Array(a) => {
+            defer v = typo.json.Value.Array(move a)
+            for i in 0..a.len() { f(mut a[i])? }
+        }
+        other => v = move other
+    }
+}
+
+/// Tool arguments are JSON text. Masking the values inside it, not their escaped form, gives
+/// each secret one placeholder and restores a quote or backslash in it correctly.
+priv fn scrub_arguments(mut shield: SecretShield, mut value: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if shield.enabled && value.as_str() is .Some(text) {
+        if text.len() <= MAX_SCAN_BYTES && (try typo.json.parse(text)) is .Ok(parsed) {
+            if parsed.is_object() {
+                let data = parsed.clone()
+                scrub_data(mut shield, mut data)?
+                let clean = keys_are_clean(data)?
+                if data != parsed { value = typo.json.Value.Str(data.dump()) }
+                // Scanning the JSON text itself could run past a closing quote and break it.
+                if clean { return }
+            }
+        }
+    }
+    scrub_data(mut shield, mut value)?
+}
+
+priv fn keys_are_clean(value: typo.json.Value) -> bool needs { typo.Sys } fails { typo.Error } {
+    for item in value.members() {
+        if !keys_are_clean(item)? { return false }
+    }
+    for (key, item) in value.entries() {
+        if !spans(key)?.is_empty() || !keys_are_clean(item)? { return false }
+    }
+    true
+}
+
+priv fn scrub_data(mut shield: SecretShield, mut value: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    match move std.mem.replace(mut value, typo.json.Value.Null) {
+        .Str(s) => {
+            let done = try scrub_checked(mut shield, s)
+            match move done {
+                .Ok(out) => value = typo.json.Value.Str(move out)
+                .Err(e) => {
+                    value = typo.json.Value.Str(move s)
+                    fail e
+                }
+            }
+        }
+        .Array(items) => {
+            defer value = typo.json.Value.Array(move items)
+            for i in 0..items.len() { scrub_data(mut shield, mut items[i])? }
+        }
+        .Object(fields) => {
+            // Tool arguments are data, even when the model supplies a
+            // field named "type". Only message blocks can contain images.
+            defer value = typo.json.Value.Object(move fields)
+            for i in 0..fields.values.len() { scrub_data(mut shield, mut fields.values[i])? }
+        }
+        other => value = move other
+    }
+}
+
+/// Refuses secret field names and replaces known secrets in every string of hosted arguments.
+priv fn check_hosted(mut shield: SecretShield, mut value: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    match move std.mem.replace(mut value, typo.json.Value.Null) {
+        .Array(items) => {
+            defer value = typo.json.Value.Array(move items)
+            for i in 0..items.len() { check_hosted(mut shield, mut items[i])? }
+        }
+        .Object(fields) => {
+            defer value = typo.json.Value.Object(move fields)
+            for i in 0..fields.values.len() {
+                let key = fields.keys[i].clone()
+                if key.len() > MAX_SCAN_BYTES || scrub_checked(mut shield, key)? != key || holds_secret(shield, key) {
+                    fail typo.Error.new("Secret Shield blocked a sensitive tool argument name.")
+                }
+                check_hosted(mut shield, mut fields.values[i])?
+            }
+        }
+        .Str(text) => {
+            if text.len() > MAX_SCAN_BYTES {
+                value = typo.json.Value.Str(move text)
+                fail typo.Error.new("Secret Shield could not check an oversized tool argument.")
+            }
+            let out = text.clone()
+            for i in 0..shield.secrets.len() {
+                let token = shield.secrets.keys_view()[i].clone()
+                let raw = shield.secrets.values_view()[i].clone()
+                if stands_alone(token, raw) && out.contains(raw) { out = out.replace(raw, token) }
+            }
+            value = typo.json.Value.Str(move out)
+        }
+        other => value = move other
+    }
+}
+
+priv fn holds_secret(shield: SecretShield, key: str) -> bool {
+    for i in 0..shield.secrets.len() {
+        let token = shield.secrets.keys_view()[i].clone()
+        let raw = shield.secrets.values_view()[i].clone()
+        if stands_alone(token, raw) && key.contains(raw) { return true }
+    }
+    false
+}
 
 /// A tool can receive restored text without the original context that
 /// identified it as sensitive. Reuse the session's placeholders and refuse
 /// unchecked input or secret field names before handing it to a service.
-pub fn SecretShield.scrub_hosted_args(mut this: typo.freepi.shield.SecretShield, mut args: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn SecretShield.scrub_hosted_args(mut this: typo.freepi.shield.SecretShield, mut args: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if !this.enabled { return }
+    scrub_data(mut this, mut args)?
+    check_hosted(mut this, mut args)?
+}
 
 /// Scrub user-visible request content only; provider metadata and tool schemas stay untouched.
-pub fn SecretShield.scrub_request(mut this: typo.freepi.shield.SecretShield, mut request: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn SecretShield.scrub_request(mut this: typo.freepi.shield.SecretShield, mut request: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if !this.enabled { return }
+    for key in ["input", "contents", "system", "systemPrompt", "system_prompt", "instructions", "prompt"] {
+        if request.has_key(key) {
+            with_key(mut request, key) { mut v => this.scrub_value(mut v)? }?
+        }
+    }
+    if request.at("messages").is_array() {
+        with_key(mut request, "messages") { mut messages =>
+            each_member(mut messages) { mut msg =>
+                with_key(mut msg, "content") { mut v => this.scrub_value(mut v)? }?
+                with_key(mut msg, "parts") { mut v => this.scrub_value(mut v)? }?
+                with_key(mut msg, "tool_calls") { mut calls =>
+                    each_member(mut calls) { mut call =>
+                        with_key(mut call, "function") { mut function =>
+                            with_key(mut function, "arguments") { mut v => scrub_arguments(mut this, mut v)? }?
+                        }?
+                    }?
+                }?
+                with_key(mut msg, "function_call") { mut function =>
+                    with_key(mut function, "arguments") { mut v => scrub_arguments(mut this, mut v)? }?
+                }?
+            }?
+        }?
+    }
+}
 
-pub fn SecretShield.restore_value(this: typo.freepi.shield.SecretShield, mut value: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn SecretShield.restore_value(this: typo.freepi.shield.SecretShield, mut value: typo.json.Value) needs { typo.Sys } {
+    match move std.mem.replace(mut value, typo.json.Value.Null) {
+        .Str(text) => value = typo.json.Value.Str(this.restore(text))
+        .Array(items) => {
+            for i in 0..items.len() { this.restore_value(mut items[i]) }
+            value = typo.json.Value.Array(move items)
+        }
+        .Object(fields) => {
+            let image = false
+            if fields.find("type") is .Some(i) { image = fields.values[i].is("image") || fields.values[i].is("image_url") }
+            if !image {
+                for i in 0..fields.values.len() {
+                    let key = fields.keys[i].clone()
+                    if key == "arguments" || key == "input" { restore_data(this, mut fields.values[i]) }
+                    else if content_key(key) { this.restore_value(mut fields.values[i]) }
+                }
+            }
+            value = typo.json.Value.Object(move fields)
+        }
+        other => value = move other
+    }
+}
 
-pub fn content_key(key: str) -> bool needs { typo.Sys } { typo.todo() }
+priv fn restore_data(shield: SecretShield, mut value: typo.json.Value) needs { typo.Sys } {
+    match move std.mem.replace(mut value, typo.json.Value.Null) {
+        .Str(text) => value = typo.json.Value.Str(shield.restore(text))
+        .Array(items) => {
+            for i in 0..items.len() { restore_data(shield, mut items[i]) }
+            value = typo.json.Value.Array(move items)
+        }
+        .Object(fields) => {
+            let block = false
+            if fields.find("type") is .Some(i) { block = fields.values[i].is("image") || fields.values[i].is("image_url") }
+            if !block {
+                let image = false
+                if fields.find("mimeType") is .Some(i) { image = (fields.values[i].as_str() ?? "").starts_with("image/") }
+                for i in 0..fields.values.len() {
+                    if !(image && fields.keys[i] == "data") { restore_data(shield, mut fields.values[i]) }
+                }
+            }
+            value = typo.json.Value.Object(move fields)
+        }
+        other => value = move other
+    }
+}
+
+priv fn has_token_prefix(shield: SecretShield, text: str) -> bool {
+    for token in shield.secrets.keys_view() {
+        if token.len() > text.len() && token.starts_with(text) { return true }
+    }
+    false
+}
+
+pub fn content_key(key: str) -> bool needs { typo.Sys } {
+    key == "content" || key == "parts" || key == "text" || key == "thinking" || key == "reasoning"
+        || key == "reasoning_content" || key == "reasoning_text" || key == "summary" || key == "arguments"
+        || key == "input" || key == "input_text" || key == "output_text" || key == "instructions"
+        || key == "prompt" || key == "refusal" || key == "function_call" || key == "messages"
+        || key == "choices" || key == "delta" || key == "message" || key == "tool_calls"
+        || key == "function" || key == "output" || key == "response" || key == "item"
+        || key == "content_block"
+}
 
 pub struct StreamRestorer {
     shield: typo.world.CellFreepiShieldSecretShield
     pending: str
 }
 
-pub fn StreamRestorer.new(move shield: typo.world.CellFreepiShieldSecretShield) -> typo.freepi.shield.StreamRestorer needs { typo.Sys } { typo.todo() }
+pub fn StreamRestorer.new(move shield: typo.world.CellFreepiShieldSecretShield) -> typo.freepi.shield.StreamRestorer needs { typo.Sys } {
+    StreamRestorer { shield, pending: "" }
+}
 
-pub fn StreamRestorer.push_fragment(mut this: typo.freepi.shield.StreamRestorer, chunk: str, json_escape: bool) -> str needs { typo.Sys } { typo.todo() }
+pub fn StreamRestorer.push_fragment(mut this: typo.freepi.shield.StreamRestorer, chunk: str, json_escape: bool) -> str needs { typo.Sys } {
+    let joined = std.mem.replace(mut this.pending, "")
+    joined.push(chunk)
+    let shield = this.shield
+    let (out, held) = shield.with { mut s =>
+        // A provider can split even the opening marker between packets. Retain
+        // only the longest suffix that could still match a token we issued.
+        let hold_at = joined.len()
+        if s.secrets.len() > 0 {
+            let i = joined.len()
+            while i > 0 {
+                i -= 1
+                if joined.len() - i > PLACEHOLDER_MAX { break }
+                if joined.byte(i) == '[' && has_token_prefix(s, joined[i..]) { hold_at = i }
+            }
+        }
+        let head = joined[..hold_at].clone()
+        (s.restore_fragment(head, json_escape), joined[hold_at..].clone())
+    }
+    this.pending = held
+    out
+}
 
-pub fn StreamRestorer.flush(mut this: typo.freepi.shield.StreamRestorer) -> str needs { typo.Sys } { typo.todo() }
-
+pub fn StreamRestorer.flush(mut this: typo.freepi.shield.StreamRestorer) -> str needs { typo.Sys } {
+    // A complete placeholder is never retained, so this is literal text.
+    std.mem.replace(mut this.pending, "")
+}
