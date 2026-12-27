@@ -1,22 +1,68 @@
 namespace typo.mcp.http
 
+pub const MAX_MESSAGE: u64 = 16 * 1024 * 1024
+
 @derive(Show) pub struct HttpError {
     status: Option<u16>
     message: str
 }
 
-pub fn HttpError.transient(this: typo.mcp.http.HttpError) -> bool { typo.todo() }
+pub fn HttpError.transient(this: typo.mcp.http.HttpError) -> bool {
+    match this.status {
+        .None => true
+        .Some(s) => s == 408 || s == 429 || s == 500 || (s >= 502 && s <= 599)
+    }
+}
 
-pub fn HttpError.display(this: typo.mcp.http.HttpError) -> str { typo.todo() }
+pub fn HttpError.display(this: typo.mcp.http.HttpError) -> str {
+    let out = ""
+    if this.status is .Some(status) {
+        out.push("MCP HTTP request failed with status $status")
+        if this.message.is_empty() { return out }
+        out.push(": ")
+        let units = std.utf16.utf8_to_utf16(this.message)
+        if units.len() > 500 {
+            out.push(std.utf16.utf16_to_utf8_lossy(units[0..497]))
+            out.push("...")
+            return out
+        }
+    }
+    out.push(this.message)
+    out
+}
+
+/// The error value: kind `HttpError`, with the status in `data`.
+pub fn HttpError.error(this: typo.mcp.http.HttpError) -> typo.Error {
+    let data = match this.status { .Some(s) => "$s", .None => "" }
+    typo.Error { message: this.display(), kind: "HttpError", data }
+}
+
+/// `downcast_ref::<HttpError>()`; the message is already the one `display` gave.
+pub fn HttpError.of(error: typo.Error) -> Option<typo.mcp.http.HttpError> {
+    if error.kind != "HttpError" { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(error.data)
+    let status: Option<u16> = match parsed {
+        .Some(n) => .Some(n.to_u16())
+        .None => .None
+    }
+    .Some(HttpError { status, message: error.message.clone() })
+}
 
 /// A POST was rejected with 404 while a session was established. The server
 /// did not run the request, so callers may retry it once on a fresh session.
 @derive(Show) pub struct SessionExpired {
 }
 
-pub fn SessionExpired.display(this: typo.mcp.http.SessionExpired) -> str { typo.todo() }
+pub fn SessionExpired.display(this: typo.mcp.http.SessionExpired) -> str { "MCP session expired" }
 
-pub fn is_session_expired(error: typo.Error) -> bool needs { typo.Sys } { typo.todo() }
+priv fn session_expired() -> typo.Error {
+    let e = SessionExpired {}
+    typo.Error.of("SessionExpired", e.display())
+}
+
+pub fn is_session_expired(error: typo.Error) -> bool needs { typo.Sys } {
+    error.kind == "SessionExpired" || error.message == "MCP session expired"
+}
 
 @derive(Show) pub struct AuthRequired {
     resource: Option<std.url.Url>
@@ -24,14 +70,84 @@ pub fn is_session_expired(error: typo.Error) -> bool needs { typo.Sys } { typo.t
     step_up: bool
 }
 
-pub fn AuthRequired.display(this: typo.mcp.http.AuthRequired) -> str { typo.todo() }
+pub fn AuthRequired.display(this: typo.mcp.http.AuthRequired) -> str { "MCP server requires sign-in" }
+
+/// The error value: kind `AuthRequired`, with the challenge in `data`.
+pub fn AuthRequired.error(this: typo.mcp.http.AuthRequired) -> typo.Error {
+    let data = typo.json.object()
+    if this.resource is .Some(url) { data.put("resource", url.href()) }
+    if this.r#scope is .Some(s) { data.put("scope", s.clone()) }
+    data.put("step_up", this.step_up)
+    typo.Error { message: this.display(), kind: "AuthRequired", data: data.dump() }
+}
+
+/// `downcast_ref::<AuthRequired>()`.
+pub fn AuthRequired.of(error: typo.Error) -> Option<typo.mcp.http.AuthRequired> {
+    if error.kind != "AuthRequired" { return .None }
+    let .Ok(data) = try typo.json.parse(error.data) else { return .None }
+    let resource: Option<std.url.Url> = match data.at("resource").as_str() {
+        .Some(text) => match try std.url.parse(text) { .Ok(url) => .Some(url.clone()), .Err(_) => .None }
+        .None => .None
+    }
+    .Some(AuthRequired { resource, r#scope: data.at("scope").as_str(), step_up: data.at("step_up").as_bool() == .Some(true) })
+}
+
+priv fn insufficient_scope(challenge: Option<str>) -> bool needs { typo.Sys } {
+    let pattern = typo.rx.cached_lite(r#"(?i)(?:^|[\s,])error="?insufficient_scope"?"#)
+    match challenge {
+        .Some(v) => pattern.is_match(v)
+        .None => false
+    }
+}
+
+// Only Bearer and DPoP carry MCP OAuth challenge parameters. Pi treats a
+// scope error as a request for a new grant only when its value matches exactly.
+priv fn asks_for_more_scope(header: Option<str>) -> bool needs { typo.Sys } {
+    let pattern = typo.rx.cached_lite(r#"(?i)(?:^|[,\s])error=(?:"([^"]*)"|([^\s,]+))"#)
+    challenge_field(header, pattern) == .Some("insufficient_scope")
+}
+
+priv fn resource_hint(header: Option<str>) -> Option<std.url.Url> needs { typo.Sys } {
+    let pattern = typo.rx.cached_lite(r#"(?i)(?:^|[,\s])resource_metadata=(?:"([^"]*)"|([^\s,]+))"#)
+    let .Some(text) = challenge_field(header, pattern) else { return .None }
+    match try std.url.parse(text) { .Ok(url) => .Some(url.clone()), .Err(_) => .None }
+}
+
+priv fn challenge_field(header: Option<str>, pattern: typo.rx.Regex) -> Option<str> {
+    let .Some(header) = header else { return .None }
+    let words = typo.text.words(header)
+    if words.is_empty() { return .None }
+    if !std.text.eq_ignore_ascii_case(words[0], "bearer") && !std.text.eq_ignore_ascii_case(words[0], "dpop") {
+        return .None
+    }
+    let .Some(found) = typo.rx.captures(pattern, header) else { return .None }
+    let group = ""
+    match found.get(1) {
+        .Some(m) => group = m.as_str().clone()
+        .None => if found.get(2) is .Some(m) { group = m.as_str().clone() }
+    }
+    if group.is_empty() { .None } else { .Some(move group) }
+}
 
 /// The curl child is shared so a `Cancellation` can end it while its reader is blocked.
 pub struct Transfer {
     v0: typo.world.CellRtChild
 }
 
-pub fn Transfer.dispose(mut this: typo.mcp.http.Transfer) needs { typo.Sys } { typo.todo() }
+pub fn Transfer.dispose(mut this: typo.mcp.http.Transfer) needs { typo.Sys } {
+    this.v0.with { mut child =>
+        child.kill()
+        let _ = try child.wait()
+        // `wait` closed the input; the two outputs are closed here unless a reader took them.
+        if std.mem.replace(mut child.stdout, Option.None) is .Some(f) { f.close() }
+        if std.mem.replace(mut child.stderr, Option.None) is .Some(f) { f.close() }
+    }
+}
+
+/// Drops a response's body: closes curl's output, which its one reader owns.
+pub fn close_body(source: typo.rt.Source) needs { typo.Sys } {
+    if source is .Fd(fd) { typo.rt.File { fd }.close() }
+}
 
 pub struct Response {
     body: typo.rt.Reader
@@ -65,6 +181,11 @@ pub struct BatchReplies {
     notification: Option<typo.mcp.http.BatchFrame>
 }
 
+/// `BatchReplies::default()`.
+pub fn BatchReplies.new() -> typo.mcp.http.BatchReplies {
+    BatchReplies { posts: std.BTreeMap.new(), notification: .None }
+}
+
 pub struct BatchPost {
     reader: typo.mcp.http.events.Listener
     buffered: Option<typo.mcp.http.BatchFrame>
@@ -76,43 +197,721 @@ pub struct BatchFrame {
     message: Result<str, typo.Error>
 }
 
+priv fn BatchFrame.from_message(move request: Option<u64>, move message: Result<(typo.rt.Instant, str), typo.Error>) -> typo.mcp.http.BatchFrame needs { typo.Sys } {
+    match move message {
+        .Ok(pair) => BatchFrame { received: pair.0, request, message: .Ok(pair.1.clone()) }
+        .Err(error) => BatchFrame { received: typo.rt.Instant.now(), request, message: .Err(error.clone()) }
+    }
+}
+
 pub enum Reply {
     Json { _transfer: typo.mcp.http.Transfer, messages: typo.world.ChanResultTypoRtInstantStrTypoError }
     Events(typo.mcp.http.events.Listener)
 }
 
-pub fn server_url(value: str) -> std.url.Url needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Reply.discard(move this: typo.mcp.http.Reply) needs { typo.Sys } {
+    match move this {
+        .Json { _transfer, messages } => {
+            let transfer = _transfer
+            transfer.dispose()
+            messages.close()
+        }
+        .Events(listener) => {
+            let l = listener
+            l.dispose()
+        }
+    }
+}
 
-pub fn is_loopback(url: std.url.Url) -> bool { typo.todo() }
+/// The threads of one connection.
+pub enum Job {
+    Listen(typo.mcp.http.events.Worker)
+    /// Reads one JSON reply.
+    Read(typo.rt.Reader, typo.world.ChanResultTypoRtInstantStrTypoError)
+}
 
-pub fn secure_endpoint(url: std.url.Url) -> bool { typo.todo() }
+pub fn run_job(move job: typo.mcp.http.Job) needs { typo.Sys } {
+    match move job {
+        .Listen(worker) => typo.mcp.http.events.run_worker(move worker)
+        .Read(body, send) => {
+            let reader = body
+            if (try read_messages(mut reader, send)) is .Err(error) {
+                let _ = send.send(.Err(error.clone()))
+            }
+            close_body(reader.source)
+            send.close()
+        }
+    }
+}
 
-pub fn Http.new(name: str, cfg: typo.json.Value, move providers: Option<typo.catalog.ProviderRegistrations>) -> typo.mcp.http.Http needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn safe_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    true
+}
 
-pub fn Http.set_version(mut this: typo.mcp.http.Http, move version: Option<str>) needs { typo.Sys } { typo.todo() }
+priv fn safe_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let marks = "!#$$%&'*+-.^_`|~"
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !alnum {
+            let found = false
+            for j in 0..marks.len() { if marks.byte(j) == b { found = true } }
+            if !found { return false }
+        }
+    }
+    true
+}
 
-pub fn Http.session_generation(this: typo.mcp.http.Http) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn server_url(value: str) -> std.url.Url needs { typo.Sys } fails { typo.Error } {
+    if (try std.url.parse(value)) is .Ok(u) && (u.scheme == "http" || u.scheme == "https") && !u.host.is_empty() {
+        return u.clone()
+    }
+    fail typo.Error.new("url must be an http or https URL")
+}
+
+pub fn is_loopback(url: std.url.Url) -> bool {
+    url.host == "localhost" || url.host == "127.0.0.1" || url.host == "[::1]"
+}
+
+pub fn secure_endpoint(url: std.url.Url) -> bool { url.scheme == "https" || is_loopback(url) }
+
+/// `Duration::try_from_secs_f64`.
+pub fn seconds(value: f64) -> typo.rt.Duration fails { typo.Error } {
+    if value < 0.0 { fail typo.Error.new("cannot convert float seconds to Duration: value is negative") }
+    if !(value < 18446744073709551615.0) { fail typo.Error.new("cannot convert float seconds to Duration: value is either too big or NaN") }
+    // Nanoseconds in a u64 end after 584 years; longer waits are the same wait.
+    typo.rt.secs_f64(if value > 18000000000.0 { 18000000000.0 } else { value })
+}
+
+pub fn Http.new(name: str, cfg: typo.json.Value, move providers: Option<typo.catalog.ProviderRegistrations>) -> typo.mcp.http.Http needs { typo.Sys } fails { typo.Error } {
+    let .Some(address) = cfg.at("url").as_str() else { fail typo.Error.new("Missing MCP server URL") }
+    let url = server_url(address)?
+    let provider = cfg.at("auth").at("provider").as_str()
+    if provider.is_some() && !secure_endpoint(url) {
+        fail typo.Error.new("MCP provider auth requires HTTPS or loopback HTTP")
+    }
+    if cfg.has_key("headers") && !cfg.at("headers").is_object() {
+        fail typo.Error.new("MCP headers must map names to strings")
+    }
+    let headers: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (k, v) in cfg.at("headers").entries() {
+        let .Some(spec) = v.as_str() else { fail typo.Error.new("Invalid MCP header value") }
+        let value = typo.connection.resolve_value(spec, typo.json.Value.Null, false)?
+        if !safe_name(k) || !safe_value(value) { fail typo.Error.new("Invalid MCP HTTP header") }
+        let key = std.text.ascii_lower_str(k.clone())
+        headers.insert(move key, value.clone())
+    }
+    let oauth_store: Option<typo.mcp.oauth_store.Store> = if provider.is_none() && !headers.contains("authorization") && secure_endpoint(url) {
+        .Some(typo.mcp.oauth_store.Store.new(name, url)?)
+    } else {
+        .None
+    }
+    let uses_auth_provider = provider.is_some() || !headers.contains("authorization")
+    let registered: Option<(str, typo.catalog.ProviderRegistrations)> = match provider {
+        .Some(p) => match move providers {
+            .Some(registry) => .Some((p.clone(), move registry))
+            .None => .None
+        }
+        .None => .None
+    }
+    let timeout = seconds(cfg.at("timeout").as_f64() ?? 60.0)?
+    Http {
+        uses_auth_provider,
+        endpoint: Endpoint {
+            url: url.href(),
+            oauth_store,
+            oauth_settings: cfg.at("oauth").value(),
+            provider: registered,
+            headers,
+            session: typo.world.CellOptionStr.new(Option.None),
+            session_generation: typo.world.CellU64.new(0),
+            version: .None,
+            timeout,
+        },
+        listener: .None,
+        active: .None,
+        owns_session: true,
+        notifications: [],
+    }
+}
+
+pub fn Http.set_version(mut this: typo.mcp.http.Http, move version: Option<str>) needs { typo.Sys } {
+    this.endpoint.version = version
+}
+
+pub fn Http.session_generation(this: typo.mcp.http.Http) -> u64 needs { typo.Sys } {
+    this.endpoint.session_generation.get()
+}
 
 /// Detach the expired session without a DELETE. In-flight siblings keep
 /// their already-sent requests and recover through the shared generation.
-pub fn Http.begin_session_recovery(mut this: typo.mcp.http.Http) needs { typo.Sys } { typo.todo() }
+pub fn Http.begin_session_recovery(mut this: typo.mcp.http.Http) needs { typo.Sys } {
+    this.drop_listener()
+    this.drop_active()
+    // Previously dispatched requests still belong to the expired session.
+    this.endpoint.session = typo.world.CellOptionStr.new(Option.None)
+}
 
-pub fn Http.complete_session_recovery(this: typo.mcp.http.Http) needs { typo.Sys } { typo.todo() }
+pub fn Http.complete_session_recovery(this: typo.mcp.http.Http) needs { typo.Sys } {
+    this.endpoint.session_generation.with { mut n => n += 1 }
+}
 
-pub fn Http.fork_for_request(this: typo.mcp.http.Http) -> typo.mcp.http.Http needs { typo.Sys } { typo.todo() }
+priv fn Http.drop_listener(mut this: typo.mcp.http.Http) needs { typo.Sys } {
+    if std.mem.replace(mut this.listener, Option.None) is .Some(listener) {
+        let l = listener
+        l.dispose()
+    }
+}
 
-pub fn Http.start_batch_post(this: typo.mcp.http.Http, mut replies: typo.mcp.http.BatchReplies, id: u64, move message: typo.json.Value) needs { typo.Sys } { typo.todo() }
+priv fn Http.drop_active(mut this: typo.mcp.http.Http) needs { typo.Sys } {
+    match std.mem.replace(mut this.active, Option.None) {
+        .Some(reply) => reply.discard()
+        .None => {}
+    }
+}
 
-pub fn Http.notify_batch(mut this: typo.mcp.http.Http, move message: typo.json.Value) needs { typo.Sys } { typo.todo() }
+priv fn Endpoint.token(this: typo.mcp.http.Endpoint) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    if this.provider is .Some(pair) {
+        return typo.connection.provider_key(pair.0, pair.1)?
+    }
+    if this.oauth_store is .Some(store) {
+        return store.request_token(this.oauth_settings)?
+    }
+    .None
+}
 
-pub fn Http.recv_batch(this: typo.mcp.http.Http, mut replies: typo.mcp.http.BatchReplies, wait: typo.rt.Duration) -> Option<typo.mcp.http.BatchFrame> needs { typo.Sys } { typo.todo() }
+priv fn discard(move pair: (Option<typo.mcp.http.Transfer>, typo.mcp.http.Response)) needs { typo.Sys } {
+    let (transfer, response) = move pair
+    if move transfer is .Some(t) {
+        let owned = t
+        owned.dispose()
+    }
+    close_body(response.body.source)
+}
+
+pub fn Endpoint.authorized(this: typo.mcp.http.Endpoint, send: (Option<str>) -> (Option<typo.mcp.http.Transfer>, typo.mcp.http.Response) from { send } fails E) -> (Option<typo.mcp.http.Transfer>, typo.mcp.http.Response) needs { typo.Sys } fails { typo.Error, E } {
+    let token = this.token()?
+    let first = send(token.clone())?
+    let challenge = first.1.headers.get_cloned("www-authenticate")
+    if first.1.needs_authorization() && !asks_for_more_scope(challenge.clone()) && this.oauth_store is .Some(store) {
+        match try store.refresh(token.clone(), this.oauth_settings, resource_hint(challenge.clone())) {
+            .Ok(.Some(current)) => {
+                // Refresh the grant or use credentials another process replaced.
+                // Retry the same JSON-RPC operation once with its replacement token.
+                discard(move first)
+                return send(Option.Some(current.clone()))?
+            }
+            .Ok(.None) => {}
+            .Err(error) => {
+                discard(move first)
+                fail error.clone()
+            }
+        }
+    }
+    first
+}
+
+pub fn Endpoint.start(this: typo.mcp.http.Endpoint, method: str, message: Option<typo.json.Value>, cursor: Option<str>, token: Option<str>, deadline_managed_by_client: bool) -> (typo.mcp.http.Transfer, typo.rt.Reader) needs { typo.Sys } fails { typo.Error } {
+    let headers = this.headers.clone()
+    if token is .Some(token) {
+        if !safe_value(token) { fail typo.Error.new("Invalid MCP HTTP bearer token") }
+        headers.insert("authorization", "Bearer $token")
+    }
+    if message.is_some() {
+        headers.insert("accept", "application/json, text/event-stream")
+        headers.insert("content-type", "application/json")
+    }
+    if method == "GET" {
+        headers.insert("accept", "text/event-stream")
+        if cursor is .Some(id) && safe_value(id) {
+            headers.insert("last-event-id", id.clone())
+        }
+    }
+    if this.session.get() is .Some(session) {
+        headers.insert("mcp-session-id", session.clone())
+    }
+    if this.version is .Some(version) {
+        headers.insert("mcp-protocol-version", version.clone())
+    }
+    let config = "url = ${typo.provider.config_value(this.url)}\n"
+    for (name, value) in headers.entries_cloned() {
+        if name == "last-event-id" && value.is_empty() {
+            // curl uses a semicolon to send an explicitly empty header.
+            config.push("header = \"last-event-id;\"\n")
+            continue
+        }
+        config.push("header = ${typo.provider.config_value("$name: $value")}\n")
+    }
+    if message is .Some(body) {
+        config.push("data-binary = ${typo.provider.config_value(body.dump())}\n")
+    }
+    // A goodbye must not hold up exit when the server has stopped answering.
+    let goodbye = method == "DELETE" || (match message {
+        .Some(m) => m.at("method").is("notifications/cancelled")
+        .None => false
+    })
+    let timeout = if goodbye { std.num.min(this.timeout, typo.rt.secs(1)) } else { this.timeout }
+    let secs = timeout.as_secs_f64()
+    let cmd = typo.process_env.command("curl")
+    cmd.args = [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--no-buffer",
+        "--include",
+        "--suppress-connect-headers",
+        "--proto",
+        "=http,https",
+        "--request",
+        method.clone(),
+        if method == "GET" || deadline_managed_by_client { "--connect-timeout" } else { "--max-time" },
+        std.text.fmt_f64_fixed(if secs > 0.001 { secs } else { 0.001 }, 3),
+        "--config",
+        "-",
+    ]
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    // curl's own complaint would be drawn over the screen; it is read on failure.
+    cmd.stderr = .Piped
+    let child = cmd.spawn()?
+    let .Some(stdin) = child.stdin else { fail typo.Error.new("curl config pipe") }
+    let .Some(stdout) = child.stdout else { fail typo.Error.new("curl response pipe") }
+    child.stdin = .None
+    child.stdout = .None
+    let transfer = Transfer { v0: typo.world.CellRtChild.new(move child) }
+    let sent = try stdin.write_all(std.bytes.of_str(config))
+    stdin.close()
+    if sent is .Err(error) {
+        transfer.dispose()
+        stdout.close()
+        fail error.clone()
+    }
+    (move transfer, stdout.reader())
+}
+
+/// A server that could not be reached at all, in plain words.
+priv fn Endpoint.unanswered(this: typo.mcp.http.Endpoint, transfer: typo.mcp.http.Transfer, move error: typo.Error) -> typo.Error needs { typo.Sys } {
+    let said = ""
+    let stderr = transfer.v0.with { mut child => std.mem.replace(mut child.stderr, Option.None) }
+    if stderr is .Some(pipe) {
+        if (try pipe.read_all()) is .Ok(bytes) { said = typo.rt.lossy(bytes) }
+        pipe.close()
+    }
+    // 6: the name has no address; 7: nothing is listening there.
+    if !(said.contains("curl: (6)") || said.contains("curl: (7)")) { return error }
+    let at = "that address"
+    if (try std.url.parse(this.url)) is .Ok(url) && !url.host.is_empty() {
+        at = match url.port { .Some(port) => "${url.host}:$port", .None => url.host.clone() }
+    }
+    let failure = HttpError { status: .None, message: "Nothing answered at $at. Start the server or fix its address." }
+    failure.error()
+}
+
+priv fn release(move active: Option<typo.provider.ActiveTransport>) needs { typo.Sys } {
+    if move active is .Some(a) {
+        let guard = a
+        guard.dispose()
+    }
+}
+
+priv fn track(cancel: Option<typo.provider.Cancellation>, transfer: typo.mcp.http.Transfer) -> Option<typo.provider.ActiveTransport> needs { typo.Sys } fails { typo.Error } {
+    match cancel {
+        .Some(c) => .Some(c.track(transfer.v0)?)
+        .None => .None
+    }
+}
+
+priv fn Endpoint.exchange(this: typo.mcp.http.Endpoint, method: str, message: Option<typo.json.Value>, cancel: Option<typo.provider.Cancellation>, token: Option<str>) -> (Option<typo.mcp.http.Transfer>, typo.mcp.http.Response) needs { typo.Sys } fails { typo.Error } {
+    let (transfer, body) = this.start(method, message, Option.None, token, false)?
+    let source = body.source
+    let reader = body
+    errdefer {
+        transfer.dispose()
+        close_body(source)
+    }
+    let active = track(cancel, transfer)?
+    let read = try Response.read(mut reader)
+    release(move active)
+    match move read {
+        .Ok(head) => (Option.Some(move transfer), Response { body: move reader, status: head.0, headers: head.1.clone() })
+        .Err(error) => fail this.unanswered(transfer, error.clone())
+    }
+}
+
+priv fn Endpoint.transfer(this: typo.mcp.http.Endpoint, method: str, message: Option<typo.json.Value>, cancel: Option<typo.provider.Cancellation>) -> (Option<typo.mcp.http.Transfer>, typo.mcp.http.Response) needs { typo.Sys } fails { typo.Error } {
+    if method == "DELETE" {
+        return this.exchange(method, message, cancel, this.token()?)?
+    }
+    this.authorized({ token => this.exchange(method, message, cancel, token)? })?
+}
+
+pub fn Endpoint.check_post(this: typo.mcp.http.Endpoint, mut response: typo.mcp.http.Response, uses_auth_provider: bool) needs { typo.Sys } fails { typo.Error } {
+    if uses_auth_provider && response.needs_authorization() {
+        let challenge = response.headers.get_cloned("www-authenticate")
+        let pattern = typo.rx.cached_lite(r#"(?i)(?:^|[,\s])scope=(?:"([^"]*)"|([^\s,]+))"#)
+        let required = AuthRequired {
+            resource: resource_hint(challenge.clone()),
+            r#scope: challenge_field(challenge.clone(), pattern),
+            step_up: asks_for_more_scope(challenge.clone()),
+        }
+        fail required.error()
+    }
+    if response.status == 401 {
+        // Pi's transport names this failure before any status formatting.
+        fail typo.Error.new("MCP server requires authentication")
+    }
+    if response.status == 404 && this.session.get().is_some() {
+        fail session_expired()
+    }
+    if !(response.status >= 200 && response.status < 300) {
+        let buf = read_upto(mut response.body, 4096)?
+        let failure = HttpError { status: .Some(response.status), message: typo.text.trim(typo.rt.lossy(buf)) }
+        fail failure.error()
+    }
+    this.capture_session(response)?
+}
+
+priv fn Endpoint.capture_session(this: typo.mcp.http.Endpoint, response: typo.mcp.http.Response) needs { typo.Sys } fails { typo.Error } {
+    if response.headers.get_cloned("mcp-session-id") is .Some(session) {
+        if !safe_value(session) { fail typo.Error.new("Invalid MCP session ID header") }
+        if !session.is_empty() { this.session.set(Option.Some(session.clone())) }
+    }
+}
+
+priv fn Response.needs_authorization(this: typo.mcp.http.Response) -> bool needs { typo.Sys } {
+    this.status == 401 || (this.status == 403 && insufficient_scope(this.headers.get_cloned("www-authenticate")))
+}
+
+/// At most `max` bytes: fewer only at the end of the stream.
+priv fn read_upto(mut reader: typo.rt.Reader, max: u64) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let out: Vec<u8> = []
+    while out.len() < max {
+        if reader.at < reader.buf.len() {
+            let n = std.num.min(reader.buf.len() - reader.at, max - out.len())
+            out.append_move(reader.buf[reader.at..reader.at + n].to_vec())
+            reader.at += n
+        } else {
+            match try reader.exact(1) {
+                .Ok(byte) => out.append_cloned(byte)
+                .Err(e) => {
+                    if e.kind != "UnexpectedEof" { fail e.clone() }
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `BufRead::read_line` through `Take`: one line, never more than `left` bytes in all.
+priv fn read_line(mut reader: typo.rt.Reader, mut left: u64) -> str needs { typo.Sys } fails { typo.Error } {
+    let line: Vec<u8> = []
+    while left > 0 {
+        let byte = read_upto(mut reader, 1)?
+        if byte.is_empty() { break }
+        left -= 1
+        line.push(byte[0])
+        if byte[0] == '\n' { break }
+    }
+    typo.rt.utf8(line)?
+}
+
+/// The status and headers of the next response that is not interim.
+pub fn Response.read(mut body: typo.rt.Reader) -> (u16, std.BTreeMap<str, str>) needs { typo.Sys } fails { typo.Error } {
+    while true {
+        let left: u64 = 65536
+        let head = read_line(mut body, mut left)?
+        if head.is_empty() {
+            let failure = HttpError { status: .None, message: "MCP HTTP connection closed before response headers" }
+            fail failure.error()
+        }
+        let status = parse_status(head)?
+        let headers: std.BTreeMap<str, str> = std.BTreeMap.new()
+        while true {
+            let line = read_line(mut body, mut left)?
+            if line.is_empty() || !line.ends_with("\n") { fail typo.Error.new("Incomplete MCP HTTP headers") }
+            if typo.text.trim_end(line).is_empty() { break }
+            let end = line.len()
+            while end > 0 && (line.byte(end - 1) == '\n' || line.byte(end - 1) == '\r') { end -= 1 }
+            if typo.text.split_once(line[0..end].clone(), ":") is .Some(pair) {
+                let name = std.text.ascii_lower_str(pair.0)
+                let value = typo.text.trim(pair.1)
+                if name == "www-authenticate" && headers.get_cloned(name) is .Some(previous) {
+                    headers.insert(name.clone(), "$previous, $value")
+                } else {
+                    headers.insert(name.clone(), value.clone())
+                }
+            }
+        }
+        if status >= 100 && status < 200 { continue }
+        return (status, move headers)
+    }
+    typo.unreachable()
+}
+
+priv fn parse_status(head: str) -> u16 fails { typo.Error } {
+    if typo.text.strip_prefix(head, "HTTP/") is .Some(rest) {
+        let words = typo.text.words(rest)
+        if words.len() > 1 {
+            let code: Option<u64> = try std.num.parse_u64(words[1])
+            if code is .Some(n) && n <= 65535 { return n.to_u16() }
+        }
+    }
+    fail typo.Error.new("Missing MCP HTTP response status")
+}
+
+pub fn Response.reply_content_type(this: typo.mcp.http.Response) -> str needs { typo.Sys } fails { typo.Error } {
+    if this.status == 202 || this.status == 204 {
+        fail typo.Error.new("MCP HTTP request was acknowledged without a result")
+    }
+    let content_type = this.content_type()
+    if content_type != "application/json" && content_type != "text/event-stream" {
+        fail typo.Error.new("Unexpected MCP HTTP content type: $content_type")
+    }
+    content_type
+}
+
+pub fn Response.content_type(this: typo.mcp.http.Response) -> str {
+    let value = this.headers.get_cloned("content-type") ?? ""
+    let parts = value.split(";")
+    let first = if parts.is_empty() { "" } else { parts[0].clone() }
+    std.text.ascii_lower_str(typo.text.trim(first))
+}
+
+pub fn Http.fork_for_request(this: typo.mcp.http.Http) -> typo.mcp.http.Http needs { typo.Sys } {
+    Http {
+        endpoint: this.endpoint.clone(),
+        owns_session: false,
+        uses_auth_provider: this.uses_auth_provider,
+        listener: .None,
+        active: .None,
+        notifications: [],
+    }
+}
+
+pub fn Http.start_batch_post(this: typo.mcp.http.Http, mut replies: typo.mcp.http.BatchReplies, id: u64, move message: typo.json.Value) needs { typo.Sys } {
+    let post = BatchPost {
+        reader: typo.mcp.http.events.Listener.post(this.endpoint.clone(), Option.Some(id), move message, this.uses_auth_provider),
+        buffered: .None,
+    }
+    if replies.posts.replace(id, move post) is .Some(old) {
+        let o = old
+        o.reader.dispose()
+    }
+}
+
+pub fn Http.notify_batch(mut this: typo.mcp.http.Http, move message: typo.json.Value) needs { typo.Sys } {
+    let running: Vec<typo.mcp.http.events.Listener> = []
+    for worker in std.mem.replace(mut this.notifications, []) {
+        let w = worker
+        if w.is_finished() { w.dispose() } else { running.push(move w) }
+    }
+    running.push(typo.mcp.http.events.Listener.post(this.endpoint.clone(), Option.None, move message, this.uses_auth_provider))
+    this.notifications = move running
+}
+
+pub fn Http.recv_batch(this: typo.mcp.http.Http, mut replies: typo.mcp.http.BatchReplies, wait: typo.rt.Duration) -> Option<typo.mcp.http.BatchFrame> needs { typo.Sys } {
+    let started = typo.rt.Instant.now()
+    while true {
+        if replies.notification.is_none() && this.listener is .Some(listener) {
+            if listener.events.try_recv() is .Ok(message) {
+                replies.notification = .Some(BatchFrame.from_message(Option.None, message.clone()))
+            }
+        }
+        for id in replies.posts.keys_cloned() {
+            if replies.posts.remove(id) is .Some(post) {
+                let p = post
+                if p.buffered.is_none() {
+                    match p.reader.events.try_recv() {
+                        .Ok(message) => p.buffered = .Some(BatchFrame.from_message(Option.Some(id), message.clone()))
+                        .Err(e) => if e == typo.rt.TryRecv.Disconnected {
+                            p.buffered = .Some(BatchFrame.from_message(Option.Some(id), Result.Err(typo.Error.new("MCP server closed the response stream"))))
+                        }
+                    }
+                }
+                replies.posts.insert(id, move p)
+            }
+        }
+        // The oldest buffered post; the first of equals.
+        let oldest: Option<(typo.rt.Instant, u64)> = .None
+        for id in replies.posts.keys_cloned() {
+            if replies.posts.get_view(id) is .Some(post) && post.buffered is .Some(frame) {
+                let earlier = match oldest { .Some(best) => frame.received.ns < best.0.ns, .None => true }
+                if earlier { oldest = .Some((frame.received, id)) }
+            }
+        }
+        if oldest is .Some(best) {
+            let first = match replies.notification {
+                .Some(frame) => best.0.ns <= frame.received.ns
+                .None => true
+            }
+            if first {
+                if replies.posts.remove(best.1) is .Some(post) {
+                    let p = post
+                    let frame = std.mem.replace(mut p.buffered, Option.None)
+                    replies.posts.insert(best.1, move p)
+                    return frame
+                }
+            }
+        }
+        if replies.notification.is_some() {
+            return std.mem.replace(mut replies.notification, Option.None)
+        }
+        let remaining = wait.minus(started.elapsed())
+        if remaining.ns == 0 { return .None }
+        typo.rt.sleep(std.num.min(remaining, typo.rt.millis(1)))
+    }
+    .None
+}
 
 /// Aborting `cancel` ends a POST that is still waiting for the server.
-pub fn Http.send(mut this: typo.mcp.http.Http, move message: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Http.send(mut this: typo.mcp.http.Http, move message: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } {
+    let request = message.has_key("method") && message.has_key("id")
+    if request && !this.owns_session {
+        let .Some(id) = message.at("id").as_u64() else { fail typo.Error.new("Missing MCP request ID") }
+        let listener = typo.mcp.http.events.Listener.post(this.endpoint.clone(), Option.Some(id), move message, this.uses_auth_provider)
+        this.drop_active()
+        this.active = .Some(Reply.Events(move listener))
+        return
+    }
+    if request { this.drop_active() }
+    let (transfer, response) = this.endpoint.transfer("POST", Option.Some(message.clone()), cancel)?
+    let .Some(owned) = move transfer else { fail typo.Error.new("curl response pipe") }
+    let reply = response
+    let guard = owned
+    let checked = try this.check_reply(guard, mut reply, cancel)
+    if checked is .Err(error) {
+        guard.dispose()
+        close_body(reply.body.source)
+        fail error.clone()
+    }
+    if !request {
+        if message.at("method").is("notifications/initialized") && this.listener.is_none() {
+            this.listener = .Some(typo.mcp.http.events.Listener.start(this.endpoint.clone(), Option.None))
+        }
+        guard.dispose()
+        close_body(reply.body.source)
+        return
+    }
+    let content_type = try reply.reply_content_type()
+    let id = message.at("id").as_u64()
+    let streamed = match content_type {
+        .Ok(kind) => kind == "text/event-stream"
+        .Err(error) => {
+            guard.dispose()
+            close_body(reply.body.source)
+            fail error.clone()
+        }
+    }
+    if streamed {
+        let .Some(id) = id else {
+            guard.dispose()
+            close_body(reply.body.source)
+            fail typo.Error.new("Missing MCP request ID")
+        }
+        let body = std.mem.replace(mut reply.body, typo.rt.Reader.of([]))
+        let listener = typo.mcp.http.events.Listener.start(this.endpoint.clone(), Option.Some((id, move guard, move body)))
+        this.drop_active()
+        this.active = .Some(Reply.Events(move listener))
+        return
+    }
+    let channel = typo.world.ChanResultTypoRtInstantStrTypoError.new()
+    let body = std.mem.replace(mut reply.body, typo.rt.Reader.of([]))
+    let _ = typo.rt.spawn(typo.jobs.Job.McpHttp(typo.mcp.http.Job.Read(move body, channel)))
+    this.drop_active()
+    this.active = .Some(Reply.Json { _transfer: move guard, messages: channel })
+}
 
-pub fn Http.recv(this: typo.mcp.http.Http, wait: typo.rt.Duration) -> Result<(typo.rt.Instant, str), typo.Error> needs { typo.Sys } fails { typo.rt.Opaque } { typo.todo() }
+/// An error status is explained by its body, which can stall too.
+priv fn Http.check_reply(this: typo.mcp.http.Http, transfer: typo.mcp.http.Transfer, mut response: typo.mcp.http.Response, cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } {
+    let active = track(cancel, transfer)?
+    let checked = try this.endpoint.check_post(mut response, this.uses_auth_provider)
+    release(move active)
+    if checked is .Err(error) { fail error.clone() }
+}
 
-pub fn BatchReplies.finish(mut this: typo.mcp.http.BatchReplies, id: u64) { typo.todo() }
+pub fn Http.recv(this: typo.mcp.http.Http, wait: typo.rt.Duration) -> Result<(typo.rt.Instant, str), typo.Error> needs { typo.Sys } fails { typo.rt.TryRecv } {
+    let post = match this.active {
+        .Some(.Json { messages, .. }) => messages
+        .Some(.Events(stream)) => stream.events
+        .None => { fail typo.rt.TryRecv.Disconnected }
+    }
+    let events: Option<typo.world.ChanResultTypoRtInstantStrTypoError> = match this.listener {
+        .Some(listener) => .Some(listener.events)
+        .None => .None
+    }
+    let .Some(events) = events else {
+        match post.recv_timeout(wait.ns) {
+            .Ok(message) => { return message.clone() }
+            .Err(e) => { fail e }
+        }
+    }
+    let started = typo.rt.Instant.now()
+    while true {
+        if events.try_recv() is .Ok(message) { return message.clone() }
+        let remaining = wait.minus(started.elapsed())
+        match post.recv_timeout(std.num.min(remaining, typo.rt.millis(20)).ns) {
+            .Ok(message) => { return message.clone() }
+            .Err(e) => {
+                if e == typo.rt.TryRecv.Empty && started.elapsed() < wait { continue }
+                fail e
+            }
+        }
+    }
+    typo.unreachable()
+}
 
-pub fn Http.dispose(mut this: typo.mcp.http.Http) needs { typo.Sys } { typo.todo() }
+pub fn BatchReplies.finish(mut this: typo.mcp.http.BatchReplies, id: u64) needs { typo.Sys } {
+    if this.posts.remove(id) is .Some(post) {
+        let p = post
+        p.reader.dispose()
+    }
+}
 
+/// Call this where Rust drops the replies.
+pub fn BatchReplies.dispose(mut this: typo.mcp.http.BatchReplies) needs { typo.Sys } {
+    for id in this.posts.keys_cloned() { this.finish(id) }
+}
+
+pub fn read_messages(mut body: typo.rt.Reader, send: typo.world.ChanResultTypoRtInstantStrTypoError) needs { typo.Sys } fails { typo.Error } {
+    let text = read_json(mut body)?
+    let parsed = match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(error) => fail typo.Error.of("InvalidData", error.message.clone())
+    }
+    let received = typo.rt.Instant.now()
+    if parsed.is_array() {
+        for message in parsed.members() {
+            if !send.send(.Ok((received, message.dump()))) { break }
+        }
+    } else {
+        let _ = send.send(.Ok((received, text.clone())))
+    }
+}
+
+priv fn read_json(mut reader: typo.rt.Reader) -> str needs { typo.Sys } fails { typo.Error } {
+    let buf = typo.rt.utf8(read_upto(mut reader, MAX_MESSAGE + 1)?)?
+    if buf.len() > MAX_MESSAGE { fail typo.Error.of("InvalidData", "MCP HTTP message too large") }
+    buf
+}
+
+pub fn Http.dispose(mut this: typo.mcp.http.Http) needs { typo.Sys } {
+    this.drop_active()
+    this.drop_listener()
+    for worker in std.mem.replace(mut this.notifications, []) {
+        let w = worker
+        w.dispose()
+    }
+    if this.owns_session && this.endpoint.session.get().is_some() {
+        match try this.endpoint.transfer("DELETE", Option.None, Option.None) {
+            .Ok(pair) => discard(move pair)
+            .Err(_) => {}
+        }
+    }
+}
