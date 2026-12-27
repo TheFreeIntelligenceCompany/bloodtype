@@ -1,3 +1,4 @@
+/// Render assistant Markdown for a terminal without changing the stored message.
 namespace typo.interactive.markdown
 
 pub struct Markdown {
@@ -29,34 +30,460 @@ pub struct Markdown {
     italic: bool
 }
 
-pub fn Markdown.is_styled(this: typo.interactive.markdown.Markdown) -> bool { typo.todo() }
+priv fn hyperlinks() -> bool needs { typo.Sys } {
+    let term = typo.rt.var("TERM") ?? ""
+    if present("TMUX") || term.starts_with("tmux") || term.starts_with("screen") { return false }
+    let program = std.text.ascii_lower_str(typo.rt.var("TERM_PROGRAM") ?? "")
+    if program == "kitty" || program == "ghostty" || program == "wezterm" || program == "warpterminal"
+        || program == "iterm.app" || program == "alacritty" || program == "vscode" || program == "zed"
+        || term.contains("ghostty") { return true }
+    let names: Vec<str> = [
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "WEZTERM_PANE",
+        "WARP_SESSION_ID",
+        "WARP_TERMINAL_SESSION_UUID",
+        "ITERM_SESSION_ID",
+        "WT_SESSION",
+    ]
+    for name in names { if present(name) { return true } }
+    false
+}
 
-pub fn Markdown.token_fg(this: typo.interactive.markdown.Markdown, key: str) -> str needs { typo.Sys } { typo.todo() }
+priv fn present(name: str) -> bool needs { typo.Sys } {
+    if typo.rt.var(name) is .Some(value) { !value.is_empty() } else { false }
+}
 
-pub fn Markdown.token_bg(this: typo.interactive.markdown.Markdown, key: str) -> str needs { typo.Sys } { typo.todo() }
+/// The value of the first `--name:` line of a palette.
+priv fn value_of(css: str, name: str) -> Option<str> {
+    let prefix = "--$name:"
+    for line in typo.text.lines(css) {
+        if typo.text.strip_prefix(line, prefix) is .Some(value) { return .Some(css_value(value)) }
+    }
+    .None
+}
+
+/// `value.trim().trim_end_matches(';').trim()`.
+priv fn css_value(value: str) -> str {
+    let text = typo.text.trim(value)
+    while text.ends_with(";") { text = text[..text.len() - 1].clone() }
+    typo.text.trim(text)
+}
+
+/// Move everything that is green (success, added lines, code, numbers) to the palette's blue, and the
+/// green panel behind a successful tool to the neutral panel. Red keeps meaning errors, and blue
+/// against red stays distinct for red-green color blindness, which green against red does not.
+priv fn color_blind_palette(css: str) -> str {
+    let Some(blue) = value_of(css, "mdLink") else { return css.clone() }
+    let Some(neutral) = value_of(css, "toolPendingBg") else { return css.clone() }
+    let out: Vec<str> = []
+    for line in typo.text.lines(css) {
+        let key = ""
+        if typo.text.strip_prefix(line, "--") is .Some(rest) && typo.text.split_once(rest, ":") is .Some((name, _)) {
+            key = name
+        }
+        if key == "success" || key == "toolDiffAdded" || key == "mdCodeBlock" || key == "bashMode" || key == "syntaxNumber" {
+            out.push("--$key: $blue;")
+        } else if key == "toolSuccessBg" {
+            out.push("--toolSuccessBg: $neutral;")
+        } else {
+            out.push(line.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// `u32::from_str_radix(text, 16)`.
+priv fn hex_u32(text: str) -> Option<u32> {
+    let from: u64 = if text.starts_with("+") { 1 } else { 0 }
+    if from >= text.len() { return .None }
+    let value: u64 = 0
+    for i in from..text.len() {
+        let b = text.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return .None
+        }
+        value = value * 16 + digit.to_u64()
+        if value > 0xffff_ffff { return .None }
+    }
+    .Some(value.to_u32())
+}
+
+priv fn channels(rgb: u32) -> [u8; 3] {
+    [((rgb / 65536) % 256).to_u8(), ((rgb / 256) % 256).to_u8(), (rgb % 256).to_u8()]
+}
+
+priv fn parse_u8(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+
+/// Which side of its surfaces a theme writes on, told by the selected row's.
+priv fn palette_is_dark(css: str) -> bool {
+    for line in typo.text.lines(css) {
+        let Some(rest) = typo.text.strip_prefix(line, "--selectedBg:") else { continue }
+        let value = typo.text.trim(rest)
+        if value.len() < 7 || !value.is_char_boundary(1) || !value.is_char_boundary(7) { continue }
+        return if hex_u32(value[1..7].clone()) is .Some(rgb) { typo.canvas.is_dark(channels(rgb)) } else { true }
+    }
+    true
+}
+
+pub fn Markdown.with_styles(styled: bool) -> typo.interactive.markdown.Markdown needs { typo.Sys } {
+    let theme = Markdown.default()
+    theme.styled = styled
+    theme
+}
+
+pub fn Markdown.palette(css: str) -> typo.interactive.markdown.Markdown needs { typo.Sys } {
+    let colors: Map<str, str> = Map.new()
+    let dark = palette_is_dark(css)
+    for line in typo.text.lines(css) {
+        let Some(entry) = typo.text.strip_prefix(line, "--") else { continue }
+        let Some((key, raw)) = typo.text.split_once(entry, ":") else { continue }
+        let value = css_value(raw)
+        let index: Option<u64> = parse_u8(value)
+        let sequence = ""
+        if value.is_empty() {
+            sequence = if typo.system_theme.is_background_token(key) { "\u{1b}[49m" } else { "\u{1b}[39m" }
+        } else if index is .Some(n) && n <= 15 {
+            // An ANSI palette index, rendered in the terminal's own colours.
+            let background = typo.system_theme.is_background_token(key)
+            let code = if n < 8 {
+                if background { 40 + n } else { 30 + n }
+            } else {
+                if background { 100 + n - 8 } else { 90 + n - 8 }
+            }
+            sequence = "\u{1b}[${code}m"
+        } else {
+            let Some(hex) = typo.text.strip_prefix(value, "#") else { continue }
+            if hex.len() != 6 { continue }
+            let Some(rgb) = hex_u32(hex) else { continue }
+            sequence = typo.canvas.theme_color(channels(rgb), dark != typo.system_theme.is_background_token(key))
+        }
+        if typo.text.strip_prefix(key, "md") is .Some(short) { colors.insert(short, sequence.clone()) }
+        colors.insert(key, sequence)
+    }
+    let styled = !present("NO_COLOR") && (typo.rt.var("TERM") ?? "") != "dumb"
+    typo.interactive.markdown.Markdown {
+        output_pad: 1,
+        transformer: .None,
+        colors,
+        styled,
+        hyperlinks: hyperlinks(),
+        preserve_ordered_list_markers: false,
+        preserve_backslash_escapes: false,
+        render_latex: true,
+        default_style: .None,
+        faint_dim: false,
+    }
+}
+
+pub fn Markdown.is_styled(this: typo.interactive.markdown.Markdown) -> bool { this.styled }
+
+/// `style.replacen("38;", "48;", 1)`.
+priv fn as_background(style: str) -> str {
+    if typo.text.find(style, "38;") is .Some(at) {
+        "${style[..at]}48;${style[at + 3..]}"
+    } else {
+        style.clone()
+    }
+}
+
+priv fn Markdown.color(this: typo.interactive.markdown.Markdown, key: str) -> str {
+    this.colors.lookup(key) ?? ""
+}
+
+pub fn Markdown.token_fg(this: typo.interactive.markdown.Markdown, key: str) -> str needs { typo.Sys } {
+    if !this.styled { return "" }
+    this.color(key)
+}
+
+pub fn Markdown.token_bg(this: typo.interactive.markdown.Markdown, key: str) -> str needs { typo.Sys } {
+    if !this.styled { return "" }
+    as_background(this.color(key))
+}
 
 /// The configured (default: obsidian) theme, for screens shown before an agent exists, such as the
 /// trust prompt. It also makes the canvas colors available to the shared painting helpers.
-pub fn Markdown.startup(move theme: Option<str>) -> typo.interactive.markdown.Markdown needs { typo.Sys } { typo.todo() }
+pub fn Markdown.startup(move theme: Option<str>) -> typo.interactive.markdown.Markdown needs { typo.Sys } {
+    let colorfgbg = typo.rt.var("COLORFGBG")
+    let setting = typo.canvas.effective_theme_name(move theme, true)
+    let palette = try typo.export.terminal_theme_vars(setting.clone(), colorfgbg.clone(), std.BTreeMap.new())
+    let markdown = match move palette {
+        .Ok(css) => Markdown.palette(css)
+        .Err(_) => Markdown.default()
+    }
+    if typo.rt.Posix.isatty(1) != 0 { markdown.styled = (typo.rt.var("TERM") ?? "") != "dumb" }
+    let (resolved_name, _) = typo.export.resolve_theme(setting, colorfgbg)
+    typo.canvas.sync_from_markdown(resolved_name, true, markdown)
+    markdown
+}
 
-pub fn Markdown.for_agent(agent: typo.agent.Agent) -> typo.interactive.markdown.Markdown needs { typo.Sys } { typo.todo() }
+pub fn Markdown.for_agent(agent: typo.agent.Agent) -> typo.interactive.markdown.Markdown needs { typo.Sys } {
+    let selected: Option<str> = agent.settings.theme_preview.clone()
+    if selected.is_none() { selected = agent.extension_commands().active_theme() }
+    let explicit: Option<str> = if selected.is_some() { selected } else { agent.settings.theme.clone() }
+    let setting = typo.canvas.effective_theme_name(
+        move explicit,
+        agent.settings.fullscreen && agent.settings.default_canvas,
+    )
+    let colorfgbg = typo.rt.var("COLORFGBG")
+    let palette = try typo.export.terminal_theme_vars(setting.clone(), colorfgbg.clone(), agent.settings.theme_files.clone())
+    let theme = match move palette {
+        .Ok(css) => Markdown.palette(if agent.settings.color_blind { color_blind_palette(css) } else { css.clone() })
+        .Err(_) => Markdown.default()
+    }
+    // Pi's interactive theme selects a terminal palette independently of
+    // the NO_COLOR setting inherited by a child shell.
+    if typo.rt.Posix.isatty(1) != 0 { theme.styled = (typo.rt.var("TERM") ?? "") != "dumb" }
+    theme.output_pad = agent.settings.output_pad
+    theme.transformer = agent.extension_commands().markdown_transformer()
+    let (resolved_name, _) = typo.export.resolve_theme(setting, colorfgbg)
+    let system = match resolved_name {
+        .Some(name) => name == "system"
+        .None => true
+    }
+    theme.faint_dim = system && !typo.terminal_palette.has_background()
+    typo.canvas.sync_from_markdown(resolved_name, agent.settings.fullscreen, theme)
+    theme
+}
 
-pub fn Markdown.scrollbar_styles(this: typo.interactive.markdown.Markdown) -> typo.editor_viewport.ScrollbarStyles needs { typo.Sys } { typo.todo() }
+pub fn Markdown.scrollbar_styles(this: typo.interactive.markdown.Markdown) -> typo.editor_viewport.ScrollbarStyles needs { typo.Sys } {
+    if !this.styled {
+        return typo.editor_viewport.ScrollbarStyles { track: "", thumb: "", indicator: "" }
+    }
+    let text = this.color("text")
+    let selected = as_background(this.color("selectedBg"))
+    typo.editor_viewport.ScrollbarStyles {
+        track: this.color("scrollbarTrack"),
+        thumb: this.color("scrollbarThumb"),
+        indicator: "$text$selected",
+    }
+}
 
-pub fn Markdown.search_styles(this: typo.interactive.markdown.Markdown) -> typo.editor_viewport.SearchStyles needs { typo.Sys } { typo.todo() }
+pub fn Markdown.search_styles(this: typo.interactive.markdown.Markdown) -> typo.editor_viewport.SearchStyles needs { typo.Sys } {
+    if !this.styled { return typo.editor_viewport.SearchStyles.default() }
+    let fg = this.colors.lookup("searchMatchText") ?? this.color("text")
+    let bg = as_background(this.colors.lookup("searchMatchBg") ?? this.color("selectedBg"))
+    typo.editor_viewport.SearchStyles {
+        match_prefix: "\u{1b}[4m$bg$fg",
+        match_suffix: "\u{1b}[39m\u{1b}[49m\u{1b}[24m",
+        current_prefix: "\u{1b}[1m\u{1b}[7m$bg$fg",
+        current_suffix: "\u{1b}[39m\u{1b}[49m\u{1b}[27m\u{1b}[22m",
+        button_prefix: "",
+        button_suffix: "",
+        button_hover_prefix: "\u{1b}[4m",
+        button_hover_suffix: "\u{1b}[24m",
+    }
+}
+
+pub fn Markdown.style(this: typo.interactive.markdown.Markdown, color: str, attribute: str) -> str {
+    if !this.styled { return "" }
+    "${this.color(color)}$attribute"
+}
 
 /// Paint plain text with one theme foreground color. Unlike Markdown
 /// spans this resets only the foreground (`SGR 39`), matching Pi's
 /// `theme.fg`, so it can wrap nested status/ANSI content safely.
-pub fn Markdown.paint(this: typo.interactive.markdown.Markdown, color: str, text: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn Markdown.paint(this: typo.interactive.markdown.Markdown, color: str, text: str) -> str needs { typo.Sys } {
+    if !this.styled || text.is_empty() { return text.clone() }
+    if this.faint_dim {
+        if color == "dim" { return "\u{1b}[39m\u{1b}[2m$text\u{1b}[22;39m" }
+        // The generated system theme keeps the terminal palette for
+        // signal colors (red/yellow) instead of RGB approximations.
+        if color == "error" { return "\u{1b}[38;5;1m$text\u{1b}[39m" }
+        if color == "warning" { return "\u{1b}[38;5;3m$text\u{1b}[39m" }
+    }
+    "${this.style(color, "")}$text\u{1b}[39m"
+}
 
-pub fn Markdown.bold(this: typo.interactive.markdown.Markdown, text: str) -> str needs { typo.Sys } { typo.todo() }
+/// `/goal`'s injected instructions are for the model; the transcript shows one
+/// `◆ Goal: <objective>` line, wrapped under the objective for up to 3 rows.
+priv fn Markdown.goal_line(this: typo.interactive.markdown.Markdown, objective: str, width: u64) -> str needs { typo.Sys } {
+    let pad = std.text.repeat(" ", this.output_pad)
+    // The characters of `◆ Goal: `.
+    let lead: u64 = 8
+    let room = std.num.max(std.u64.saturating_sub(width, 2 * this.output_pad + lead), 8)
+    let rows: Vec<str> = []
+    for word in typo.text.words(objective) {
+        let last = rows.len()
+        if last > 0 && typo.width.visible_width(rows[last - 1]) + 1 + typo.width.visible_width(word) <= room {
+            rows[last - 1].push(" ")
+            rows[last - 1].push(word)
+        } else {
+            rows.push(word.clone())
+        }
+    }
+    if rows.len() > 3 {
+        let rest = std.text.join(rows.slice(2, rows.len()), " ")
+        rows = rows.slice(0, 2)
+        rows.push(typo.session_picker.clipped_ellipsis(rest, room))
+    }
+    let hang = std.text.repeat(" ", lead)
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = typo.session_picker.clipped_ellipsis(rows[i], room)
+        if i == 0 {
+            out.push("$pad${this.paint("accent", "◆")}${this.paint("muted", " Goal: ")}$row")
+        } else {
+            out.push("$pad$hang$row")
+        }
+    }
+    "${std.text.join(out, "\n")}\n"
+}
 
-pub fn Markdown.render(this: typo.interactive.markdown.Markdown, src: str, width: u64, kind: str, streaming: bool) -> str needs { typo.Sys } { typo.todo() }
+pub fn Markdown.bold(this: typo.interactive.markdown.Markdown, text: str) -> str needs { typo.Sys } {
+    if this.styled && !text.is_empty() { "\u{1b}[1m$text\u{1b}[22m" } else { text.clone() }
+}
 
-pub fn Markdown.add_margin(this: typo.interactive.markdown.Markdown, text: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn Markdown.render(this: typo.interactive.markdown.Markdown, src: str, width: u64, kind: str, streaming: bool) -> str needs { typo.Sys } {
+    let full_width = width
+    let width = std.num.max(std.u64.saturating_sub(width, 2 * this.output_pad), 1)
+    let source = typo.unicode.displayable(src, streaming)
+    if this.transformer is .Some(transformer) {
+        source = transformer.transform(source, width, kind, streaming)
+    }
+    if kind == "user" {
+        if typo.tasks_loop.goal_objective(source) is .Some(objective) { return this.goal_line(objective, full_width) }
+        if typo.tasks_loop.mode_label(source) is .Some(label) {
+            return "${std.text.repeat(" ", this.output_pad)}${this.bold(label)}\n"
+        }
+        if typo.builtin_files.typed_plan(source) is .Some(plan) { source = plan }
+    }
+    let theme = this.clone()
+    if kind == "user" || kind == "assistant-thinking" {
+        let user = kind == "user"
+        theme.preserve_ordered_list_markers = user
+        theme.preserve_backslash_escapes = user
+        let color = if user { "userMessageText" } else { "thinkingText" }
+        theme.default_style = .Some(typo.interactive.markdown.DefaultStyle {
+            color: this.colors.lookup(color),
+            italic: !user,
+        })
+    }
+    if kind == "user" {
+        let bg = this.token_bg("userMessageBg")
+        let use_band = this.styled && !bg.is_empty() && bg != "\u{1b}[49m"
+        let inner_w = if use_band {
+            let margin_w = std.num.max(this.output_pad, 1)
+            let band_w = std.num.max(std.u64.saturating_sub(full_width, margin_w * 2), 1)
+            std.num.max(std.u64.saturating_sub(band_w, 4), 1)
+        } else {
+            std.num.max(std.u64.saturating_sub(width, 2), 1)
+        }
+        let rendered = theme.render_untransformed(source, inner_w)
+        return this.format_user_block(rendered, full_width)
+    }
+    this.add_margin(theme.render_untransformed(source, width))
+}
 
-pub fn Markdown.render_untransformed(this: typo.interactive.markdown.Markdown, src: str, width: u64) -> str needs { typo.Sys } { typo.todo() }
+/// Render user turns with a distinct `❯ ` prompt chevron and full-width
+/// theme `userMessageBg` tint so user prompts stand out clearly from
+/// assistant output both in the terminal and when copy-pasted.
+priv fn Markdown.format_user_block(this: typo.interactive.markdown.Markdown, rendered: str, full_width: u64) -> str needs { typo.Sys } {
+    if rendered.is_empty() { return "" }
+    let margin = std.text.repeat(" ", this.output_pad)
+    let bg = this.token_bg("userMessageBg")
+    let accent = this.token_fg("accent")
+    let user_fg = this.token_fg("userMessageText")
+    let use_band = this.styled && !bg.is_empty() && bg != "\u{1b}[49m"
+    // Leave 1 column of margin on both the left and right edges so the user
+    // pill never touches the terminal bezel or triggers scrollbar wrapping.
+    let margin_w = std.num.max(this.output_pad, 1)
+    let side_margin = std.text.repeat(" ", margin_w)
+    let band_w = std.num.max(std.u64.saturating_sub(full_width, margin_w * 2), 1)
+
+    // A blank row separates each prompt from what came before, like Pi's
+    // vertically padded user message.
+    let rows = rendered.split("\n")
+    let out: Vec<str> = []
+    for idx in 0..rows.len() {
+        let line: str = rows[idx].clone()
+        let inner_prefix = if idx == 0 {
+            if this.styled && !accent.is_empty() { " $accent\u{1b}[1m❯\u{1b}[22m\u{1b}[39m $user_fg" } else { " ❯ " }
+        } else if this.styled && !user_fg.is_empty() {
+            "   $user_fg"
+        } else {
+            "   "
+        }
+        if use_band {
+            let preserved = line
+                .replace("\u{1b}[0m", "\u{1b}[0m$bg$user_fg")
+                .replace("\u{1b}[m", "\u{1b}[0m$bg$user_fg")
+                .replace("\u{1b}[49m", bg)
+            let body = "$inner_prefix$preserved"
+            let vis = typo.width.visible_width(body)
+            let pad = std.text.repeat(" ", std.u64.saturating_sub(band_w, vis))
+            out.push("$side_margin$bg$body$pad\u{1b}[39m\u{1b}[49m")
+        } else {
+            let prefix = if idx == 0 {
+                if this.styled && !accent.is_empty() { "$accent\u{1b}[1m❯\u{1b}[22m\u{1b}[39m $user_fg" } else { "❯ " }
+            } else if this.styled && !user_fg.is_empty() {
+                "  $user_fg"
+            } else {
+                "  "
+            }
+            out.push("$margin$prefix$line")
+        }
+    }
+    "\n${std.text.join(out, "\n")}"
+}
+
+pub fn Markdown.add_margin(this: typo.interactive.markdown.Markdown, text: str) -> str needs { typo.Sys } {
+    if this.output_pad == 0 || text.is_empty() { return text.clone() }
+    let margin = std.text.repeat(" ", this.output_pad)
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        out.push(if line.is_empty() { "" } else { "$margin$line" })
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn Markdown.render_untransformed(this: typo.interactive.markdown.Markdown, src: str, width: u64) -> str needs { typo.Sys } {
+    let safe = trim_partial_closing_fence(typo.interactive.printable(src).replace("\t", "   "))
+    let (safe, spans) = extract_math(safe)
+    if this.preserve_backslash_escapes { safe = protect_backslash_escapes(safe) }
+    safe = protect_single_tildes(safe)
+    safe = autolink_bare_urls(safe)
+    // Math is put in before anything is measured, so wrapping, table layout
+    // and line prefixes all see the text that will be drawn.
+    let math: Vec<(str, str)> = []
+    for span in spans {
+        let rendered: Option<str> = .None
+        if this.render_latex && !span.pending { rendered = typo.interactive.markdown.latex.render(span.text, span.display) }
+        let shown = if rendered is .Some(text) {
+            text
+        } else if span.trim_raw {
+            typo.text.trim(span.raw)
+        } else {
+            span.raw.clone()
+        }
+        math.push((span.placeholder.clone(), shown))
+    }
+    let doc = Document.new(this, width, safe, math)
+    let options = typo.crates.cmark.Options { enable_strikethrough: true, enable_tasklists: true, enable_tables: true }
+    for (event, start, end) in typo.crates.cmark.parse_offsets(safe, options) {
+        if event is .Start(.Table(_)) {
+            doc.flush()
+            doc.begin()
+            doc.table = .Some(typo.interactive.markdown.table.Table.new(substitute_math(safe[start..end].clone(), math)))
+            continue
+        }
+        doc.event(event, start, end)
+    }
+    doc.flush()
+    // Anything left is outside the text events, such as math in a link target.
+    let output = substitute_math(std.text.join(doc.lines, "\n"), math)
+    if this.preserve_backslash_escapes { output = restore_backslash_escapes(output) }
+    restore_single_tildes(output)
+}
 
 pub struct MathSpan {
     placeholder: str
@@ -67,7 +494,543 @@ pub struct MathSpan {
     trim_raw: bool
 }
 
-pub fn Markdown.default() -> typo.interactive.markdown.Markdown { typo.todo() }
+priv fn placeholder(index: u64) -> str { "\u{e100}$index\u{e101}" }
+
+priv fn substitute_math(text: str, math: Vec<(str, str)>) -> str {
+    // One pass: replacing each span over the whole text is quadratic in a
+    // reply with many formulas, on every streamed repaint.
+    let out = ""
+    let at: u64 = 0
+    // Both marks are three bytes long.
+    while (try text.find_from("\u{e100}", at)).ok() is .Some(start) {
+        out.push(text[at..start])
+        let body = start + 3
+        let after = body
+        let index: u64 = 0
+        while after < text.len() && std.text.is_ascii_digit(text.byte(after)) {
+            // Saturates well past any span there is.
+            index = std.num.min(index * 10 + (text.byte(after) - '0').to_u64(), 1_000_000_000_000)
+            after += 1
+        }
+        let found = after > body && text[after..].starts_with("\u{e101}") && index < math.len()
+            && text[start..].starts_with(math[index].0)
+        if found {
+            out.push(math[index].1)
+            at = after + 3
+        } else {
+            out.push("\u{e100}")
+            at = body
+        }
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn is_escaped(source: str, index: u64) -> bool {
+    let backslashes: u64 = 0
+    let cursor = index
+    while cursor > 0 && source.byte(cursor - 1) == '\\' {
+        backslashes += 1
+        cursor -= 1
+    }
+    backslashes % 2 == 1
+}
+
+priv fn find_unescaped(source: str, needle: str, from: u64) -> Option<u64> {
+    let index = (try source.find_from(needle, from)).ok()?
+    while is_escaped(source, index) {
+        index = (try source.find_from(needle, index + needle.len())).ok()?
+    }
+    .Some(index)
+}
+
+/// Whether the text from `from` to the end of `source` reads as a formula still being written.
+priv fn looks_like_pending_math(source: str, from: u64) -> bool {
+    let at = from
+    while at < source.len() {
+        let next = std.text.decode_char(source, at)
+        let c = next.c
+        at += next.len
+        if c == '\\' && at < source.len() && std.text.is_ascii_alpha(source.byte(at)) { return true }
+        if "_^=+*/<>()[]|±≤≥≠≈∈→⇒∞∫∑√-".contains(std.text.from_scalar(c)) { return true }
+    }
+    false
+}
+
+priv fn upper(c: u8) -> bool { std.text.is_ascii_upper(c) }
+
+priv fn environment_like(source: str) -> bool {
+    if source.is_empty() || !(upper(source.byte(0)) || source.byte(0) == '_') { return false }
+    let at: u64 = 0
+    while at < source.len() && (upper(source.byte(at)) || std.text.is_ascii_digit(source.byte(at)) || source.byte(at) == '_') {
+        at += 1
+    }
+    if at == source.len() { return true }
+    let next = std.text.decode_char(source, at)
+    !(next.c < 128 && std.text.is_ascii_alnum(next.c.to_u8())) && !std.text.is_whitespace(next.c) && at + next.len == source.len()
+}
+
+priv fn valid_dollar(content: str, after: str) -> bool {
+    if content.is_empty()
+        || typo.text.trim_end(content).len() != content.len()
+        || content.contains("`")
+        || (!after.is_empty() && std.text.is_ascii_digit(after.byte(0)))
+        || (environment_like(content)
+            && !after.is_empty() && (std.text.is_ascii_alpha(after.byte(0)) || after.byte(0) == '_'))
+    {
+        return false
+    }
+    true
+}
+
+/// Extract the formulas from one line, which starts at byte `base` of the
+/// source that `literal` indexes.
+priv fn inline_math(
+    line: str,
+    base: u64,
+    literal: Vec<(u64, u64)>,
+    mut spans: Vec<typo.interactive.markdown.MathSpan>,
+) -> str {
+    let out = ""
+    // A formula cannot reach across a table's cell border: `|$2|$3|` holds two prices.
+    let row = typo.text.trim_start(line).starts_with("|")
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '`' {
+            let run: u64 = 0
+            while i + run < line.len() && line.byte(i + run) == '`' { run += 1 }
+            let marker = std.text.repeat("`", run)
+            let end = if (try line.find_from(marker, i + run)).ok() is .Some(j) { j + run } else { line.len() }
+            out.push(line[i..end])
+            i = end
+            continue
+        }
+        let open = ""
+        let close = ""
+        if line[i..].starts_with("$$$$") {
+            open = "$$$$"
+            close = "$$$$"
+        } else if line[i..].starts_with("\\(") {
+            open = "\\("
+            close = "\\)"
+        } else if line[i..].starts_with("\\[") {
+            open = "\\["
+            close = "\\]"
+        } else if line.byte(i) == '$' && (i + 1 >= line.len() || !std.text.is_whitespace(std.text.decode_char(line, i + 1).c)) {
+            open = "$$"
+            close = "$$"
+        }
+        if !open.is_empty() && !is_escaped(line, i) && !within(literal, base + i) {
+            let content_start = i + open.len()
+            let closer = find_unescaped(line, close, content_start)
+            // One that closes only inside code or a URL is not still being written.
+            let unfinished = closer.is_none()
+            while closer is .Some(at) {
+                // A URL also ends on the delimiter that follows it (`\)`, or `$` after a TeX
+                // command), so only one that goes on past the delimiter holds it.
+                if !(runs_past(literal, base + at, close.len())
+                    || (close == "$$" && within(literal, base + at) && !line[content_start..at].contains("\\"))) { break }
+                closer = find_unescaped(line, close, at + close.len())
+            }
+            if closer is .Some(close_start) {
+                let content: str = line[content_start..close_start].clone()
+                let after: str = line[close_start + close.len()..].clone()
+                if !content.is_empty()
+                    && !content.contains("\n")
+                    && !(row && content.contains("|"))
+                    && (open != "$$" || valid_dollar(content, after))
+                {
+                    let index = spans.len()
+                    spans.push(typo.interactive.markdown.MathSpan {
+                        placeholder: placeholder(index),
+                        raw: line[i..close_start + close.len()].clone(),
+                        text: content,
+                        display: false,
+                        pending: false,
+                        trim_raw: false,
+                    })
+                    out.push(placeholder(index))
+                    i = close_start + close.len()
+                    continue
+                }
+            } else if unfinished
+                && (open.starts_with("\\")
+                    || (!(row && line[content_start..].contains("|")) && looks_like_pending_math(line, content_start)))
+            {
+                let index = spans.len()
+                spans.push(typo.interactive.markdown.MathSpan {
+                    placeholder: placeholder(index),
+                    raw: line[i..].clone(),
+                    text: line[content_start..].clone(),
+                    display: false,
+                    pending: true,
+                    trim_raw: false,
+                })
+                out.push(placeholder(index))
+                return out
+            }
+        }
+        let next = std.text.decode_char(line, i)
+        out.push(line[i..i + next.len])
+        i += next.len
+    }
+    out
+}
+
+/// Byte ranges of code blocks and code spans, as the parser that draws them
+/// sees them, so nothing rewrites what a reader may copy.
+priv fn code_ranges(source: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for (event, start, end) in typo.crates.cmark.parse_offsets(source, typo.crates.cmark.Options { enable_tables: true }) {
+        if event is .Start(.CodeBlock(_)) | .Code(_) { out.push((start, end)) }
+    }
+    out
+}
+
+/// How many of `ranges`, which are in order and apart, start at or before `index`.
+priv fn starting_by(ranges: Vec<(u64, u64)>, index: u64) -> u64 {
+    let low: u64 = 0
+    let high = ranges.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if ranges[middle].0 <= index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Whether `index` falls in one of `ranges`, which are in order and apart.
+priv fn within(ranges: Vec<(u64, u64)>, index: u64) -> bool {
+    let after = starting_by(ranges, index)
+    after > 0 && index < ranges[after - 1].1
+}
+
+/// Whether the range holding `index` goes on after the `length` bytes from there.
+priv fn runs_past(ranges: Vec<(u64, u64)>, index: u64, length: u64) -> bool {
+    let after = starting_by(ranges, index)
+    after > 0 && index + length < ranges[after - 1].1
+}
+
+/// The length of the bare URL that starts at `from`, without the punctuation
+/// that ends its sentence. A closing bracket stays when the URL opened it.
+priv fn url_length(text: str, from: u64) -> u64 {
+    // Chinese and Japanese text carries on after a URL with no space, so its sentence punctuation
+    // ends one too, as does a full-width bracket the URL did not open.
+    let open: u64 = 0
+    let end = from
+    while end < text.len() {
+        let next = std.text.decode_char(text, end)
+        let c = next.c
+        if c == '\u{ff08}' {
+            open += 1
+        } else if c == '\u{ff09}' {
+            if open == 0 { break }
+            open -= 1
+        }
+        if std.text.is_whitespace(c)
+            || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`' || c == '\u{3002}' || c == '\u{3001}'
+            || c == '\u{ff0c}' || c == '\u{ff1b}' || c == '\u{ff1a}' || c == '\u{ff01}' || c == '\u{ff1f}' { break }
+        end += next.len
+    }
+    // How many more brackets of each kind close than open.
+    let unopened: [i64; 3] = [0, 0, 0]
+    for i in from..end {
+        let c = text.byte(i)
+        if c == '(' { unopened[0] -= 1 } else if c == ')' { unopened[0] += 1 }
+        else if c == '[' { unopened[1] -= 1 } else if c == ']' { unopened[1] += 1 }
+        else if c == '{' { unopened[2] -= 1 } else if c == '}' { unopened[2] += 1 }
+    }
+    while end > from {
+        let last = text.byte(end - 1)
+        if last == ')' || last == ']' || last == '}' {
+            let kind: u64 = if last == ')' { 0 } else if last == ']' { 1 } else { 2 }
+            if unopened[kind] <= 0 { break }
+            unopened[kind] -= 1
+        } else if !(last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?') {
+            break
+        }
+        end -= 1
+    }
+    end - from
+}
+
+priv fn starts_url(text: str, index: u64) -> bool {
+    (text[index..].starts_with("http://") || text[index..].starts_with("https://"))
+        && (index == 0 || !std.text.is_ascii_alnum(text.byte(index - 1)))
+}
+
+/// Code and URLs: the text in which `$` and `\(` are not math.
+priv fn literal_ranges(source: str) -> Vec<(u64, u64)> {
+    let ranges = code_ranges(source)
+    // A URL inside the one before adds nothing, and measuring each would take quadratic time.
+    let end: u64 = 0
+    let from: u64 = 0
+    while (try source.find_from("http", from)).ok() is .Some(index) {
+        from = index + 4
+        if index >= end && starts_url(source, index) {
+            end = index + url_length(source, index)
+            ranges.push((index, end))
+        }
+    }
+    ranges.sort_by { a, b => a.0.cmp(b.0) }
+    let merged: Vec<(u64, u64)> = []
+    for (start, stop) in ranges {
+        let last = merged.len()
+        if last > 0 && start < merged[last - 1].1 {
+            merged[last - 1] = (merged[last - 1].0, std.num.max(merged[last - 1].1, stop))
+        } else {
+            merged.push((start, stop))
+        }
+    }
+    merged
+}
+
+const ESCAPE_SENTINEL: str = "\u{e200}"
+const TILDE_SENTINEL: str = "\u{e201}"
+
+priv fn protect_backslash_escapes(source: str) -> str {
+    let out = ""
+    let code = code_ranges(source)
+    let done: u64 = 0
+    for i in 0..source.len() {
+        if source.byte(i) == '\\'
+            && !within(code, i)
+            && i + 1 < source.len() && ascii_punctuation(source.byte(i + 1))
+        {
+            out.push(source[done..i])
+            out.push(ESCAPE_SENTINEL)
+            done = i
+        }
+    }
+    out.push(source[done..])
+    out
+}
+
+priv fn ascii_punctuation(c: u8) -> bool {
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+priv fn restore_backslash_escapes(source: str) -> str { source.replace(ESCAPE_SENTINEL, "\\") }
+
+priv fn protect_single_tildes(source: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        if source.byte(i) != '~' {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < source.len() && source.byte(end) == '~' { end += 1 }
+        if end == i + 1 {
+            out.push(source[done..i])
+            out.push(TILDE_SENTINEL)
+            done = end
+        }
+        i = end
+    }
+    out.push(source[done..])
+    out
+}
+
+priv fn restore_single_tildes(source: str) -> str { source.replace(TILDE_SENTINEL, "~") }
+
+priv fn extract_math(source: str) -> (str, Vec<typo.interactive.markdown.MathSpan>) {
+    let out = ""
+    let spans: Vec<typo.interactive.markdown.MathSpan> = []
+    let literal: Vec<(u64, u64)> = []
+    if source.contains("$$") || source.contains("\\") { literal = literal_ranges(source) }
+    let i: u64 = 0
+    while i < source.len() {
+        let line_end = (try source.find_from("\n", i)).ok() ?? source.len()
+        let line: str = source[i..line_end].clone()
+        let trimmed = typo.text.trim_start(line)
+        let indent = line.len() - trimmed.len()
+        if indent <= 3
+            && (trimmed.starts_with("$$$$") || trimmed.starts_with("\\["))
+            && !is_escaped(source, i + indent)
+            && !within(literal, i + indent)
+        {
+            let close = if trimmed.starts_with("$$$$") { "$$$$" } else { "\\]" }
+            let content_start = i + indent + 2
+            if find_unescaped(source, close, content_start) is .Some(close_start) {
+                let content: str = source[content_start..close_start].clone()
+                let inner = typo.text.trim(content)
+                if !inner.is_empty() {
+                    let close_end = close_start + close.len()
+                    let close_line_end = (try source.find_from("\n", close_end)).ok() ?? source.len()
+                    let index = spans.len()
+                    spans.push(typo.interactive.markdown.MathSpan {
+                        placeholder: placeholder(index),
+                        raw: source[i..close_end].clone(),
+                        text: inner,
+                        display: true,
+                        pending: false,
+                        trim_raw: true,
+                    })
+                    out.push(placeholder(index))
+                    // Text after the closing delimiter is ordinary line content.
+                    out.push(inline_math(
+                        source[close_end..close_line_end].clone(),
+                        close_end,
+                        literal,
+                        mut spans,
+                    ))
+                    i = close_line_end
+                } else {
+                    out.push(line)
+                }
+            } else {
+                if close == "\\]" || looks_like_pending_math(source, content_start) {
+                    let index = spans.len()
+                    spans.push(typo.interactive.markdown.MathSpan {
+                        placeholder: placeholder(index),
+                        raw: source[i..].clone(),
+                        text: source[content_start..].clone(),
+                        display: true,
+                        pending: true,
+                        trim_raw: true,
+                    })
+                    out.push(placeholder(index))
+                    i = source.len()
+                } else {
+                    out.push(line)
+                }
+            }
+        } else {
+            out.push(inline_math(line, i, literal, mut spans))
+        }
+        if i <= line_end { i = line_end }
+        if i < source.len() && source.byte(i) == '\n' {
+            out.push("\n")
+            i += 1
+        }
+    }
+    (out, spans)
+}
+
+priv fn trim_partial_closing_fence(src: str) -> str {
+    let Some((head, last)) = typo.text.rsplit_once(src, "\n") else { return src.clone() }
+    let marker = typo.text.trim(last)
+    if marker.len() < 2 { return src.clone() }
+    let ch = marker.byte(0)
+    if ch != '`' && ch != '~' { return src.clone() }
+    for i in 0..marker.len() {
+        if marker.byte(i) != ch { return src.clone() }
+    }
+    if typo.text.trim_start(last).len() != last.len() { return src.clone() }
+    let closing: Option<u64> = .None
+    let lines = typo.text.lines(head)
+    let n = lines.len()
+    while n > 0 {
+        n -= 1
+        let trimmed = typo.text.trim_start(lines[n])
+        let opening: u64 = 0
+        while opening < trimmed.len() && trimmed.byte(opening) == ch { opening += 1 }
+        if opening < 3 { continue }
+        if closing is .Some(length) {
+            if opening >= length { break }
+        } else {
+            if opening > marker.len() {
+                let kept = head.clone()
+                while kept.ends_with("\n") { kept = kept[..kept.len() - 1].clone() }
+                return kept
+            }
+            closing = .Some(opening)
+        }
+    }
+    src.clone()
+}
+
+priv fn autolink_bare_urls(src: str) -> str {
+    if !src.contains("@") && !src.contains("http://") && !src.contains("https://") { return src.clone() }
+    let out = ""
+    let done: u64 = 0
+    for (start, end) in code_ranges(src) {
+        out.push(autolink_lines(src[done..start].clone()))
+        out.push(src[start..end])
+        done = end
+    }
+    out.push(autolink_lines(src[done..].clone()))
+    out
+}
+
+priv fn autolink_lines(text: str) -> str {
+    let out: Vec<str> = [autolink_text(line) for line in text.split("\n")]
+    std.text.join(out, "\n")
+}
+
+priv fn email_char(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '.' || c == '%' || c == '+' || c == '_' || c == '-' || c == '@'
+}
+
+/// Whether `word` ends in a dot and 2 to 12 letters.
+priv fn has_top_level(word: str) -> bool {
+    let Some((_, tld)) = typo.text.rsplit_once(word, ".") else { return false }
+    if tld.len() < 2 || tld.len() > 12 { return false }
+    for i in 0..tld.len() { if !std.text.is_ascii_alpha(tld.byte(i)) { return false } }
+    true
+}
+
+priv fn autolink_text(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '<' {
+            if (try text.find_from(">", i)).ok() is .Some(end) {
+                out.push(text[i..end + 1])
+                i = end + 1
+                continue
+            }
+        }
+        if starts_url(text, i) {
+            let length = url_length(text, i)
+            // A link's own destination is already a link.
+            if length > "https://".len() {
+                let bare = !(i >= 2 && text.byte(i - 2) == ']' && text.byte(i - 1) == '(')
+                if bare { out.push("<") }
+                out.push(text[i..i + length])
+                if bare { out.push(">") }
+                i += length
+                continue
+            }
+        }
+        let first = text.byte(i)
+        if email_char(first) && first != '@' && !text[..i].ends_with("mailto:")
+            && !(i > 0 && email_char(text.byte(i - 1)))
+        {
+            // Stop at the first other character: looking further for the end
+            // of the word is quadratic in a long run without spaces.
+            let end = i
+            while end < text.len() && email_char(text.byte(end)) { end += 1 }
+            if ends_word(text, end) {
+                let word: str = text[i..end].clone()
+                if word.contains("@") && has_top_level(word) {
+                    out.push("<")
+                    out.push(word)
+                    out.push(">")
+                    i = end
+                    continue
+                }
+            }
+        }
+        let next = std.text.decode_char(text, i)
+        out.push(text[i..i + next.len])
+        i += next.len
+    }
+    out
+}
+
+/// Whether an address may end at `at`.
+priv fn ends_word(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    let c = std.text.decode_char(text, at).c
+    std.text.is_whitespace(c) || c == '(' || c == ')' || c == '<' || c == '>' || c == '"'
+}
+
+pub fn Markdown.default() -> typo.interactive.markdown.Markdown needs { typo.Sys } {
+    Markdown.palette(typo.assets.ASSETS_EXPORT_SYSTEM_DARK_CSS)
+}
 
 pub struct ListState {
     start: Option<u64>
@@ -95,3 +1058,409 @@ pub struct Document {
     math: Vec<(str, str)>
 }
 
+
+priv fn Document.new(theme: typo.interactive.markdown.Markdown, width: u64, source: str, math: Vec<(str, str)>) -> typo.interactive.markdown.Document {
+    let base_style = ""
+    if theme.styled && theme.default_style is .Some(default) {
+        if default.color is .Some(color) { base_style.push(color) }
+        if default.italic { base_style.push("\u{1b}[3m") }
+    }
+    let styles: Vec<str> = []
+    if !base_style.is_empty() { styles.push(base_style.clone()) }
+    typo.interactive.markdown.Document {
+        theme: theme.clone(),
+        width: std.num.max(width, 1),
+        source: source.clone(),
+        lines: [],
+        line: base_style.clone(),
+        base_style,
+        styles,
+        lists: [],
+        items: [],
+        item_quotes: [],
+        quotes: 0,
+        code: .None,
+        link: .None,
+        space: false,
+        table: .None,
+        math: math.clone(),
+    }
+}
+
+priv fn Document.push_style(mut this: typo.interactive.markdown.Document, color: str, attr: str) {
+    let start = this.theme.style(color, attr)
+    this.line.push(start)
+    this.styles.push(start)
+}
+
+priv fn Document.pop_style(mut this: typo.interactive.markdown.Document) {
+    let popped: Option<str> = (try this.styles.pop()).ok()
+    if popped is .Some(s) && !s.is_empty() {
+        this.line.push("\u{1b}[0m")
+        for style in this.styles { this.line.push(style) }
+    }
+}
+
+priv fn Document.span(mut this: typo.interactive.markdown.Document, color: str, attr: str, text: str) {
+    this.push_style(color, attr)
+    this.line.push(text)
+    this.pop_style()
+}
+
+priv fn Document.painted(this: typo.interactive.markdown.Document, key: str, text: str) -> str {
+    let style = this.theme.style(key, "")
+    if style.is_empty() || text.is_empty() { text.clone() } else { "$style$text\u{1b}[0m" }
+}
+
+priv fn Document.last_line_has_text(this: typo.interactive.markdown.Document) -> bool {
+    let n = this.lines.len()
+    n > 0 && !this.lines[n - 1].is_empty()
+}
+
+priv fn Document.begin(mut this: typo.interactive.markdown.Document) {
+    if this.space && this.last_line_has_text() { this.lines.push("") }
+    this.space = false
+}
+
+/// Quote bars to draw and list columns to indent. Both stop growing part
+/// way across the window: prefixes that deepen without end make output
+/// that grows with the square of the source and leaves no room for text.
+priv fn Document.nesting(this: typo.interactive.markdown.Document) -> (u64, u64) {
+    (
+        std.num.min(this.quotes, std.num.max(this.width / 4, 1)),
+        std.num.min(std.u64.saturating_sub(this.items.len(), 1) * 4, this.width / 2),
+    )
+}
+
+priv fn Document.flush(mut this: typo.interactive.markdown.Document) needs { typo.Sys } {
+    if this.line.is_empty() || this.line == this.base_style { return }
+    this.push_line()
+}
+
+/// Wrap the pending line into rows with its quote and list prefixes, even
+/// when it is blank.
+priv fn Document.push_line(mut this: typo.interactive.markdown.Document) needs { typo.Sys } {
+    this.begin()
+    let (quotes, indent) = this.nesting()
+    let quote = std.text.repeat(this.painted("QuoteBorder", "│ "), quotes)
+    let marker_text = ""
+    let width: u64 = 0
+    let n = this.items.len()
+    if n > 0 {
+        width = this.items[n - 1].1
+        marker_text = if this.items[n - 1].2 { std.text.repeat(" ", width) } else { this.items[n - 1].0.clone() }
+    }
+    let first = this.painted("ListBullet", marker_text)
+    // Quote bars and marker come first; the indent gets what is left, less a wide character.
+    let indent = std.text.repeat(" ", std.num.min(indent, std.u64.saturating_sub(this.width, 2 * quotes + width + 2)))
+    let continuation = std.text.repeat(" ", width)
+    let available = std.num.max(std.u64.saturating_sub(this.width, 2 * quotes + indent.len() + width), 1)
+    let next_seed = if this.quotes == 0 { this.base_style.clone() } else { "" }
+    let line = std.mem.replace(mut this.line, next_seed)
+    if this.quotes > 0 && this.theme.styled {
+        let quote_style = this.theme.style("Quote", "\u{1b}[3m")
+        let restyled = line.replace("\u{1b}[0m", "\u{1b}[0m$quote_style")
+        line = "$quote_style$restyled\u{1b}[0m"
+    }
+    let reset = if line.contains("\u{1b}[") { "\u{1b}[0m" } else { "" }
+    let q = this.item_quotes.len()
+    let marker_before_quote = q > 0 && this.quotes > this.item_quotes[q - 1]
+    let rows = typo.display_rows.display_rows(line, available)
+    for i in 0..rows.len() {
+        let base = if i > 0 && this.quotes == 0 { this.base_style.clone() } else { "" }
+        let marker = if i == 0 { first.clone() } else { continuation.clone() }
+        let text = rows[i].text(line)
+        if marker_before_quote {
+            this.lines.push("$indent$marker$quote$base$text$reset")
+        } else {
+            this.lines.push("$quote$indent$marker$base$text$reset")
+        }
+    }
+    if n > 0 { this.items[n - 1].2 = true }
+}
+
+priv fn Document.push_text(mut this: typo.interactive.markdown.Document, text: str) needs { typo.Sys } {
+    let text = substitute_math(text, this.math)
+    if std.mem.replace(mut this.code, Option.None) is .Some(code) {
+        let grown = code
+        grown.push(text)
+        this.code = .Some(grown)
+    } else {
+        this.add_label(text)
+        this.line.push(typo.interactive.printable(text))
+    }
+}
+
+priv fn Document.add_label(mut this: typo.interactive.markdown.Document, text: str) {
+    if std.mem.replace(mut this.link, Option.None) is .Some((url, label, clickable)) {
+        let grown: str = label.clone()
+        grown.push(text)
+        this.link = .Some((url.clone(), grown, clickable))
+    }
+}
+
+/// An event inside a table. False when the ordinary handling should see it too.
+priv fn Document.table_event(mut this: typo.interactive.markdown.Document, mut table: typo.interactive.markdown.table.Table, event: typo.crates.cmark.Event) -> bool {
+    match event {
+        .Start(.TableHead) | .Start(.TableRow) => {
+            table.rows.push([])
+            true
+        }
+        .End(.TableCell) => {
+            let last = table.rows.len() - 1
+            table.rows[last].push(std.mem.replace(mut this.line, ""))
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Document.event(mut this: typo.interactive.markdown.Document, event: typo.crates.cmark.Event, start: u64, end: u64) needs { typo.Sys } {
+    if std.mem.replace(mut this.table, Option.None) is .Some(found) {
+        let table = found
+        if event is .End(.Table) {
+            let (quotes, indent) = this.nesting()
+            let n = this.items.len()
+            let indent = indent + (if n > 0 { this.items[n - 1].1 } else { 0 }) + quotes * 2
+            this.line = table.render(
+                std.u64.saturating_sub(this.width, indent),
+                this.theme.styled,
+                this.theme.style("", "\u{1b}[1m"),
+                this.theme.style("CodeBlockBorder", ""),
+            )
+            this.flush()
+            this.space = this.items.is_empty()
+            return
+        }
+        let handled = this.table_event(mut table, event)
+        this.table = .Some(table)
+        if handled { return }
+    }
+    match event {
+        .Start(tag) => this.start_tag(tag, start, end)
+        .End(tag) => this.end_tag(tag)
+        .Text(text) => {
+            let shown = if this.theme.preserve_backslash_escapes || !this.theme.render_latex {
+                this.source[start..end].clone()
+            } else {
+                text.clone()
+            }
+            this.push_text(shown)
+        }
+        .InlineHtml(text) | .Html(text) => this.push_text(text)
+        .Code(text) => {
+            let text = substitute_math(text, this.math)
+            this.add_label(text)
+            this.span("Code", "", typo.interactive.printable(text))
+        }
+        .SoftBreak | .HardBreak => this.line.push("\n")
+        .Rule => {
+            this.flush()
+            this.begin()
+            this.span("Hr", "", std.text.repeat("─", std.num.min(this.width, 80)))
+            this.flush()
+            this.space = true
+        }
+        .TaskListMarker(checked) => {
+            let n = this.items.len()
+            if n > 0 {
+                this.items[n - 1].0.push(if checked { "[x] " } else { "[ ] " })
+                // A list marker is ASCII, so its width is its length.
+                this.items[n - 1].1 = this.items[n - 1].0.len()
+            }
+        }
+    }
+}
+
+priv fn Document.start_tag(mut this: typo.interactive.markdown.Document, tag: typo.crates.cmark.Tag, start: u64, end: u64) needs { typo.Sys } {
+    match tag {
+        .Heading { level, .. } => {
+            this.flush()
+            this.begin()
+            this.push_style("Heading", if level == typo.crates.cmark.HeadingLevel.H1 { "\u{1b}[1m\u{1b}[4m" } else { "\u{1b}[1m" })
+        }
+        .Paragraph => {
+            this.flush()
+            this.begin()
+            let n = this.items.len()
+            let l = this.lists.len()
+            if n > 0 && this.items[n - 1].2 && l > 0 && this.lists[l - 1].loose && this.last_line_has_text() {
+                this.lines.push("")
+            }
+        }
+        .Emphasis => this.push_style("", "\u{1b}[3m")
+        .Strong => this.push_style("", "\u{1b}[1m")
+        .Strikethrough => this.push_style("", "\u{1b}[9m")
+        .BlockQuote(_) => {
+            this.flush()
+            this.begin()
+            if this.quotes == 0 && !this.base_style.is_empty() {
+                if !this.styles.is_empty() && this.styles[0] == this.base_style {
+                    this.styles = this.styles.slice(1, this.styles.len())
+                }
+                if this.line == this.base_style { this.line = "" }
+            }
+            this.quotes += 1
+        }
+        .List(first) => {
+            this.flush()
+            if !blank_line_before(this.source, start) { this.space = false }
+            this.begin()
+            let loose = false
+            for line in typo.text.lines(this.source[start..end].clone()) {
+                if typo.text.trim(line).is_empty() { loose = true }
+            }
+            this.lists.push(typo.interactive.markdown.ListState { start: first, loose, items: 0 })
+        }
+        .Item => {
+            this.flush()
+            let gap = blank_line_before(this.source, start)
+            let l = this.lists.len()
+            if gap && l > 0 && this.lists[l - 1].items > 0 { this.lines.push("") }
+            if l > 0 { this.lists[l - 1].items += 1 }
+            let preserved: Option<str> = .None
+            if this.theme.preserve_ordered_list_markers { preserved = list_marker(this.source[start..end].clone()) }
+            let marker = if preserved is .Some(marker) { marker } else { this.next_marker() }
+            this.items.push((marker.clone(), marker.len(), false))
+            this.item_quotes.push(this.quotes)
+        }
+        .CodeBlock(_) => {
+            this.flush()
+            this.begin()
+            // No fences, no label, no bar characters: the block is told apart by a tinted
+            // band, so selecting and copying it gives the code and nothing else.
+            this.code = .Some("")
+        }
+        .Link { dest_url, .. } => {
+            let url = ""
+            for c in dest_url.chars() {
+                if !(c < 32 || (c >= 127 && c <= 159)) { std.text.push_scalar(mut url, c) }
+            }
+            let clickable = this.theme.hyperlinks && !url.is_empty()
+            if clickable { this.line.push("\u{1b}]8;;$url\u{1b}\\") }
+            this.link = .Some((url, "", clickable))
+            this.push_style("Link", "\u{1b}[4m")
+        }
+        _ => {}
+    }
+}
+
+/// The number or bullet of the list's next item.
+priv fn Document.next_marker(mut this: typo.interactive.markdown.Document) -> str {
+    let l = this.lists.len()
+    if l > 0 && this.lists[l - 1].start is .Some(n) {
+        this.lists[l - 1].start = .Some(if n == std.u64.MAX { n } else { n + 1 })
+        return "$n. "
+    }
+    "- "
+}
+
+priv fn Document.end_tag(mut this: typo.interactive.markdown.Document, tag: typo.crates.cmark.TagEnd) needs { typo.Sys } {
+    match tag {
+        .Heading(_) => {
+            this.pop_style()
+            this.flush()
+            this.space = true
+        }
+        .Paragraph => {
+            this.flush()
+            this.space = this.items.is_empty()
+        }
+        .Emphasis | .Strong | .Strikethrough => this.pop_style()
+        .BlockQuote(_) => {
+            this.flush()
+            this.quotes = std.u64.saturating_sub(this.quotes, 1)
+            if this.quotes == 0 && !this.base_style.is_empty() {
+                let styles: Vec<str> = [this.base_style.clone()]
+                styles.append_move(std.mem.replace(mut this.styles, []))
+                this.styles = move styles
+                this.line = this.base_style.clone()
+            }
+            this.space = true
+        }
+        .Item => {
+            let n = this.items.len()
+            if n > 0 && !this.items[n - 1].2 && (this.line.is_empty() || this.line == this.base_style) {
+                this.line.push(" ")
+            }
+            this.flush()
+            let _ = try this.items.pop()
+            let _ = try this.item_quotes.pop()
+        }
+        .List(_) => {
+            this.flush()
+            let _ = try this.lists.pop()
+            this.space = this.items.is_empty()
+        }
+        .CodeBlock => {
+            if std.mem.replace(mut this.code, Option.None) is .Some(code) {
+                let first = this.lines.len()
+                // Every source line is a row, blank ones too; an empty block has none.
+                if !code.is_empty() {
+                    let body: str = if code.ends_with("\n") { code[..code.len() - 1].clone() } else { code.clone() }
+                    for l in body.split("\n") {
+                        this.span("CodeBlock", "", l)
+                        this.push_line()
+                    }
+                }
+                let band = this.theme.token_bg("toolPendingBg")
+                if !band.is_empty() {
+                    for i in first..this.lines.len() {
+                        let line: str = this.lines[i].clone()
+                        let kept = line
+                            .replace("\u{1b}[0m", "\u{1b}[0m$band")
+                            .replace("\u{1b}[49m", band)
+                        let fill = std.text.repeat(" ", std.u64.saturating_sub(this.width, typo.width.visible_width(line)))
+                        this.lines[i] = "$band$kept$fill\u{1b}[49m"
+                    }
+                }
+            }
+            this.space = this.items.is_empty()
+        }
+        .Link => {
+            this.pop_style()
+            if std.mem.replace(mut this.link, Option.None) is .Some((url, label, clickable)) {
+                if clickable {
+                    this.line.push("\u{1b}]8;;\u{1b}\\")
+                } else if label != url && !(typo.text.strip_prefix(url, "mailto:") == Option.Some(label.clone())) {
+                    this.span("LinkUrl", "", " ($url)")
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn blank_line_before(source: str, offset: u64) -> bool {
+    let end = std.num.min(offset, source.len())
+    while end > 0 && (source.byte(end - 1) == ' ' || source.byte(end - 1) == '\t' || source.byte(end - 1) == '\r') { end -= 1 }
+    end >= 2 && source.byte(end - 1) == '\n' && source.byte(end - 2) == '\n'
+}
+
+priv fn list_marker(source: str) -> Option<str> {
+    let lines = typo.text.lines(source)
+    if lines.is_empty() { return .None }
+    let line: str = lines[0].clone()
+    let indent = line.len() - typo.text.trim_start(line).len()
+    if indent > 3 { return .None }
+    let line: str = line[indent..].clone()
+    if line.is_empty() { return .None }
+    let first = line.byte(0)
+    if first == '-' || first == '+' || first == '*' {
+        return if line.len() == 1 || line.byte(1) == ' ' || line.byte(1) == '\t' {
+            .Some("${line[..1]} ")
+        } else {
+            .None
+        }
+    }
+    if !std.text.is_ascii_digit(first) { return .None }
+    let digits: u64 = 0
+    while digits < line.len() && std.text.is_ascii_digit(line.byte(digits)) { digits += 1 }
+    if digits > 9 || digits >= line.len() { return .None }
+    let sep = line.byte(digits)
+    if sep != '.' && sep != ')' { return .None }
+    if digits + 1 >= line.len() || line.byte(digits + 1) == ' ' || line.byte(digits + 1) == '\t' {
+        return .Some("${line[..digits + 1]} ")
+    }
+    .None
+}
