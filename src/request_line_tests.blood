@@ -1,0 +1,144 @@
+namespace typo.request_line
+
+priv fn keys(names: Vec<str>) -> Vec<str> { names.clone() }
+
+priv fn go(mut line: typo.request_line.Line, name: str, keys: Vec<str>, now: u64) -> Option<str> {
+    match line.ask(name, false, keys, .None, .None, now) {
+        .Go(key) => .Some(key.clone())
+        .Wait(_, _) => .None
+    }
+}
+
+priv fn end(mut line: typo.request_line.Line, key: str, name: str, started: u64, outcome: typo.request_line.Outcome, now: u64) {
+    assert line.lanes.modify(key) { mut lane => lane.end(name, started, outcome, now) }
+}
+
+test "nobody_waits_until_the_provider_complains" {
+    let line = Line.blank()
+    let k = keys(["k"])
+    for n in 0..100u64 { assert go(mut line, "r$n", k, 5000).is_some() }
+}
+
+test "too_many_at_once_lowers_the_limit_and_success_raises_it" {
+    let line = Line.blank()
+    let k = keys(["k"])
+    for n in 0..10u64 { assert go(mut line, "r$n", k, 10_000 + n * 2000).is_some() }
+    end(mut line, "k", "r9", 28_000, Outcome.SlowDown, 28_100)
+    // The one that was refused at the same moment does not lower it a second time.
+    end(mut line, "k", "r8", 26_000, Outcome.SlowDown, 28_100)
+    assert line.lane("k").most(.None) == 8
+    assert go(mut line, "a", k, 28_200).is_none()
+    assert go(mut line, "a", k, 29_200).is_none()
+    end(mut line, "k", "r0", 10_000, Outcome.Fine, 29_300)
+    assert go(mut line, "a", k, 29_400).is_some()
+    for n in 0..20u64 {
+        assert line.lanes.modify("k") { mut lane =>
+            let active: Vec<str> = []
+            for i in 0..lane.most(.None) { active.push("x$i") }
+            lane.active = move active
+            lane.end("x0", 30_000, Outcome.Fine, 30_000 + n)
+        }
+    }
+    assert line.lane("k").most(.None) > 8
+    // The user's own limit holds.
+    assert line.lane("k").most(.Some(3)) == 3
+}
+
+test "a_burst_is_spaced_out_instead" {
+    let line = Line.blank()
+    let k = keys(["k"])
+    for n in 0..30u64 { let _ = go(mut line, "r$n", k, 10_000) }
+    end(mut line, "k", "r29", 10_000, Outcome.SlowDown, 10_100)
+    assert line.lane("k").limit == 0.0
+    assert go(mut line, "a", k, 11_200).is_some()
+    assert go(mut line, "b", k, 11_250).is_none()
+    assert go(mut line, "b", k, 11_300).is_some()
+}
+
+test "sessions_take_turns_and_the_user_goes_first" {
+    let line = Line.blank()
+    let k = keys(["k"])
+    assert line.ask("a", false, k, .None, .Some(1), 1) == Next.Go("k")
+    assert line.ask("b", false, k, .None, .Some(1), 2) is .Wait(_, 0)
+    assert line.ask("c", false, k, .None, .Some(1), 3) is .Wait(_, 1)
+    assert line.ask("user", true, k, .None, .Some(1), 4) is .Wait(_, 0)
+    end(mut line, "k", "a", 1, Outcome.Fine, 5)
+    let order: Vec<str> = []
+    while order.len() < 4 {
+        for (name, lead) in [("a", false), ("c", false), ("b", false), ("user", true)] {
+            if !order.contains(name) && line.ask(name, lead, k, .None, .Some(1), 10) == Next.Go("k") {
+                order.push(name.clone())
+                end(mut line, "k", name, 10, Outcome.Fine, 10)
+            }
+        }
+    }
+    assert order == ["user", "b", "c", "a"]
+}
+
+test "keys_share_the_work_and_a_refused_one_is_passed_over" {
+    let line = Line.blank()
+    let k = keys(["one", "two"])
+    for n in 0..10u64 { let _ = go(mut line, "r$n", k, 5000) }
+    assert line.lane("one").active.len() == 5 && line.lane("two").active.len() == 5
+    assert line.ask("s", false, k, .Some("two"), .None, 5000) == Next.Go("two")
+    end(mut line, "one", "r0", 5000, Outcome.KeyRefused, 5100)
+    for n in 0..9u64 { assert go(mut line, "p$n", k, 6000) == .Some("two") }
+    // Somebody who waits for a full key does not hold up a request for another one.
+    assert line.ask("w", false, keys(["two"]), .None, .Some(1), 6000) is .Wait(_, _)
+    assert line.ask("v", false, keys(["three"]), .None, .Some(1), 6000) == Next.Go("three")
+}
+
+test "errors_say_what_happened_to_the_key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (error, outcome) in [
+            ("HTTP 429: slow down", Outcome.SlowDown),
+            ("Rate limit reached", Outcome.SlowDown),
+            ("429 insufficient_quota", Outcome.KeyRefused),
+            ("401 Incorrect API key provided", Outcome.KeyRefused),
+            ("429 Rate limit reached: Limit 30000, Used 29600, Requested 402", Outcome.SlowDown),
+            ("429 Quota exceeded for metric: requests per minute", Outcome.SlowDown),
+            ("400 Your credit balance is too low to access the Anthropic API", Outcome.KeyRefused),
+            ("400 maximum is 401 tokens", Outcome.Other),
+            ("503 overloaded", Outcome.Other),
+            ("request 14290 failed", Outcome.Other),
+        ] {
+            assert Outcome.of_error(error) == outcome
+        }
+    } }
+}
+
+test "a_clock_set_back_does_not_hold_requests_up" {
+    let line = Line.blank()
+    let k = keys(["k"])
+    assert go(mut line, "a", k, 90_000_000).is_some()
+    end(mut line, "k", "a", 90_000_000, Outcome.SlowDown, 90_000_000)
+    assert line.lanes.modify("k") { mut lane => lane.no_later_than(1_000_000) }
+    assert go(mut line, "b", k, 1_000_000 + LONGEST_PAUSE).is_some()
+}
+
+test "a_dead_request_frees_its_place_and_no_key_is_written" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = "${typo.rt.var("TMPDIR") ?? "/tmp"}/typo-line-${typo.rt.Posix.getpid()}"
+        let checked: Result<(), typo.Error> = try {
+            let store = Store { dir: dir.clone(), id: "p" }
+            let k = keys(["k"])
+            let first = Turn.new(store.clone())?
+            assert first.wait(k, .Some(1), typo.provider.Cancellation.new())?
+            let second = Turn.new(store.clone())?
+            let stopped = typo.provider.Cancellation.r#with_timeout(typo.rt.millis(300))
+            assert !second.wait(k, .Some(1), stopped)?
+            second.dispose()
+            // The process of the first one dies: the system lets go of its lock, nothing else happens.
+            if first.alive is .Some(alive) { alive.close() }
+            first.alive = Option.None
+            store.change { mut line, _ => line.swept = 0 }?
+            let third = Turn.new(store.clone())?
+            assert third.wait(k, .Some(1), typo.provider.Cancellation.r#with_timeout(typo.rt.secs(20)))?
+            third.dispose()
+            assert store.change { mut line, _ => line.all().is_empty() }?
+            if (try std.sys.Fs.remove_tree(dir)) is .Err(e) { fail typo.rt.io_error(e) }
+            assert !hash(["key", "made-up-key"]).contains("made-up")
+        }
+        assert checked is .Ok(_)
+    } }
+}

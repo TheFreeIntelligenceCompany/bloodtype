@@ -1,7 +1,101 @@
+/// Run the configured npm client and operate on managed Git checkouts.
 namespace typo.packages.transport
 
+priv fn run_command(move cmd: typo.rt.Command) -> str needs { typo.Sys } fails { typo.Error } {
+    let program = cmd.program.clone()
+    cmd.stdin = .Null
+    let output = cmd.output()?
+    if !output.status.success() {
+        fail typo.Error.new("$program: ${typo.text.trim(typo.rt.lossy(output.stderr))}")
+    }
+    typo.text.trim(typo.rt.lossy(output.stdout)).clone()
+}
+
 /// Hide the user and password of an HTTP URL before printing it.
-pub fn redact(text: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn redact(text: str) -> str needs { typo.Sys } {
+    let out = ""
+    let rest: str = text.clone()
+    while typo.text.find(rest, "://") is .Some(at) {
+        let scheme: str = rest[0..at].clone()
+        let http = scheme.ends_with("http") || scheme.ends_with("https")
+        out.push(rest[0..at + 3])
+        let tail: str = rest[at + 3..rest.len()].clone()
+        let authority = tail.len()
+        let offset: u64 = 0
+        for c in tail.chars() {
+            if c == '/' || c == '?' || c == '#' || std.text.is_whitespace(c) {
+                authority = offset
+                break
+            }
+            let one = ""
+            one.push_scalar(c)
+            offset += one.len()
+        }
+        rest = tail.clone()
+        let user_end: Option<u64> = .None
+        for i in 0..authority { if tail.byte(i) == '@' { user_end = .Some(i) } }
+        if http {
+            if user_end is .Some(end) {
+                out.push("***")
+                rest = tail[end..tail.len()].clone()
+            }
+        }
+    }
+    out.push(rest)
+    out
+}
+
+priv fn git_command(cwd: str, args: Vec<str>) -> typo.rt.Command needs { typo.Sys } {
+    let command = typo.process_env.command("git")
+    command.cwd = .Some(cwd.clone())
+    command.env.push(("GIT_TERMINAL_PROMPT", .Some("0")))
+    command.args = args.clone()
+    // A git hook or alias exports these, and they would point the command at the
+    // user's repository instead of the package checkout.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        command.env.push((name.clone(), Option.None))
+    }
+    command
+}
+
+priv fn git(cwd: str, args: Vec<str>) -> str needs { typo.Sys } fails { typo.Error } {
+    run_command(git_command(cwd, args))?
+}
+
+priv fn code_text(status: typo.rt.ExitStatus) -> str {
+    if status.code() is .Some(code) { "$code" } else { "null" }
+}
+
+priv fn git_mutate(cwd: str, args: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    let command = git_command(cwd, args)
+    command.stdin = .Null
+    let status = command.status()?
+    if status.success() { return }
+    fail typo.Error.new(redact("Error: git ${std.text.join(args, " ")} failed with code ${code_text(status)}"))
+}
+
+priv fn dependency_args(name: str) -> Vec<str> {
+    match name {
+        "bun" => ["install", "--omit=dev", "--omit=peer"]
+        "pnpm" => [
+            "install",
+            "--prod",
+            "--config.auto-install-peers=false",
+            "--config.strict-peer-dependencies=false",
+            "--config.strict-dep-builds=false",
+        ]
+        "npm" => ["install", "--omit=dev", "--legacy-peer-deps"]
+        _ => ["install"]
+    }
+}
 
 pub struct Npm {
     command: str
@@ -11,32 +105,841 @@ pub struct Npm {
     output_to_stderr: bool
 }
 
-pub fn Npm.new(settings: typo.json.Value) -> typo.packages.transport.Npm needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn basename(s: str) -> str {
+    let parts = typo.packages.source.components(s)
+    let name: str = s.clone()
+    if (try parts.pop()) is .Ok(last) && last != "/" && last != "." && last != ".." { name = last.clone() }
+    while typo.text.strip_suffix(name, ".cmd") is .Some(rest) { name = rest.clone() }
+    while typo.text.strip_suffix(name, ".exe") is .Some(rest) { name = rest.clone() }
+    name
+}
 
-pub fn Npm.with_inherited_stdio(move this: typo.packages.transport.Npm) -> typo.packages.transport.Npm { typo.todo() }
+priv fn is_manager(name: str) -> bool { name == "npm" || name == "pnpm" || name == "bun" }
 
-pub fn Npm.with_startup_stdio(move this: typo.packages.transport.Npm, redirect: bool) -> typo.packages.transport.Npm { typo.todo() }
+pub fn Npm.new(settings: typo.json.Value) -> typo.packages.transport.Npm needs { typo.Sys } fails { typo.Error } {
+    let words: Vec<str> = []
+    for s in settings.members() {
+        let .Some(word) = s.as_str() else { fail typo.Error.new("Invalid npmCommand argument") }
+        words.push(word.clone())
+    }
+    if words.is_empty() { words.push("npm") }
+    let command: str = words[0].clone()
+    words = words.slice(1, words.len())
+    if command.is_empty() { fail typo.Error.new("Invalid empty npmCommand") }
+    let name = basename(command)
+    let dashes: Option<u64> = .None
+    for i in 0..words.len() { if words[i] == "--" { dashes = .Some(i) } }
+    if dashes is .Some(i) {
+        if i + 1 < words.len() { name = basename(words[i + 1]) }
+    } else if !is_manager(name) {
+        let names: Vec<str> = []
+        for word in words {
+            let n = basename(word)
+            if is_manager(n) && !names.contains(n) { names.push(move n) }
+        }
+        if names.len() > 1 { fail typo.Error.new("Ambiguous npmCommand package managers") }
+        if names.len() == 1 { name = names[0].clone() }
+    }
+    Npm { command: command.clone(), args: words, name: name.clone(), inherit_stdio: false, output_to_stderr: false }
+}
 
-pub fn Npm.install(this: typo.packages.transport.Npm, root: str, specs: Vec<str>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Npm.with_inherited_stdio(move this: typo.packages.transport.Npm) -> typo.packages.transport.Npm {
+    this.inherit_stdio = true
+    this
+}
 
-pub fn Npm.remove(this: typo.packages.transport.Npm, root: str, name: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Npm.with_startup_stdio(move this: typo.packages.transport.Npm, redirect: bool) -> typo.packages.transport.Npm {
+    this.inherit_stdio = true
+    this.output_to_stderr = redirect
+    this
+}
 
-pub fn Npm.needs_update(this: typo.packages.transport.Npm, dir: str, spec: str, move wanted: Option<str>, installed: str) -> bool needs { typo.Sys } { typo.todo() }
+priv fn Npm.command_in(this: typo.packages.transport.Npm, dir: str, args: Vec<str>) -> typo.rt.Command needs { typo.Sys } {
+    let command = typo.process_env.command(this.command.clone())
+    for arg in this.args { command.args.push(arg.clone()) }
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = .Some(dir.clone())
+    command
+}
 
-pub fn Npm.legacy(this: typo.packages.transport.Npm, cwd: str, name: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+priv fn Npm.run_in(this: typo.packages.transport.Npm, dir: str, args: Vec<str>) -> str needs { typo.Sys } fails { typo.Error } {
+    run_command(this.command_in(dir, args))?
+}
 
-pub fn version(dir: str) -> Option<typo.rt.Opaque> needs { typo.Sys } { typo.todo() }
+priv fn Npm.mutate(this: typo.packages.transport.Npm, dir: str, args: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    if !this.inherit_stdio {
+        let _ = this.run_in(dir, args)?
+        return
+    }
+    let command = this.command_in(dir, args)
+    if this.output_to_stderr {
+        command.stdin = .Null
+        command.stdout = .Fd(2)
+    }
+    let status = command.status()?
+    if status.success() { return }
+    let all = this.args.clone()
+    for arg in args { all.push(arg.clone()) }
+    fail typo.Error.new(redact("Error: ${this.command} ${std.text.join(all, " ")} failed with code ${code_text(status)}"))
+}
 
-pub fn exact(v: str) -> bool needs { typo.Sys } { typo.todo() }
+priv fn kind_of_path(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => .Some(stat.kind)
+        .Err(_) => .None
+    }
+}
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { kind_of_path(path).is_some() }
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of_path(path) == .Some(std.sys.FileKind.File) }
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_of_path(path) == .Some(std.sys.FileKind.Dir) }
 
-pub fn matches(installed: str, move wanted: Option<str>) -> bool needs { typo.Sys } { typo.todo() }
+priv fn join(base: str, child: str) -> str { typo.packages.source.push_path(base, child) }
 
-pub fn git_update_marker(target: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn Npm.install(this: typo.packages.transport.Npm, root: str, specs: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    ignore(root)?
+    create(join(root, "package.json"), "{\n  \"name\": \"pi-extensions\",\n  \"private\": true\n}")?
+    let args: Vec<str> = ["install"]
+    for spec in specs { args.push(spec.clone()) }
+    let more: Vec<str> = match this.name {
+        "bun" => ["--cwd", root.clone(), "--omit=peer"]
+        "pnpm" => [
+            "--prefix",
+            root.clone(),
+            "--config.auto-install-peers=false",
+            "--config.strict-peer-dependencies=false",
+            "--config.strict-dep-builds=false",
+        ]
+        _ => ["--prefix", root.clone(), "--legacy-peer-deps"]
+    }
+    for arg in more { args.push(arg.clone()) }
+    this.mutate(".", args)?
+}
+
+pub fn Npm.remove(this: typo.packages.transport.Npm, root: str, name: str) needs { typo.Sys } fails { typo.Error } {
+    if !exists(root) { return }
+    let args: Vec<str> = ["uninstall", name.clone(), if this.name == "bun" { "--cwd" } else { "--prefix" }, root.clone()]
+    if !(this.name == "bun" || this.name == "pnpm") { args.push("--legacy-peer-deps") }
+    this.mutate(".", args)?
+}
+
+priv fn Npm.deps(this: typo.packages.transport.Npm, dir: str) needs { typo.Sys } fails { typo.Error } {
+    if is_file(join(dir, "package.json")) { this.mutate(dir, dependency_args(this.name))? }
+}
+
+pub fn Npm.needs_update(this: typo.packages.transport.Npm, dir: str, spec: str, move wanted: Option<str>, installed: str) -> bool needs { typo.Sys } {
+    let .Some(current) = version(installed) else { return true }
+    let query = this.command_in(dir, ["view", spec.clone(), "version", "--json"])
+    let .Ok(output) = try typo.connection.bounded_command(move query, typo.rt.secs(10)) else { return true }
+    let .Ok(v) = try typo.json.parse(output) else { return true }
+    let latest: Option<typo.packages.transport.Version> = .None
+    if v.as_str() is .Some(s) { latest = Version.parse(s) }
+    if latest.is_none() {
+        for m in v.members() {
+            let .Some(text) = m.as_str() else { continue }
+            let .Some(candidate) = Version.parse(text) else { continue }
+            if !satisfies(candidate, wanted.clone()) { continue }
+            let higher = if latest is .Some(best) { candidate.compare(best) != std.Ordering.Less } else { true }
+            if higher { latest = .Some(move candidate) }
+        }
+    }
+    if latest is .Some(latest) { latest.compare(current) == std.Ordering.Greater } else { true }
+}
+
+pub fn Npm.legacy(this: typo.packages.transport.Npm, cwd: str, name: str) -> Option<str> needs { typo.Sys } {
+    if this.name == "pnpm" {
+        let .Ok(output) = try this.run_in(cwd, ["list", "-g", "--depth", "0", "--json"]) else { return .None }
+        let .Ok(entries) = try typo.json.parse(output) else { return .None }
+        for entry in entries.members() {
+            if entry.at("dependencies").at(name).at("path").as_str() is .Some(path) {
+                if path.starts_with("/") && exists(path) { return .Some(path.clone()) }
+            }
+        }
+    }
+    let root: str = ""
+    if this.name == "bun" {
+        let .Ok(bin) = try this.run_in(cwd, ["pm", "bin", "-g"]) else { return .None }
+        let parts = typo.packages.source.components(bin)
+        // `Path::parent`: nothing above the root or an empty path.
+        if parts.is_empty() || (parts.len() == 1 && parts[0] == "/") { return .None }
+        root = join(typo.packages.source.from_components(parts.slice(0, parts.len() - 1)), "install/global/node_modules")
+    } else {
+        let .Ok(found) = try this.run_in(cwd, ["root", "-g"]) else { return .None }
+        root = found.clone()
+    }
+    if !root.starts_with("/") { return .None }
+    let p = join(root, name)
+    if exists(p) { .Some(p.clone()) } else { .None }
+}
+
+/// Writes a new file; one that is already there stays.
+priv fn create(path: str, body: str) needs { typo.Sys } fails { typo.Error } {
+    match try std.sys.Fs.open(path, .CreateNew) {
+        .Ok(file) => {
+            let written = try std.sys.Fs.write_all(file, std.bytes.of_str(body))
+            std.sys.close_quiet(move file)
+            if written is .Err(e) { fail typo.rt.io_error(e) }
+        }
+        .Err(e) => if e.kind != .Exists { fail typo.rt.io_error(e) }
+    }
+}
+
+priv fn ignore(dir: str) needs { typo.Sys } fails { typo.Error } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { fail typo.rt.io_error(e) }
+    create(join(dir, ".gitignore"), "*\n!.gitignore\n")?
+}
+
+priv fn manifest_text(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(typo.packages.source.push_path(dir, "package.json"))
+    let .Some(rest) = read else { return .None }
+    while typo.text.strip_prefix(rest, "\u{feff}") is .Some(cut) { rest = cut.clone() }
+    .Some(rest.clone())
+}
+
+pub fn version(dir: str) -> Option<typo.packages.transport.Version> needs { typo.Sys } {
+    let .Some(manifest) = manifest_text(dir) else { return .None }
+    let .Ok(json) = try typo.json.parse(manifest) else { return .None }
+    let .Some(text) = json.at("version").as_str() else { return .None }
+    Version.parse(text)
+}
+
+pub fn exact(v: str) -> bool needs { typo.Sys } { Version.parse(typo.text.trim(v)).is_some() }
+
+pub fn matches(installed: str, move wanted: Option<str>) -> bool needs { typo.Sys } {
+    let .Some(found) = version(installed) else { return false }
+    satisfies(found, move wanted)
+}
+
+fn satisfies(version: typo.packages.transport.Version, move wanted: Option<str>) -> bool {
+    let .Some(spec) = wanted else { return true }
+    let .Some(range) = parse_range(spec) else { return true }
+    for set in range { if set.satisfies(version) { return true } }
+    false
+}
+
+pub fn git_update_marker(target: str) -> str needs { typo.Sys } { git_marker(target, "update") }
 
 /// Present from before the first clone until its dependencies are installed.
-pub fn git_install_marker(target: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn git_install_marker(target: str) -> str needs { typo.Sys } { git_marker(target, "install") }
 
-pub fn git_install(target: str, source: typo.packages.source.Source, npm: typo.packages.transport.Npm, move git_root: Option<str>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn git_marker(target: str, operation: str) -> str {
+    let parts = typo.packages.source.components(target)
+    let name: str = ""
+    if (try parts.pop()) is .Ok(last) && last != "/" && last != "." && last != ".." {
+        name = last.clone()
+    } else {
+        // "managed checkout name"
+        typo.unreachable<()>()
+    }
+    typo.packages.source.push_path(typo.packages.source.from_components(parts), ".$name.pi-$operation-incomplete")
+}
 
-pub fn git_root(root: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Whether every component of a dependency name is a plain name.
+priv fn plain_path(name: str) -> bool {
+    let parts = typo.packages.source.components(name)
+    for part in parts { if part == "/" || part == "." || part == ".." { return false } }
+    true
+}
 
+priv fn repair_git_dependencies(target: str, npm: typo.packages.transport.Npm) needs { typo.Sys } fails { typo.Error } {
+    let .Some(manifest) = manifest_text(target) else { return }
+    let .Ok(pkg) = try typo.json.parse(manifest) else { return }
+    let missing = false
+    for (name, _) in pkg.at("dependencies").entries() {
+        if plain_path(name.clone()) && !exists(join(join(target, "node_modules"), name.clone())) {
+            missing = true
+            break
+        }
+    }
+    if missing { npm.deps(target)? }
+}
+
+priv fn all_hex(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}
+
+priv fn fetch_git_target(target: str, move reference: Option<str>) -> str needs { typo.Sys } fails { typo.Error } {
+    if reference is .Some(reference) {
+        // A short commit id installs, but a server has no ref of that name to fetch.
+        if reference.len() < 40 && all_hex(reference)
+            && (try git(target, ["ls-remote", "--exit-code", "origin", reference.clone()])) is .Err(_) {
+            git_mutate(target, ["fetch", "origin"])?
+            let commit = "$reference^{commit}"
+            if (try git(target, ["rev-parse", "--verify", commit])) is .Ok(id) && id.starts_with(lower_ascii(reference)) {
+                return id.clone()
+            }
+            fail typo.Error.new("No commit or ref \"$reference\" in the repository. Install it again with a full commit id or a tag.")
+        }
+        git_mutate(target, ["fetch", "origin", reference.clone()])?
+        return "FETCH_HEAD"
+    }
+    let branch: Option<str> = .None
+    let target_ref: str = "@{upstream}"
+    if (try git(target, ["rev-parse", "--abbrev-ref", "@{upstream}"])) is .Ok(upstream) {
+        if typo.text.strip_prefix(upstream, "origin/") is .Some(name) { branch = .Some(name.clone()) }
+    }
+    if branch.is_none() {
+        let _ = try git_mutate(target, ["remote", "set-head", "origin", "-a"])
+        let _ = git(target, ["rev-parse", "origin/HEAD"])?
+        if (try git(target, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])) is .Ok(s) {
+            if typo.text.strip_prefix(s, "origin/") is .Some(name) { branch = .Some(name.clone()) }
+        }
+        target_ref = "origin/HEAD"
+    }
+    let refspec: str = "+HEAD:refs/remotes/origin/HEAD"
+    if branch is .Some(branch) { refspec = "+refs/heads/$branch:refs/remotes/origin/$branch" }
+    git_mutate(target, ["fetch", "--prune", "--no-tags", "origin", refspec.clone()])?
+    target_ref
+}
+
+priv fn remove_file(path: str) needs { typo.Sys } fails { typo.Error } {
+    if (try std.sys.Fs.remove(path)) is .Err(e) { fail typo.rt.io_error(e) }
+}
+
+priv fn write_empty(path: str) needs { typo.Sys } fails { typo.Error } {
+    if (try std.sys.Fs.write(path, [])) is .Err(e) { fail typo.rt.io_error(e) }
+}
+
+priv fn clone_into(parent: str, target: str, repo: str, move reference: Option<str>, npm: typo.packages.transport.Npm) needs { typo.Sys } fails { typo.Error } {
+    git_mutate(parent, ["clone", repo.clone(), target.clone()])?
+    if reference is .Some(reference) { git_mutate(target, ["checkout", reference.clone()])? }
+    npm.deps(target)?
+}
+
+pub fn git_install(target: str, source: typo.packages.source.Source, npm: typo.packages.transport.Npm, move git_root: Option<str>) needs { typo.Sys } fails { typo.Error } {
+    let repo: str = ""
+    let reference: Option<str> = .None
+    match source {
+        .Git { repo: r, host, path, reference: f } => {
+            repo = r.clone()
+            reference = f.clone()
+        }
+        _ => typo.unreachable<()>()
+    }
+    let parts = typo.packages.source.components(target)
+    if parts.is_empty() || (parts.len() == 1 && parts[0] == "/") { fail typo.Error.new("Missing Git package directory") }
+    let parent = typo.packages.source.from_components(parts.slice(0, parts.len() - 1))
+    if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) { fail typo.rt.io_error(e) }
+    let marker = git_update_marker(target)
+    // A clone that never finished is started again.
+    let installing = git_install_marker(target)
+    if exists(installing) && exists(target) {
+        if (try std.sys.Fs.remove_tree(target)) is .Err(e) { fail typo.rt.io_error(e) }
+    }
+    if !exists(target) {
+        if (try std.sys.Fs.remove(marker)) is .Err(e) && e.kind != .NotFound { fail typo.rt.io_error(e) }
+        write_empty(installing)?
+        let result: Result<(), typo.Error> = try clone_into(parent, target, repo, move reference, npm)
+        if result is .Err(_) { let _ = try std.sys.Fs.remove_tree(target) }
+        let _ = try std.sys.Fs.remove(installing)
+        if result is .Err(error) {
+            prune_empty_parents(target, move git_root)
+            fail error.clone()
+        }
+        return
+    }
+    if !is_dir(join(target, ".git")) { fail typo.Error.new("Expected a managed Git checkout") }
+    let commit = "${fetch_git_target(target, move reference)?}^{commit}"
+    let head = git(target, ["rev-parse", "HEAD"])?
+    let changed = head != git(target, ["rev-parse", commit.clone()])?
+    if changed {
+        write_empty(marker)?
+        git_mutate(target, ["reset", "--hard", commit.clone()])?
+    } else if !exists(marker) {
+        repair_git_dependencies(target, npm)?
+        return
+    }
+    if (try git_mutate(target, ["clean", "-fdx"])) is .Err(error) {
+        let _ = try repair_git_dependencies(target, npm)
+        fail error.clone()
+    }
+    npm.deps(target)?
+    remove_file(marker)?
+}
+
+pub fn git_root(root: str) needs { typo.Sys } fails { typo.Error } { ignore(root)? }
+
+priv fn prune_empty_parents(target: str, move root: Option<str>) needs { typo.Sys } {
+    let .Some(root) = root else { return }
+    let root = typo.packages.source.components(root)
+    let current = typo.packages.source.components(target)
+    while current.len() > 1 {
+        let _ = try current.pop()
+        // At the root, or outside of it.
+        if current.len() <= root.len() { break }
+        let inside = true
+        for i in 0..root.len() { if current[i] != root[i] { inside = false } }
+        if !inside { break }
+        let dir = typo.packages.source.from_components(current)
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { break }
+        if !entries.is_empty() { break }
+        if (try std.os.rmdir(dir)) is .Err(_) { break }
+    }
+}
+
+// The versions and ranges of the `node_semver` crate (npm's rules), which package `semver` does not have.
+
+/// The largest number a version part may be.
+priv const MAX_SAFE_INTEGER: u64 = 900_719_925_474_099
+
+@derive(Eq, Ord, Show) pub enum Identifier {
+    Numeric(u64)
+    AlphaNumeric(str)
+}
+
+@derive(Show) pub struct Version {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: Vec<typo.packages.transport.Identifier>
+}
+
+pub fn Version.parse(input: str) -> Option<typo.packages.transport.Version> {
+    if input.len() > 256 { return .None }
+    let at: u64 = 0
+    if at < input.len() && (input.byte(at) == 'v' || input.byte(at) == 'V') { at += 1 }
+    skip_space(input, mut at)
+    let .Some(major) = number(input, mut at) else { return .None }
+    if !eat(input, mut at, ".") { return .None }
+    let .Some(minor) = number(input, mut at) else { return .None }
+    if !eat(input, mut at, ".") { return .None }
+    let .Some(patch) = number(input, mut at) else { return .None }
+    let pre = extras(input, mut at)
+    if at != input.len() { return .None }
+    .Some(Version { major, minor, patch, pre })
+}
+
+pub fn Version.compare(this: typo.packages.transport.Version, other: typo.packages.transport.Version) -> std.Ordering {
+    if this.major != other.major { return if this.major < other.major { std.Ordering.Less } else { std.Ordering.Greater } }
+    if this.minor != other.minor { return if this.minor < other.minor { std.Ordering.Less } else { std.Ordering.Greater } }
+    if this.patch != other.patch { return if this.patch < other.patch { std.Ordering.Less } else { std.Ordering.Greater } }
+    if this.pre.is_empty() || other.pre.is_empty() {
+        if this.pre.is_empty() && other.pre.is_empty() { return std.Ordering.Equal }
+        return if this.pre.is_empty() { std.Ordering.Greater } else { std.Ordering.Less }
+    }
+    let i: u64 = 0
+    while i < this.pre.len() && i < other.pre.len() {
+        let order = std.Ord.cmp(this.pre[i], other.pre[i])
+        if order != std.Ordering.Equal { return order }
+        i += 1
+    }
+    std.Ord.cmp(this.pre.len(), other.pre.len())
+}
+
+priv fn skip_space(s: str, mut at: u64) {
+    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t') { at += 1 }
+}
+
+priv fn eat(s: str, mut at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for i in 0..word.len() { if s.byte(at + i) != word.byte(i) { return false } }
+    at += word.len()
+    true
+}
+
+/// Digits up to `MAX_SAFE_INTEGER`; `at` moves only on success.
+priv fn number(s: str, mut at: u64) -> Option<u64> {
+    let i = at
+    let value: u64 = 0
+    let too_large = false
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        if !too_large { value = value * 10 + (s.byte(i) - '0').to_u64() }
+        if value > MAX_SAFE_INTEGER { too_large = true }
+        i += 1
+    }
+    if i == at || too_large { return .None }
+    at = i
+    .Some(value)
+}
+
+priv fn identifier_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+priv fn identifier(s: str, mut at: u64) -> Option<typo.packages.transport.Identifier> {
+    let start = at
+    while at < s.len() && identifier_byte(s.byte(at)) { at += 1 }
+    if at == start { return .None }
+    let word: str = s[start..at].clone()
+    let digits = true
+    for i in 0..word.len() { if word.byte(i) < '0' || word.byte(i) > '9' { digits = false } }
+    if digits {
+        let parsed: Option<u64> = try std.num.parse_u64(word)
+        if parsed is .Some(n) { return .Some(Identifier.Numeric(n)) }
+    }
+    .Some(Identifier.AlphaNumeric(word.clone()))
+}
+
+/// Identifiers separated by dots; empty when there is none, and then `at` does not move.
+priv fn identifiers(s: str, mut at: u64) -> Vec<typo.packages.transport.Identifier> {
+    let out: Vec<typo.packages.transport.Identifier> = []
+    let i = at
+    let .Some(first) = identifier(s, mut i) else { return out }
+    out.push(move first)
+    at = i
+    while eat(s, mut i, ".") {
+        let .Some(next) = identifier(s, mut i) else { break }
+        out.push(move next)
+        at = i
+    }
+    out
+}
+
+/// An optional pre-release (the `-` may be left out) and an optional build; returns the pre-release.
+priv fn extras(s: str, mut at: u64) -> Vec<typo.packages.transport.Identifier> {
+    let i = at
+    let _ = eat(s, mut i, "-")
+    let pre = identifiers(s, mut i)
+    if !pre.is_empty() { at = i }
+    let j = at
+    if eat(s, mut j, "+") {
+        if !identifiers(s, mut j).is_empty() { at = j }
+    }
+    pre
+}
+
+priv enum Predicate {
+    Excluding(typo.packages.transport.Version)
+    Including(typo.packages.transport.Version)
+    Unbounded
+}
+
+/// The lower and the upper bound of one set.
+priv struct BoundSet {
+    lower: Predicate
+    upper: Predicate
+}
+
+/// A predicate's version, and whether it is excluding.
+priv fn bound(p: Predicate) -> Option<(typo.packages.transport.Version, bool)> {
+    match p {
+        .Excluding(v) => .Some((v.clone(), true))
+        .Including(v) => .Some((v.clone(), false))
+        .Unbounded => .None
+    }
+}
+
+priv fn bound_set(move lower: Predicate, move upper: Predicate) -> Option<BoundSet> {
+    let keep = true
+    if bound(lower) is .Some((v1, low_excluded)) && bound(upper) is .Some((v2, high_excluded)) {
+        let order = v1.compare(v2)
+        // Equal ends hold one version only when both include it.
+        keep = if order == std.Ordering.Equal { !low_excluded && !high_excluded } else { order == std.Ordering.Less }
+    }
+    if keep { .Some(BoundSet { lower, upper }) } else { .None }
+}
+
+/// The higher of two lower bounds.
+priv fn max_lower(a: Predicate, b: Predicate) -> Predicate {
+    let .Some((v1, a_excluded)) = bound(a) else { return b.clone() }
+    let .Some((v2, b_excluded)) = bound(b) else { return a.clone() }
+    let order = v1.compare(v2)
+    let a_greater = if a_excluded == b_excluded {
+        order == std.Ordering.Greater
+    } else if a_excluded {
+        order != std.Ordering.Less
+    } else {
+        order == std.Ordering.Greater
+    }
+    if a_greater { a.clone() } else { b.clone() }
+}
+
+/// The lower of two upper bounds.
+priv fn min_upper(a: Predicate, b: Predicate) -> Predicate {
+    let .Some((v1, _)) = bound(a) else { return b.clone() }
+    let .Some((v2, _)) = bound(b) else { return a.clone() }
+    let order = v1.compare(v2)
+    // Equal versions keep the first one.
+    let a_greater = order == std.Ordering.Greater
+    if a_greater { b.clone() } else { a.clone() }
+}
+
+priv fn BoundSet.satisfies(this: BoundSet, version: typo.packages.transport.Version) -> bool {
+    if bound(this.lower) is .Some((low, excluded)) {
+        let order = low.compare(version)
+        if order == std.Ordering.Greater || (excluded && order == std.Ordering.Equal) { return false }
+    }
+    if bound(this.upper) is .Some((high, excluded)) {
+        let order = version.compare(high)
+        if order == std.Ordering.Greater || (excluded && order == std.Ordering.Equal) { return false }
+    }
+    if version.pre.is_empty() { return true }
+    // A pre-release matches only beside a bound with a pre-release of the same numbers.
+    for p in [this.lower.clone(), this.upper.clone()] {
+        if bound(p) is .Some((v, _)) {
+            if !v.pre.is_empty() && version.major == v.major && version.minor == v.minor && version.patch == v.patch { return true }
+        }
+    }
+    false
+}
+
+priv fn plain(major: u64, minor: u64, patch: u64) -> typo.packages.transport.Version {
+    Version { major, minor, patch, pre: [] }
+}
+
+/// `x.y.z-0`: below every pre-release of `x.y.z`.
+priv fn floor(major: u64, minor: u64, patch: u64) -> typo.packages.transport.Version {
+    Version { major, minor, patch, pre: [Identifier.Numeric(0)] }
+}
+
+priv fn at_least(move p: Predicate) -> Option<BoundSet> { bound_set(move p, .Unbounded) }
+priv fn at_most(move p: Predicate) -> Option<BoundSet> { bound_set(.Unbounded, move p) }
+priv fn between(move low: typo.packages.transport.Version, move high: typo.packages.transport.Version) -> Option<BoundSet> {
+    bound_set(.Including(move low), .Excluding(move high))
+}
+
+priv struct Partial {
+    major: Option<u64>
+    minor: Option<u64>
+    patch: Option<u64>
+    pre: Vec<typo.packages.transport.Identifier>
+}
+
+priv fn Partial.version(this: Partial) -> typo.packages.transport.Version {
+    Version { major: this.major ?? 0, minor: this.minor ?? 0, patch: this.patch ?? 0, pre: this.pre.clone() }
+}
+
+/// `x`, `X`, `*` (no number) or a number. `None` when neither is there.
+priv fn component(s: str, mut at: u64) -> Option<Option<u64>> {
+    if eat(s, mut at, "x") || eat(s, mut at, "X") || eat(s, mut at, "*") {
+        let nothing: Option<u64> = .None
+        return .Some(nothing)
+    }
+    let .Some(n) = number(s, mut at) else { return .None }
+    .Some(.Some(n))
+}
+
+priv fn partial_version(s: str, mut at: u64) -> Option<Partial> {
+    let i = at
+    let _ = eat(s, mut i, "v")
+    skip_space(s, mut i)
+    let .Some(major) = component(s, mut i) else { return .None }
+    let minor: Option<u64> = .None
+    let patch: Option<u64> = .None
+    let pre: Vec<typo.packages.transport.Identifier> = []
+    let j = i
+    if eat(s, mut j, ".") {
+        if component(s, mut j) is .Some(found) {
+            minor = found
+            i = j
+        }
+    }
+    j = i
+    if eat(s, mut j, ".") {
+        if component(s, mut j) is .Some(found) {
+            patch = found
+            i = j
+            pre = extras(s, mut i)
+        }
+    }
+    at = i
+    .Some(Partial { major, minor, patch, pre })
+}
+
+/// Whether a simple range may end here: a space, `||` or the end.
+priv fn ends_here(s: str, at: u64) -> bool {
+    if at >= s.len() { return true }
+    if s.byte(at) == ' ' || s.byte(at) == '\t' { return true }
+    at + 1 < s.len() && s.byte(at) == '|' && s.byte(at + 1) == '|'
+}
+
+/// What one parser found: `None` when it does not match; `at` then stays.
+priv enum Found {
+    No
+    Set(Option<BoundSet>)
+}
+
+priv fn hyphen(s: str, mut at: u64) -> Found {
+    let i = at
+    let lower = partial_version(s, mut i)
+    let before = i
+    skip_space(s, mut i)
+    if i == before { return .No }
+    if !eat(s, mut i, "-") { return .No }
+    before = i
+    skip_space(s, mut i)
+    if i == before { return .No }
+    let .Some(high) = partial_version(s, mut i) else { return .No }
+    let upper: Predicate = .Unbounded
+    match (high.major, high.minor, high.patch) {
+        (.None, .None, .None) => upper = .Excluding(floor(0, 0, 0))
+        (.Some(major), .None, .None) => upper = .Excluding(floor(major + 1, 0, 0))
+        (.Some(major), .Some(minor), .None) => upper = .Excluding(floor(major, minor + 1, 0))
+        _ => upper = .Including(high.version())
+    }
+    at = i
+    if lower is .Some(low) { .Set(bound_set(.Including(low.version()), move upper)) } else { .Set(at_most(move upper)) }
+}
+
+priv fn primitive(s: str, mut at: u64) -> Found {
+    let i = at
+    let operation: str = ""
+    for word in [">=", ">", "=", "<=", "<"] {
+        if eat(s, mut i, word) {
+            operation = word.clone()
+            break
+        }
+    }
+    if operation.is_empty() { return .No }
+    skip_space(s, mut i)
+    let .Some(p) = partial_version(s, mut i) else { return .No }
+    at = i
+    match operation {
+        ">=" => .Set(at_least(.Including(p.version())))
+        ">" => match (p.major, p.minor, p.patch) {
+            (.Some(major), .Some(minor), .None) => .Set(at_least(.Including(plain(major, minor + 1, 0))))
+            (.Some(major), .None, .None) => .Set(at_least(.Including(plain(major + 1, 0, 0))))
+            _ => .Set(at_least(.Excluding(p.version())))
+        }
+        "<" => match (p.major, p.minor, p.patch) {
+            (.Some(major), .Some(minor), .None) => .Set(at_most(.Excluding(floor(major, minor, 0))))
+            _ => .Set(at_most(.Excluding(p.version())))
+        }
+        "<=" => if p.patch.is_none() {
+            .Set(at_most(.Including(floor(p.major ?? 0, p.minor ?? 0, 0))))
+        } else {
+            .Set(at_most(.Including(p.version())))
+        }
+        _ => match (p.major, p.minor, p.patch) {
+            (.Some(major), .Some(minor), .Some(patch)) => {
+                let exact = p.version()
+                .Set(bound_set(.Including(exact.clone()), .Including(move exact)))
+            }
+            (.Some(major), .Some(minor), _) => .Set(between(plain(major, minor, 0), floor(major, minor + 1, 0)))
+            (.Some(major), _, _) => .Set(between(plain(major, 0, 0), floor(major + 1, 0, 0)))
+            // `node_semver` stops the program here (`=x`).
+            _ => typo.unreachable<Found>()
+        }
+    }
+}
+
+priv fn bare(s: str, mut at: u64) -> Found {
+    let .Some(p) = partial_version(s, mut at) else { return .No }
+    match (p.major, p.minor, p.patch) {
+        (.None, _, _) => .Set(at_least(.Including(plain(0, 0, 0))))
+        (.Some(major), .None, _) => .Set(between(plain(major, 0, 0), floor(major + 1, 0, 0)))
+        (.Some(major), .Some(minor), .None) => .Set(between(plain(major, minor, 0), floor(major, minor + 1, 0)))
+        _ => {
+            let exact = p.version()
+            .Set(bound_set(.Including(exact.clone()), .Including(move exact)))
+        }
+    }
+}
+
+priv fn tilde(s: str, mut at: u64) -> Found {
+    let i = at
+    if !eat(s, mut i, "~") { return .No }
+    skip_space(s, mut i)
+    let gt = eat(s, mut i, ">")
+    skip_space(s, mut i)
+    let .Some(p) = partial_version(s, mut i) else { return .No }
+    at = i
+    match (gt, p.major, p.minor, p.patch) {
+        (_, .Some(major), .None, .None) => .Set(between(plain(major, 0, 0), floor(major + 1, 0, 0)))
+        (true, .Some(major), .Some(minor), _) => .Set(between(p.version(), floor(major, minor + 1, 0)))
+        (false, .Some(major), .Some(minor), _) => .Set(between(p.version(), floor(major, minor + 1, 0)))
+        // `node_semver` stops the program here (`~x`).
+        _ => typo.unreachable<Found>()
+    }
+}
+
+priv fn caret(s: str, mut at: u64) -> Found {
+    let i = at
+    if !eat(s, mut i, "^") { return .No }
+    skip_space(s, mut i)
+    let .Some(p) = partial_version(s, mut i) else { return .No }
+    at = i
+    match (p.major, p.minor, p.patch) {
+        (.Some(0), .None, .None) => .Set(at_most(.Excluding(floor(1, 0, 0))))
+        (.Some(0), .Some(minor), .None) => .Set(between(plain(0, minor, 0), floor(0, minor + 1, 0)))
+        (.Some(major), .None, .None) => .Set(between(plain(major, 0, 0), floor(major + 1, 0, 0)))
+        (.Some(major), .Some(minor), .None) => .Set(between(plain(major, minor, 0), floor(major + 1, 0, 0)))
+        (.Some(major), .Some(minor), .Some(patch)) => {
+            let high = if major == 0 && minor == 0 {
+                floor(0, 0, patch + 1)
+            } else if major == 0 {
+                floor(0, minor + 1, 0)
+            } else {
+                floor(major + 1, 0, 0)
+            }
+            .Set(between(p.version(), move high))
+        }
+        _ => {
+            let nothing: Option<BoundSet> = .None
+            .Set(move nothing)
+        }
+    }
+}
+
+/// One simple range; anything else is skipped up to the next space or `||`.
+priv fn simple(s: str, mut at: u64) -> Option<BoundSet> {
+    for kind in 0..5u64 {
+        let i = at
+        let found = match kind {
+            0 => hyphen(s, mut i)
+            1 => primitive(s, mut i)
+            2 => bare(s, mut i)
+            3 => tilde(s, mut i)
+            _ => caret(s, mut i)
+        }
+        if move found is .Set(set) {
+            if ends_here(s, i) {
+                at = i
+                return set
+            }
+        }
+    }
+    while !ends_here(s, at) { at += 1 }
+    .None
+}
+
+priv fn add_simple(mut sets: Vec<BoundSet>, move found: Option<BoundSet>) {
+    let .Some(next) = move found else { return }
+    if (try sets.pop()) is .Ok(last) {
+        match bound_set(max_lower(last.lower, next.lower), min_upper(last.upper, next.upper)) {
+            .Some(both) => sets.push(move both)
+            .None => {
+                sets.push(last.clone())
+                sets.push(move next)
+            }
+        }
+    } else {
+        sets.push(move next)
+    }
+}
+
+/// Simple ranges separated by spaces.
+priv fn comparator_set(s: str, mut at: u64) -> Vec<BoundSet> {
+    let sets: Vec<BoundSet> = []
+    add_simple(mut sets, simple(s, mut at))
+    while true {
+        let i = at
+        skip_space(s, mut i)
+        if i == at { break }
+        at = i
+        add_simple(mut sets, simple(s, mut at))
+    }
+    sets
+}
+
+/// `Range::parse`: `None` when nothing in it is a range.
+priv fn parse_range(input: str) -> Option<Vec<BoundSet>> {
+    let at: u64 = 0
+    let sets = comparator_set(input, mut at)
+    while true {
+        let i = at
+        skip_space(input, mut i)
+        if !eat(input, mut i, "||") { break }
+        skip_space(input, mut i)
+        at = i
+        for set in comparator_set(input, mut at) { sets.push(set.clone()) }
+    }
+    if at != input.len() || sets.is_empty() { return .None }
+    .Some(move sets)
+}

@@ -1,10 +1,170 @@
+/// Restore and refresh Radius gateway catalogs alongside user model configuration.
 namespace typo.radius_catalog
 
-pub fn gateway(provider: str, cfg: typo.json.Value) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn gateway(provider: str, cfg: typo.json.Value) -> Option<str> needs { typo.Sys } {
+    if cfg.at("oauth").is("radius") {
+        if cfg.at("baseUrl").as_str() is .Some(url) {
+            let end = url.len()
+            while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+            let normalized: str = url[0..end].clone()
+            return .Some(typo.text.strip_suffix(normalized, "/v1") ?? normalized.clone())
+        }
+    }
+    if provider == "radius" { .Some("https://radius.pi.dev") } else { .None }
+}
 
-pub fn restore(dir: str, store: typo.json.Value, mut config: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn gateways(config: typo.json.Value) -> std.BTreeMap<str, str> needs { typo.Sys } {
+    let providers = config.at("providers").value()
+    let ids: Vec<str> = ["radius"]
+    for (id, _) in providers.entries() { ids.push(id.clone()) }
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for id in ids {
+        if gateway(id, providers.at(id).value()) is .Some(url) { out.insert(id.clone(), url.clone()) }
+    }
+    out
+}
 
-pub fn refresh_scoped(dir: str, move providers: Option<Vec<str>>, registry: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> std.BTreeMap<str, str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn models(provider: str, config: typo.json.Value) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let .Some(base) = config.at("baseUrl").as_str() else { fail typo.Error.new("Invalid Radius config baseUrl") }
+    if !config.at("models").is_array() { fail typo.Error.new("Invalid Radius config models") }
+    let out: Vec<typo.json.Value> = []
+    for m in config.at("models").members() {
+        if m.at("id").is_string()
+            && m.at("name").is_string()
+            && m.at("reasoning").is_boolean()
+            && m.at("input").is_array()
+            && m.at("cost").is_object()
+            && m.at("contextWindow").is_number()
+            && m.at("maxTokens").is_number() {
+            let model = m.to_owned()
+            model.put("api", "pi-messages")
+            model.put("provider", provider.clone())
+            model.put("baseUrl", base.clone())
+            out.push(move model)
+        }
+    }
+    out
+}
 
-pub fn refresh_background(registry: typo.catalog.ProviderRegistrations, move only: Option<str>, offline: bool) needs { typo.Sys } { typo.todo() }
+pub fn restore(dir: str, store: typo.json.Value, mut config: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let auth = typo.resources.auth_config(dir)?
+    for (id, _) in gateways(config).entries_cloned() {
+        let saved = store.at(id).value()
+        let legacy = auth.at(id).at("gatewayConfig").value()
+        let cached: Vec<typo.json.Value> = []
+        if saved.is_object() {
+            for m in saved.at("models").members() {
+                if m.at("provider").is(id) && m.at("id").is_string() { cached.push(m.to_owned()) }
+            }
+        } else if auth.at(id).at("type").is("oauth") && legacy.is_object() {
+            if (try models(id, legacy)) is .Ok(found) { cached = found.clone() }
+        }
+        if cached.is_empty() { continue }
+        let cfg = config.at("providers").at(id).value()
+        let base = cfg.at("baseUrl").value()
+        let merged: Vec<typo.json.Value> = []
+        for m in cached {
+            let defined = false
+            for d in cfg.at("models").members() {
+                if d.at("id").value() == m.at("id").value() { defined = true }
+            }
+            if defined { continue }
+            let model = m.clone()
+            typo.catalog.literal_remote_headers(mut model)
+            if base.is_string() { model.put("baseUrl", base.clone()) }
+            merged.push(move model)
+        }
+        for m in cfg.at("models").members() { merged.push(m.to_owned()) }
+        config.edit("providers") { mut providers =>
+            providers.edit(id) { mut cfg => cfg.put("models", typo.json.array(merged.clone())) }
+        }
+    }
+}
 
+priv fn seconds_text(timeout: typo.rt.Duration) -> str {
+    let ms = std.num.max<u64>((timeout.ns + 500_000) / 1_000_000, 1)
+    let fraction = "${ms % 1000}"
+    let zeros: str = if fraction.len() == 1 { "00" } else if fraction.len() == 2 { "0" } else { "" }
+    "${ms / 1000}.$zeros$fraction"
+}
+
+priv fn refresh(dir: str, provider: str, gateway: str, key: str, move cancel: Option<typo.provider.Cancellation>, started: u64, timeout: typo.rt.Duration) needs { typo.Sys } fails { typo.Error } {
+    if key.contains("\r") || key.contains("\n") || key.contains("\0") { fail typo.Error.new("Invalid Radius authorization header") }
+    let address: str = if gateway.contains("://") { gateway.clone() } else { "https://$gateway" }
+    let .Ok(url) = try std.url.resolve(address, "/v1/config") else { fail typo.Error.new("invalid URL") }
+    if !(url.scheme == "https" || url.scheme == "http") { fail typo.Error.new("Invalid Radius gateway scheme") }
+    let command = typo.process_env.command("curl")
+    for arg in ["--disable", "--silent", "--show-error", "--fail", "--max-time"] { command.args.push(arg.clone()) }
+    command.args.push(seconds_text(timeout))
+    command.args.push("--config")
+    command.args.push("-")
+    command.args.push(url.text.clone())
+    command.stdin = .Piped
+    command.stdout = .Piped
+    command.stderr = .Null
+    let child = command.spawn()?
+    let .Some(input) = child.stdin else { fail typo.Error.new("Missing Radius config transport input") }
+    child.stdin = .None
+    let headers = "header = \"accept: application/json\"\nheader = ${typo.provider.config_value("Authorization: Bearer $key")}\n"
+    let written = try input.write_str(headers)
+    input.close()
+    let response = typo.catalog.refresh_output(move child, cancel.clone())?
+    if written is .Err(e) { fail e.clone() }
+    if !response.status.success() { fail typo.Error.new("Could not load Radius config") }
+    let found = models(provider, typo.json.parse(typo.rt.utf8(response.stdout.clone())?)?)?
+    let _ = typo.resources.update_json(dir, "models-store.json") { mut store =>
+        let aborted = if cancel is .Some(c) { c.aborted() } else { false }
+        let newer = if store.at(provider).at("checkedAt").as_u64() is .Some(time) { time > started } else { false }
+        if !aborted && !newer {
+            let entry = typo.json.object()
+            entry.put("models", typo.json.array(found.clone()))
+            entry.put("checkedAt", started)
+            store.put(provider, move entry)
+        }
+    }?
+}
+
+/// One provider of `refresh_scoped`.
+priv fn attempt(dir: str, id: str, gateway: str, registry: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let started = typo.session.millis()
+    let .Some(key) = typo.connection.stored_token(id, registry, .Some(typo.extensions.oauth.Validity.new(0)), cancel)? else { return }
+    if cancel.aborted() { return }
+    refresh(dir, id, gateway, key, .Some(cancel.clone()), started, typo.rt.secs(15))?
+}
+
+pub fn refresh_scoped(dir: str, move providers: Option<Vec<str>>, registry: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> std.BTreeMap<str, str> needs { typo.Sys } fails { typo.Error } {
+    let errors: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let config = registry.disk_config(dir)
+    let selected: Vec<(str, str)> = []
+    for (id, gateway) in gateways(config).entries_cloned() {
+        let wanted = if providers is .Some(ids) { ids.contains(id) } else { true }
+        if wanted { selected.push((id.clone(), gateway.clone())) }
+    }
+    if selected.is_empty() || cancel.aborted() { return errors }
+    for (id, gateway) in selected {
+        if cancel.aborted() { break }
+        if (try attempt(dir, id, gateway, registry, cancel)) is .Err(error) && !cancel.aborted() {
+            errors.insert(id.clone(), error.display())
+        }
+    }
+    errors
+}
+
+/// The body of the `radius-models` thread.
+pub fn run_models(registry: typo.catalog.ProviderRegistrations, move selected: Option<str>) needs { typo.Sys } {
+    let .Ok(dir) = try typo.resources.agent_dir() else { return }
+    let .Ok(config) = try typo.resources.config(dir, "models.json") else { return }
+    for (id, gateway) in gateways(config).entries_cloned() {
+        let other = if selected is .Some(s) { s != id } else { false }
+        if other || !registry.matches(id, typo.json.Value.Null) { continue }
+        let started = typo.session.millis()
+        if (try typo.connection.provider_key(id, registry)) is .Ok(.Some(key)) {
+            let _ = try refresh(dir, id, gateway, key, .None, started, typo.rt.secs(15))
+        }
+    }
+}
+
+pub fn refresh_background(registry: typo.catalog.ProviderRegistrations, move only: Option<str>, offline: bool) needs { typo.Sys } {
+    if typo.resources.offline(offline) { return }
+    let _ = typo.rt.spawn(typo.jobs.Job.RadiusModels(registry.clone(), move only))
+}

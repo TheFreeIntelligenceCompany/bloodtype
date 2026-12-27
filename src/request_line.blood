@@ -1,10 +1,35 @@
+/// One line per provider that every Typo process shares, so that many agents use all the
+/// requests a provider allows without being told "too many requests" over and over.
+///
+/// A request waits here until one of the provider's keys has room. Nobody waits until the
+/// provider first says to slow down: from then on the line spaces the requests of that key out,
+/// allows fewer at once, and slowly tries more again. Sessions take turns; the one the user
+/// talks to goes first. With several keys, each has its own limits and the least busy one is used.
+///
+/// The state is a small file under `<agent folder>/request-line`. A waiting or running request
+/// holds a lock on a file of its own, which the system lets go when a process dies. If the state
+/// cannot be read or written, requests go out as if there were no line.
 namespace typo.request_line
 
-// TODO static NO_CREDIT: typo.world.CellRxRegex
+priv const SECOND: u64 = 1000
+/// What was learned about a key is dropped when it was not used for this long.
+priv const FORGET: u64 = 3_600_000
+/// How long a key that was refused, or has no credit left, is passed over for another one.
+priv const BENCH: u64 = 600_000
+const LONGEST_PAUSE: u64 = 60_000
+priv const LONGEST_GAP: u64 = 5000
+/// So many starts within a second before a "too many requests" mean that they came too fast,
+/// not that too many were running.
+priv const FAST: u64 = 4
+/// ponytail: a request made while an extension of the same process holds the only slot would wait
+/// for itself. It goes ahead when no request started for this long; track the owner if that matters.
+priv const LONGEST_WAIT: typo.rt.Duration = typo.rt.Duration { ns: 600_000_000_000 }
 
-// TODO static SLOW_DOWN: typo.world.CellRxRegex
-
-// TODO static KEY_REFUSED: typo.world.CellRxRegex
+/// No credit left. Some providers send this as a 429 too, so it is looked for first.
+priv const NO_CREDIT: str = "(?i)insufficient_quota|insufficient.{0,20}(?:credit|balance|funds)|credit balance is too low|out of budget|available balance|monthly usage limit"
+priv const SLOW_DOWN: str = "(?i)rate.?limit|too many requests|\\b429\\b"
+/// The number only where a status stands: errors also count tokens.
+priv const KEY_REFUSED: str = "(?i)(?:^|status |http |error |\\()40[12]\\b|quota exceeded|(?:invalid|incorrect).{0,20}api.?key|invalid_api_key|authentication_error"
 
 /// What the end of a request says about the key it used.
 @derive(Copy, Eq, Show) pub enum Outcome {
@@ -13,6 +38,18 @@ namespace typo.request_line
     KeyRefused
     /// Nothing: it was stopped, or failed for another reason.
     Other
+}
+
+fn Outcome.of_error(error: str) -> typo.request_line.Outcome needs { typo.Sys } {
+    if typo.rx.cached_lite(NO_CREDIT).is_match(error) {
+        Outcome.KeyRefused
+    } else if typo.rx.cached_lite(SLOW_DOWN).is_match(error) {
+        Outcome.SlowDown
+    } else if typo.rx.cached_lite(KEY_REFUSED).is_match(error) {
+        Outcome.KeyRefused
+    } else {
+        Outcome.Other
+    }
 }
 
 /// One key of a provider.
@@ -34,6 +71,134 @@ pub struct Lane {
     active: Vec<str>
 }
 
+priv fn Lane.default() -> typo.request_line.Lane {
+    Lane { limit: 0.0, gap: 0.0, until: 0, cut: 0, strikes: 0, benched: 0, used: 0, starts: [], active: [] }
+}
+
+/// Rust's `as` from a float: it stays within the range, and NaN is 0.
+priv fn whole(x: f64) -> u64 {
+    if !(x >= 1.0) { 0 } else if x >= 18_000_000_000_000_000_000.0 { 18_446_744_073_709_551_615 } else { x.to_u64() }
+}
+
+priv fn Lane.read(value: typo.json.Value) -> typo.request_line.Lane needs { typo.Sys } {
+    let starts: Vec<u64> = []
+    for at in value.at("starts").members() {
+        if at.as_u64() is .Some(n) { starts.push(n) }
+    }
+    Lane {
+        limit: value.at("limit").as_f64() ?? 0.0,
+        gap: value.at("gap").as_f64() ?? 0.0,
+        until: value.at("until").as_u64() ?? 0,
+        cut: value.at("cut").as_u64() ?? 0,
+        strikes: value.at("strikes").as_u32() ?? 0,
+        benched: value.at("benched").as_u64() ?? 0,
+        used: value.at("used").as_u64() ?? 0,
+        starts: move starts,
+        active: names(value.at("active").value()),
+    }
+}
+
+priv fn empty_array() -> typo.json.Value needs { typo.Sys } {
+    let items: Vec<typo.json.Value> = []
+    typo.json.array(move items)
+}
+
+priv fn strings(list: Vec<str>) -> typo.json.Value needs { typo.Sys } {
+    let out = empty_array()
+    for item in list { out.push(item.clone()) }
+    out
+}
+
+priv fn Lane.write(this: typo.request_line.Lane) -> typo.json.Value needs { typo.Sys } {
+    let starts = empty_array()
+    for at in this.starts { starts.push(at) }
+    let out = typo.json.object()
+    out.put("limit", this.limit)
+    out.put("gap", this.gap)
+    out.put("until", this.until)
+    out.put("cut", this.cut)
+    out.put("strikes", this.strikes)
+    out.put("benched", this.benched)
+    out.put("used", this.used)
+    out.put("starts", move starts)
+    out.put("active", strings(this.active))
+    out
+}
+
+/// Times from before the clock was set back would hold requests up until it catches up.
+fn Lane.no_later_than(mut this: typo.request_line.Lane, now: u64) {
+    this.until = std.num.min<u64>(this.until, now + LONGEST_PAUSE)
+    this.benched = std.num.min<u64>(this.benched, now + BENCH)
+    this.cut = std.num.min<u64>(this.cut, now)
+    this.used = std.num.min<u64>(this.used, now)
+    let kept: Vec<u64> = []
+    for at in this.starts { if at <= now { kept.push(at) } }
+    this.starts = move kept
+}
+
+/// The limit in force, with the user's own.
+fn Lane.most(this: typo.request_line.Lane, move cap: Option<u64>) -> u64 {
+    let learned = if this.limit > 0.0 { whole(this.limit) } else { 18_446_744_073_709_551_615 }
+    std.num.max<u64>(std.num.min<u64>(learned, cap ?? 18_446_744_073_709_551_615), 1)
+}
+
+/// When the next request may start, if one may at all.
+priv fn Lane.opens(this: typo.request_line.Lane, move cap: Option<u64>) -> Option<u64> {
+    if this.active.len() >= this.most(move cap) { return .None }
+    let after = if this.starts.is_empty() { 0 } else { std.u64.saturating_add(this.starts[this.starts.len() - 1], whole(this.gap)) }
+    .Some(std.num.max<u64>(this.until, after))
+}
+
+priv fn Lane.start(mut this: typo.request_line.Lane, name: str, now: u64) {
+    if std.u64.saturating_sub(now, this.used) > FORGET {
+        let fresh = Lane.default()
+        fresh.active = this.active.clone()
+        this = move fresh
+    }
+    this.used = now
+    let kept: Vec<u64> = []
+    for at in this.starts { if std.u64.saturating_sub(now, at) < SECOND { kept.push(at) } }
+    kept.push(now)
+    this.starts = move kept
+    this.active.push(name.clone())
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+fn Lane.end(mut this: typo.request_line.Lane, name: str, started: u64, outcome: typo.request_line.Outcome, now: u64) {
+    let running = std.num.max<u64>(this.active.len(), 1)
+    let others: Vec<str> = []
+    for other in this.active { if other != name { others.push(other.clone()) } }
+    this.active = move others
+    match outcome {
+        .Fine => {
+            this.strikes = 0
+            this.benched = 0
+            this.gap = if this.gap > 10.0 { this.gap * 0.9 } else { 0.0 }
+            // Only a full key shows that more might fit.
+            if this.limit > 0.0 && running + 1 >= whole(this.limit) {
+                this.limit += 1.0 / this.limit
+            }
+        }
+        // Many requests are refused in one go: the first one counts for all of them.
+        .SlowDown => if started >= this.cut {
+            let fast: u64 = 0
+            for at in this.starts { if apart(started, at) < SECOND { fast += 1 } }
+            if fast >= FAST {
+                this.gap = std.num.min(std.num.max(3000.0 / fast.to_f64(), this.gap * 2.0), LONGEST_GAP.to_f64())
+            } else {
+                let most = if this.limit > 0.0 { std.num.min(this.limit, running.to_f64()) } else { running.to_f64() }
+                this.limit = std.num.max(most * 0.8, 1.0)
+            }
+            this.until = now + std.num.min<u64>(SECOND << std.num.min<u32>(this.strikes, 6), LONGEST_PAUSE)
+            this.strikes = std.u32.saturating_add(this.strikes, 1)
+            this.cut = now
+        }
+        .KeyRefused => this.benched = now + BENCH
+        .Other => {}
+    }
+}
+
 pub struct Waiting {
     name: str
     lead: bool
@@ -47,11 +212,160 @@ pub struct Line {
     swept: u64
 }
 
+fn Line.blank() -> typo.request_line.Line { Line { lanes: Map.new(), waiting: [], swept: 0 } }
+
+priv fn names(value: typo.json.Value) -> Vec<str> needs { typo.Sys } {
+    let out: Vec<str> = []
+    for name in value.members() {
+        if name.as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
 /// What a waiting request is told.
 @derive(Eq, Show) pub enum Next {
     Go(str)
     /// Look again after so many milliseconds; so many are ahead.
     Wait(u64, u64)
+}
+
+priv fn Line.read(value: typo.json.Value) -> typo.request_line.Line needs { typo.Sys } {
+    let line = Line.blank()
+    for (id, lane) in value.at("lanes").entries() { line.lanes.insert(id.clone(), Lane.read(lane.to_owned())) }
+    for entry in value.at("waiting").members() {
+        line.waiting.push(Waiting {
+            name: entry.at("name").as_str() ?? "",
+            lead: entry.at("lead").as_bool() == .Some(true),
+            lanes: names(entry.at("lanes").value()),
+        })
+    }
+    line.swept = value.at("swept").as_u64() ?? 0
+    line
+}
+
+priv fn Line.write(this: typo.request_line.Line) -> typo.json.Value needs { typo.Sys } {
+    let lanes = typo.json.object()
+    for (id, lane) in this.lanes.entries() { lanes.put(id.clone(), lane.write()) }
+    let waiting = empty_array()
+    for entry in this.waiting {
+        let item = typo.json.object()
+        item.put("name", entry.name.clone())
+        item.put("lead", entry.lead)
+        item.put("lanes", strings(entry.lanes))
+        waiting.push(move item)
+    }
+    let out = typo.json.object()
+    out.put("lanes", move lanes)
+    out.put("swept", this.swept)
+    out.put("waiting", move waiting)
+    out
+}
+
+fn Line.lane(this: typo.request_line.Line, key: str) -> typo.request_line.Lane {
+    if this.lanes.lookup(key) is .Some(lane) { lane.clone() } else { Lane.default() }
+}
+
+/// Take a place (once), then start as soon as a key has room that nobody ahead could use.
+fn Line.ask(mut this: typo.request_line.Line, name: str, lead: bool, keys: Vec<str>, move last: Option<str>, move cap: Option<u64>, now: u64) -> typo.request_line.Next {
+    let found: Option<u64> = .None
+    for i in 0..this.waiting.len() {
+        if this.waiting[i].name == name {
+            found = .Some(i)
+            break
+        }
+    }
+    let place: u64 = 0
+    if found is .Some(at) {
+        place = at
+    } else {
+        // Sessions the user talks to go before agents; otherwise first come, first served.
+        // A session asks for its next request only after the last one, so all take turns.
+        if lead {
+            while place < this.waiting.len() && this.waiting[place].lead { place += 1 }
+        } else {
+            place = this.waiting.len()
+        }
+        let _ = try this.waiting.insert(place, Waiting { name: name.clone(), lead, lanes: keys.clone() })
+    }
+    for key in keys {
+        if !this.lanes.contains(key) { this.lanes.insert(key.clone(), Lane.default()) }
+    }
+    // A refused key is passed over while another one is left.
+    let open: Vec<str> = []
+    for key in keys { if this.line_benched(key) <= now { open.push(key.clone()) } }
+    if open.is_empty() { open = keys.clone() }
+    let ready: Option<str> = .None
+    let ready_rank: (bool, u64) = (true, 0)
+    let soonest: Option<u64> = .None
+    for key in open {
+        let taken = false
+        for i in 0..place { if this.waiting[i].lanes.contains(key) { taken = true } }
+        if taken { continue }
+        let lane = this.lane(key)
+        let .Some(at) = lane.opens(cap.clone()) else { continue }
+        let left = std.u64.saturating_sub(at, now)
+        if soonest is .Some(best) { soonest = .Some(std.num.min<u64>(best, left)) } else { soonest = .Some(left) }
+        if at > now { continue }
+        // The provider's prompt cache belongs to a key: stay with it when it has room.
+        let other = if last is .Some(used) { used != key } else { true }
+        let busy = lane.active.len()
+        let better = ready.is_none() || (!other && ready_rank.0) || (other == ready_rank.0 && busy < ready_rank.1)
+        if better {
+            ready = .Some(key.clone())
+            ready_rank = (other, busy)
+        }
+    }
+    if move ready is .Some(key) {
+        let _ = try this.waiting.remove(place)
+        let _ = this.lanes.modify(key) { mut lane => lane.start(name, now) }
+        return Next.Go(key.clone())
+    }
+    // Those far back look less often, so that a long line does not keep the computer busy.
+    let turn = std.num.min<u64>(100 + 10 * place, 2000)
+    let delay = if soonest is .Some(s) { std.num.clamp<u64>(s, 20, 500) } else { turn }
+    Next.Wait(delay, place)
+}
+
+priv fn Line.line_benched(this: typo.request_line.Line, key: str) -> u64 {
+    if this.lanes.lookup(key) is .Some(lane) { lane.benched } else { 0 }
+}
+
+fn Line.all(this: typo.request_line.Line) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in this.waiting { out.push(entry.name.clone()) }
+    for (_, lane) in this.lanes.entries() {
+        for name in lane.active { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn Line.forget(mut this: typo.request_line.Line, gone: Vec<str>, now: u64) {
+    let waiting: Vec<typo.request_line.Waiting> = []
+    for entry in this.waiting {
+        if !gone.contains(entry.name) { waiting.push(entry.clone()) }
+    }
+    this.waiting = move waiting
+    let lanes: Map<str, typo.request_line.Lane> = Map.new()
+    for (id, lane) in this.lanes.entries() {
+        let kept = lane.clone()
+        let active: Vec<str> = []
+        for name in kept.active { if !gone.contains(name) { active.push(name.clone()) } }
+        kept.active = move active
+        if !kept.active.is_empty() || std.u64.saturating_sub(now, kept.used) <= FORGET { lanes.insert(id.clone(), move kept) }
+    }
+    this.lanes = move lanes
+}
+
+fn hash(parts: Vec<str>) -> str {
+    let bytes: Vec<u8> = []
+    for part in parts {
+        let len = part.len()
+        for i in 0..8u64 { bytes.push(((len >> (8 * i)) & 255).to_u8()) }
+        for b in std.bytes.of_str(part) { bytes.push(b) }
+    }
+    let out = ""
+    std.enc.push_hex(mut out, std.crypto.sha256(bytes), 12)
+    out
 }
 
 /// The files of one line.
@@ -60,7 +374,97 @@ pub struct Store {
     id: str
 }
 
+priv fn Store.file(this: typo.request_line.Store, name: str) -> str {
+    typo.packages.source.push_path(this.dir, "${this.id}.$name")
+}
+
+/// A file only the user can read, created when it is not there.
+priv fn private(path: str, flags: i32) -> typo.rt.File needs { typo.Sys } fails { typo.Error } {
+    match try std.os.Libc.open(path, std.os.O_CREAT | std.os.O_WRONLY | std.os.O_CLOEXEC | flags, 0o600) {
+        .Ok(fd) => typo.rt.File { fd }
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+}
+
+priv fn lock_file(file: typo.rt.File) needs { typo.Sys } fails { typo.Error } {
+    while true {
+        match try std.os.Libc.flock(file.fd, std.os.LOCK_EX) {
+            .Ok(_) => return
+            .Err(e) => if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+        }
+    }
+}
+
+priv fn read_state(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    if read is .Some(text) { text.clone() } else { "" }
+}
+
+fn Store.change<R>(this: typo.request_line.Store, change: (mut typo.request_line.Line, u64) -> R from { change }) -> R needs { typo.Sys } fails { typo.Error } {
+    let lock = private(this.file("lock"), 0)?
+    defer lock.close()
+    lock_file(lock)?
+    let path = this.file("json")
+    let now = typo.session.millis()
+    // A state that cannot be read is started again: it holds nothing worth keeping.
+    let before = read_state(path)
+    let line = match try typo.json.parse(before) {
+        .Ok(value) => Line.read(value)
+        .Err(_) => Line.blank()
+    }
+    line.swept = std.num.min<u64>(line.swept, now)
+    let settled: Map<str, typo.request_line.Lane> = Map.new()
+    for (id, lane) in line.lanes.entries() {
+        let kept = lane.clone()
+        kept.no_later_than(now)
+        settled.insert(id.clone(), move kept)
+    }
+    line.lanes = move settled
+    if std.u64.saturating_sub(now, line.swept) > 2 * SECOND {
+        line.swept = now
+        let gone: Vec<str> = []
+        for name in line.all() { if this.dead(name) { gone.push(name.clone()) } }
+        line.forget(gone, now)
+    }
+    let result = change(mut line, now)
+    let text = line.write().dump()
+    if text == before { return move result }
+    let new = this.file("new")
+    let file = private(new, std.os.O_TRUNC)?
+    let written = try file.write_str(text)
+    file.close()
+    if written is .Err(e) { fail e.clone() }
+    if (try std.sys.Fs.rename(new, path)) is .Err(e) { fail typo.rt.io_error(e) }
+    move result
+}
+
+/// Whether the process of this request is gone. Its file goes with it.
+priv fn Store.dead(this: typo.request_line.Store, name: str) -> bool needs { typo.Sys } {
+    let path = this.file(name)
+    match try std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CLOEXEC, 0) {
+        .Ok(fd) => {
+            let file = typo.rt.File { fd }
+            defer file.close()
+            if (try std.os.Libc.flock(fd, std.os.LOCK_EX | std.os.LOCK_NB)) is .Ok(_) {
+                let _ = try std.sys.Fs.remove(path)
+                true
+            } else {
+                false
+            }
+        }
+        .Err(e) => e.code == std.os.ENOENT
+    }
+}
+
+/// The threads that are sending a request; one made on the way must not wait for it.
+priv const SENDING: typo.world.CellVecU64 = typo.world.REQUEST_LINE_SENDING
+/// The key each line last gave this process.
 pub const LAST: typo.world.CellMapStrStr = typo.world.REQUEST_LINE_LAST
+priv const COUNT: typo.rt.Counter = typo.world.REQUEST_LINE_COUNT
+
+priv fn last_key(id: str) -> Option<str> needs { typo.Sys } {
+    LAST.with { mut last => if last.lookup(id) is .Some(key) { .Some(key.clone()) } else { .None } }
+}
 
 /// A place in the line, then a running request.
 pub struct Turn {
@@ -73,21 +477,223 @@ pub struct Turn {
     outcome: typo.request_line.Outcome
 }
 
-pub fn Turn.dispose(mut this: typo.request_line.Turn) needs { typo.Sys } { typo.todo() }
+pub fn Turn.dispose(mut this: typo.request_line.Turn) needs { typo.Sys } {
+    let name = this.name.clone()
+    let key = this.key.clone()
+    let started = this.started
+    let outcome = this.outcome
+    let _ = try this.store.change { mut line, now =>
+        let ended = if key is .Some(k) { line.lanes.modify(k) { mut lane => lane.end(name, started, outcome, now) } } else { false }
+        if !ended {
+            let waiting: Vec<typo.request_line.Waiting> = []
+            for entry in line.waiting { if entry.name != name { waiting.push(entry.clone()) } }
+            line.waiting = move waiting
+        }
+    }
+    if this.alive is .Some(alive) { alive.close() }
+    this.alive = Option.None
+    let _ = try std.sys.Fs.remove(this.store.file(this.name))
+}
+
+fn Turn.new(move store: typo.request_line.Store) -> typo.request_line.Turn needs { typo.Sys } fails { typo.Error } {
+    if (try std.sys.Fs.make_dir_all(store.dir)) is .Err(e) { fail typo.rt.io_error(e) }
+    let name = "${typo.rt.Posix.getpid()}-${typo.session.millis()}-${COUNT.add(1)}"
+    let alive = private(store.file(name), 0)?
+    if (try lock_file(alive)) is .Err(e) {
+        alive.close()
+        fail e.clone()
+    }
+    Turn { store: move store, name, alive: .Some(alive), key: .None, started: 0, outcome: Outcome.Other }
+}
+
+/// Wait until a key has room. False when the user stopped it.
+fn Turn.wait(mut this: typo.request_line.Turn, keys: Vec<str>, move cap: Option<u64>, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } fails { typo.Error } {
+    let notice: Option<typo.working_indicator.WaitingInLine> = .None
+    defer drop_notice(mut notice)
+    this.wait_noting(keys, move cap, cancel, mut notice)?
+}
+
+priv fn drop_notice(mut notice: Option<typo.working_indicator.WaitingInLine>) needs { typo.Sys } {
+    if std.mem.replace(mut notice, Option.None) is .Some(shown) {
+        let owned = shown.clone()
+        owned.dispose()
+    }
+}
+
+priv fn Turn.wait_noting(mut this: typo.request_line.Turn, keys: Vec<str>, move cap: Option<u64>, cancel: typo.provider.Cancellation, mut notice: Option<typo.working_indicator.WaitingInLine>) -> bool needs { typo.Sys } fails { typo.Error } {
+    let lead = typo.rt.var(typo.subagent.ENV_SUBAGENT_DEPTH).is_none()
+    let last = last_key(this.store.id)
+    let since = typo.rt.Instant.now()
+    // The last start of any request, and when this one first saw it.
+    let moved_start: u64 = 0
+    let moved_at = since
+    let name = this.name.clone()
+    while true {
+        if cancel.aborted() { return false }
+        let (next, started, now) = this.store.change { mut line, now =>
+            let next = line.ask(name, lead, keys, last.clone(), cap.clone(), now)
+            let started: u64 = 0
+            for key in keys { if line.lanes.lookup(key) is .Some(lane) { started = std.num.max<u64>(started, lane.used) } }
+            (move next, started, now)
+        }?
+        if started != moved_start {
+            moved_start = started
+            moved_at = typo.rt.Instant.now()
+        }
+        match move next {
+            .Go(key) => {
+                this.started = now
+                LAST.with { mut m => m.insert(this.store.id.clone(), key.clone()) }
+                this.key = .Some(key.clone())
+                return true
+            }
+            .Wait(delay, ahead) => {
+                if moved_at.elapsed() > LONGEST_WAIT { fail typo.Error.new("The line does not move") }
+                if since.elapsed() > typo.rt.secs(1) {
+                    if notice.is_none() { notice = .Some(typo.working_indicator.WaitingInLine.start()) }
+                    if notice is .Some(shown) { shown.ahead(ahead) }
+                }
+                typo.rt.sleep(typo.rt.millis(delay))
+            }
+        }
+    }
+    false
+}
+
+/// The line of a connection, and its keys by lane. None for accounts that have limits of their own.
+priv fn line_of(connection: typo.connection.Connection) -> Option<(typo.request_line.Store, Vec<(str, Option<str>)>)> needs { typo.Sys } {
+    if typo.freepi.is_freepi_provider(connection.provider) || connection.provider == typo.timp.ID { return .None }
+    let .Ok(agent) = try typo.resources.agent_dir() else { return .None }
+    let dir = typo.packages.source.push_path(agent, "request-line")
+    let .Ok(url) = try std.url.parse(connection.url) else { return .None }
+    let origin = url.origin()
+    let id = hash([connection.provider.clone(), origin.clone()])
+    let keys: Vec<(str, Option<str>)> = [(hash(["key", connection.provider.clone(), origin.clone(), connection.line_key()]), .None)]
+    for key in connection.more_keys() {
+        keys.push((hash(["key", connection.provider.clone(), origin.clone(), key.clone()]), .Some(key.clone())))
+    }
+    .Some((Store { dir, id }, move keys))
+}
+
+priv fn sending() -> bool needs { typo.Sys } {
+    let thread = std.perf.thread_id()
+    SENDING.with { mut threads => threads.contains(thread) }
+}
+
+priv fn start_sending() needs { typo.Sys } {
+    let thread = std.perf.thread_id()
+    SENDING.with { mut threads => threads.push(thread) }
+}
+
+priv fn stop_sending() needs { typo.Sys } {
+    let thread = std.perf.thread_id()
+    SENDING.with { mut threads =>
+        let kept: Vec<u64> = []
+        for other in threads { if other != thread { kept.push(other) } }
+        threads = move kept
+    }
+}
+
+/// A turn that reached the front of the line, or nothing when the user stopped the wait.
+priv fn take_turn(move store: typo.request_line.Store, lanes: Vec<str>, move cap: Option<u64>, cancel: typo.provider.Cancellation) -> Option<typo.request_line.Turn> needs { typo.Sys } fails { typo.Error } {
+    let turn = Turn.new(move store)?
+    match try turn.wait(lanes, move cap, cancel) {
+        .Ok(true) => .Some(move turn)
+        .Ok(false) => {
+            turn.dispose()
+            .None
+        }
+        .Err(e) => {
+            turn.dispose()
+            fail e.clone()
+        }
+    }
+}
+
+priv fn unwrap<T>(move result: Result<T, typo.Error>) -> T fails { typo.Error } {
+    match move result {
+        .Ok(value) => move value
+        .Err(error) => fail error
+    }
+}
 
 /// Send a request when it is its turn, with the key that has room.
-pub fn send<T>(connection: typo.connection.Connection, cancel: typo.provider.Cancellation, send: (typo.connection.Connection) -> T from { send } fails E) -> T needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn send<T>(connection: typo.connection.Connection, cancel: typo.provider.Cancellation, send: (typo.connection.Connection) -> Result<T, typo.Error> from { send }) -> T needs { typo.Sys } fails { typo.Error } {
+    if sending() { return unwrap(send(connection))? }
+    let .Some((store, keys)) = line_of(connection) else { return unwrap(send(connection))? }
+    let lanes: Vec<str> = []
+    for (lane, _) in keys { lanes.push(lane.clone()) }
+    match try take_turn(store.clone(), lanes, connection.request_cap.clone(), cancel) {
+        .Ok(.Some(turn)) => {
+            let routed = connection.clone()
+            for (lane, key) in keys {
+                if turn.key == .Some(lane.clone()) && key is .Some(k) { routed = connection.with_key(k.clone()) }
+            }
+            defer turn.dispose()
+            start_sending()
+            defer stop_sending()
+            let result = send(routed)
+            turn.outcome = if cancel.aborted() {
+                Outcome.Other
+            } else {
+                match result {
+                    .Ok(_) => Outcome.Fine
+                    .Err(error) => Outcome.of_error(error.display())
+                }
+            }
+            unwrap(move result)?
+        }
+        .Ok(.None) => fail typo.Error.new("Request aborted")
+        // Without a working line the request goes out as before.
+        .Err(_) => unwrap(send(connection))?
+    }
+}
 
 /// Whether requests of this connection wait in a line, which then also decides when to try again.
-pub fn applies(connection: typo.connection.Connection) -> bool needs { typo.Sys } { typo.todo() }
+pub fn applies(connection: typo.connection.Connection) -> bool needs { typo.Sys } { line_of(connection).is_some() }
 
 /// The connection with the key this process used last: the provider's prompt cache belongs to it.
-pub fn last_used(connection: typo.connection.Connection) -> Option<typo.connection.Connection> needs { typo.Sys } { typo.todo() }
+pub fn last_used(connection: typo.connection.Connection) -> Option<typo.connection.Connection> needs { typo.Sys } {
+    let .Some((store, keys)) = line_of(connection) else { return .None }
+    if keys.len() <= 1 { return .None }
+    let .Some(last) = last_key(store.id) else { return .None }
+    for (lane, key) in keys {
+        if lane == last {
+            if key is .Some(k) { return .Some(connection.with_key(k.clone())) }
+            return .None
+        }
+    }
+    .None
+}
 
 /// Whether the process with this id has a request that waits for its turn.
-pub fn waits(pid: u32) -> bool needs { typo.Sys } { typo.todo() }
+pub fn waits(pid: u32) -> bool needs { typo.Sys } {
+    let .Ok(agent) = try typo.resources.agent_dir() else { return false }
+    let dir = typo.packages.source.push_path(agent, "request-line")
+    let .Ok(files) = try std.sys.Fs.list(dir) else { return false }
+    let mine = "$pid-"
+    for file in files {
+        if !(file.name.ends_with(".json") && file.name.len() > 5) { continue }
+        let text: Option<str> = try std.sys.Fs.read_text(typo.packages.source.push_path(dir, file.name))
+        let .Some(text) = text else { continue }
+        let .Ok(line) = try typo.json.parse(text) else { continue }
+        for entry in line.at("waiting").members() {
+            if entry.at("name").as_str() is .Some(name) && name.starts_with(mine) { return true }
+        }
+    }
+    false
+}
 
 /// After a key was refused or ran out of credit: is there another one to try? `tried` counts the
 /// refusals in this turn, so that it ends when the line could not remember them.
-pub fn another_key(connection: typo.connection.Connection, error: str, tried: u64) -> bool needs { typo.Sys } { typo.todo() }
-
+pub fn another_key(connection: typo.connection.Connection, error: str, tried: u64) -> bool needs { typo.Sys } {
+    if Outcome.of_error(error) != Outcome.KeyRefused { return false }
+    let .Some((store, keys)) = line_of(connection) else { return false }
+    if tried >= keys.len() { return false }
+    let found: Result<bool, typo.Error> = try store.change { mut line, now =>
+        let open = false
+        for (lane, _) in keys { if line.line_benched(lane) <= now { open = true } }
+        open
+    }
+    if found is .Ok(open) { open } else { false }
+}
