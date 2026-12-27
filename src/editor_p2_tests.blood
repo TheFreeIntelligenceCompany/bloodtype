@@ -1,0 +1,906 @@
+/// The `#[test]` functions of src/editor.rs from line 2721 on.
+namespace typo.editor
+
+
+priv fn icon() -> Vec<u8> { typo.assets.bytes(typo.assets.DOCS_BRAND_ICON_512_PNG) }
+
+priv fn temp(prefix: str) -> std.test.TempDir needs { typo.Sys, std.sys.Env } {
+    let made = try std.test.TempDir.with_prefix(prefix)
+    match move made {
+        .Ok(dir) => move dir
+        .Err(_) => typo.unreachable<std.test.TempDir>()
+    }
+}
+
+priv fn put_file(path: str, text: str) needs { typo.Sys } {
+    assert (try std.sys.write_text(path, text)) is .Ok(_)
+}
+
+priv fn ignore_events() -> Result<Vec<typo.events.EditorChange>, typo.Error> { .Ok([]) }
+
+priv fn reads(keys: Vec<str>) -> std.VecDeque<typo.editor.SuiteCommand> {
+    let commands: std.VecDeque<typo.editor.SuiteCommand> = std.VecDeque.new()
+    for key in keys { commands.push_back(typo.editor.SuiteCommand.ReadKey(std.bytes.of_str(key))) }
+    commands
+}
+
+/// Replace the commands a suite editor takes before it reads its terminal.
+priv fn queue_commands(mut editor: typo.editor.Editor, move commands: std.VecDeque<typo.editor.SuiteCommand>) {
+    let held = std.mem.replace(mut editor.suite, Option.None)
+    if move held is .Some(suite) {
+        suite.commands = move commands
+        editor.suite = .Some(move suite)
+    }
+}
+
+/// An editor over an empty key file and a screen file in `dir`.
+priv fn editor_in(dir: str, width: u64, height: u64) -> typo.editor.Editor needs { typo.Sys } {
+    put_file("$dir/keys", "")
+    let input = try typo.rt.open("$dir/keys", .Read)
+    let output = try typo.rt.open("$dir/screen", .ReadWriteCreateTrunc)
+    assert input is .Ok(_) && output is .Ok(_)
+    let file = input.ok() ?? typo.rt.File { fd: -1 }
+    let screen = output.ok() ?? typo.rt.File { fd: -1 }
+    typo.editor.Editor.for_suite(typo.terminal.Terminal.for_suite(file, screen, width, height))
+}
+
+/// Run the key loop once, taking the suite's commands and then keys from the terminal.
+priv fn run_read(mut editor: typo.editor.Editor) -> Option<str> needs { typo.Sys } {
+    let sent = try editor.read_with([], "", false, { _, move _, move _, move _ => ignore_events() }, { e => e.term.key()? })
+    assert sent is .Ok(_)
+    sent.ok() ?? Option.None
+}
+
+priv fn pastes() -> typo.editor.Pastes { typo.editor.Pastes { v0: [], v1: false } }
+
+priv fn freepi_pastes() -> typo.editor.Pastes { typo.editor.Pastes { v0: [], v1: true } }
+
+priv fn rep(s: str, n: u64) -> str { std.text.repeat(s, n) }
+
+priv fn at_of(text: str, needle: str) -> u64 { (try text.find(needle)).ok() ?? std.u64.MAX }
+
+test "an_external_edit_that_is_not_utf8_keeps_the_rest_of_the_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp("typo-latin1")
+        let script = "${dir.path()}/editor.sh"
+        put_file(script, "printf 'long prompt, caf\\351\\n' > \"$$1\"\n")
+        let edited = try external_edit("sh $script", "draft")
+        let _ = try std.test.TempDir.close(move dir)
+        assert edited is .Ok(text) && text == "long prompt, caf\u{fffd}"
+    } }
+}
+
+test "inline_turn_notices_share_the_draft_frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let events: Vec<typo.terminal.EditorEvent> = [.ToggleThinking, .ExpandTools, .Dequeue]
+        for event in events {
+            assert inline_notice(event.clone(), true, false)
+            assert !inline_notice(event.clone(), true, true)
+        }
+        assert !inline_notice(.AbortTurn, true, false)
+        assert !inline_notice(.RefreshHeader, true, false)
+    } }
+}
+
+test "frame_buffer_drops_an_oversized_allocation_after_presenting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let paint: Vec<u8> = std.bytes.of_str(SYNC_BEGIN)
+        paint.append_cloned(std.bytes.of_str(rep("x", 4096)))
+        let normal = paint.cap()
+        reset_paint(mut paint)
+        assert paint == std.bytes.of_str("\u{1b}[?2026h")
+        assert paint.cap() == normal
+        while paint.len() < PAINT_RETAIN * 4 { paint.push('x') }
+        reset_paint(mut paint)
+        assert paint == std.bytes.of_str("\u{1b}[?2026h")
+        assert paint.cap() <= PAINT_RETAIN
+    } }
+}
+
+test "split_editor_command_handles_quotes_escapes_and_extra_spaces" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert split_editor_command("  code   --wait  ") == ["code", "--wait"]
+        assert split_editor_command(r#""/Applications/Visual Studio Code.app/bin/code" --wait"#) == ["/Applications/Visual Studio Code.app/bin/code", "--wait"]
+        assert split_editor_command(r#"sh -c 'vim "$1"' _"#) == ["sh", "-c", r#"vim "$1""#, "_"]
+        assert split_editor_command(r#"/my\ path/editor --arg="a \"b\"""#) == ["/my path/editor", r#"--arg=a "b""#]
+    } }
+}
+
+test "pastes_contains_id_protects_duplicated_markers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = pastes()
+        let m1 = pastes.insert(rep("x", 1001))
+        let m2 = pastes.insert(rep("y", 1001))
+        let text = "$m1 $m1 $m2"
+        assert typo.editor.Pastes.contains_id(text, 1)
+        assert typo.editor.Pastes.contains_id(text, 2)
+        assert !typo.editor.Pastes.contains_id(text, 3)
+        assert typo.editor.Pastes.marker_id(m1) == .Some(1)
+        assert typo.editor.Pastes.marker_id(m2) == .Some(2)
+        // Removing one copy of m1 while another remains leaves pastes intact.
+        let after_one_delete = "$m1 $m2"
+        assert typo.editor.Pastes.contains_id(after_one_delete, 1)
+        assert pastes.expand(after_one_delete) == "${rep("x", 1001)} ${rep("y", 1001)}"
+    } }
+}
+
+test "vertical_navigation_preserves_column_through_wrapped_paste_markers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = pastes()
+        let lines: Vec<str> = ["line" for _i in 0..100]
+        let marker = pastes.insert(std.text.join(lines, "\n"))
+        let text = "abcdefgh${marker}ijklmnopqr\n123456789012345678"
+        let marker_end = 8 + marker.len()
+        let last_line = at_of(text, "\n") + 1
+        let starts: Vec<(u64, u64)> = [(3, last_line + 3), (6, marker_end)]
+        for (start, second) in starts {
+            let cursor: u64 = start
+            let state: Option<typo.editor_layout.VerticalPosition> = Option.None
+            // Pi 1.0 moves below the marker when the requested column lies
+            // inside its continuation, or onto the adjacent text when it fits.
+            let steps: Vec<(i64, u64)> = [(1, 8), (1, second), (-1, 8), (-1, start)]
+            for (direction, expected) in steps {
+                cursor = typo.editor_layout.Layout.new(text, cursor, 20, pastes)
+                    .vertical(text, cursor, direction, mut state, pastes)
+                assert cursor == expected
+            }
+        }
+    } }
+}
+
+test "vertical_navigation_recovers_unsnapped_grapheme_column" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = pastes()
+        let text = "abcdef\nab🦀cd\n123456"
+        let cursor: u64 = 3
+        let state: Option<typo.editor_layout.VerticalPosition> = Option.None
+        let steps: Vec<(i64, u64)> = [
+            (1, at_of(text, "🦀")),
+            (1, at_of(text, "4")),
+            (-1, at_of(text, "🦀")),
+            (-1, 3),
+        ]
+        for (direction, expected) in steps {
+            cursor = typo.editor_layout.Layout.new(text, cursor, 40, pastes)
+                .vertical(text, cursor, direction, mut state, pastes)
+            assert cursor == expected
+        }
+    } }
+}
+
+test "paste_size_uses_utf16_and_counts_trailing_lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = pastes()
+        let short = rep("😀", 500)
+        assert pastes.insert(short.clone()) == short
+        let long = "${short}a"
+        assert pastes.insert(long.clone()) == "[paste #1 1001 chars]"
+        let short = rep("x\n", 9)
+        assert pastes.insert(short.clone()) == short
+        let lines = rep("x\n", 10)
+        assert pastes.insert(lines.clone()) == "[paste #2 +11 lines]"
+        assert pastes.expand("[paste #1][paste #2][paste #3]") == "$long$lines[paste #3]"
+    } }
+}
+
+test "freepi_paste_thresholds_change_only_in_freepi_mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let four_lines = "first\nsecond\nthird\nfourth"
+        let pi = pastes()
+        assert pi.insert(four_lines.clone()) == four_lines
+        assert pi.insert(rep("x", 401)) == rep("x", 401)
+
+        let freepi = pastes()
+        freepi.v1 = true
+        assert freepi.insert(four_lines.clone()) == "[paste #1 +4 lines]"
+        assert freepi.insert(rep("x", 400)) == rep("x", 400)
+        assert freepi.insert(rep("x", 401)) == "[paste #2 401 chars]"
+        assert freepi.expand("[paste #1 +4 lines][paste #2 401 chars]") == "$four_lines${rep("x", 401)}"
+    } }
+}
+
+test "freepi_paste_threshold_counts_utf16_and_preserves_non_latin_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = pastes()
+        pastes.v1 = true
+        let non_latin = rep("界", 401)
+        assert pastes.insert(non_latin.clone()) == "[paste #1 401 chars]"
+        let astral = rep("😀", 201)
+        assert pastes.insert(astral.clone()) == "[paste #2 402 chars]"
+        assert pastes.expand("[paste #1 401 chars][paste #2 402 chars]") == "$non_latin$astral"
+    } }
+}
+
+test "dropped_image_paths_collapse_to_atomic_image_chips_and_expand_on_submit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-dropped-image")
+        let dir = root.path()
+        let file = "$dir/Screenshot 2026-12-26 at 10.38.52 AM.png"
+        put_file(file, "png")
+        let dropped = file.replace(" ", r"\ ")
+        let pastes = pastes()
+        let chip = pastes.insert(move dropped)
+        assert chip.starts_with("[image ") && chip.ends_with("]")
+        let text = "check $chip please"
+        assert pastes.motion(text[0..6 + chip.len()].clone(), true, false) == chip.len()
+        let expanded = pastes.expand(text)
+        assert expanded == "check $chip ($file) please"
+        // Recalling an already-expanded prompt from history does not double-append the path.
+        assert pastes.expand(expanded) == expanded
+
+        // Non-existent image paths and non-image files stay literal.
+        let missing = "$dir/missing.png"
+        assert pastes.insert(missing.clone()) == missing
+        let txt = "$dir/notes.txt"
+        put_file(txt, "hello")
+        assert pastes.insert(txt.clone()) == txt
+
+        // Real PNG renders a right-aligned thumbnail card labeled `[image N]`.
+        let real_png = "$dir/thumb.png"
+        assert (try std.sys.Fs.write(real_png, icon())) is .Ok(_)
+        let real_chip = pastes.insert(real_png.clone())
+        let cached: Vec<str> = cached_draft_thumbnail(real_png, [0, 0, 0]) ?? []
+        assert !cached.is_empty()
+        assert cached[0].contains("▀")
+        let refs = draft_image_refs("look $real_chip", false)
+        assert refs.len() == 1
+        assert refs[0].0 == real_chip
+
+        let _ = try std.test.TempDir.close(move root)
+    } }
+}
+
+test "unregistered_image_chips_stay_literal_and_non_atomic" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = typo.editor.Pastes { v0: [], v1: true }
+        let marker = "[Image #999999]"
+        assert pastes.expand(marker) == marker
+        assert pastes.units(marker).len() == std.text.grapheme_count(marker)
+    } }
+}
+
+test "registered_image_chips_are_atomic_and_expand_to_the_owned_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-editor-paste")
+        let written = try typo.media_file.write_paste_for_test(root.path(), icon())
+        assert written is .Ok(_)
+        let (path, id) = written.ok() ?? ("", 0)
+        let pastes = pastes()
+        pastes.v1 = true
+        let chip = pastes.insert(path.clone())
+        assert chip == "[Image #$id]"
+        let text = "left${chip}right"
+        let units = pastes.units(text)
+        assert units[4].0 == 4 && units[4].1 == chip
+        assert pastes.motion(text[0..4 + chip.len()].clone(), true, false) == chip.len()
+        assert pastes.expand(chip) == "$chip ($path)"
+        typo.media_file.clear_paste_for_test(id)
+        let _ = try std.test.TempDir.close(move root)
+    } }
+}
+
+test "submitting_an_image_chip_sends_its_path_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-editor-chip")
+        let written = try typo.media_file.write_paste_for_test(root.path(), icon())
+        assert written is .Ok(_)
+        let (path, id) = written.ok() ?? ("", 0)
+        let editor = editor_in(root.path(), 80, 10)
+        defer editor.dispose()
+        editor.freepi_mode = true
+        let paste = "\u{1b}[200~$path\u{1b}[201~"
+        // Paste and send, then recall that message from history and send it again.
+        let submitted: Vec<str> = []
+        let sends: Vec<Vec<str>> = [[paste.clone(), "\r"], ["\u{1b}[A", "\r"]]
+        for keys in sends {
+            queue_commands(mut editor, reads(keys.clone()))
+            let text = run_read(mut editor)
+            assert text is .Some(_)
+            submitted.push(text ?? "")
+        }
+        typo.media_file.clear_paste_for_test(id)
+        let _ = try std.test.TempDir.close(move root)
+        let sent = "[Image #$id] ($path)"
+        assert submitted == [sent.clone(), sent.clone()]
+    } }
+}
+
+test "a_blank_box_is_not_sent_while_a_reply_runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-editor-blank")
+        let editor = editor_in(root.path(), 80, 20)
+        defer editor.dispose()
+        editor.set_turn(.Some(typo.turn_input.Hooks.new(
+            typo.world.CellRpcQueues.new(typo.rpc.Queues.with_modes(typo.rpc.QueueModes { all_steer: false, all_follow: false })),
+            typo.provider.Cancellation.new(),
+            typo.world.CellEventsDraft.new(typo.events.Draft { declined_prompts: [], before: "", after: "", changes: [] }),
+        )))
+        queue_commands(mut editor, reads(["\r", "\u{1b}\r", " ", "\r", "\u{1b}[13;2u", "\r", "\u{1b}\r", "h", "i", "\r"]))
+        let sent = run_read(mut editor)
+        let _ = try std.test.TempDir.close(move root)
+        assert sent == .Some("hi")
+    } }
+}
+
+test "a_blank_box_is_not_sent_when_idle" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-editor-blank-idle")
+        let editor = editor_in(root.path(), 80, 20)
+        defer editor.dispose()
+        queue_commands(mut editor, reads(["\r", " ", "\r", "h", "i", "\r"]))
+        let sent = run_read(mut editor)
+        let _ = try std.test.TempDir.close(move root)
+        assert sent == .Some("hi")
+    } }
+}
+
+test "a_shortcut_that_only_says_something_keeps_the_fullscreen_transcript" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-editor-keep-view")
+        let editor = editor_in(root.path(), 80, 20)
+        defer editor.dispose()
+        editor.term.make_fullscreen()
+        editor.set_transcript([(true, "hello")])
+        queue_commands(mut editor, reads(["\u{1b}[Z", "x", "\r"]))
+        let result = try editor.read_with(
+            [],
+            "",
+            false,
+            { e, move event, move _, move _ => on_shortcut(mut e, move event) },
+            { e => e.term.key()? },
+        )
+        let _ = try std.test.TempDir.close(move root)
+        assert result is .Ok(sent) && sent == .Some("x")
+        assert editor.viewport is .Some(_)
+        if editor.viewport is .Some(viewport) {
+            let shown = std.text.join(viewport.recent().tail(80, 20), "\n")
+            assert shown.contains("hello") && shown.contains("Thinking level: low")
+        }
+    } }
+}
+
+test "freepi_windows_path_spacing_keeps_path_spaces" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = pastes()
+        pastes.v1 = true
+        let path = r"C:\Users\Ada Lovelace\draft image.png"
+        assert pastes.prepare_paste(path, "see", "") == " $path"
+        assert pastes.prepare_paste(path, "see ", "") == path
+    } }
+}
+
+test "enter_on_a_completion_submits_only_slash_commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-submit")
+        let dir = root.path().clone()
+        for name in ["sub.txt", "sun.txt", "Cargo.lock", "Cargo.toml"] { put_file("$dir/$name", "") }
+        // Absolute path completions: Enter only inserts the path.
+        let drafts: Vec<str> = ["!touch RAN $dir/su", "look at $dir/su", "first line\n$dir/su"]
+        for draft in drafts { assert complete_and_submit(dir, draft, ["\t", "\r"]) == Option.None }
+        // Nor does one in a draft that merely begins with `/`.
+        let draft = "/etc/hosts is broken, compare with $dir/su"
+        assert complete_and_submit(dir, draft, ["\t", "\r"]) == Option.None
+        // An `@` menu opens by itself.
+        for draft in ["/etc/hosts is broken, compare with @Car", "/model @Car"] {
+            assert complete_and_submit(dir, draft, ["\r"]) == Option.None
+        }
+        // The same keys did apply a completion: a second Enter sends it.
+        assert complete_and_submit(dir, "see @Cargo.l", ["\r", "\r"]) == .Some("see @Cargo.lock")
+        assert complete_and_submit(dir, "look at $dir/su", ["\t", "\r", "\r"]) == .Some("look at $dir/sub.txt")
+        // A command name, and a command argument, still run on one Enter.
+        assert complete_and_submit(dir, "/mod", ["\t", "\r"]) == .Some("/model")
+        // Typing the last character opens the argument menu.
+        assert complete_and_submit(dir, "/panel a", ["g", "\r"]) == .Some("/panel agents")
+        let _ = try std.test.TempDir.close(move root)
+    } }
+}
+
+test "yanked_paste_markers_keep_their_content" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let a = lines("alpha")
+        let b = lines("beta")
+        let ctrl_c = "\u{3}"
+        let ctrl_u = "\u{15}"
+        let ctrl_w = "\u{17}"
+        let ctrl_y = "\u{19}"
+        // Clearing the prompt drops the registry; the kill ring must not.
+        let result = run_keys([
+            paste_key(a), key(ctrl_u), key(ctrl_c), key(ctrl_y), observe(),
+            // A later paste must not take over the killed marker.
+            key(ctrl_u), key("\r"), paste_key(b), key(ctrl_y), observe(),
+        ])
+        assert expanded(result) == [a.clone(), "$b$a"]
+        // Consecutive kills merge, and keep both contents.
+        let result = run_keys([
+            paste_key(a), paste_key(b), key(ctrl_w), key(ctrl_w), key(ctrl_c),
+            key(ctrl_y), observe(),
+        ])
+        assert expanded(result) == ["$a$b"]
+    } }
+}
+
+test "removing_a_marker_does_not_rebind_killed_markers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let a = lines("alpha")
+        let b = lines("beta")
+        let c = lines("gamma")
+        // Kill B (marker #2), then delete A so that numbering shifts.
+        let result = run_keys([
+            paste_key(a), paste_key(b), key("\u{17}"), key("\u{7f}"), paste_key(c),
+            key("\u{19}"), observe(),
+        ])
+        assert expanded(result) == ["$c$b"]
+    } }
+}
+
+test "yank_pop_replaces_exactly_what_was_yanked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let a = lines("alpha")
+        let result = run_keys([
+            key("x"), key("y"), key("\u{15}"), key("q"), key("\r"),
+            paste_key(a), key("\u{15}"), key("\u{3}"),
+            key("\u{19}"), observe(), key("\u{1b}y"), observe(), key("\u{1b}y"), observe(),
+        ])
+        assert expanded(result) == [a.clone(), "xy", a.clone()]
+    } }
+}
+
+test "restoring_queued_messages_keeps_the_drafts_pastes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let content = lines("alpha")
+        let cases: Vec<(u64, str)> = [(0, queued(content)), (1, queued(content)), (2, content.clone())]
+        for (kind, expected) in cases {
+            let pastes = pastes()
+            pastes.v1 = true
+            let before = pastes.insert(content.clone())
+            let after = ""
+            let undo: Vec<(str, str, typo.editor.PasteUndo)> = []
+            let change: typo.events.EditorChange = if kind == 0 {
+                .Restore { text: queued(before), cursor: queued(before).len() }
+            } else if kind == 1 {
+                .Set(queued(before))
+            } else {
+                .Set(before.clone())
+            }
+            apply_changes([move change], mut before, mut after, mut pastes, mut undo)
+            assert pastes.expand(before) == expected
+        }
+        // Replacing the draft drops its pastes but not the FreePi paste rules.
+        let pastes = pastes()
+        pastes.v1 = true
+        let before = pastes.insert(content.clone())
+        let after = ""
+        let undo: Vec<(str, str, typo.editor.PasteUndo)> = []
+        apply_changes(
+            [.Set("new"), .Paste("a\nb\nc\nd")],
+            mut before,
+            mut after,
+            mut pastes,
+            mut undo,
+        )
+        assert before == "new[paste #1 +4 lines]"
+    } }
+}
+
+test "yank_pop_after_tab_completion_leaves_the_completion_alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-editor-yank")
+        put_file("${root.path()}/aéééé", "")
+        let editor = editor_in(root.path(), 80, 10)
+        defer editor.dispose()
+        editor.commands = typo.editor_completion.Catalog.for_files(root.path().clone())
+        let keys: Vec<str> = ["z", "z", "\u{15}", "@", "a", "\u{1b}", "\u{15}", "\u{19}", "\t", "\u{1b}y", "\r"]
+        let next: u64 = 0
+        let result = try editor.read_with([], "", false, { _, move _, move _, move _ => ignore_events() }, { e =>
+            // Let each file lookup finish before the next key.
+            if e.completion_pending {
+                typo.rt.sleep(typo.rt.millis(1))
+                typo.terminal.Key.Edit(.RefreshWidgets)
+            } else if next >= keys.len() {
+                typo.terminal.Key.Eof
+            } else {
+                e.term.replay_component_input(std.bytes.of_str(keys[next]))
+                next += 1
+                e.term.key()?
+            }
+        })
+        let _ = try std.test.TempDir.close(move root)
+        assert result is .Ok(sent) && sent == .Some("@aéééé")
+    } }
+}
+
+test "mouse_motion_keeps_a_pending_jump_and_column" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for i in 0..2 {
+            let keys = typed("abc")
+            keys.append_move([.Home, .Edit(.JumpForward), idle_key(i)])
+            keys.append_move([.Text(std.text.scalar_at("c", 0)), .Text(std.text.scalar_at("|", 0)), .Enter])
+            assert drive(move keys).0 == .Some("ab|c")
+
+            let keys = typed("abcdef")
+            keys.push(.Edit(.Newline))
+            keys.append_move(typed("x"))
+            keys.push(.Edit(.Newline))
+            keys.append_move(typed("abcdef"))
+            keys.append_move([.Up, idle_key(i), .Up, .Text(std.text.scalar_at("|", 0)), .Enter])
+            assert drive(move keys).0 == .Some("abcdef|\nx\nabcdef")
+        }
+    } }
+}
+
+test "mouse_motion_keeps_the_stop_offer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for i in 0..2 {
+            assert drive([idle_key(i)]).1
+        }
+    } }
+}
+
+test "valid_paste_markers_are_atomic_in_both_directions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = pastes()
+        let marker = pastes.insert(rep("x", 1001))
+        for back in [true, false] {
+            let adjacent = if back { "hello!$marker" } else { "$marker!world" }
+            for word in [true, false] {
+                assert pastes.motion(adjacent, back, word) == marker.len()
+            }
+            let spaced = if back { "$marker  " } else { "  $marker" }
+            assert pastes.motion(spaced, back, true) == marker.len() + 2
+            assert pastes.motion(spaced, back, false) == 1
+            let punct = if back { "$marker..." } else { "...$marker" }
+            assert pastes.motion(punct, back, true) == 3
+            assert pastes.motion("[paste #99]", back, false) == 1
+        }
+    } }
+}
+
+test "word_navigation_stops_at_punctuation_and_skips_whitespace" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let cases: Vec<(str, Vec<u64>, Vec<u64>)> = [
+            ("hello world", [5, 11], [6, 0]),
+            ("你好世界 test", [6, 12, 17], [13, 6, 0]),
+            ("你好，世界", [6, 9, 15], [9, 6, 0]),
+            ("ภาษาไทย!", [12, 21, 22], [21, 12, 0]),
+            ("foo.bar", [3, 4, 7], [4, 3, 0]),
+            ("foo:bar", [3, 4, 7], [4, 3, 0]),
+            ("path/to/file", [4, 5, 7, 8, 12], [8, 7, 5, 4, 0]),
+            ("  hello  ", [7, 9], [2, 0]),
+            ("foo...bar", [3, 6, 9], [6, 3, 0]),
+        ]
+        for (text, forward, backward) in cases {
+            let cursor: u64 = 0
+            for next in forward {
+                cursor += word_bytes(text[cursor..text.len()].clone(), false)
+                assert cursor == next
+            }
+            for next in backward {
+                cursor -= word_bytes(text[0..cursor].clone(), true)
+                assert cursor == next
+            }
+        }
+        for backward in [false, true] {
+            assert word_bytes("", backward) == 0
+        }
+    } }
+}
+
+test "word_navigation_treats_paste_markers_as_atomic_segments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pastes = typo.editor.Pastes { v0: ["a\nb\nc\nd\ne"], v1: false }
+        let text = "hello [paste #1 +5 lines] world"
+        assert text.len() - pastes.motion(text, true, true) == 26
+        assert 26 - pastes.motion(text[0..26].clone(), true, true) == 6
+        assert 6 + pastes.motion(text[6..text.len()].clone(), false, true) == 25
+    } }
+}
+
+test "editor_suite_adapter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // The parity driver supplies the exported cases. A normal run has no case
+        // file and should not fail this driver entry point.
+        if typo.rt.var("PI_EDITOR_SUITE_CASES") is .Some(path) { run_suite(path) }
+    } }
+}
+
+test "running_agents_need_two_presses_within_five_seconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let start = typo.rt.Instant.now()
+        let offered: Option<typo.rt.Instant> = Option.None
+        assert agent_esc(mut offered, 0, at(start, 0)) == typo.editor.AgentEsc.NoAgents
+        assert agent_esc(mut offered, 3, at(start, 0)) == typo.editor.AgentEsc.Offer
+        assert agent_esc(mut offered, 3, at(start, 4)) == typo.editor.AgentEsc.Stop
+        assert agent_esc(mut offered, 3, at(start, 5)) == typo.editor.AgentEsc.Offer
+        assert agent_esc(mut offered, 3, at(start, 10)) == typo.editor.AgentEsc.Offer
+        // The agents finished in between: the next Esc is an ordinary one.
+        assert agent_esc(mut offered, 0, at(start, 11)) == typo.editor.AgentEsc.NoAgents
+        assert agent_esc(mut offered, 1, at(start, 12)) == typo.editor.AgentEsc.Offer
+    } }
+}
+
+
+priv fn at(start: typo.rt.Instant, secs: u64) -> typo.rt.Instant { start.plus(typo.rt.secs(secs)) }
+
+priv fn on_shortcut(mut editor: typo.editor.Editor, move event: typo.terminal.EditorEvent) -> Result<Vec<typo.events.EditorChange>, typo.Error> needs { typo.Sys } {
+    assert event == typo.terminal.EditorEvent.CycleThinking
+    editor.show_status_replacing("Thinking level: ", "Thinking level: low")
+    .Ok([])
+}
+
+/// Set `draft`, then press each of `keys` through the real key loop, with
+/// time for the file lookup before each. Returns what was submitted.
+priv fn complete_and_submit(dir: str, draft: str, keys: Vec<str>) -> Option<str> needs { typo.Sys } {
+    let editor = editor_in(dir, 80, 24)
+    defer editor.dispose()
+    editor.commands = typo.editor_completion.Catalog.for_files(dir.clone()).with_command("model")
+    let commands: std.VecDeque<typo.editor.SuiteCommand> = std.VecDeque.new()
+    commands.push_back(typo.editor.SuiteCommand.Set(draft.clone()))
+    queue_commands(mut editor, move commands)
+    let next: u64 = 0
+    let waits: u64 = 0
+    let result = try editor.read_with([], "", false, { _, move _, move _, move _ => ignore_events() }, { e =>
+        if waits < 20 {
+            waits += 1
+            typo.rt.sleep(typo.rt.millis(10))
+            typo.terminal.Key.Edit(.RefreshWidgets)
+        } else {
+            waits = 0
+            if next < keys.len() {
+                e.term.replay_component_input(std.bytes.of_str(keys[next]))
+                next += 1
+            }
+            e.term.key()?
+        }
+    })
+    assert result is .Ok(_)
+    result.ok() ?? Option.None
+}
+
+/// Drive the real key loop: `key` bytes, then read back the observed drafts.
+priv fn run_keys(move commands: Vec<typo.json.Value>) -> typo.json.Value needs { typo.Sys, std.sys.Env } {
+    let case = typo.json.object()
+    case.put("commands", typo.json.array(move commands))
+    suite_case(case)
+}
+
+priv fn key(data: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("op", "key")
+    o.put("data", data.clone())
+    o
+}
+
+priv fn paste_key(text: str) -> typo.json.Value { key("\u{1b}[200~$text\u{1b}[201~") }
+
+priv fn observe() -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("op", "expanded")
+    o
+}
+
+priv fn expanded(result: typo.json.Value) -> Vec<str> {
+    [snapshot.at("expanded").as_str() ?? "" for snapshot in result.at("snapshots").members()]
+}
+
+priv fn lines(name: str) -> str {
+    let all: Vec<str> = ["$name $n" for n in 0..16]
+    std.text.join(all, "\n")
+}
+
+priv fn queued(draft: str) -> str { "queued\n\n$draft" }
+
+priv fn typed(text: str) -> Vec<typo.terminal.Key> {
+    let keys: Vec<typo.terminal.Key> = []
+    for c in text.chars() { keys.push(.Text(c)) }
+    keys
+}
+
+/// What a fullscreen terminal reads while the pointer moves with no button
+/// held, and a report the editor has no use for.
+priv fn idle_key(i: u64) -> typo.terminal.Key needs { typo.Sys } {
+    let motion = typo.terminal.decode_escape_sequence(std.bytes.of_str("\u{1b}[<35;5;5M"), typo.terminal.Mode.FullscreenEditor)
+    assert motion is .Mouse(_)
+    if i == 0 { motion } else { .Ignore }
+}
+
+/// Run the key loop over decoded keys. Returns what was sent, and whether an
+/// offer made beforehand still stood once every key had been handled.
+priv fn drive(move keys: Vec<typo.terminal.Key>) -> (Option<str>, bool) needs { typo.Sys, std.sys.Env } {
+    let root = temp("typo-editor-mouse")
+    let editor = editor_in(root.path(), 80, 10)
+    defer editor.dispose()
+    editor.stop_agents_offered = .Some(typo.rt.Instant.now())
+    let stands = false
+    let next: u64 = 0
+    let result = try editor.read_with([], "", false, { _, move _, move _, move _ => ignore_events() }, { e =>
+        if next < keys.len() {
+            next += 1
+            keys[next - 1].clone()
+        } else {
+            stands = e.stop_agents_offered.is_some()
+            typo.terminal.Key.Eof
+        }
+    })
+    assert result is .Ok(_)
+    let _ = try std.test.TempDir.close(move root)
+    (result.ok() ?? Option.None, stands)
+}
+
+priv fn number(v: typo.json.Ref, other: u64) -> u64 { v.as_u64() ?? other }
+
+priv fn string(v: typo.json.Ref) -> str { v.as_str() ?? "" }
+
+priv fn suite_case(case: typo.json.Value) -> typo.json.Value needs { typo.Sys, std.sys.Env } {
+    let width = number(case.at("width"), 80)
+    let padding = number(case.at("padding"), 0)
+    let directory = temp("pi-editor-suite")
+    let dir = directory.path().clone()
+    let commands: std.VecDeque<typo.editor.SuiteCommand> = std.VecDeque.new()
+    for command in case.at("commands").members() {
+        let op = string(command.at("op"))
+        if op == "key" {
+            commands.push_back(.ReadKey(std.bytes.of_str(string(command.at("data")))))
+        } else if op == "set" {
+            commands.push_back(.Set(string(command.at("text"))))
+        } else if op == "insert" {
+            commands.push_back(.InsertText(string(command.at("text"))))
+        } else if op == "padding" {
+            commands.push_back(.Padding(number(command.at("value"), padding)))
+        } else if op == "height" {
+            commands.push_back(.Height(number(command.at("value"), 24)))
+        } else if op == "border_color" {
+            commands.push_back(.BorderColor(.Some((string(command.at("start")), string(command.at("end"))))))
+        } else if op == "provider" {
+            commands.push_back(.Provider(replay_provider(command.clone())))
+        } else if op == "tick" {
+            commands.push_back(.Tick(number(command.at("milliseconds"), 0)))
+        } else if op == "autocomplete" {
+            commands.push_back(.Observe("autocomplete"))
+        } else if op == "history" {
+            commands.push_back(.History(string(command.at("text"))))
+        } else if op == "reset" {
+            commands.push_back(.Reset {
+                width: number(command.at("width"), width),
+                height: number(command.at("height"), 24),
+                padding: number(command.at("padding"), 0),
+            })
+        } else if op == "render" {
+            commands.push_back(.Width(number(command.at("width"), width)))
+            commands.push_back(.Height(number(command.at("height"), 24)))
+            commands.push_back(.Observe("render"))
+        } else if op == "text" {
+            commands.push_back(.Observe("text"))
+        } else if op == "cursor" {
+            commands.push_back(.Observe("cursor"))
+        } else if op == "lines" {
+            commands.push_back(.Observe("lines"))
+        } else if op == "expanded" {
+            commands.push_back(.Observe("expanded"))
+        } else {
+            // unsupported suite command
+            assert false
+        }
+    }
+    let editor = editor_in(dir, width, 10)
+    editor.set_padding_x(padding)
+    for entry in case.at("history").members() {
+        if entry.as_str() is .Some(text) { editor.add_history(text) }
+    }
+    queue_commands(mut editor, move commands)
+    let submitted: Vec<str> = []
+    while true {
+        let result = try editor.read_with([], "", false, { _, move _, move _, move _ => ignore_events() }, { e => e.term.key()? })
+        assert result is .Ok(_)
+        match result.ok() ?? Option.None {
+            .Some(text) => submitted.push(text.clone())
+            .None => break
+        }
+    }
+    let snapshots: Vec<typo.json.Value> = []
+    if editor.suite is .Some(state) {
+        // Every interaction a replay expected must have happened.
+        for provider in state.providers { assert provider.finish() is .None }
+        for snapshot in state.snapshots {
+            let before = snapshot.text[0..snapshot.cursor].clone()
+            let parts = before.split("\n")
+            let line = parts.len() - 1
+            let col = std.utf16.utf8_to_utf16(parts[parts.len() - 1]).len()
+            let cursor = typo.json.object()
+            cursor.put("line", line)
+            cursor.put("col", col)
+            let o = typo.json.object()
+            o.put("kind", snapshot.kind.clone())
+            o.put("text", snapshot.text.clone())
+            o.put("cursor", move cursor)
+            o.put("cursor_byte", snapshot.cursor)
+            o.put("expanded", snapshot.expanded.clone())
+            o.put("rows", typo.json.array(snapshot.rows.clone()))
+            o.put("autocomplete", snapshot.autocomplete)
+            snapshots.push(move o)
+        }
+    }
+    editor.dispose()
+    let screen = try std.sys.Fs.read("$dir/screen")
+    assert screen is .Ok(_)
+    let _ = try std.test.TempDir.close(move directory)
+    let o = typo.json.object()
+    o.put("title", string(case.at("title")))
+    o.put("snapshots", typo.json.array(move snapshots))
+    o.put("submitted", typo.json.array(move submitted))
+    o.put("screen", typo.rt.lossy(screen.ok() ?? []))
+    o
+}
+
+priv fn quoted_list(items: Vec<str>) -> str {
+    let all: Vec<str> = [typo.json.Value.Str(item.clone()).dump() for item in items]
+    "[${std.text.join(all, ", ")}]"
+}
+
+priv fn suite_word_wrap(case: typo.json.Value) -> (bool, str) needs { typo.Sys } {
+    let args = case.at("args")
+    let line = string(args.idx(0))
+    let width = number(args.idx(1), 0)
+    let expected: Vec<str> = []
+    for chunk in case.at("result").members() {
+        if chunk.at("text").as_str() is .Some(text) { expected.push(text.clone()) }
+    }
+    let rows: Vec<(u64, u64)> = []
+    let units: Vec<(u64, str)> = []
+    if args.idx(2).is_array() {
+        let byte: u64 = 0
+        for segment in args.idx(2).members() {
+            let text = string(segment.at("segment"))
+            units.push((byte, text.clone()))
+            byte += text.len()
+        }
+    } else {
+        let byte: u64 = 0
+        while byte < line.len() {
+            let end = std.text.next_grapheme(line, byte)
+            units.push((byte, line[byte..end].clone()))
+            byte = end
+        }
+    }
+    typo.display_rows.wrap_line(mut rows, line, 0, width, mut units)
+    let chunks: Vec<str> = [line[row.0..row.1].clone() for row in rows]
+    let reconstructed = std.text.join(chunks, "")
+    let problems: Vec<str> = []
+    if chunks != expected { problems.push("chunks ${quoted_list(chunks)} != ${quoted_list(expected)}") }
+    for chunk in chunks {
+        let chunk_width = typo.width.visible_width(chunk)
+        if chunk_width > width {
+            problems.push("chunk ${typo.json.Value.Str(chunk.clone()).dump()} width $chunk_width > $width")
+        }
+    }
+    if reconstructed != line {
+        problems.push("reconstructed ${typo.json.Value.Str(reconstructed.clone()).dump()} != ${typo.json.Value.Str(line.clone()).dump()}")
+    }
+    (problems.is_empty(), std.text.join(problems, "; "))
+}
+
+/// The body of `editor_suite_adapter`. A case that stops the program stops the run: a
+/// trap cannot be caught, where Rust records the panic as that case's failure.
+priv fn run_suite(path: str) needs { typo.Sys, std.sys.Env } {
+    let source = try std.sys.Fs.read(path)
+    assert source is .Ok(_)
+    let parsed = try typo.json.parse(typo.rt.lossy(source.ok() ?? []))
+    assert parsed is .Ok(_)
+    let cases = parsed.ok() ?? typo.json.Value.Null
+    let results: Vec<typo.json.Value> = []
+    let failures: Vec<str> = []
+    for case in cases.at("cases").members() { results.push(suite_case(case)) }
+    for case in cases.at("wrap_cases").members() {
+        let title = string(case.at("title"))
+        let (ok, reason) = suite_word_wrap(case)
+        let o = typo.json.object()
+        o.put("title", title.clone())
+        o.put("ok", ok)
+        o.put("error", reason.clone())
+        results.push(move o)
+        if !ok { failures.push("$title: $reason") }
+    }
+    let output = cases.at("output").as_str() ?? "editor-suite-rust.json"
+    put_file(output, typo.json.array(move results).dump())
+    for failure in failures { std.sys.Stdio.eprintln("MISMATCH $failure") }
+    assert failures.is_empty()
+}
