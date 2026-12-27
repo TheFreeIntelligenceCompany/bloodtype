@@ -110,6 +110,12 @@ A `static` regex needs no cell: call `typo.rx.cached("...")` where it is used, a
 
 A thread body is a case of `typo.jobs.Job` (src/jobs.blood): add one case and one arm.
 
+## Text
+
+`typo.text` (src/text.blood) has Rust's `trim`, `trim_start`, `trim_end`, `words` (`split_whitespace`), `lines`, `find`,
+`split_once`, `rsplit_once`, `strip_prefix`, `strip_suffix` and `take_chars`, for Unicode and with `Option` results.
+Use it instead of writing these again.
+
 ## Traps
 
 - `pub const`s hold no heap state. Zero-argument trailing closures are called `f() { ... }`.
