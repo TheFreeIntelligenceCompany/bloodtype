@@ -1,0 +1,84 @@
+namespace typo.openrouter_oauth
+
+priv fn field_count(query: str) -> u64 { query.split("&").len() }
+
+priv fn refused_code(input: str, redirect: std.url.Url) -> bool needs { typo.Sys } { (try code(input, redirect)).is_err() }
+
+priv fn read_code(input: str, redirect: std.url.Url) -> str needs { typo.Sys } {
+    match try code(input, redirect) {
+        .Ok(found) => found.clone()
+        .Err(e) => "error: ${e.message}"
+    }
+}
+
+/// The request body in the last line of the curl configuration, parsed.
+priv fn sent_body(config: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let lines = typo.text.lines(config)
+    let quoted = typo.text.strip_prefix(lines[lines.len() - 1], "data-binary = ") ?? ""
+    let inner = typo.json.parse(quoted)?.as_str() ?? ""
+    typo.json.parse(inner)?
+}
+
+priv fn never(_code: str) -> Result<typo.json.Value, typo.Error> { typo.unreachable() }
+
+test "browser_and_manual_grants_use_the_original_pkce_verifier" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try authorization("::1", 14323)
+        assert made is .Ok(_)
+        if made is .Ok((auth, redirect, verifier)) {
+            assert redirect.host == "[::1]"
+            assert redirect.port == Option.Some(14323u16)
+            let query: str = if auth.query is .Some(q) { q.clone() } else { "" }
+            assert query_field(query, "callback_url") == Option.Some(redirect.href())
+            let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+            assert query_field(query, "code_challenge") == Option.Some(std.enc.base64_str(digest, .UrlNoPad))
+            assert field_count(query) == 3
+            let line = "GET ${redirect.path}?code=grant%2Babc HTTP/1.1"
+            let (status, result) = callback(line, redirect) { c =>
+                try exchange(c, verifier) { config =>
+                    let body = sent_body(config)?
+                    let wanted = typo.json.object()
+                    wanted.put("code", "grant+abc")
+                    wanted.put("code_verifier", verifier.clone())
+                    wanted.put("code_challenge_method", "S256")
+                    assert body == wanted
+                    (200u16, r#"{"key":"issued-fixture-key"}"#)
+                }
+            }
+            assert status == "200 OK"
+            let issued = typo.json.object()
+            issued.put("type", "oauth")
+            issued.put("access", "issued-fixture-key")
+            issued.put("refresh", "")
+            issued.put("expires", 9007199254740991u64)
+            assert result is .Some(.Ok(value)) && value == issued
+            for form in ["grant+abc", "code=grant%2Babc"] {
+                assert read_code(form, redirect) == "grant+abc"
+            }
+            assert read_code("${redirect.href()}?code=grant%2Babc", redirect) == "grant+abc"
+            assert refused_code("https://localhost/path?code=grant%2Babc", redirect)
+            assert callback("GET /other?code=z HTTP/1.1", redirect) { c => never(c) }.0 == "404 Not Found"
+            assert callback("GET ${redirect.path} HTTP/1.1", redirect) { c => never(c) }.0 == "400 Bad Request"
+            assert callback(line, redirect) { _ => Result.Err(typo.Error.new("rejected")) }.0 == "502 Bad Gateway"
+            assert callback("GET http://localhost${redirect.path}?code=x HTTP/1.1", redirect) { c => never(c) }.0 == "404 Not Found"
+        }
+    } }
+}
+
+test "invalid_grants_and_responses_report_the_reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try authorization("127.0.0.1", 14323)
+        assert made is .Ok(_)
+        if made is .Ok((_, redirect, _)) {
+            assert refused_code("https://local/", redirect)
+            for (status, body, detail) in [
+                (400u16, r#"{"error":{"message":"denied"}}"#, "denied"),
+                (200u16, "oops", "invalid JSON"),
+                (200u16, "{}", "no \"key\""),
+            ] {
+                let outcome = try exchange("code", "verifier") { _ => (status, body.clone()) }
+                assert outcome is .Err(e) && e.message.contains(detail)
+            }
+        }
+    } }
+}

@@ -1,4 +1,278 @@
+/// OpenRouter's browser PKCE grant issues a permanent user-managed key.
 namespace typo.openrouter_oauth
 
-pub fn login() -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn parse_url(text: str) -> std.url.Url fails { typo.Error } {
+    match try std.url.parse(text) {
+        .Ok(url) => url.clone()
+        .Err(_) => fail typo.Error.new("invalid URL: $text")
+    }
+}
 
+priv fn authorization(host: str, port: u16) -> (std.url.Url, std.url.Url, str) needs { typo.Sys } fails { typo.Error } {
+    let hostname = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }
+    let redirect = parse_url("http://$hostname:$port/oauth/callback/${typo.session.uuid()?}")?
+    let entropy = match try std.sys.Random.bytes(32) {
+        .Ok(bytes) => bytes.clone()
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    let verifier = std.enc.base64_str(entropy, .UrlNoPad)
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    let challenge = std.enc.base64_str(digest, .UrlNoPad)
+    let url = "https://openrouter.ai/auth?callback_url="
+    std.url.encode_form(mut url, redirect.href())
+    url.push("&code_challenge=")
+    std.url.encode_form(mut url, challenge)
+    url.push("&code_challenge_method=S256")
+    (parse_url(url)?, redirect, verifier)
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+/// One `application/x-www-form-urlencoded` name or value, as the `url` crate reads it.
+priv fn form_decode(text: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' && i + 2 < text.len() {
+            if hex_digit(text.byte(i + 1)) is .Some(high) && hex_digit(text.byte(i + 2)) is .Some(low) {
+                out.push(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push(if c == '+' { ' ' } else { c })
+        i += 1
+    }
+    typo.rt.lossy(out)
+}
+
+/// The first value of the query field `name`.
+priv fn query_field(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let key = pair.clone()
+        let value = ""
+        if typo.text.split_once(pair, "=") is .Some(parts) {
+            key = parts.0.clone()
+            value = parts.1.clone()
+        }
+        if form_decode(key) == name { return .Some(form_decode(value)) }
+    }
+    .None
+}
+
+priv fn code(input: str, redirect: std.url.Url) -> str needs { typo.Sys } fails { typo.Error } {
+    let input = typo.interactive.sign_in.normalize(input)?
+    let query: Option<str> = .None
+    let parsed = false
+    if (try std.url.parse(input)) is .Ok(url) {
+        parsed = true
+        if url.origin() != redirect.origin() || url.path != redirect.path {
+            fail typo.Error.new("Paste the callback URL from this OpenRouter login")
+        }
+        query = .Some(if url.query is .Some(q) { q.clone() } else { "" })
+    }
+    if !parsed && input.contains("code=") {
+        let start: u64 = 0
+        while start < input.len() && input.byte(start) == '?' { start += 1 }
+        query = .Some(input[start..input.len()].clone())
+    }
+    let value: str = match query {
+        .Some(q) => query_field(q, "code") ?? ""
+        .None => input.clone()
+    }
+    if value.is_empty() { fail typo.Error.new("Missing authorization code") }
+    value
+}
+
+priv fn exchange(code: str, verifier: str, send: (str) -> (u16, str) from { send } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    let request = typo.json.object()
+    request.put("code", code.clone())
+    request.put("code_verifier", verifier.clone())
+    request.put("code_challenge_method", "S256")
+    let config = "url = \"https://openrouter.ai/api/v1/auth/keys\"\nmax-time = 31\nheader = \"Content-Type: application/json\"\ndata-binary = ${typo.provider.config_value(request.dump())}\n"
+    let (status, body) = send(config)?
+    let response = try typo.json.parse(body)
+    if status < 200 || status >= 300 {
+        let value = match response {
+            .Ok(v) => v.clone()
+            .Err(_) => typo.json.Value.Null
+        }
+        let detail: Option<str> = .None
+        for found in [value.at("error_description").as_str(), value.at("message").as_str(), value.at("error").as_str(), value.at("error").at("message").as_str()] {
+            if detail.is_none() && found is .Some(text) { detail = .Some(text.clone()) }
+        }
+        let suffix: str = if detail is .Some(text) { ": $text" } else { "" }
+        fail typo.Error.new("OpenRouter OAuth key exchange failed (HTTP $status)$suffix")
+    }
+    let value = match response {
+        .Ok(v) => v.clone()
+        .Err(_) => fail typo.Error.new("OpenRouter OAuth returned invalid JSON")
+    }
+    let key = value.at("key").as_str() ?? ""
+    if key.is_empty() { fail typo.Error.new("OpenRouter OAuth response carries no \"key\"") }
+    let credential = typo.json.object()
+    credential.put("type", "oauth")
+    credential.put("access", key.clone())
+    credential.put("refresh", "")
+    credential.put("expires", 9007199254740991u64)
+    credential
+}
+
+priv fn callback(line: str, redirect: std.url.Url, complete: (str) -> Result<typo.json.Value, typo.Error> from { complete }) -> (str, Option<Result<typo.json.Value, typo.Error>>) {
+    let parts: Vec<str> = []
+    for part in line.split(" ") {
+        for word in typo.text.words(part) { parts.push(word.clone()) }
+    }
+    if parts.len() < 2 || parts[0] != "GET" { return ("404 Not Found", .None) }
+    let .Some(url) = (try redirect.resolve(parts[1])).ok() else { return ("404 Not Found", .None) }
+    if url.origin() != redirect.origin() || url.path != redirect.path { return ("404 Not Found", .None) }
+    let query: str = if url.query is .Some(q) { q.clone() } else { "" }
+    let error = query_field(query, "error") ?? ""
+    if !error.is_empty() {
+        let description = query_field(query, "error_description") ?? error.clone()
+        return ("400 Bad Request", .Some(Result.Err(typo.Error.new("OpenRouter authorization failed: $description"))))
+    }
+    let found = query_field(query, "code") ?? ""
+    if found.is_empty() { return ("400 Bad Request", .None) }
+    let result = complete(found)
+    let status: str = if result.is_ok() { "200 OK" } else { "502 Bad Gateway" }
+    (status, .Some(move result))
+}
+
+priv fn redeem(code: str, verifier: str, mut term: typo.terminal.Terminal) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let start = typo.rt.Instant.now()
+    exchange(code, verifier) { config =>
+        let timed_out = false
+        let answer = try typo.mcp.oauth_refresh.post_cancellable(config) {
+            timed_out = start.elapsed() >= typo.rt.secs(30)
+            timed_out || (match try term.poll_key() {
+                .Ok(found) => if found is .Some(key) { key is .Cancel || key is .Interrupt || key is .Eof } else { false }
+                .Err(_) => true
+            })
+        }
+        if timed_out { fail typo.Error.new(typo.oauth_http.timed_out("OpenRouter", "/login")) }
+        match move answer {
+            .Ok(response) => response
+            .Err(e) => fail e.clone()
+        }
+    }?
+}
+
+/// A non-blocking listener on a free port of `host`, with that port.
+priv fn listen(host: str) -> (typo.rt.File, u16) needs { typo.Sys } fails { typo.Error } {
+    let refused = "Could not start the OpenRouter callback listener. Check PI_OAUTH_CALLBACK_HOST or retry sign-in."
+    let found: Result<Vec<str>, std.sys.DnsError> = provide { std.sys.Dns.Live } { try std.sys.Dns.resolve(host) }
+    let hosts: Vec<str> = match found {
+        .Ok(list) => list.clone()
+        .Err(_) => []
+    }
+    for h in hosts {
+        let .Some(address) = (try std.sys.SocketAddr.parse_ip(h, 0)).ok() else { continue }
+        match try std.os.tcp_listen_with(address, std.sys.ListenOptions {}) {
+            .Ok(fd) => {
+                let port = (try std.sys.Net.local_port(fd)).ok()
+                let ready = (try std.os.set_nonblocking(fd)) is .Ok(_)
+                let file = typo.rt.File { fd: std.os.into_raw(move fd) }
+                if port is .Some(number) && ready { return (file, number) }
+                file.close()
+                fail typo.Error.new("Could not start the OpenRouter callback listener. Retry sign-in.")
+            }
+            .Err(_) => {}
+        }
+    }
+    fail typo.Error.new(refused)
+}
+
+/// The body of the sign-in box; `None` when the user cancelled.
+priv fn dialog(mut term: typo.terminal.Terminal, listener: typo.rt.File, url: std.url.Url, redirect: std.url.Url, verifier: str, started: typo.rt.Instant) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let prompt = typo.interactive.sign_in.Prompt.new(
+        mut term,
+        "OpenRouter",
+        url.href(),
+        "Approve access in your browser to finish.",
+        "Or paste the code or link from your browser",
+    )?
+    typo.mcp.oauth_login.open_browser(url)
+    while true {
+        if started.elapsed() >= typo.rt.secs(300) {
+            fail typo.Error.new(typo.oauth_http.timed_out("OpenRouter", "/login"))
+        }
+        match try listener.accept() {
+            .Ok(stream) => {
+                defer stream.close()
+                if (try typo.oauth_http.prepare_callback(stream)) is .Err(_) {
+                    prompt.notice(mut term, "Callback read failed. Paste the code or URL, or retry.")?
+                } else if typo.oauth_http.callback_request(stream.reader()) is .Some(line) {
+                    let (status, result) = callback(line, redirect) { granted =>
+                        match try prompt.finish(mut term, "Exchanging code for an API key...") {
+                            .Ok(_) => try redeem(granted, verifier, mut term)
+                            .Err(e) => Result.Err(e.clone())
+                        }
+                    }
+                    let text = if status == "200 OK" {
+                        "Signed in to OpenRouter. You may now close this page."
+                    } else if status == "404 Not Found" {
+                        "Callback route not found."
+                    } else if status == "400 Bad Request" && result.is_none() {
+                        "Missing authorization code."
+                    } else {
+                        "OpenRouter sign-in failed. See your terminal for details."
+                    }
+                    let _ = try stream.write_str("HTTP/1.1 $status\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text")
+                    if move result is .Some(finished) {
+                        match move finished {
+                            .Ok(value) => { return .Some(move value) }
+                            .Err(e) => { fail e.clone() }
+                        }
+                    }
+                }
+            }
+            .Err(error) => if error.kind != "WouldBlock" && error.kind != "Interrupted" {
+                prompt.notice(mut term, "Callback listener failed. Paste the code or URL, or retry.")?
+            }
+        }
+        prompt.tick(mut term)?
+        if term.wait_key(typo.rt.millis(25))? is .Some(key) {
+            let decision = prompt.key(mut term, move key) { input => try code(input, redirect) }?
+            match move decision {
+                .Continue => {}
+                .Accepted(granted) => {
+                    prompt.finish(mut term, "Exchanging code for an API key...")?
+                    return .Some(redeem(granted, verifier, mut term)?)
+                }
+                .Cancelled => { return .None }
+            }
+        }
+    }
+    .None
+}
+
+pub fn login() -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let host = typo.rt.var("PI_OAUTH_CALLBACK_HOST") ?? ""
+    if host.is_empty() { host = "127.0.0.1" }
+    let (listener, port) = listen(host)?
+    defer listener.close()
+    let (url, redirect, verifier) = authorization(host, port)?
+    let term = typo.terminal.Terminal.open(.DialogInput)?
+    defer term.dispose()
+    let started = typo.rt.Instant.now()
+    let result = term.with_text_selection { mut t => try dialog(mut t, listener, url, redirect, verifier, started) }?
+    completed(move result)?
+}
+
+priv fn completed(move result: Result<Option<typo.json.Value>, typo.Error>) -> Option<typo.json.Value> fails { typo.Error } {
+    match move result {
+        .Ok(value) => value
+        .Err(e) => {
+            if e.message != "Login cancelled" { fail e.clone() }
+            .None
+        }
+    }
+}

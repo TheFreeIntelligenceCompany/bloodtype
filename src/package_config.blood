@@ -1,4 +1,7 @@
+/// Configure the resources available to Pi without starting an agent session.
 namespace typo.package_config
+
+priv const USAGE: str = "typo config [-l] [--approve|--no-approve]"
 
 pub struct Item {
     path: str
@@ -13,5 +16,432 @@ pub struct Item {
     enabled: bool
 }
 
-pub fn run(move arguments: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn key(item: Item) -> (str, str) needs { typo.Sys } {
+    let canonical = item.canonical.get()
+    if canonical is .Some(found) { return (item.kind.clone(), found.clone()) }
+    let found = (try typo.rt.canonicalize(item.path)).ok() ?? item.path.clone()
+    item.canonical.set(.Some(found.clone()))
+    (item.kind.clone(), found)
+}
 
+/// Names come from files, packages among them: none may write to the terminal.
+priv fn name(item: Item) -> str { one_line(raw_name(item)) }
+
+priv fn group(item: Item) -> str needs { typo.Sys } { one_line(raw_group(item)) }
+
+priv fn raw_name(item: Item) -> str {
+    if item.source == "builtin" {
+        let path = item.path.clone()
+        while path.starts_with("builtin:") { path = path[8..path.len()].clone() }
+        return path
+    }
+    let name = typo.package_resources.file_name(item.path) ?? ""
+    let parent = ""
+    if typo.package_resources.parent_of(item.path) is .Some(above) {
+        parent = typo.package_resources.file_name(above) ?? ""
+    }
+    if item.kind == "skills" && name == "SKILL.md" {
+        parent
+    } else if item.kind == "extensions" && parent != "extensions" {
+        "$parent/$name"
+    } else {
+        name
+    }
+}
+
+pub fn Item.pattern(this: typo.package_config.Item) -> str needs { typo.Sys } {
+    if this.source == "builtin" {
+        this.path.clone()
+    } else {
+        typo.package_config.settings.relative(this.base, this.path)
+    }
+}
+
+priv fn raw_group(item: Item) -> str needs { typo.Sys } {
+    if item.package { return "${item.source} (${item.r#scope})" }
+    if item.source == "builtin" { return "Built-in" }
+    let scope = if item.r#scope == "user" { "User" } else { "Project" }
+    if item.source != "auto" { return "$scope settings" }
+    let base = item.base.clone()
+    if typo.path_input.home_dir() is .Some(home) {
+        if typo.package_resources.strip_path_prefix(item.base, home) is .Some(rest) {
+            base = typo.package_resources.join_path("~", rest)
+        }
+    }
+    "$scope ($base/)"
+}
+
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !(c < 32 || (c >= 127 && c <= 159)) { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv fn kind_position(kind: str) -> u64 {
+    for i in 0..4u64 { if typo.package_resources.KINDS[i] == kind { return i } }
+    4
+}
+
+priv fn order_bool(a: bool, b: bool) -> Ordering {
+    if a == b { .Equal } else if b { .Less } else { .Greater }
+}
+
+priv fn order_str(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Packages first, then the user's, by source, folder, kind and name.
+priv fn order(a: Item, b: Item) -> Ordering {
+    let mut_order = order_bool(!a.package, !b.package)
+    if mut_order != Ordering.Equal { return mut_order }
+    mut_order = order_bool(a.r#scope != "user", b.r#scope != "user")
+    if mut_order != Ordering.Equal { return mut_order }
+    mut_order = order_str(a.source, b.source)
+    if mut_order != Ordering.Equal { return mut_order }
+    mut_order = typo.package_resources.compare_paths(a.base, b.base)
+    if mut_order != Ordering.Equal { return mut_order }
+    let x = kind_position(a.kind)
+    let y = kind_position(b.kind)
+    if x != y { return if x < y { .Less } else { .Greater } }
+    order_str(std.text.lower(name(a)), std.text.lower(name(b)))
+}
+
+priv fn push_new(move item: Item, mut seen: Set<(str, str)>, mut output: Vec<Item>) needs { typo.Sys } {
+    if seen.insert(key(item)) { output.push(move item) }
+}
+
+priv fn list(r: typo.resources.Resources) -> Vec<Item> needs { typo.Sys } {
+    let output: Vec<Item> = []
+    let seen: Set<(str, str)> = Set.new()
+    for kind in typo.package_resources.KINDS {
+        if kind == "extensions" {
+            for builtin in ["builtin:codemode", "builtin:llama.cpp", "builtin:mcp", "builtin:tool-search"] {
+                output.push(Item {
+                    canonical: typo.world.CellOptionStr.new(Option.None),
+                    path: builtin.clone(),
+                    base: "",
+                    source: "builtin",
+                    r#scope: "user",
+                    package: false,
+                    local_package: false,
+                    file_package: false,
+                    kind: kind.clone(),
+                    enabled: typo.resource_paths.builtin_enabled(r, builtin),
+                })
+            }
+        }
+        for p in typo.package_resources.list(r, kind) {
+            let local_package = typo.packages.is_local_source(p.source)
+            push_new(Item {
+                canonical: typo.world.CellOptionStr.new(Option.None),
+                path: p.path.clone(),
+                base: p.base.clone(),
+                source: p.source.clone(),
+                r#scope: p.r#scope.clone(),
+                enabled: p.enabled,
+                kind: kind.clone(),
+                package: true,
+                local_package,
+                file_package: p.file,
+            }, mut seen, mut output)
+        }
+        for root in typo.resource_paths.top_level_roots(r, kind, false) {
+            let info = root.info(root.path)
+            let base: str = match info.at("baseDir").as_str() {
+                .Some(dir) => dir.clone()
+                .None => if info.at("scope").is("user") { r.agent.clone() } else { typo.package_resources.join_path(r.cwd, ".pi") }
+            }
+            let paths: Vec<str> = []
+            if typo.package_resources.is_file(root.path) {
+                paths.push(root.path.clone())
+            } else if root.agents {
+                paths = typo.package_resources.agent_skill_files(root.path)
+            } else if typo.package_resources.is_dir(root.path) && root.source == "auto" && (kind == "prompts" || kind == "themes") {
+                let rules = typo.ignore.Rule.load(root.path)
+                let wanted = if kind == "prompts" { "md" } else { "json" }
+                for p in typo.package_resources.dir_paths(root.path) {
+                    if typo.package_resources.is_file(p)
+                        && (typo.package_resources.extension(p) ?? "") == wanted
+                        && !(typo.package_resources.file_name(p) ?? "").starts_with(".")
+                        && !typo.ignore.Rule.ignores(p, rules)
+                    {
+                        paths.push(p.clone())
+                    }
+                }
+            } else if typo.package_resources.is_dir(root.path) {
+                paths = typo.package_resources.resource_files(root.path, kind)
+            } else {
+                continue
+            }
+            for path in paths {
+                push_new(Item {
+                    canonical: typo.world.CellOptionStr.new(Option.None),
+                    enabled: root.enabled(path),
+                    path: path.clone(),
+                    base: base.clone(),
+                    source: info.at("source").as_str() ?? "auto",
+                    r#scope: if info.at("scope").is("user") { "user" } else { "project" },
+                    kind: kind.clone(),
+                    package: false,
+                    local_package: false,
+                    file_package: false,
+                }, mut seen, mut output)
+            }
+        }
+    }
+    // Equal keys keep the order they were found in, as Rust's stable sort does.
+    let ranked: Vec<(u64, Item)> = []
+    let found: u64 = 0
+    for item in move output {
+        ranked.push((found, move item))
+        found += 1
+    }
+    ranked.sort_by({ a, b =>
+        let by_key = order(a.1, b.1)
+        if by_key != Ordering.Equal { by_key } else if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    })
+    let sorted: Vec<Item> = []
+    for entry in ranked { sorted.push(entry.1.clone()) }
+    sorted
+}
+
+pub fn run(move arguments: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    if arguments.contains("-h") || arguments.contains("--help") {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Usage:\n  $USAGE\n\nOpen the resource configuration TUI to enable or disable package resources.\nWithout -l, starts in global settings.\nPress Tab in the TUI to switch between global and project-local modes.\n\nOptions:\n  -l, --local       Edit project overrides (.pi/settings.json)\n  -a, --approve     Trust project-local files for this command with -l\n  -na, --no-approve Ignore project-local files for this command with -l\n"))
+        return 0
+    }
+    let local = false
+    let trust: Option<bool> = .None
+    for arg in arguments {
+        if arg == "-l" || arg == "--local" {
+            local = true
+        } else if arg == "-a" || arg == "--approve" {
+            trust = .Some(true)
+        } else if arg == "-na" || arg == "--no-approve" {
+            trust = .Some(false)
+        } else if arg.starts_with("-") {
+            fail typo.Error.new("Unknown option $arg for \"config\".\nUse \"typo --help\" or \"$USAGE\".")
+        } else {
+            fail typo.Error.new("Unexpected argument $arg.\nUsage: $USAGE")
+        }
+    }
+    let cwd = typo.rt.current_dir()?
+    let resources = typo.resources.Resources.for_package_command(cwd, trust)?
+    if local && !resources.trusted {
+        fail typo.Error.new("Project is not trusted. Use --approve to modify local resource config.")
+    }
+    let global = typo.resources.Resources.load(cwd, Option.Some(false))?
+    let preparation = typo.package_startup.Preparation { v0: Set.new() }
+    let args = typo.Args {}
+    preparation.run(mut global, args, false)?
+    resources.unavailable_packages = global.unavailable_packages.clone()
+    preparation.run(mut resources, args, false)?
+    select(resources, list(global), local)?
+    0
+}
+
+priv fn count_below(rows: Vec<u64>, limit: u64) -> u64 {
+    let n: u64 = 0
+    for row in rows { if row < limit { n += 1 } }
+    n
+}
+
+priv fn select(r: typo.resources.Resources, move global: Vec<Item>, move project: bool) needs { typo.Sys } fails { typo.Error } {
+    // The global list, then the project's.
+    let lists: Vec<Vec<Item>> = [move global, list(r)]
+    let global_base = r.agent.clone()
+    let project_base = typo.package_resources.join_path(r.cwd, ".pi")
+    let project_settings = r.project_settings.clone()
+    let terminal = typo.terminal.Terminal.open(.ConfigSelector)?
+    defer terminal.dispose()
+    let query = ""
+    let index: u64 = 0
+    let inherited: Map<(str, str), bool> = Map.new()
+    for i in lists[0] { inherited.insert(key(i), i.enabled) }
+    while true {
+        let active: u64 = if project { 1 } else { 0 }
+        let search = std.text.lower(query)
+        let matching: Vec<u64> = []
+        for i in 0..lists[active].len() {
+            if std.text.lower(name(lists[active][i])).contains(search)
+                || lists[active][i].kind.contains(search)
+                || std.text.lower(lists[active][i].path).contains(search)
+            {
+                matching.push(i)
+            }
+        }
+        index = std.num.min(index, std.u64.saturating_sub(matching.len(), 1))
+        // Text, and for an item's row whether it is selected and dimmed.
+        let lines: Vec<(Option<(bool, bool)>, str)> = []
+        let item_rows: Vec<u64> = []
+        let last_group = ""
+        let last_type = ""
+        let cursor: u64 = 0
+        for position in 0..matching.len() {
+            let item = lists[active][matching[position]].clone()
+            let heading = group(item)
+            if heading != last_group {
+                let suffix = if project && item.r#scope == "user" { " · inherited global" } else { "" }
+                lines.push((Option.None, typo.canvas.bold_accent("$heading$suffix")))
+                last_group = heading.clone()
+                last_type = ""
+            }
+            if last_type != item.kind {
+                let initial = item.kind[0..1].clone()
+                let others = item.kind[1..item.kind.len()].clone()
+                lines.push((Option.None, typo.canvas.muted("  ${std.text.ascii_upper_str(initial)}$others")))
+                last_type = item.kind.clone()
+            }
+            let state = if project {
+                typo.package_config.settings.state(project_settings, item, project_base)
+            } else {
+                typo.package_config.settings.State.Inherit
+            }
+            let (checkbox, suffix): (str, str) = match state {
+                .Load => ("[+]", "  project load")
+                .Unload => ("[-]", "  project unload")
+                .Inherit => (
+                    if item.enabled { "[x]" } else { "[ ]" },
+                    if project && inherited.contains(key(item)) { "  inherited global" } else { "" },
+                )
+            }
+            item_rows.push(lines.len())
+            let selected = position == index
+            if selected { cursor = lines.len() }
+            let row = "  $checkbox ${name(item)}$suffix"
+            // Inherited global resources are dimmed in project mode.
+            let dimmed = project && state == typo.package_config.settings.State.Inherit
+            lines.push((Option.Some((selected, dimmed)), row))
+        }
+        let layout = typo.modal.Layout.of(terminal)
+        let w = layout.width
+        let title = if project { "Project Local Resources" } else { "Global Resources" }
+        let file: str = if project {
+            ".pi/settings.json · inherited global resources are dimmed"
+        } else {
+            typo.package_resources.join_path(global_base, "settings.json")
+        }
+        let toggle = if project { "cycle inherit/+/-" } else { "toggle" }
+        let cancel = terminal.key_label(.Cancel, "Esc")
+        let switch: str = if r.trusted {
+            "${terminal.scope_key_label()} ${if project { "global" } else { "project" }}   "
+        } else {
+            ""
+        }
+        let hint = "$cancel close"
+        for candidate in [
+            "Space $toggle   $switch$cancel close",
+            "Space toggle   $switch$cancel close",
+            "Space toggle   $cancel close",
+        ] {
+            if typo.width.visible_width(candidate) <= w {
+                hint = candidate.clone()
+                break
+            }
+        }
+        let screen = typo.modal.Modal.new(title.clone())
+        screen.counter = if matching.is_empty() { "" } else { "(${index + 1}/${matching.len()})" }
+        screen.min_rows = layout.rows
+        screen.hint = move hint
+        if layout.rows >= 8 {
+            screen.rows.push(typo.canvas.muted(typo.session_picker.tail_ellipsis(file, w)))
+        }
+        screen.rows.push(typo.modal.search(query, w))
+        if matching.is_empty() { screen.rows.push(typo.canvas.muted("No resources found")) }
+        for _i in 0..layout.gap { screen.rows.push("") }
+        let visible = std.num.max(std.u64.saturating_sub(layout.rows, screen.rows.len()), 1)
+        let start = std.num.min(std.u64.saturating_sub(cursor, visible / 2), std.u64.saturating_sub(lines.len(), visible))
+        for at in start..std.num.min(start + visible, lines.len()) {
+            let text = lines[at].1.clone()
+            let row: str = match lines[at].0 {
+                .Some(marks) => if marks.0 {
+                    typo.modal.choice(text, true, w)
+                } else if marks.1 {
+                    typo.canvas.dim("  $text")
+                } else {
+                    "  $text"
+                }
+                .None => text
+            }
+            screen.rows.push(move row)
+        }
+        screen.draw(mut terminal)?
+        match terminal.key()? {
+            .Cancel | .Interrupt | .Eof => { return }
+            .Up => index = std.u64.saturating_sub(index, 1)
+            .Down => index += 1
+            .PageUp => index = count_below(item_rows, std.u64.saturating_sub(cursor, visible))
+            .PageDown => index = std.u64.saturating_sub(count_below(item_rows, cursor + visible + 1), 1)
+            .Scope => if r.trusted {
+                project = !project
+                index = 0
+            }
+            .Text(c) => if c == ' ' && !matching.is_empty() {
+                toggle_item(mut lists, active, matching[index], mut inherited, mut project_settings, global_base, project_base)?
+            } else if !(c < 32 || (c >= 127 && c <= 159)) {
+                std.text.push_scalar(mut query, c)
+                index = 0
+            }
+            .Enter => if !matching.is_empty() {
+                toggle_item(mut lists, active, matching[index], mut inherited, mut project_settings, global_base, project_base)?
+            }
+            .Erase => {
+                let end = query.len()
+                while end > 0 {
+                    end -= 1
+                    if query.is_char_boundary(end) { break }
+                }
+                query = query[0..end].clone()
+                index = 0
+            }
+            .Paste => {
+                query.push(terminal.paste_line()?)
+                index = 0
+            }
+            .Clear => {
+                query = ""
+                index = 0
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Space or Enter on the row at `at` of the list in front.
+priv fn toggle_item(mut lists: Vec<Vec<Item>>, active: u64, at: u64, mut inherited: Map<(str, str), bool>, mut project_settings: typo.json.Value, global_base: str, project_base: str) needs { typo.Sys } fails { typo.Error } {
+    let project = active == 1
+    let item = lists[active][at].clone()
+    let inherited_enabled: Option<bool> = inherited.lookup(key(item))
+    let base: str = if project { project_base.clone() } else { global_base.clone() }
+    let next = if project {
+        typo.package_config.settings.state(project_settings, item, base).next(inherited_enabled ?? true)
+    } else if item.enabled {
+        typo.package_config.settings.State.Unload
+    } else {
+        typo.package_config.settings.State.Load
+    }
+    let updated = typo.resources.update_json(base, "settings.json") { mut settings =>
+        typo.package_config.settings.update(mut settings, item, base, project, next, inherited_enabled.is_some())?
+    }?
+    lists[active][at].enabled = match next {
+        .Load => true
+        .Unload => false
+        .Inherit => inherited_enabled ?? true
+    }
+    if project {
+        project_settings = updated.clone()
+    } else {
+        let changed = key(lists[active][at])
+        let enabled = lists[active][at].enabled
+        inherited.insert(changed.clone(), enabled)
+        for i in 0..lists[1].len() {
+            if key(lists[1][i]) != changed { continue }
+            if typo.package_config.settings.state(project_settings, lists[1][i], project_base) == typo.package_config.settings.State.Inherit {
+                lists[1][i].enabled = enabled
+            }
+            break
+        }
+    }
+}
