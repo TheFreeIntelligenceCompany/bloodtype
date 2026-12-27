@@ -8,6 +8,125 @@ pub struct Cursor {
     answered: bool
 }
 
+fn Cursor.new(move request_id: Option<u64>) -> Cursor {
+    Cursor { id: .None, retry: .None, received: false, request_id, answered: false }
+}
+
+// Consume one SSE line, including bare CR delimiters. Defer skipping the LF
+// of a CRLF pair so a live stream ending in CR can dispatch immediately.
+// `capacity` is the most one look at the stream shows, as a `BufReader`'s is.
+priv fn event_line(mut reader: typo.rt.Reader, capacity: u64, mut line: Vec<u8>, mut skip_lf: bool) -> bool needs { typo.Sys } fails { typo.Error } {
+    line.clear()
+    while true {
+        if reader.at >= reader.buf.len() {
+            match try reader.exact(1) {
+                // Put it back: this only waits for the next bytes.
+                .Ok(_) => reader.at -= 1
+                .Err(e) => {
+                    if e.kind != "UnexpectedEof" { fail e.clone() }
+                    return !line.is_empty()
+                }
+            }
+        }
+        let limit = reader.at + std.num.min(reader.buf.len() - reader.at, capacity)
+        let skipping = skip_lf
+        skip_lf = false
+        if skipping && reader.buf[reader.at] == '\n' {
+            reader.at += 1
+            continue
+        }
+        let end = reader.at
+        while end < limit && reader.buf[end] != '\r' && reader.buf[end] != '\n' { end += 1 }
+        let len = end - reader.at
+        if line.len() + len > typo.mcp.http.MAX_MESSAGE {
+            fail typo.Error.of("InvalidData", "MCP SSE line too large")
+        }
+        line.append_move(reader.buf[reader.at..end].to_vec())
+        if end < limit {
+            skip_lf = reader.buf[end] == '\r'
+            reader.at = end + 1
+            return true
+        }
+        reader.at = end
+    }
+    false
+}
+
+priv fn is_answer(data: str, id: u64) -> bool {
+    let .Ok(msg) = try typo.json.parse(data) else { return false }
+    msg.at("id").as_u64() == .Some(id) && !msg.has_key("method") && (msg.has_key("result") || msg.has_key("error"))
+}
+
+priv fn read_events(mut reader: typo.rt.Reader, capacity: u64, send: typo.world.ChanResultTypoRtInstantStrTypoError, mut cursor: Cursor) needs { typo.Sys } fails { typo.Error } {
+    let data = ""
+    let event = ""
+    let line: Vec<u8> = []
+    let first_line = true
+    let skip_lf = false
+    while true {
+        let eof = !event_line(mut reader, capacity, mut line, mut skip_lf)?
+        let text = typo.rt.lossy(line)
+        if first_line {
+            first_line = false
+            if typo.text.strip_prefix(text, "\u{feff}") is .Some(rest) { text = rest.clone() }
+        }
+        if text.is_empty() {
+            let message = (event.is_empty() || event == "message") && !typo.text.trim(data).is_empty()
+            let answered = message && (match cursor.request_id {
+                .Some(id) => is_answer(data, id)
+                .None => false
+            })
+            // An incomplete payload never reaches the JSON-RPC receiver.
+            if eof && !answered { return }
+            cursor.received = cursor.received || !data.is_empty()
+            if message {
+                cursor.answered = cursor.answered || answered
+                let body = data[0..data.len() - 1].clone()
+                data = ""
+                if !send.send(.Ok((typo.rt.Instant.now(), move body))) { return }
+            }
+            if eof { return }
+            data = ""
+            event = ""
+            continue
+        }
+        let field = text.clone()
+        let value = ""
+        if typo.text.split_once(text, ":") is .Some(pair) {
+            field = pair.0.clone()
+            value = pair.1.clone()
+        }
+        if typo.text.strip_prefix(value, " ") is .Some(rest) { value = rest.clone() }
+        // Pi records the cursor as soon as it reads the id field, even if
+        // its payload is interrupted or the event contains no data.
+        if field == "id" && typo.mcp.http.safe_value(value) {
+            cursor.id = .Some(value.clone())
+        } else if field == "retry" && !value.is_empty() && all_digits(value) {
+            let parsed: Option<u64> = try std.num.parse_u64(value)
+            if parsed is .Some(ms) {
+                cursor.retry = .Some(typo.rt.millis(std.num.min(ms, std.u64.MAX / 1_000_000)))
+            }
+        } else if field == "event" {
+            event = value.clone()
+        } else if field == "data" {
+            if data.len() + value.len() > typo.mcp.http.MAX_MESSAGE {
+                fail typo.Error.of("InvalidData", "MCP SSE message too large")
+            }
+            data.push(value)
+            data.push("\n")
+        }
+    }
+}
+
+priv fn all_digits(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+// Keep the process handle accessible while the reader is blocked on response headers or events.
 pub struct ListenerState {
     closed: bool
     transfer: Option<typo.mcp.http.Transfer>
@@ -26,11 +145,202 @@ pub enum InitialResponse {
     Post { message: typo.json.Value, uses_auth_provider: bool }
 }
 
-pub fn Listener.post(move endpoint: typo.mcp.http.Endpoint, move id: Option<u64>, move message: typo.json.Value, uses_auth_provider: bool) -> typo.mcp.http.events.Listener needs { typo.Sys } { typo.todo() }
+/// What the thread of one listener owns.
+pub struct Worker {
+    endpoint: typo.mcp.http.Endpoint
+    request_id: Option<u64>
+    initial: Option<typo.mcp.http.events.InitialResponse>
+    state: typo.world.CellMcpHttpEventsListenerState
+    send: typo.world.ChanResultTypoRtInstantStrTypoError
+    stopped: typo.world.Chan
+}
 
-pub fn Listener.is_finished(this: typo.mcp.http.events.Listener) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Listener.post(move endpoint: typo.mcp.http.Endpoint, move id: Option<u64>, move message: typo.json.Value, uses_auth_provider: bool) -> typo.mcp.http.events.Listener needs { typo.Sys } {
+    start_with(move endpoint, move id, Option.None, Option.Some(InitialResponse.Post { message: move message, uses_auth_provider }))
+}
 
-pub fn Listener.start(move endpoint: typo.mcp.http.Endpoint, move initial: Option<(u64, typo.mcp.http.Transfer, typo.rt.Reader)>) -> typo.mcp.http.events.Listener needs { typo.Sys } { typo.todo() }
+pub fn Listener.is_finished(this: typo.mcp.http.events.Listener) -> bool needs { typo.Sys } {
+    match this.worker {
+        .Some(worker) => worker.is_finished()
+        .None => true
+    }
+}
 
-pub fn Listener.dispose(mut this: typo.mcp.http.events.Listener) needs { typo.Sys } { typo.todo() }
+pub fn Listener.start(move endpoint: typo.mcp.http.Endpoint, move initial: Option<(u64, typo.mcp.http.Transfer, typo.rt.Reader)>) -> typo.mcp.http.events.Listener needs { typo.Sys } {
+    match move initial {
+        .Some(found) => {
+            let (id, transfer, body) = move found
+            start_with(move endpoint, Option.Some(id), Option.Some(move transfer), Option.Some(InitialResponse.Stream(move body)))
+        }
+        .None => start_with(move endpoint, Option.None, Option.None, Option.None)
+    }
+}
 
+priv fn start_with(move endpoint: typo.mcp.http.Endpoint, move request_id: Option<u64>, move transfer: Option<typo.mcp.http.Transfer>, move initial: Option<InitialResponse>) -> Listener needs { typo.Sys } {
+    let state = typo.world.CellMcpHttpEventsListenerState.new(ListenerState { closed: false, transfer: move transfer })
+    let events = typo.world.ChanResultTypoRtInstantStrTypoError.new()
+    let stop = typo.world.Chan.new()
+    let join_on_drop = !(initial is .Some(.Post { .. }))
+    let worker = Worker { endpoint: move endpoint, request_id, initial: move initial, state, send: events, stopped: stop }
+    let handle = typo.rt.spawn(typo.jobs.Job.McpHttp(typo.mcp.http.Job.Listen(move worker)))
+    Listener { state, events, stop: .Some(stop), worker: .Some(handle), join_on_drop }
+}
+
+priv fn drop_transfer(state: typo.world.CellMcpHttpEventsListenerState) -> bool needs { typo.Sys } {
+    let (transfer, closed) = state.with { mut s => (std.mem.replace(mut s.transfer, Option.None), s.closed) }
+    if move transfer is .Some(t) {
+        let owned = t
+        owned.dispose()
+    }
+    closed
+}
+
+/// One connection: the POST or stream it began with, or a new GET. Whether an event stream was read.
+priv fn connection(mut w: Worker, mut response_stream: bool, mut cursor: Cursor) -> bool needs { typo.Sys } fails { typo.Error } {
+    match std.mem.replace(mut w.initial, Option.None) {
+        .Some(.Stream(stream)) => {
+            let body = stream
+            defer typo.mcp.http.close_body(body.source)
+            response_stream = true
+            read_events(mut body, std.u64.MAX, w.send, mut cursor)?
+            return true
+        }
+        .Some(.Post { message, uses_auth_provider }) => {
+            let response = open(w.endpoint, w.state, "POST", Option.Some(message.clone()), Option.None, w.request_id.is_some())?
+            defer typo.mcp.http.close_body(response.body.source)
+            w.endpoint.check_post(mut response, uses_auth_provider)?
+            if w.request_id.is_none() { return false }
+            if response.reply_content_type()? == "application/json" {
+                typo.mcp.http.read_messages(mut response.body, w.send)?
+                return false
+            }
+            response_stream = true
+            read_events(mut response.body, std.u64.MAX, w.send, mut cursor)?
+            return true
+        }
+        .None => {}
+    }
+    let response = open(w.endpoint, w.state, "GET", Option.None, cursor.id.clone(), false)?
+    defer typo.mcp.http.close_body(response.body.source)
+    if response.status == 405 { return false }
+    if response.status == 404 && w.endpoint.session.get().is_some() {
+        fail typo.Error.new("MCP session expired")
+    }
+    w.endpoint.check_post(mut response, false)?
+    if response.content_type() != "text/event-stream" {
+        fail typo.Error.new("Expected text/event-stream for MCP GET")
+    }
+    read_events(mut response.body, std.u64.MAX, w.send, mut cursor)?
+    true
+}
+
+priv fn retriable(error: typo.Error) -> bool {
+    if typo.mcp.http.HttpError.of(error) is .Some(http) {
+        if http.transient() || http.status == .Some(501u16) { return true }
+    }
+    error.kind == "UnexpectedEof" || error.kind == "ConnectionReset" || error.kind == "Interrupted"
+}
+
+pub fn run_worker(move worker: typo.mcp.http.events.Worker) needs { typo.Sys } {
+    let w = worker
+    let send = w.send
+    // Where Rust drops the thread's sender.
+    defer send.close()
+    let response_stream = false
+    let failure: Option<str> = .None
+    let cursor = Cursor.new(w.request_id.clone())
+    let attempt: u32 = 0
+    while true {
+        let opened = typo.rt.Instant.now()
+        let opening_post = w.initial is .Some(.Post { .. })
+        let result = try connection(mut w, mut response_stream, mut cursor)
+        if drop_transfer(w.state) { return }
+        if cursor.answered { return }
+        match move result {
+            .Ok(streamed) => {
+                if !streamed && !response_stream { return }
+                if streamed { failure = .None }
+            }
+            .Err(e) => {
+                if (!opening_post || cursor.id.is_some()) && retriable(e) {
+                    failure = .Some(e.message.clone())
+                } else {
+                    if response_stream {
+                        send_response_stream_failure(send, Option.Some(e.message.clone()))
+                    } else if w.request_id.is_some() {
+                        let _ = send.send(.Err(typo.Error.of("Other", e.message.clone())))
+                    } else {
+                        std.sys.Stdio.eprintln("Warning: MCP server event stream: ${e.message}")
+                    }
+                    return
+                }
+            }
+        }
+        if response_stream && (cursor.id.is_none() || attempt >= 5) {
+            send_response_stream_failure(send, failure.clone())
+            return
+        }
+        if cursor.received || opened.elapsed() > typo.rt.secs(30) { attempt = 0 }
+        cursor.received = false
+        if attempt >= 5 {
+            std.sys.Stdio.eprintln("Warning: MCP server event stream dropped and could not be reopened")
+            return
+        }
+        let delay = reopen_delay(cursor.retry, attempt, opened.elapsed())
+        attempt += 1
+        if !(w.stopped.recv_timeout(delay.ns) is .Err(e) && e == typo.rt.TryRecv.Empty) { return }
+    }
+}
+
+/// The server's `retry` or a backoff. After a stream that ended at once, never less than half a
+/// second: `retry: 0` would otherwise start a new curl over and over without pause.
+priv fn reopen_delay(retry: Option<typo.rt.Duration>, attempt: u32, lasted: typo.rt.Duration) -> typo.rt.Duration {
+    let delay = retry ?? typo.rt.secs(std.num.min(1u64 << attempt.to_u64(), 30u64))
+    if lasted < typo.rt.secs(1) { std.num.max(delay, typo.rt.millis(500)) } else { delay }
+}
+
+priv fn send_response_stream_failure(send: typo.world.ChanResultTypoRtInstantStrTypoError, move reason: Option<str>) needs { typo.Sys } {
+    let why = reason ?? "stream ended without a response"
+    let _ = send.send(.Err(typo.Error.of("Other", "MCP response stream failed: $why")))
+}
+
+priv fn open(endpoint: typo.mcp.http.Endpoint, shared: typo.world.CellMcpHttpEventsListenerState, method: str, move message: Option<typo.json.Value>, move cursor: Option<str>, deadline_managed_by_client: bool) -> typo.mcp.http.Response needs { typo.Sys } fails { typo.Error } {
+    let (_, response) = endpoint.authorized({ token => attempt(endpoint, shared, method, message, cursor, token, deadline_managed_by_client)? })?
+    response
+}
+
+/// Starts the request and keeps its process where `dispose` can reach it.
+priv fn begin(mut state: ListenerState, endpoint: typo.mcp.http.Endpoint, method: str, message: Option<typo.json.Value>, cursor: Option<str>, token: Option<str>, deadline_managed_by_client: bool) -> typo.rt.Reader needs { typo.Sys } fails { typo.Error } {
+    if state.closed { fail typo.Error.of("Interrupted", "MCP listener closed") }
+    let (transfer, body) = endpoint.start(method, message, cursor, token, deadline_managed_by_client)?
+    if std.mem.replace(mut state.transfer, Option.Some(move transfer)) is .Some(old) {
+        let o = old
+        o.dispose()
+    }
+    body
+}
+
+priv fn attempt(endpoint: typo.mcp.http.Endpoint, shared: typo.world.CellMcpHttpEventsListenerState, method: str, message: Option<typo.json.Value>, cursor: Option<str>, token: Option<str>, deadline_managed_by_client: bool) -> (Option<typo.mcp.http.Transfer>, typo.mcp.http.Response) needs { typo.Sys } fails { typo.Error } {
+    let started = shared.with { mut state => try begin(mut state, endpoint, method, message, cursor, token, deadline_managed_by_client) }
+    let reader = match move started {
+        .Ok(body) => move body
+        .Err(error) => fail error.clone()
+    }
+    let source = reader.source
+    errdefer typo.mcp.http.close_body(source)
+    let head = typo.mcp.http.Response.read(mut reader)?
+    (Option.None, typo.mcp.http.Response { body: move reader, status: head.0, headers: head.1.clone() })
+}
+
+pub fn Listener.dispose(mut this: typo.mcp.http.events.Listener) needs { typo.Sys } {
+    this.state.with { mut s => s.closed = true }
+    let _ = drop_transfer(this.state)
+    if std.mem.replace(mut this.stop, Option.None) is .Some(stop) { stop.close() }
+    // Release a writer before joining it.
+    this.events.close()
+    // A new POST may still be resolving credentials. Closing the state
+    // prevents a later transfer without waiting for the token lookup.
+    if std.mem.replace(mut this.worker, Option.None) is .Some(worker) && this.join_on_drop {
+        worker.join()
+    }
+}

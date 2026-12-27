@@ -1,3 +1,4 @@
+/// Refresh a previously discovered MCP grant using its registered client.
 namespace typo.mcp.oauth_refresh
 
 pub enum Exchange {
@@ -6,13 +7,239 @@ pub enum Exchange {
     InvalidClient
 }
 
-pub fn exchange(server: str, state: typo.json.Value, settings: typo.json.Value, move hint: Option<std.url.Url>) -> Option<typo.mcp.oauth_refresh.Exchange> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn exchange(server: str, state: typo.json.Value, settings: typo.json.Value, move hint: Option<std.url.Url>) -> Option<typo.mcp.oauth_refresh.Exchange> needs { typo.Sys } fails { typo.Error } {
+    if state.at("serverUrl").as_str() != .Some(server.clone()) { return .None }
+    let configured = settings.at("authServerMetadataUrl").as_str()
+    let discovery = typo.mcp.oauth_discovery.discover(server, state.at("discovery").value(), move configured, move hint)?
+    let .Some(refresh) = state.at("tokens").at("refresh_token").as_str() else { fail typo.Error.new("Missing refresh token") }
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]
+    token_request(server, state, settings, move discovery, move form, { config => post(config)? })?
+}
 
-pub fn token_request(server: str, state: typo.json.Value, settings: typo.json.Value, move discovery: typo.json.Value, move form: typo.rt.Opaque, post: (str) -> (u16, str) from { post } fails E) -> Option<typo.mcp.oauth_refresh.Exchange> needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+/// `url::form_urlencoded::Serializer`, over the pairs in order.
+pub fn form_encode(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        if i > 0 { out.push("&") }
+        std.url.encode_form(mut out, fields[i].0)
+        out.push("=")
+        std.url.encode_form(mut out, fields[i].1)
+    }
+    out
+}
 
-pub fn resource(server: str, discovery: typo.json.Value) -> Option<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn join_token(issuer: std.url.Url) -> std.url.Url fails { typo.Error } {
+    match try issuer.resolve("/token") {
+        .Ok(url) => url.clone()
+        .Err(_) => fail typo.Error.new("relative URL without a base")
+    }
+}
 
-pub fn post(config: str) -> (u16, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn token_request(server: str, state: typo.json.Value, settings: typo.json.Value, move discovery: typo.json.Value, move form: Vec<(str, str)>, post: (str) -> (u16, str) from { post } fails E) -> Option<typo.mcp.oauth_refresh.Exchange> needs { typo.Sys } fails { typo.Error, E } {
+    let metadata = discovery.at("authorizationServerMetadata").value()
+    let endpoint = if metadata.at("token_endpoint").as_str() is .Some(address) {
+        typo.mcp.http.server_url(address)?
+    } else {
+        let .Some(address) = discovery.at("authorizationServerUrl").as_str() else { fail typo.Error.new("Missing OAuth issuer") }
+        join_token(typo.mcp.http.server_url(address)?)?
+    }
+    if !typo.mcp.http.secure_endpoint(endpoint) { fail typo.Error.new("Insecure OAuth token endpoint") }
+    let stored = state.at("clientInformation").value()
+    let configured: Option<str> = match settings.at("clientId").as_str() {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+    let chosen: Option<str> = match configured {
+        .Some(s) => .Some(s.clone())
+        .None => stored.at("client_id").as_str()
+    }
+    let .Some(client) = chosen else { return .None }
+    let secret = if configured.is_some() {
+        settings.at("clientSecret").as_str()
+    } else {
+        stored.at("client_secret").as_str()
+    }
+    let supported = metadata.at("token_endpoint_auth_methods_supported").value()
+    let hinted: Option<str> = match stored.at("token_endpoint_auth_method").as_str() {
+        .Some(v) => if configured.is_none()
+            && (v == "none" || v == "client_secret_basic" || v == "client_secret_post")
+            && (supported.is_empty() || supports(supported, v)) { .Some(v.clone()) } else { .None }
+        .None => .None
+    }
+    let method = match move hinted {
+        .Some(v) => v.clone()
+        .None => if secret.is_some() && (supported.is_empty() || supports(supported, "client_secret_basic")) {
+            "client_secret_basic"
+        } else if secret.is_some() && (supports(supported, "client_secret_post") || !supports(supported, "none")) {
+            "client_secret_post"
+        } else {
+            "none"
+        }
+    }
+    if resource(server, discovery)? is .Some(audience) {
+        form.push(("resource", audience.clone()))
+    }
+    let config = "url = ${typo.provider.config_value(endpoint.href())}\n"
+    if method == "client_secret_basic" {
+        let .Some(secret) = secret else { fail typo.Error.new("Missing OAuth client secret") }
+        let basic = std.enc.base64_str(std.bytes.of_str("$client:$secret"), .Standard)
+        config.push("header = \"Authorization: Basic $basic\"\n")
+    } else {
+        form.push(("client_id", client.clone()))
+        if method == "client_secret_post" && secret is .Some(secret) {
+            form.push(("client_secret", secret.clone()))
+        }
+    }
+    config.push("data-binary = ${typo.provider.config_value(form_encode(form))}\n")
+    let (status, raw) = post(config)?
+    let parsed = try typo.json.parse(raw)
+    // Some issuers return OAuth errors with a success status.
+    if parsed is .Ok(value) && value.at("error").as_str() is .Some(code) {
+        if code == "invalid_grant" { return .Some(Exchange.InvalidGrant) }
+        if code == "invalid_client" || code == "unauthorized_client" { return .Some(Exchange.InvalidClient) }
+        fail typo.Error.new("OAuth token refresh failed")
+    }
+    if !(status >= 200 && status < 300) { fail typo.Error.new("HTTP $status refreshing OAuth token") }
+    let value = match move parsed {
+        .Ok(v) => v.clone()
+        .Err(e) => fail e.clone()
+    }
+    let tokens = parse_tokens(value, state.at("tokens").value())?
+    let kept: Option<typo.json.Value> = if settings.has_key("authServerMetadataUrl") { .None } else { .Some(move discovery) }
+    .Some(Exchange.Renewed { tokens: move tokens, discovery: move kept })
+}
 
-pub fn post_cancellable(config: str, cancelled: () -> bool from { cancelled }) -> (u16, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn supports(supported: typo.json.Value, name: str) -> bool {
+    for v in supported.members() { if v.is(name) { return true } }
+    false
+}
 
+priv fn trim_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+pub fn resource(server: str, discovery: typo.json.Value) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let .Some(found) = discovery.at("resourceMetadata").at("resource").as_str() else { return .None }
+    let requested = parse_url(server)?
+    let audience = parse_url(found)?
+    let origin = requested.origin()
+    if origin == "null" || origin != audience.origin()
+        || !"${trim_slashes(requested.path)}/".starts_with("${trim_slashes(audience.path)}/") {
+        fail typo.Error.new("OAuth resource does not match MCP server")
+    }
+    .Some(found.clone())
+}
+
+priv fn parse_url(text: str) -> std.url.Url fails { typo.Error } {
+    match try std.url.parse(text) {
+        .Ok(url) => url.clone()
+        .Err(_) => fail typo.Error.new("relative URL without a base")
+    }
+}
+
+pub fn post(config: str) -> (u16, str) needs { typo.Sys } fails { typo.Error } {
+    post_cancellable(config) { false }?
+}
+
+pub fn post_cancellable(config: str, cancelled: () -> bool from { cancelled }) -> (u16, str) needs { typo.Sys } fails { typo.Error } {
+    if cancelled() { fail typo.Error.new("Login cancelled") }
+    let cmd = typo.process_env.command("curl")
+    cmd.args = [
+        "--disable",
+        "--silent",
+        "--globoff",
+        "--write-out",
+        "\n%{http_code}",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "1048576",
+        "--header",
+        "Accept: application/json",
+        "--config",
+        "-",
+    ]
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    cmd.stderr = .Null
+    let child = cmd.spawn()?
+    let .Some(stdin) = child.stdin else { fail typo.Error.new("piped token request") }
+    let .Some(out) = child.stdout else { fail typo.Error.new("piped OAuth response") }
+    child.stdin = .None
+    let sent = try stdin.write_all(std.bytes.of_str(config))
+    stdin.close()
+    defer out.close()
+    errdefer {
+        child.kill()
+        let _ = try child.wait()
+    }
+    let bytes: Vec<u8> = []
+    let ended = false
+    let status: typo.rt.ExitStatus = .Code(0)
+    while true {
+        if cancelled() { fail typo.Error.new("Login cancelled") }
+        if !ended {
+            if out.wait_readable(20_000_000) {
+                let part = out.read(65536)?
+                if part.is_empty() { ended = true }
+                bytes.append_move(move part)
+            }
+            continue
+        }
+        if child.try_wait()? is .Some(done) {
+            status = done
+            break
+        }
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+    if sent is .Err(e) { fail e.clone() }
+    if !status.success() {
+        // Every sign-in posts through here too, so do not call this a token refresh.
+        fail typo.Error.new("Could not reach the sign-in server. Check your connection and try again.")
+    }
+    let text = typo.rt.utf8(bytes)?
+    let .Some(pair) = typo.text.rsplit_once(text, "\n") else { fail typo.Error.new("Missing OAuth token endpoint status") }
+    let parsed: Option<u64> = try std.num.parse_u64(pair.1)
+    let .Some(code) = parsed else { fail typo.Error.new("invalid digit found in string") }
+    if code > 65535 { fail typo.Error.new("number too large to fit in target type") }
+    (code.to_u16(), pair.0.clone())
+}
+
+priv fn parse_tokens(response: typo.json.Value, previous: typo.json.Value) -> typo.json.Value fails { typo.Error } {
+    if response.has_key("error") { fail typo.Error.new("OAuth token refresh failed") }
+    let tokens = typo.json.object()
+    for name in ["access_token", "token_type"] {
+        let value = response.at(name).as_str() ?? ""
+        if value.is_empty() { fail typo.Error.new("Invalid $name in OAuth response") }
+        tokens.put(name, value.clone())
+    }
+    for name in ["scope", "refresh_token", "id_token"] {
+        let value = response.at(name).value()
+        if value.is_null() || value.is("") {
+            if name != "id_token" && previous.has_key(name) {
+                tokens.put(name, previous.at(name).value())
+            }
+        } else {
+            let .Some(text) = value.as_str() else { fail typo.Error.new("Invalid $name in OAuth response") }
+            tokens.put(name, text.clone())
+        }
+    }
+    let expiry = response.at("expires_in").value()
+    if !expiry.is_null() && !expiry.is("") {
+        let number: Option<f64> = match expiry.as_f64() {
+            .Some(v) => .Some(v)
+            .None => match expiry.as_str() {
+                .Some(s) => match try std.num.parse_f64(typo.text.trim(s)) { .Ok(v) => .Some(v), .Err(_) => .None }
+                .None => .None
+            }
+        }
+        if number is .Some(v) && v.is_finite() {
+            tokens.put("expires_in", v)
+        } else {
+            fail typo.Error.new("Invalid expires_in in OAuth response")
+        }
+    }
+    tokens
+}
