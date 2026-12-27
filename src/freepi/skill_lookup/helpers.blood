@@ -1,6 +1,180 @@
+/// Materializes only reviewed FreePi skill-helper assets for guide placeholders.
+/// The three added helpers are copied from FreePi CLI source commit
+/// 73259a06b9eaa05860ff34d0a646d72c9e2cbaf5, covered by the bundled MIT license.
 namespace typo.freepi.skill_lookup.helpers
+
+priv const SCHEMA_NAME: str = "report-schema.json"
 
 pub const TEMP_SEQUENCE: typo.rt.Counter = typo.world.FREEPI_SKILL_LOOKUP_HELPERS_TEMP_SEQUENCE
 
-pub fn expand(content: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The bundled bytes of an allowed helper.
+priv fn helper(name: str) -> Option<Vec<u8>> {
+    let text = match name {
+        "geometry-audit.js" => typo.assets.SRC_BUILTIN_SKILLS_FREEPI_SKILLS_UX_WALKER_REFERENCES_GEOMETRY_AUDIT_JS.clone()
+        "layout-audit.js" => typo.assets.SRC_BUILTIN_SKILLS_FREEPI_SKILLS_UX_VISUAL_REFERENCES_LAYOUT_AUDIT_JS.clone()
+        "validate-coverage-ledger.cjs" => typo.assets.SRC_BUILTIN_SKILLS_FREEPI_SKILL_HELPERS_VALIDATE_COVERAGE_LEDGER_CJS.clone()
+        "validate-findings.cjs" => typo.assets.SRC_BUILTIN_SKILLS_FREEPI_SKILL_HELPERS_VALIDATE_FINDINGS_CJS.clone()
+        "report-schema.json" => typo.assets.SRC_BUILTIN_SKILLS_FREEPI_SKILL_HELPERS_REPORT_SCHEMA_JSON.clone()
+        _ => return Option.None
+    }
+    .Some(std.bytes.of_str(text))
+}
 
+pub fn expand(content: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if !content.contains("{{helper") {
+        return content.clone()
+    }
+    expand_in(content, typo.resources.agent_dir()?)?
+}
+
+priv fn expand_in(content: str, agent_dir: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let out = ""
+    let rest = content.clone()
+    while typo.text.find(rest, "{{helper") is .Some(start) {
+        out.push(rest[0..start].clone())
+        let token = rest[start..rest.len()].clone()
+        let .Some(body) = typo.text.strip_prefix(token, "{{helper:") else {
+            fail typo.Error.new("Malformed helper placeholder.")
+        }
+        let .Some(end) = typo.text.find(body, "}}") else {
+            fail typo.Error.new("Malformed helper placeholder.")
+        }
+        let name = body[0..end].clone()
+        let .Some(bytes) = helper(name) else {
+            fail typo.Error.new("Unsupported skill helper.")
+        }
+        // validate-findings resolves the schema relative to __dirname even
+        // when the guide mentions only the validation command.
+        if name == "validate-findings.cjs" {
+            if helper(SCHEMA_NAME) is .Some(schema) {
+                let _ = materialize(agent_dir, SCHEMA_NAME, schema)?
+            }
+        }
+        let path = materialize(agent_dir, name, bytes)?
+        out.push(shell_quote(path))
+        rest = body[end + 2..body.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn fs_error(e: std.sys.IoError) -> typo.Error { typo.rt.io_error(e) }
+
+/// `fs::symlink_metadata`.
+priv fn lstat(path: str) -> std.sys.Stat needs { typo.Sys } fails { typo.Error } {
+    try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, path } => fail fs_error(std.sys.IoError { kind, path })
+    }
+}
+
+priv fn chmod(path: str, mode: u32) needs { typo.Sys } fails { typo.Error } {
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(path) else { fail typo.Error.os(std.os.EINVAL) }
+        if (try typo.rt.Posix.chmod(name, mode)) is .Err(e) { fail typo.Error.os(e.code) }
+    }
+}
+
+priv fn materialize(agent_dir: str, name: str, bytes: Vec<u8>) -> str needs { typo.Sys } fails { typo.Error } {
+    let root_meta = lstat(agent_dir)?
+    if root_meta.kind != std.sys.FileKind.Dir {
+        fail typo.Error.new("Unsafe agent directory for skill helper.")
+    }
+    let dir = std.path.join(agent_dir, "freepi-skill-helpers")
+    match try lstat(dir) {
+        .Ok(meta) => {
+            if meta.kind != std.sys.FileKind.Dir { fail typo.Error.new("Unsafe skill-helper directory.") }
+        }
+        .Err(e) => {
+            if e.kind != "NotFound" { fail e }
+            if (try std.os.mkdir(dir, 0o700u32)) is .Err(error) {
+                if error.code != std.os.EEXIST { fail typo.Error.os(error.code) }
+                if lstat(dir)?.kind != std.sys.FileKind.Dir {
+                    fail typo.Error.new("Unsafe skill-helper directory.")
+                }
+            }
+        }
+    }
+    if lstat(dir)?.mode & 0o777 != 0o700 {
+        chmod(dir, 0o700u32)?
+    }
+    let path = std.path.join(dir, name)
+    for _i in 0..32 {
+        match try lstat(path) {
+            .Ok(meta) => {
+                if meta.kind != std.sys.FileKind.File { fail typo.Error.new("Unsafe existing skill-helper path.") }
+                if meta.len != bytes.len() || !same_bytes(path, bytes)? {
+                    fail typo.Error.new("Existing skill helper differs from the trusted bundled file.")
+                }
+                if meta.nlink != 1 {
+                    fail typo.Error.new("Skill helper must be a private file.")
+                }
+                if meta.mode & 0o777 != 0o600 {
+                    chmod(path, 0o600u32)?
+                }
+                return path
+            }
+            .Err(error) => {
+                if error.kind != "NotFound" { fail error }
+                let written = try write_new(path, bytes) { file, _temp_path, bytes =>
+                    try file.write_all(bytes)
+                }
+                match written {
+                    .Ok(_) => return path
+                    .Err(error) => {
+                        if error.kind != "AlreadyExists" { fail error }
+                    }
+                }
+            }
+        }
+    }
+    fail typo.Error.new("Could not safely publish skill helper.")
+}
+
+priv fn same_bytes(path: str, bytes: Vec<u8>) -> bool needs { typo.Sys } fails { typo.Error } {
+    let found = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path } => fail fs_error(std.sys.IoError { kind, path })
+    }
+    found == bytes
+}
+
+priv fn write_new(path: str, bytes: Vec<u8>, write: (typo.rt.File, str, Vec<u8>) -> Result<(), typo.Error> from { write }) needs { typo.Sys } fails { typo.Error } {
+    for _i in 0..32 {
+        let temp_path = temp_path(path)
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+        let file = match try std.os.Libc.open(temp_path, flags, 0o600u32) {
+            .Ok(fd) => typo.rt.File { fd }
+            .Err(e) => {
+                if e.code == std.os.EEXIST { continue }
+                fail typo.Error.os(e.code)
+            }
+        }
+        let written = try write_and_sync(file, temp_path, bytes, write)
+        file.close()
+        let result: Result<(), typo.Error> = match written {
+            .Ok(_) => try typo.resources.rename_without_replacing(temp_path, path)
+            .Err(error) => .Err(error)
+        }
+        if result is .Err(error) {
+            if (try std.os.Libc.unlink(temp_path)) is .Err(e) { fail typo.Error.os(e.code) }
+            fail error
+        }
+        return
+    }
+    fail typo.Error.of("AlreadyExists", "Could not reserve a private helper temporary file")
+}
+
+priv fn write_and_sync(file: typo.rt.File, temp_path: str, bytes: Vec<u8>, write: (typo.rt.File, str, Vec<u8>) -> Result<(), typo.Error> from { write }) needs { typo.Sys } fails { typo.Error } {
+    if write(file, temp_path, bytes) is .Err(error) { fail error }
+    if (try std.os.Libc.fsync(file.fd)) is .Err(e) { fail typo.Error.os(e.code) }
+}
+
+priv fn temp_path(path: str) -> str needs { typo.Sys } {
+    let sequence = TEMP_SEQUENCE.add(1)
+    let name = std.path.file_name_view(path) ?? ""
+    let parent = std.path.parent(path) ?? ""
+    std.path.join(parent, ".${name}.${typo.rt.Posix.getpid()}.$sequence.tmp")
+}
+
+priv fn shell_quote(path: str) -> str {
+    "'${path.replace("'", "'\\''")}'"
+}
