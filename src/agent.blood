@@ -517,63 +517,2774 @@ pub fn Agent.publish_freepi_history(this: typo.agent.Agent) needs { typo.Sys } {
 
 pub fn Agent.cache_session_id(this: typo.agent.Agent) -> Option<str> { typo.todo() }
 
-pub fn Agent.has_extensions(this: typo.agent.Agent) -> bool { typo.todo() }
+priv fn Agent.commit_codemode_writes(mut this: typo.agent.Agent, move writes: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.session is .Some(_) && (!writes.at("set").is_empty() || !writes.at("delete").is_empty()) {
+        let entry = typo.json.object()
+        entry.put("type", "custom")
+        entry.put("customType", "codemode-store")
+        entry.put("data", move writes)
+        this.append_and_announce(move entry, sink)?
+    }
+}
+
+/// Append an entry to the session and tell the clients about it.
+priv fn Agent.append_and_announce(mut this: typo.agent.Agent, move entry: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.take_session() is .Some(session) {
+        let appended = try session.append_entry(move entry)
+        let last = last_entry(session)
+        this.session = .Some(move session)
+        appended?
+        let event = typo.json.object()
+        event.put("type", "entry_appended")
+        event.put("entry", move last)
+        sink.emit(move event)?
+    }
+}
+
+/// The session, taken out so that it can be changed. The caller puts it back.
+priv fn Agent.take_session(mut this: typo.agent.Agent) -> Option<typo.session.Session> {
+    std.mem.replace(mut this.session, Option.None)
+}
+
+priv fn last_entry(session: typo.session.Session) -> typo.json.Value {
+    session.transcript[session.transcript.len() - 1].clone()
+}
+
+/// Applies each tool's `prepareArguments` shim to the assistant tool call in place.
+/// Pi shares the raw argument object between the persisted history, the events and
+/// the tool preparer, so an in-place normalization (currently only `edit`) is
+/// visible to later turns and boundary events.
+priv fn Agent.prepare_history_arguments(this: typo.agent.Agent, mut assistant: typo.json.Value) needs { typo.Sys } {
+    if !assistant.has_key("content") { return }
+    assistant.edit("content") { mut content =>
+        for i in 0..content.len() {
+            if !content.idx(i).at("type").is("toolCall") { continue }
+            let name = content.idx(i).at("name").as_str() ?? ""
+            // Extensions and MCP servers may shadow a built-in name; Pi then uses
+            // the registered tool's own `prepareArguments`, not the built-in shim.
+            if this.extensions.contains(name) || this.mcp.contains(name) { continue }
+            if !this.declares(name) { continue }
+            content.edit_at(i) { mut block =>
+                block.edit("arguments") { mut arguments => typo.tool_arguments.prepare_history(name, mut arguments) }
+            }
+        }
+    }
+}
+
+/// Whether the model's tool list has a tool of this name.
+priv fn Agent.declares(this: typo.agent.Agent, name: str) -> bool {
+    has_function(this.definitions, name)
+}
+
+priv fn has_function(definitions: typo.json.Value, name: str) -> bool {
+    for tool in definitions.members() {
+        if tool.at("function").at("name").is(name) { return true }
+    }
+    false
+}
+
+/// Why Freehand mode or the active agent's `tools` list bars a tool. Every
+/// way of running a tool must ask.
+priv fn Agent.mode_refusal(this: typo.agent.Agent, name: str) -> Option<str> {
+    if this.freehand.enabled {
+        if name == "bash" || name == "powershell" { return .None }
+        return .Some("Tool \"$name\" is disabled in Freehand mode (only the shell tool is available).")
+    }
+    let .Some(mode) = this.active_agent else { return .None }
+    let .Some(allowed) = mode.tools else { return .None }
+    if allowed.contains(name) { return .None }
+    .Some("Tool \"$name\" is not enabled for active agent `${mode.name}` (allowed: ${std.text.join(allowed.clone(), ", ")}).")
+}
+
+priv fn text_content(text: str) -> typo.json.Value {
+    let part = typo.json.object()
+    part.put("type", "text")
+    part.put("text", text.clone())
+    let parts: Vec<typo.json.Value> = [move part]
+    typo.json.Value.Array(move parts)
+}
+
+/// `{isError, content: [text], details}`.
+priv fn text_result(is_error: bool, text: str, move details: typo.json.Value) -> typo.json.Value {
+    let result = typo.json.object()
+    result.put("isError", is_error)
+    result.put("content", text_content(text))
+    result.put("details", move details)
+    result
+}
+
+/// Run a call through the parallel batch, which owns the nested call bookkeeping.
+priv fn Agent.batch_one(mut this: typo.agent.Agent, call: typo.json.Value, arguments: typo.json.Value, sink: typo.events.Events, unscheduled: str, missing: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let one = call.clone()
+    let dumped = arguments.dump()
+    one.edit("function") { mut function => function.put("arguments", dumped.clone()) }
+    let list: Vec<typo.json.Value> = [move one]
+    let calls = typo.json.Value.Array(move list)
+    let .Some(outcomes) = this.parallel_tool_batch(calls, "", sink, true)? else { fail typo.Error.new(unscheduled.clone()) }
+    let last = (try outcomes.pop()).ok()
+    let .Some((result, is_error)) = move last else { fail typo.Error.new(missing.clone()) }
+    if is_error { result.put("isError", true) }
+    result
+}
+
+priv fn Agent.dispatch_tool(mut this: typo.agent.Agent, call: typo.json.Value, name: str, move arguments: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if sink.cancel.aborted() { fail typo.Error.new("Request aborted") }
+    if this.mode_refusal(name) is .Some(refusal) { fail typo.Error.new(refusal.clone()) }
+    if !this.declares(name) { fail typo.Error.new("Tool $name not found") }
+    if typo.hot_reload.is_harness_tool(name) {
+        if name == "save_capability" { return this.execute_save_capability(move arguments, sink)? }
+        if name == "reload_harness" { return this.execute_reload_harness(move arguments, sink)? }
+        fail typo.Error.new("Unknown harness tool $name")
+    }
+    if name == typo.deferred_tools.NAME {
+        return this.load_deferred_tools(arguments)?
+    }
+    if typo.freepi.fusion.is_plan_tool(name) && this.virtual_fusion() && this.declares_hosted(name) {
+        return typo.freepi.fusion.result()
+    }
+    if name == typo.freepi.skill_lookup.NAME && this.has_guide_tool() {
+        return this.find_guide(call, arguments, sink)?
+    }
+    if name == typo.skills.SEARCH_TOOL_NAME {
+        let query = arguments.at("query").as_str() ?? ""
+        let limit = arguments.at("limit").as_u64() ?? 8u64
+        let text = this.prompt_resources.skills.search(query, limit)
+        return text_result(false, text, typo.json.object())
+    }
+    if name == typo.background_shells.TOOL_NAME {
+        return typo.background_shells.execute_tool(arguments, this.settings.shell, sink.cancel)?
+    }
+    if typo.tasks_loop.is_tasks_loop_tool(name) {
+        return this.execute_tasks_loop_tool(name, move arguments)?
+    }
+    if typo.workflows.is_workflow_tool(name) {
+        return this.execute_workflow_tool(name, move arguments, sink)?
+    }
+    if typo.decision.is_decision_tool(name) {
+        return typo.decision.execute_tool(arguments, this.settings.default_classifier_model.clone(), this.prompt_resources.providers, sink.cancel)?
+    }
+    if name == "delegate_external_agent" && this.declares_hosted(name) {
+        if !this.interactive_prompt_available || !this.prompt_resources.trusted {
+            fail typo.Error.new("External agents require a trusted project and a local interactive session.")
+        }
+        let registry = typo.harness.HarnessRegistry.load(this.settings.shell.cwd, typo.resources.agent_dir()?, this.prompt_resources.project_files_trusted)
+        let input = typo.freepi.external.prepare(arguments, this.settings.shell.cwd, registry)?
+        if this.check_tool_permission("subagent", input, sink.cancel, Option.None, false)? is .Some(reason) {
+            fail typo.Error.new(reason.clone())
+        }
+        let task = typo.interactive.strip_ansi_and_controls(input.at("task").as_str() ?? "", true)
+        let title = "Delegate to ${input.at("harness").as_str() ?? ""} using its local account?"
+        // The question above did not come up: say it in this one.
+        for sentence in std.mem.take(mut this.unasked_notice) {
+            title = "$title $sentence"
+        }
+        let folder = input.at("cwd").as_str() ?? "Current project"
+        let details = "$folder\n$task"
+        let choice = typo.session_picker.select_dialog_with_message(title, .Some(typo.interactive.strip_ansi_and_controls(details, true)), ["Cancel", "Delegate"], Option.None, false)?
+        if !(choice is .Some(chosen) && chosen == "Delegate") {
+            fail typo.Error.new("External agent cancelled.")
+        }
+        let delegated = call.clone()
+        delegated.edit("function") { mut function => function.put("name", "subagent") }
+        return this.dispatch_tool(delegated, "subagent", move input, sink)?
+    }
+    if typo.subagent.is_subagent_tool(name) {
+        return this.batch_one(call, arguments, sink, "Subagent tool could not schedule", "Missing subagent tool result")?
+    }
+    for tool in this.native_tools {
+        if tool.name != name { continue }
+        let validated = typo.tool_arguments.validate(name, move arguments, tool.parameters)?
+        let output = call_native_tool(tool.handler, move validated)?
+        return text_result(false, output, typo.json.object())
+    }
+    if name == "codemode" && this.mcp.codemode {
+        return this.batch_one(call, arguments, sink, "Code Mode could not schedule a script", "Missing Code Mode result")?
+    }
+    if this.extensions.contains(name) {
+        // Run through the batch so `ctx.executeTool()` calls are scheduled by the loop
+        // that owns the nested call bookkeeping.
+        return this.batch_one(call, arguments, sink, "Tool $name could not be scheduled", "Missing extension tool result")?
+    }
+    if this.extensions.registered.contains(name) {
+        fail typo.Error.new("Tool $name not found")
+    }
+    if this.mcp.can_search(name) {
+        return this.search_tools(move arguments, sink)?
+    }
+    if this.mcp.is_resource_tool(name) {
+        let next = this.mcp.wait_for_all(this.definitions, sink.cancel)
+        this.apply_mcp_changes(move next, sink)?
+    }
+    if this.mcp.contains(name) {
+        let commands = this.extensions.commands.clone()
+        let context: Option<typo.json.Value> = Option.None
+        if this.extensions.listens("tool_execution_update") {
+            context = .Some(this.lifecycle_context(mcp_update_event(call, name, arguments, typo.json.Value.Null), sink)?)
+        }
+        let lost: Option<typo.Error> = Option.None
+        let answer = this.mcp.call(name, arguments.clone(), sink.cancel, { move partial =>
+            let event = mcp_update_event(call, name, arguments, move partial)
+            if context is .Some(known) && !sink.cancel.aborted() {
+                let ignored: Option<typo.Error> = Option.None
+                let _ = try commands.lifecycle(event, known.clone(), sink.cancel, { move update => latch(mut ignored, try sink.emit(move update)) })
+            }
+            latch(mut lost, try sink.emit(move event))
+        })?
+        raise(move lost)?
+        return answer
+    }
+    if name == "bash" || name == "powershell" {
+        return this.run_shell_tool(call, name, move arguments, sink)?
+    }
+    this.execute_builtin(call.at("id").as_str(), name, move arguments, sink.cancel)?
+}
+
+priv fn mcp_update_event(call: typo.json.Value, name: str, arguments: typo.json.Value, move partial: typo.json.Value) -> typo.json.Value {
+    let event = tool_update_event(call.at("id").value(), name, arguments.clone())
+    event.put("partialResult", move partial)
+    event
+}
+
+priv fn tool_update_event(move id: typo.json.Value, name: str, move arguments: typo.json.Value) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", "tool_execution_update")
+    event.put("toolCallId", move id)
+    event.put("toolName", name.clone())
+    event.put("args", move arguments)
+    event
+}
+
+/// Whether the selected model is FreePi's fusion router.
+priv fn Agent.virtual_fusion(this: typo.agent.Agent) -> bool needs { typo.Sys } {
+    let .Some(c) = this.connection else { return false }
+    c.descriptor.at("api").is("pi-virtual") && typo.freepi.fusion.is_model(c.provider, c.model)
+}
+
+priv fn Agent.declares_hosted(this: typo.agent.Agent, name: str) -> bool needs { typo.Sys } {
+    for d in this.definitions.members() {
+        if d.at("function").at("name").is(name) && typo.freepi.tools.hosted(d) { return true }
+    }
+    false
+}
+
+pub fn Agent.has_extensions(this: typo.agent.Agent) -> bool {
+    this.extensions.has_host()
+}
 
 /// Write down a cancelled goal the model has not heard of, so that quitting or going
 /// back in the conversation does not bring its tasks back.
-pub fn Agent.save_cancelled_goal(mut this: typo.agent.Agent) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Add tools to the list the model gets from its next request.
+priv fn Agent.declare_tools(mut this: typo.agent.Agent, added: Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    let next = this.definitions.clone()
+    for def in added {
+        let _ = next.push(def.clone())
+    }
+    let prompt = this.messages.idx(0).at("content").as_str() ?? ""
+    this.estimate.replace_system(prompt, this.definitions, prompt, next)
+    this.definitions = move next
+    this.extensions.update_tools(this.definitions)?
+}
+
+/// Write down a cancelled goal the model has not heard of, so that quitting or going
+/// back in the conversation does not bring its tasks back.
+pub fn Agent.save_cancelled_goal(mut this: typo.agent.Agent) needs { typo.Sys } fails { typo.Error } {
+    let snapshot = this.todos.with { mut list => list.to_json() }
+    if !snapshot.at("cancelledGoal").is_null() {
+        if this.take_session() is .Some(session) {
+            let saved = try session.append_custom(typo.tasks_loop.TODO_CUSTOM_TYPE, move snapshot)
+            this.session = .Some(move session)
+            saved?
+        }
+    }
+}
 
 /// Execute a validated workflow DAG using this Agent's `SubagentManager`.
-pub fn Agent.run_workflow_spec(this: typo.agent.Agent, spec: typo.workflows.WorkflowSpec, inputs: std.BTreeMap<str, str>, move resume_run_id: Option<str>, cancel: typo.provider.Cancellation) -> typo.workflows.WorkflowRun needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.authorize_hot_reload(mut this: typo.agent.Agent, action_label: str, is_binary_exec: bool, reason: str, record_window: bool, move detail: Option<str>, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    match this.settings.hot_reload_policy {
+        .Deny => {
+            fail typo.Error.new("$action_label is disabled (`hotReloadPolicy: deny`). Ask the user to switch Hot reload policy to `ask` or `auto` in `/settings` (or pass `--hot-reload-policy ask|auto`).")
+        }
+        .Auto => {
+            if is_binary_exec && !this.settings.allow_self_binary_exec {
+                fail typo.Error.new("Autonomous binary `exec` hot-reload is disabled under `hotReloadPolicy: auto`. Enable `allowSelfBinaryExec: true` in settings.json (or pass `--allow-self-exec`), or use `mode: \"resources\"` for in-process reloads.")
+            }
+            if record_window {
+                let _ = this.reload_window.try_record(this.settings.hot_reload_max_per_window)?
+            }
+        }
+        .Ask => {
+            let approved = if is_binary_exec { this.session_hot_exec_approved } else { this.session_hot_reload_approved }
+            if approved { return }
+            if !this.interactive_prompt_available {
+                fail typo.Error.new("$action_label requires user approval under `hotReloadPolicy: ask`, but no interactive terminal is attached. Re-run with `--hot-reload-policy auto` (or `TYPO_HOT_RELOAD_POLICY=auto`) for autonomous operation.")
+            }
+            let running = this.subagents.running_count()
+            let sub_note = if running > 0u64 {
+                let plural = if running == 1u64 { "" } else { "s" }
+                " ($running running subagent$plural will survive)"
+            } else { "" }
+            // The reason is the model's text: one short line of the question.
+            let line = one_line(reason)
+            let clipped = clip_chars(line, 200u64)
+            let title = "$action_label: $clipped$sub_note"
+            let choices: Vec<str> = ["Allow once", "Allow for this session", "Deny"]
+            typo.sound.play_attention(typo.sound.Cue.Success)
+            // A tool approval dialog: a typed-ahead Enter is not an answer.
+            let choice = typo.session_picker.approval_dialog(title, Option.None, detail ?? "", choices.clone(), 2u64, { => cancel.aborted() }, .Some(this.reply_cancel.clone()))?
+            if choice is .Some(c) && c == choices[0] { return }
+            if choice is .Some(c) && c == choices[1] {
+                if is_binary_exec { this.session_hot_exec_approved = true }
+                else { this.session_hot_reload_approved = true }
+                return
+            }
+            this.pause_goal_for_deny()
+            fail typo.Error.new("User denied $action_label.")
+        }
+    }
+}
 
-pub fn Agent.unasked_in_workflow(this: typo.agent.Agent, spec: typo.workflows.WorkflowSpec) -> Vec<str> needs { typo.Sys } { typo.todo() }
+/// `split_whitespace().join(" ")`.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        let space = (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+        if space { gap = true }
+        else {
+            if gap && !out.is_empty() { out.push(" ") }
+            gap = false
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// The first `limit` characters and `…`, or the whole text when it has no more.
+priv fn clip_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == limit {
+            out.push("…")
+            return out
+        }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out
+}
+
+/// `load_tools`: find the optional tools that match a description and add them to the tool list
+/// from the next model call.
+priv fn Agent.load_deferred_tools(mut this: typo.agent.Agent, arguments: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let query = (arguments.at("query").as_str() ?? "").trim()
+    if query.is_empty() { fail typo.Error.new("load_tools needs a `query`") }
+    let every = typo.hot_reload.harness_tool_definitions()
+    for def in typo.tasks_loop.tool_definitions() { every.push(def.clone()) }
+    for def in typo.workflows.tool_definitions() { every.push(def.clone()) }
+    every.push(typo.decision.tool_definition())
+    let candidates: Vec<typo.json.Value> = []
+    for def in every {
+        let .Some(name) = def.at("function").at("name").as_str() else { continue }
+        if typo.deferred_tools.is_deferred(name) && !this.args.exclude_tools.contains(name) && !this.declares(name) {
+            candidates.push(def.clone())
+        }
+    }
+    let chosen: Vec<typo.json.Value> = []
+    for i in typo.deferred_tools.search(query, candidates) { chosen.push(candidates[i].clone()) }
+    let text = if chosen.is_empty() {
+        if candidates.is_empty() {
+            "Every optional tool is already loaded."
+        } else {
+            "No match for `$query`. Not loaded yet:\n${describe_tools(candidates)}"
+        }
+    } else {
+        this.declare_tools(chosen)?
+        let count = chosen.len()
+        let plural = if count == 1u64 { "" } else { "s" }
+        let them = if count == 1u64 { "it" } else { "them" }
+        "Loaded $count tool$plural; call $them from your next message:\n${describe_tools(chosen)}"
+    }
+    text_result(false, text, typo.json.object())
+}
+
+priv fn describe_tools(defs: Vec<typo.json.Value>) -> str {
+    let lines: Vec<str> = []
+    for def in defs { lines.push(typo.deferred_tools.describe(def)) }
+    std.text.join(lines, "\n")
+}
+
+priv fn Agent.execute_workflow_tool(mut this: typo.agent.Agent, name: str, move arguments: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let agent_dir = typo.resources.agent_dir()?
+    let cwd = this.settings.shell.cwd.clone()
+    let trusted = this.prompt_resources.trusted
+    if name == "workflow_save" {
+        let r#scope = arguments.at("scope").as_str() ?? "global"
+        if r#scope == "project" && !trusted {
+            fail typo.Error.new("Cannot save a project-scoped workflow in an untrusted project (run /trust or save with scope=\"global\").")
+        }
+        let spec = typo.workflows.WorkflowSpec.from_json(arguments)?
+        let path = typo.workflows.save_workflow(spec, r#scope, agent_dir, cwd)?
+        let text = "Saved workflow `${spec.name}` (${r#scope}) to $path\n${spec.format_summary()}"
+        let details = typo.json.object()
+        details.put("name", spec.name.clone())
+        details.put("path", path.clone())
+        details.put("scope", r#scope.clone())
+        return text_result(false, text, move details)
+    }
+    if name == "workflow_list" {
+        let items = typo.workflows.list_workflows(agent_dir, cwd, trusted)
+        let text = if items.is_empty() {
+            "No saved workflows found. Use `workflow_save` to create one."
+        } else {
+            let lines: Vec<str> = []
+            for w in items { lines.push("[${w.r#scope}] ${w.spec.format_summary()}") }
+            std.text.join(lines, "\n\n")
+        }
+        let details = typo.json.object()
+        details.put("count", items.len())
+        return text_result(false, text, move details)
+    }
+    if name == "workflow_run" {
+        let wf_name = (arguments.at("name").as_str() ?? "").trim()
+        if wf_name.is_empty() { fail typo.Error.new("workflow_run requires `name`") }
+        let saved = typo.workflows.load_workflow(wf_name, agent_dir, cwd, trusted)?
+        let inputs: std.BTreeMap<str, str> = std.BTreeMap.new()
+        if arguments.at("inputs").is_object() {
+            let given = arguments.at("inputs").value()
+            for k in given.keys() {
+                if given.at(k).as_str() is .Some(s) {
+                    inputs.insert(k.clone(), s.clone())
+                } else if !given.at(k).is_null() {
+                    inputs.insert(k.clone(), given.at(k).dump())
+                }
+            }
+        }
+        let resume = non_blank(arguments.at("resumeRunId").as_str())
+        this.tell_unasked(sink)
+        let run = this.run_workflow_spec(saved.spec, inputs, move resume, sink.cancel)?
+        let text = run.format_report()
+        for s in run.steps {
+            if !s.output.is_empty() {
+                text.push("\n\n### Step `${s.id}` (${s.status})\n${s.output}")
+            }
+        }
+        return text_result(run.status != "completed", text, run.to_json())
+    }
+    if name == "workflow_status" {
+        if non_blank(arguments.at("runId").as_str()) is .Some(run_id) {
+            let run = typo.workflows.load_run(agent_dir, run_id)?
+            let text = run.format_report()
+            for s in run.steps {
+                if !s.output.is_empty() {
+                    text.push("\n\n### Step `${s.id}`\n${s.output}")
+                }
+            }
+            return text_result(false, text, run.to_json())
+        }
+        let limit = std.num.clamp(arguments.at("limit").as_u64() ?? 10u64, 1u64, 50u64)
+        let runs = typo.workflows.list_runs(agent_dir, limit)
+        let text = if runs.is_empty() {
+            "No workflow runs recorded yet."
+        } else {
+            let lines: Vec<str> = []
+            for run in runs { lines.push(run.format_report()) }
+            std.text.join(lines, "\n\n")
+        }
+        let details = typo.json.object()
+        details.put("count", runs.len())
+        return text_result(false, text, move details)
+    }
+    fail typo.Error.new("Unknown workflow tool: $name")
+}
+
+/// The text trimmed, or nothing when it is blank.
+priv fn non_blank(move text: Option<str>) -> Option<str> {
+    let .Some(s) = text else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+/// Execute a validated workflow DAG using this Agent's `SubagentManager`.
+pub fn Agent.run_workflow_spec(this: typo.agent.Agent, spec: typo.workflows.WorkflowSpec, inputs: std.BTreeMap<str, str>, move resume_run_id: Option<str>, cancel: typo.provider.Cancellation) -> typo.workflows.WorkflowRun needs { typo.Sys } fails { typo.Error } {
+    let agent_dir = typo.resources.agent_dir()?
+    this.sync_delegation_policy()
+    let parent_tools = this.active_parent_tool_names()
+    let inherited = this.inherited_provider()?
+    typo.workflows.execute_workflow(spec, inputs, move resume_run_id, agent_dir, this.subagents, this.prompt_resources.agents, parent_tools, inherited, cancel)?
+}
+
+priv fn Agent.execute_tasks_loop_tool(mut this: typo.agent.Agent, name: str, move arguments: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let now_ms = typo.session.millis()
+    let text = ""
+    if name == "todo" {
+        let ran: Result<(str, bool, typo.json.Value), typo.Error> = this.todos.with { mut list =>
+            match move (try list.execute(arguments)) {
+                .Ok((summary, mutated)) => .Ok((summary.clone(), mutated, list.to_json()))
+                .Err(e) => .Err(move e)
+            }
+        }
+        let (summary, mutated, snapshot) = match move ran {
+            .Ok(done) => move done
+            .Err(e) => { fail typo.Error.of(e.kind.clone(), e.message.clone()) }
+        }
+        if mutated {
+            if this.take_session() is .Some(session) {
+                let _ = try session.append_custom(typo.tasks_loop.TODO_CUSTOM_TYPE, move snapshot)
+                this.session = .Some(move session)
+            }
+        }
+        text = move summary
+    } else if name == "cron_create" {
+        let .Some(schedule) = arguments.at("schedule").as_str() else { fail typo.Error.new("cron_create requires `schedule`") }
+        let .Some(prompt) = arguments.at("prompt").as_str() else { fail typo.Error.new("cron_create requires `prompt`") }
+        let label = arguments.at("name").as_str()
+        let max_runs = arguments.at("max_runs").as_u64()
+        let made: Result<typo.tasks_loop.CronJob, typo.Error> = this.crons.with { mut crons => try crons.create(schedule, prompt, label.clone(), max_runs, now_ms) }
+        let job = match move made {
+            .Ok(j) => move j
+            .Err(e) => { fail typo.Error.of(e.kind.clone(), e.message.clone()) }
+        }
+        text = "Scheduled ${job.id} [${job.schedule_raw}] (next ${typo.automation.relative(job.next_fire_ms, now_ms)}): ${job.prompt}"
+    } else if name == "cron_list" {
+        text = this.crons.with { mut crons => crons.format_list(now_ms) }
+    } else if name == "cron_update" {
+        let .Some(id) = arguments.at("id").as_str() else { fail typo.Error.new("cron_update requires `id`") }
+        let made: Result<typo.tasks_loop.CronJob, typo.Error> = this.crons.with { mut crons =>
+            try crons.update(id, arguments.at("schedule").as_str(), arguments.at("prompt").as_str(), arguments.at("enabled").as_bool(), arguments.at("max_runs").as_u64(), now_ms)
+        }
+        let job = match move made {
+            .Ok(j) => move j
+            .Err(e) => { fail typo.Error.of(e.kind.clone(), e.message.clone()) }
+        }
+        let state = if job.enabled { "active" } else { "paused" }
+        text = "Updated ${job.id} [${job.schedule_raw} · $state]: ${job.prompt}"
+    } else if name == "cron_delete" {
+        let .Some(id) = arguments.at("id").as_str() else { fail typo.Error.new("cron_delete requires `id`") }
+        let deleted: Result<u64, typo.Error> = this.crons.with { mut crons => try crons.delete(id) }
+        let removed = match move deleted {
+            .Ok(n) => n
+            .Err(e) => { fail typo.Error.of(e.kind.clone(), e.message.clone()) }
+        }
+        text = "Deleted $removed scheduled job(s) (`$id`)."
+    } else if name == "scheduled_job" {
+        // A job reads project rules from its own folder, like an agent.
+        if arguments.at("cwd").as_str() is .Some(folder) && !folder.trim().is_empty() {
+            let _ = typo.subagent.work_folder(this.settings.shell.cwd, folder, this.prompt_resources.project_files_trusted)?
+        }
+        text = typo.automation.tool(arguments, this.settings.shell.cwd, this.permissions.mode.name())?
+    } else {
+        fail typo.Error.new("Unknown tasks/loop tool $name")
+    }
+    text_result(false, text, typo.json.object())
+}
+
+priv fn Agent.execute_save_capability(mut this: typo.agent.Agent, move arguments: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let kind = std.text.ascii_lower_str((arguments.at("kind").as_str() ?? "").trim())
+    let name = (arguments.at("name").as_str() ?? "").trim()
+    let r#scope = std.text.ascii_lower_str((arguments.at("scope").as_str() ?? "project").trim())
+    if this.settings.hot_reload_policy == typo.hot_reload.HotReloadPolicy.Deny {
+        this.authorize_hot_reload("Save capability ($kind `$name`)", false, "save_capability blocked by policy", false, Option.None, sink.cancel)?
+    } else if r#scope == "user" || r#scope == "global" || kind == "plugin" || kind == "extension" {
+        this.authorize_hot_reload("Save ${r#scope} $kind `$name`", false, "writes executable/global capability `$name`", false, Option.None, sink.cancel)?
+    }
+    let agent_dir = typo.resources.agent_dir()?
+    let written = try typo.hot_reload.write_capability(arguments, this.settings.shell.cwd, agent_dir)
+    let saved = match move written {
+        .Ok(s) => move s
+        .Err(e) => { fail typo.Error.new("save_capability validation failed: ${e.message}\nInspect the parameters/frontmatter, fix the issue, and retry.") }
+    }
+    let summary = "Saved ${saved.kind} `${saved.name}` (${saved.r#scope} scope, ${saved.bytes} bytes) to ${saved.path}\n${saved.note}"
+    let details = typo.json.object()
+    details.put("kind", saved.kind.clone())
+    details.put("name", saved.name.clone())
+    details.put("scope", saved.r#scope.clone())
+    details.put("path", saved.path.clone())
+    details.put("bytes", saved.bytes)
+    details.put("note", saved.note.clone())
+    text_result(false, summary, move details)
+}
+
+priv fn Agent.execute_reload_harness(mut this: typo.agent.Agent, move arguments: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let mode = std.text.ascii_lower_str((arguments.at("mode").as_str() ?? "resources").trim())
+    let reason = non_blank(arguments.at("reason").as_str()) ?? "Harness hot-reload requested"
+    let surviving = this.subagents.running_count()
+    if mode == "resources" || mode.is_empty() {
+        return this.reload_resources(reason, surviving, sink)?
+    }
+    if mode == "exec" {
+        let target_bin = if non_blank(arguments.at("binary_path").as_str()) is .Some(raw) {
+            if raw.starts_with("/") { raw.clone() } else { std.path.join(this.settings.shell.cwd, raw) }
+        } else {
+            current_exe()?
+        }
+        // Ask about, check and run the same file, not a link that can change.
+        if (try std.sys.Fs.resolve(target_bin)) is .Ok(real) { target_bin = real.clone() }
+        let shown = "Binary: ${typo.interactive.strip_ansi_and_controls(target_bin, true)}"
+        this.authorize_hot_reload("Hot-reload binary (exec)", true, reason, true, .Some(move shown), sink.cancel)?
+        let verified = try typo.hot_reload.verify_binary(target_bin)
+        if verified is .Err(diag) {
+            let msg = "Binary pre-exec verification failed — keeping current harness running.\n${diag.message}\nInspect the build/error above, fix it, and retry `reload_harness`."
+            let details = typo.json.object()
+            details.put("mode", "exec")
+            details.put("reloaded", false)
+            details.put("binaryPath", target_bin.clone())
+            details.put("error", diag.message.clone())
+            details.put("survivingSubagents", surviving)
+            return text_result(true, msg, move details)
+        }
+        let .Ok(verified_version) = move verified else { fail typo.Error.new("unreachable") }
+        let continue_prompt = non_blank(arguments.at("continue_prompt").as_str())
+        this.pending_hot_reload = .Some(typo.hot_reload.HotReloadRequest {
+            reason: reason.clone(),
+            continue_prompt: move continue_prompt,
+            binary_path: .Some(target_bin.clone()),
+        })
+        let text = "Verified `$target_bin` ($verified_version). Performing in-place binary hot-reload ($reason); $surviving running subagent(s) will survive and reconnect."
+        let details = typo.json.object()
+        details.put("mode", "exec")
+        details.put("reloaded", true)
+        details.put("reason", reason.clone())
+        details.put("binaryPath", target_bin.clone())
+        details.put("verifiedVersion", verified_version.clone())
+        details.put("survivingSubagents", surviving)
+        return text_result(false, text, move details)
+    }
+    fail typo.Error.new("Invalid reload_harness mode `$mode` (expected `resources` or `exec`).")
+}
+
+/// `std::env::current_exe`.
+priv fn current_exe() -> str needs { typo.Sys } fails { typo.Error } {
+    match try std.os.self_path() {
+        .Ok(path) => move path
+        .Err(e) => { fail typo.Error.os(e.code) }
+    }
+}
+
+priv fn Agent.reload_resources(mut this: typo.agent.Agent, reason: str, surviving: u64, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    this.authorize_hot_reload("Hot-reload resources", false, reason, true, Option.None, sink.cancel)?
+    let args = this.args.clone()
+    if (try this.reload(args, sink)) is .Err(err) {
+        let msg = "Resource hot-reload failed: ${err.message}\nInspect any recently saved skill, plugin, agent, or prompt file for syntax/frontmatter errors, fix it, and call `reload_harness` again."
+        let details = typo.json.object()
+        details.put("mode", "resources")
+        details.put("reloaded", false)
+        details.put("error", err.message.clone())
+        details.put("survivingSubagents", surviving)
+        return text_result(true, msg, move details)
+    }
+    let diagnostics = typo.json.Value.Array([])
+    for d in this.prompt_resources.skills.diagnostics() {
+        let _ = diagnostics.push(diagnostic("skill", d.path, d.message))
+    }
+    for (path, msg) in this.prompt_resources.templates.diagnostics {
+        let _ = diagnostics.push(diagnostic("prompt", path, msg))
+    }
+    for (path, msg) in this.prompt_resources.agents.diagnostics {
+        let _ = diagnostics.push(diagnostic("agent", path, msg))
+    }
+    for missing in this.missing_extensions {
+        let _ = diagnostics.push(diagnostic("extension", missing, "Extension path not found"))
+    }
+    if !this.prompt_resources.trusted {
+        let _ = diagnostics.push(diagnostic("trust", this.settings.shell.cwd, "Workspace is not trusted; project-local `.pi/` extensions, skills, and agents will not load until trusted."))
+    }
+    let skills_n = this.prompt_resources.skills.commands.len()
+    let agents_n = this.prompt_resources.agents.modes.len()
+    let prompts_n = this.prompt_resources.templates.commands.len()
+    let exts_n = this.prompt_resources.extension_sources.len()
+    let diag_n = diagnostics.len()
+    let text = "Reloaded resources ($reason): $skills_n skill(s), $agents_n agent(s), $prompts_n prompt(s), $exts_n extension(s), $surviving surviving subagent(s)."
+    if diag_n > 0u64 {
+        text.push("\nDiagnostics ($diag_n):\n")
+        for d in diagnostics.members() {
+            text.push("- [${d.at("source").as_str() ?? "info"}] ${d.at("path").as_str() ?? ""}: ${d.at("message").as_str() ?? ""}\n")
+        }
+    }
+    let details = typo.json.object()
+    details.put("mode", "resources")
+    details.put("reloaded", true)
+    details.put("reason", reason.clone())
+    details.put("skills", skills_n)
+    details.put("agents", agents_n)
+    details.put("prompts", prompts_n)
+    details.put("extensions", exts_n)
+    details.put("survivingSubagents", surviving)
+    details.put("diagnostics", move diagnostics)
+    text_result(false, text, move details)
+}
+
+priv fn diagnostic(source: str, path: str, message: str) -> typo.json.Value {
+    let d = typo.json.object()
+    d.put("source", source.clone())
+    d.put("path", path.clone())
+    d.put("message", message.clone())
+    d
+}
+
+priv fn Agent.run_shell_tool(this: typo.agent.Agent, call: typo.json.Value, name: str, move arguments: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let source = call.at("function").at("arguments").as_str() ?? "{}"
+    let parsed = try typo.json.parse(source)
+    let original_args = match move parsed { .Ok(v) => move v, .Err(_) => typo.json.object() }
+    let newest_only = this.extensions.listens("tool_execution_update")
+    this.stream_shell_tool(name, move arguments, sink.cancel, newest_only, { move partial =>
+        let event = tool_update_event(call.at("id").value(), name, original_args.clone())
+        event.put("partialResult", move partial)
+        try this.emit_lifecycle(move event, sink)
+    })?
+}
+
+/// A shell command that runs on its own thread while this one delivers its output.
+pub struct ShellStreamJob {
+    powershell: bool
+    shell: typo.shell.Settings
+    command: str
+    timeout: Option<f64>
+    cancel: typo.provider.Cancellation
+    updates: typo.world.ChanJsonValue
+    result: typo.world.ChanResultTypoJsonValueTypoError
+}
+
+pub fn run_shell_stream(move job: typo.agent.ShellStreamJob) needs { typo.Sys } {
+    let updates = job.updates
+    let result = try typo.shell.tool_with_output_updates(job.powershell, job.shell, job.command, job.timeout, job.cancel, { move partial => let _ = updates.send(move partial) })
+    let _ = job.result.send(move result)
+    updates.close()
+}
+
+priv fn delivered(move result: Result<(), typo.Error>) fails { typo.Error } {
+    if move result is .Err(e) { fail typo.Error.of(e.kind.clone(), e.message.clone()) }
+}
+
+priv fn Agent.stream_shell_tool(this: typo.agent.Agent, name: str, move arguments: typo.json.Value, cancel: typo.provider.Cancellation, newest_only: bool, update: (move typo.json.Value) -> Result<(), typo.Error> from { update }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let args = typo.tools.validate(name, move arguments)?
+    let connection = this.selected()?
+    let shell = this.contextual_shell(connection)
+    if args.at("background").as_bool() == .Some(true) {
+        return typo.tools.execute_prepared(name, args, cancel, connection.descriptor, this.settings.resize_images, shell, Option.None)?
+    }
+    let .Some(command) = args.at("command").as_str() else { fail typo.Error.new("Expected string field command") }
+    let timeout = args.at("timeout").as_f64()
+    let empty = typo.json.object()
+    empty.put("content", typo.json.Value.Array([]))
+    delivered(update(move empty))?
+    let updates = typo.world.ChanJsonValue.new()
+    let result = typo.world.ChanResultTypoJsonValueTypoError.new()
+    let worker = typo.rt.spawn(typo.jobs.Job.AgentShell(typo.agent.ShellStreamJob {
+        powershell: name == "powershell",
+        shell: move shell,
+        command: move command,
+        timeout,
+        cancel: cancel.clone(),
+        updates,
+        result,
+    }))
+    // The worker is waited for on every way out, as a scoped thread is.
+    defer worker.join()
+    while updates.recv() is .Some(first) {
+        let partial = first.clone()
+        // Partials that queued behind a slow handler: only the newest counts.
+        while newest_only {
+            let queued = updates.try_recv()
+            let .Ok(newer) = move queued else { break }
+            partial = move newer
+        }
+        delivered(update(move partial))?
+    }
+    let .Some(done) = result.recv() else { fail typo.Error.new("Shell worker exited without a result") }
+    match move done {
+        .Ok(value) => move value
+        .Err(error) => { fail typo.Error.new(error.message.clone()) }
+    }
+}
+
+priv fn Agent.emit_shell_start(call: typo.json.Value, name: str, args: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let event = tool_update_event(call.at("id").value(), name, args.clone())
+    let partial = typo.json.object()
+    partial.put("content", typo.json.Value.Array([]))
+    event.put("partialResult", move partial)
+    sink.emit(move event)?
+}
+
+priv fn Agent.with_tool_hooks(mut this: typo.agent.Agent, move call: typo.agent.ToolInvocation, move arguments: typo.json.Value, cancel: typo.provider.Cancellation, sink: typo.events.Events, execute: (mut typo.agent.Agent, move typo.json.Value) -> Result<typo.json.Value, typo.Error> from { execute }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let result = this.run_tool_with_hooks(move call, move arguments, cancel, sink, execute)?
+    this.normalize_tool_payload(mut result)?
+    result
+}
+
+priv fn Agent.normalize_tool_payload(this: typo.agent.Agent, mut result: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    // Whatever a tool printed, a vault secret in it is replaced before the model sees it.
+    let whole: Option<str> = match result.at("content").as_str() {
+        .Some(text) => typo.secret_command.redact(text)
+        .None => Option.None
+    }
+    if whole is .Some(text) {
+        result.put("content", text.clone())
+    } else {
+        for index in 0..result.at("content").len() {
+            if !result.at("content").idx(index).at("type").is("text") { continue }
+            let found = result.at("content").idx(index).at("text").as_str()
+            let .Some(text) = move found else { continue }
+            let .Some(redacted) = typo.secret_command.redact(text) else { continue }
+            result.edit("content") { mut content => content.edit_at(index) { mut block => block.put("text", redacted.clone()) } }
+        }
+    }
+    let has_image = false
+    for block in result.at("content").members() {
+        if block.at("type").is("image") { has_image = true }
+    }
+    if has_image {
+        let limits = typo.json.Value.Null
+        if this.connection is .Some(connection) {
+            let branch: Vec<typo.json.Value> = if this.session is .Some(session) { session.branch_entries() } else { [] }
+            let routed = typo.context.routed_model(connection.descriptor, move branch, this.prompt_resources.providers)
+            limits = match move routed {
+                .Some(model) => model.at("inputLimits").at("images").at("resize").value()
+                .None => connection.descriptor.at("inputLimits").at("images").at("resize").value()
+            }
+        }
+        let resize = this.settings.resize_images
+        result.edit("content") { mut content => typo.image.normalize_tool_result_images(mut content, limits, resize) }
+    }
+}
+
+priv fn Agent.run_tool_with_hooks(mut this: typo.agent.Agent, move call: typo.agent.ToolInvocation, move arguments: typo.json.Value, cancel: typo.provider.Cancellation, sink: typo.events.Events, execute: (mut typo.agent.Agent, move typo.json.Value) -> Result<typo.json.Value, typo.Error> from { execute }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let prepared = this.prepare_tool_call(move call, move arguments, cancel, sink)?
+    match move prepared {
+        .Blocked(result) => move result
+        .Ready { input, result_event } => {
+            let outcome = execute(mut this, move input)
+            this.finalize_tool_call(move outcome, move result_event, cancel, sink)?
+        }
+    }
+}
+
+priv fn Agent.tool_room_trust(this: typo.agent.Agent, name: str) -> Option<typo.freepi.room_policy.RoomTrust> needs { typo.Sys } {
+    let stored: Option<typo.freepi.room_policy.RoomTrust> = if this.session is .Some(session) {
+        typo.freepi.room_policy.trust_for_session(session)
+    } else {
+        Option.None
+    }
+    let connected: Option<typo.freepi.room_policy.RoomTrust> = if name == typo.freepi.skill_lookup.NAME {
+        typo.freepi.rooms.connected_trust()
+    } else {
+        Option.None
+    }
+    typo.freepi.room_policy.trust_for_tool(name, stored, connected)
+}
+
+/// Sets `key` from the first value there is, when the call left it empty.
+priv fn fill(mut args: typo.json.Value, key: str, first: Option<str>, second: Option<str>) {
+    if !args.at(key).is_null() { return }
+    if first is .Some(v) {
+        args.put(key, v.clone())
+    } else if second is .Some(v) {
+        args.put(key, v.clone())
+    }
+}
+
+priv fn string_array(items: Vec<str>) -> typo.json.Value {
+    typo.json.array(items.clone())
+}
+
+/// Fill in what a named agent file sets and the call left empty.
+priv fn Agent.apply_agent_mode(this: typo.agent.Agent, mut args: typo.json.Value) needs { typo.Sys } {
+    // Always strip untrusted internal routing fields before hydration.
+    let _ = args.remove("_trusted_coordinator_profile")
+    let _ = args.remove("_trusted_leaf_specialist")
+    let none: Option<str> = Option.None
+    if non_blank(args.at("agent").as_str()) is .Some(agent_name) && this.active_coordinator is .Some(coordinator) && coordinator.find_agent(agent_name) is .Some(spec) {
+        if args.at("role").is_null() || (args.at("role").as_str() ?? "").trim().is_empty() {
+            args.put("role", spec.name.clone())
+        }
+        if spec.delegate_coordinator is .Some(sub_coord_name) {
+            args.put("_trusted_coordinator_profile", sub_coord_name.clone())
+            if this.prompt_resources.coordinators.find(sub_coord_name) is .Some(sub_prof) {
+                fill(mut args, "provider", spec.provider, sub_prof.coordinator.provider)
+                fill(mut args, "model", spec.model, sub_prof.coordinator.model)
+                fill(mut args, "thinking", spec.thinking, sub_prof.coordinator.thinking)
+            }
+        } else {
+            args.put("_trusted_leaf_specialist", true)
+            fill(mut args, "provider", spec.provider, none)
+            fill(mut args, "model", spec.model, none)
+            fill(mut args, "thinking", spec.thinking, none)
+        }
+        // Monotonic security: never let the LLM weaken a read-only specialist.
+        if spec.read_only {
+            let _ = args.remove("mode")
+            args.put("read_only", true)
+        } else if args.at("mode").is_null() && args.at("read_only").is_null() {
+            args.put("read_only", false)
+        }
+        // Enforce configured specialist tool allowlist (intersect any LLM-requested tools).
+        let allowed = spec.effective_tools()
+        if args.at("tools").is_array() {
+            let narrowed = typo.json.Value.Array([])
+            for req in args.at("tools").members() {
+                if req.as_str() is .Some(t) && allowed.contains(t) {
+                    let _ = narrowed.push(t.clone())
+                }
+            }
+            args.put("tools", move narrowed)
+        } else {
+            args.put("tools", string_array(allowed))
+        }
+        if !spec.instructions.trim().is_empty() && args.at("task").as_str() is .Some(task) {
+            let hydrated = "<specialist_agent name=\"${spec.name}\">\n${spec.instructions.trim()}\n</specialist_agent>\n\n$task"
+            args.put("task", move hydrated)
+        }
+        return
+    }
+    if non_blank(args.at("agent").as_str()) is .Some(agent_name) && this.prompt_resources.agents.find(agent_name) is .Some(mode) {
+        if args.at("role").is_null() || (args.at("role").as_str() ?? "").trim().is_empty() {
+            args.put("role", mode.name.clone())
+        }
+        fill(mut args, "harness", mode.harness, none)
+        fill(mut args, "provider", mode.provider, none)
+        fill(mut args, "model", mode.model, none)
+        fill(mut args, "thinking", mode.thinking, none)
+        fill(mut args, "service_tier", mode.service_tier, none)
+        if args.at("mode").is_null() && args.at("read_only").is_null() && mode.read_only is .Some(ro) {
+            args.put("read_only", ro)
+        }
+        if args.at("tools").is_null() && mode.tools is .Some(tools) {
+            args.put("tools", string_array(tools))
+        }
+        if !mode.instructions.trim().is_empty() && args.at("task").as_str() is .Some(task) {
+            let hydrated = "<agent_mode name=\"${mode.name}\">\n${mode.instructions.trim()}\n</agent_mode>\n\n$task"
+            args.put("task", move hydrated)
+        }
+        // A named local mode takes precedence over built-in role defaults.
+        let _ = args.remove("agent")
+    }
+}
+
+/// What the external agents this call starts may do without asking, when this session
+/// asks or checks. One sentence per kind of agent.
+priv fn Agent.unasked_agents(mut this: typo.agent.Agent, tool_name: str, arguments: typo.json.Value) -> Vec<str> needs { typo.Sys } {
+    if tool_name == "subagent" {
+        this.sync_delegation_policy()
+        let args = typo.subagent.workflow.tidy(arguments)
+        this.apply_agent_mode(mut args)
+        let said: Vec<str> = []
+        if this.subagents.unasked_sentence(args, this.active_parent_tool_names()) is .Some(s) { said.push(s.clone()) }
+        return said
+    }
+    if tool_name == "workflow_run" {
+        let .Some(name) = arguments.at("name").as_str() else { return [] }
+        let dir = try typo.resources.agent_dir()
+        let .Ok(agent_dir) = move dir else { return [] }
+        let saved = try typo.workflows.load_workflow(name.trim(), agent_dir, this.settings.shell.cwd, this.prompt_resources.trusted)
+        let .Ok(found) = move saved else { return [] }
+        return this.unasked_in_workflow(found.spec)
+    }
+    []
+}
+
+pub fn Agent.unasked_in_workflow(this: typo.agent.Agent, spec: typo.workflows.WorkflowSpec) -> Vec<str> needs { typo.Sys } {
+    this.sync_delegation_policy()
+    let tools = this.active_parent_tool_names()
+    let said: Vec<str> = []
+    for step in spec.steps {
+        let args = typo.workflows.step_arguments(step, "", this.prompt_resources.agents)
+        if this.subagents.unasked_sentence(args, tools) is .Some(s) { said.push(s.clone()) }
+    }
+    said.sort_unstable()
+    said.dedup()
+    said
+}
 
 /// Run the configured hooks for an event. Their non-blocking messages are shown to the user.
-pub fn Agent.run_config_hooks(this: typo.agent.Agent, move event: typo.hooks.Event, move target: Option<str>, move fields: typo.json.Value, sink: typo.events.Events) -> typo.hooks.Outcome needs { typo.Sys } { typo.todo() }
+/// Say it in the conversation for an agent that starts without a question.
+priv fn Agent.tell_unasked(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } {
+    for sentence in std.mem.take(mut this.unasked_notice) {
+        warn_user(sink, " $sentence")
+    }
+}
 
-pub fn Agent.mcp_discovery_notice(mut this: typo.agent.Agent, move next: Option<typo.json.Value>) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.check_tool_permission(mut this: typo.agent.Agent, tool_name: str, arguments: typo.json.Value, cancel: typo.provider.Cancellation, move hook: Option<typo.hooks.Permission>, nested: bool) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let room = this.tool_room_trust(tool_name)
+    this.check_tool_permission_in_room(tool_name, arguments, cancel, hook, nested, room)?
+}
 
-pub fn Agent.drain_cache_warms(mut this: typo.agent.Agent) -> Vec<typo.json.Value> needs { typo.Sys } { typo.todo() }
+priv fn Agent.check_tool_permission_in_room(mut this: typo.agent.Agent, tool_name: str, arguments: typo.json.Value, cancel: typo.provider.Cancellation, move hook: Option<typo.hooks.Permission>, nested: bool, move room: Option<typo.freepi.room_policy.RoomTrust>) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let said = this.unasked_agents(tool_name, arguments)
+    let asked = false
+    let blocked = this.decide_tool_permission(tool_name, arguments, cancel, hook, nested, room, said, mut asked)?
+    if blocked.is_none() && !asked && this.interactive_prompt_available {
+        this.unasked_notice = move said
+    }
+    blocked
+}
+
+priv fn Agent.decide_tool_permission(mut this: typo.agent.Agent, tool_name: str, arguments: typo.json.Value, cancel: typo.provider.Cancellation, move hook: Option<typo.hooks.Permission>, nested: bool, move room: Option<typo.freepi.room_policy.RoomTrust>, said: Vec<str>, mut asked: bool) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    if tool_name == "subagent" && arguments.has_key("workflow") && (this.args.no_builtin_tools || this.args.exclude_tools.contains(typo.freepi.choice.SUBMIT_PLAN_TOOL)) {
+        return .Some("This workflow needs the submit_plan tool, which is disabled.")
+    }
+    if this.virtual_fusion() && this.session is .Some(session) {
+        let messages = session.projected_messages()?
+        let planner = ""
+        if typo.freepi.fusion.selected_phase(session) is .Some(phase) && phase == "plan" {
+            for i in 0..messages.len() {
+                let message = messages[messages.len() - 1 - i].clone()
+                if message.at("role").is("assistant") {
+                    planner = message.at("model").as_str() ?? ""
+                    break
+                }
+            }
+        }
+        if typo.freepi.fusion.gate(tool_name, messages, planner) is .Some(reason) {
+            return .Some(reason.clone())
+        }
+    }
+    // Trust follows the transcript, including after disconnect, resume or
+    // a model change. Tool hooks and allow-session grants cannot bypass it.
+    let room_approval: Option<str> = Option.None
+    if room is .Some(trust) {
+        let context = typo.freepi.room_policy.ToolContext {
+            nested,
+            local_interactive: this.interactive_prompt_available,
+            inside_project: typo.freepi.room_policy.inside_project(this.settings.shell.cwd, tool_name, arguments),
+        }
+        let decision = typo.freepi.room_policy.decide_tool(tool_name, arguments, context, trust)
+        match decision.action {
+            .Deny => { return .Some(decision.reason.clone()) }
+            .AskLocally => { room_approval = .Some("Shared session · ${decision.preview} · ${decision.reason}") }
+            .AllowNormal => {}
+        }
+    }
+    // Refused before anyone is asked to allow it.
+    if tool_name == "subagent" {
+        let folders: Vec<str> = []
+        if arguments.at("cwd").as_str() is .Some(folder) { folders.push(folder.clone()) }
+        for task in arguments.at("tasks").members() {
+            if task.at("cwd").as_str() is .Some(folder) { folders.push(folder.clone()) }
+        }
+        for task in arguments.at("chain").members() {
+            if task.at("cwd").as_str() is .Some(folder) { folders.push(folder.clone()) }
+        }
+        for folder in folders {
+            if folder.trim().is_empty() { continue }
+            if (try this.subagents.child_cwd(folder)) is .Err(error) {
+                return .Some(error.message.clone())
+            }
+        }
+    }
+    // After `/plan`, nothing is built until the user says so, whatever the mode or a hook allows.
+    let build_step = this.waiting_plan(tool_name, arguments)
+    let static_verdict = this.permissions.evaluate_static(tool_name, arguments)
+    let verdict: typo.permissions.PolicyVerdict = match move static_verdict {
+        // A hook never gets past the hard safety floor or a configured deny.
+        .Deny { reason } => typo.permissions.PolicyVerdict.Deny { reason: reason.clone() }
+        other => {
+            if room_approval is .Some(reason) {
+                typo.permissions.PolicyVerdict.Ask { reason: reason.clone() }
+            } else if build_step.is_some() {
+                typo.permissions.PolicyVerdict.Ask { reason: "You asked for a plan first. Allowing this starts the build." }
+            } else if hook is .Some(.Allow) {
+                return .None
+            } else if hook is .Some(.Ask) {
+                typo.permissions.PolicyVerdict.Ask { reason: "a hook asked for approval" }
+            } else {
+                move other
+            }
+        }
+    }
+    let escalation_reason = ""
+    match move verdict {
+        .Allow { source } => { return .None }
+        .Deny { reason } => { return .Some(reason.clone()) }
+        .Ask { reason } => { escalation_reason = reason.clone() }
+        .NeedsClassifier => {
+            let answer = typo.permissions.classify_tool_call(this.permissions, this.settings.default_classifier_model.clone(), tool_name, arguments, this.settings.shell.cwd, this.user_intent(), this.prompt_resources.providers, cancel)
+            match move answer {
+                .AutoApprove { probability, category } => { return .None }
+                .EscalateToAsk { reason } => { escalation_reason = reason.clone() }
+            }
+        }
+    }
+    asked = true
+    let lines = said.clone()
+    lines.push(move escalation_reason)
+    let question = std.text.join(lines, "\n")
+    let fields = typo.json.object()
+    fields.put("message", "Typo needs your permission to use $tool_name: $question")
+    fields.put("notification_type", "permission_prompt")
+    let _ = this.run_config_hooks(typo.hooks.Event.Notification, .Some("permission_prompt"), move fields, typo.events.Events.new(false))
+    // Checked again by `write` itself, whoever answers: terminal, RPC or ACP.
+    let asked_write: Option<typo.tools.AskedWrite> = if tool_name == "write" { typo.tools.AskedWrite.new(this.settings.shell.cwd, arguments) } else { Option.None }
+    let choice = typo.permissions.PromptChoice.Deny
+    if this.permission_prompter is .Some(prompter) {
+        choice = call_permission_prompter(prompter, this.permission_call_id, tool_name, arguments, question, cancel)?
+    } else if this.interactive_prompt_available {
+        choice = typo.permissions.prompt_user_approval(this.settings.shell.cwd, tool_name, arguments, question, cancel, this.reply_cancel)?
+    } else {
+        let reason = trim_periods(question)
+        let told = std.mem.replace(mut this.refusal_told, true)
+        if !told {
+            std.sys.Stdio.eprintln("Typo did not run `$tool_name`: $reason. Nobody can answer in this run. To allow it, use --permission-mode unrestricted or add a rule to permissions.json.")
+        }
+        return .Some("Tool `$tool_name` blocked in non-interactive mode: $reason. Nobody can approve it in this run, so do not ask for permission or guess how a rule is written. Say that it did not run, and that `--permission-mode unrestricted` or a rule in `~/.typo/agent/permissions.json` allows it.")
+    }
+    let denied = choice == typo.permissions.PromptChoice.Deny
+    if !denied {
+        if move asked_write is .Some(write) { write.allowed() }
+    }
+    if !denied && build_step.is_some() {
+        this.build_approved = if build_step is .Some(plan) && this.session is .Some(s) {
+            .Some((plan.clone(), s.leaf_id().to_owned()))
+        } else {
+            Option.None
+        }
+    }
+    match choice {
+        .AllowOnce => Option.None
+        .AllowSession => {
+            if room_approval.is_none() {
+                this.permissions.allow_for_session(tool_name)
+                // Agents started from now on get it too.
+                this.sync_delegation_policy()
+            }
+            Option.None
+        }
+        // Tell the model what a Deny means: retrying, or reaching the same goal
+        // through another tool, would get around the user's decision.
+        .Deny => {
+            this.pause_goal_for_deny()
+            .Some("The user denied this `$tool_name` call, so it did not run. Do not retry it or work around it with another command or tool; stop and ask the user how to proceed. This is only about this call: if the user asks for it again, make the call, and they will be asked again.")
+        }
+    }
+}
+
+priv fn trim_periods(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 46u8 { end -= 1 }
+    text[0..end]
+}
+
+/// The `/plan` message that still bars this change, if any.
+priv fn Agent.waiting_plan(this: typo.agent.Agent, tool_name: str, arguments: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } {
+    if !this.interactive_prompt_available { return .None }
+    // A link named like a plan can lead to any file.
+    if !(typo.builtin_files.starts_build(tool_name, arguments) || this.through_link(tool_name, arguments)) { return .None }
+    let .Some(session) = this.session else { return .None }
+    let .Some(plan) = typo.builtin_files.builds_too_early(session.branch_entries()) else { return .None }
+    // One yes covers the rest of that build.
+    if this.build_approved is .Some(yes) && typo.builtin_files.approval_holds(yes, plan, session.branch_entries()) { return .None }
+    .Some(plan.clone())
+}
+
+priv fn Agent.through_link(this: typo.agent.Agent, tool_name: str, arguments: typo.json.Value) -> bool needs { typo.Sys } {
+    if tool_name != "edit" && tool_name != "write" { return false }
+    let .Some(path) = arguments.at("path").as_str() else { return false }
+    let resolved = try typo.tools.resolve_path(this.settings.shell.cwd, path)
+    let .Ok(full) = move resolved else { return false }
+    let stat = try std.sys.Fs.lstat(full)
+    stat is .Ok(s) && s.kind == std.sys.FileKind.Symlink
+}
+
+priv fn Agent.prepare_tool_call(mut this: typo.agent.Agent, move call: typo.agent.ToolInvocation, move arguments: typo.json.Value, cancel: typo.provider.Cancellation, sink: typo.events.Events) -> typo.agent.PreparedToolCall needs { typo.Sys } fails { typo.Error } {
+    let hook_permission: Option<typo.hooks.Permission> = Option.None
+    if this.prompt_resources.hooks.has(typo.hooks.Event.PreToolUse) {
+        let fields = typo.json.object()
+        fields.put("tool_name", call.name.clone())
+        fields.put("tool_input", hook_tool_input(arguments))
+        fields.put("tool_use_id", call.id.clone())
+        let outcome = this.run_config_hooks(typo.hooks.Event.PreToolUse, .Some(call.name.clone()), move fields, sink)
+        if outcome.block is .Some(reason) {
+            return typo.agent.PreparedToolCall.Blocked(failed_tool(reason))
+        }
+        if outcome.updated_input is .Some(updated) {
+            arguments = updated.clone()
+        }
+        hook_permission = outcome.permission
+    }
+    // Preserve the room state used for approval even if a hook disconnects it.
+    this.permission_call_id = call.id.clone()
+    let at_approval = this.tool_room_trust(call.name)
+    if this.check_tool_permission_in_room(call.name, arguments, cancel, hook_permission, call.nested.is_some(), at_approval)? is .Some(reason) {
+        return typo.agent.PreparedToolCall.Blocked(failed_tool(reason))
+    }
+    let before = this.extensions.listens("tool_call")
+    let after = this.extensions.listens("tool_result") || this.prompt_resources.hooks.has(typo.hooks.Event.PostToolUse)
+    if !before && !after {
+        return typo.agent.PreparedToolCall.Ready { input: move arguments, result_event: Option.None }
+    }
+    let function = typo.json.Value.Null
+    if call.nested is .Some((_, nested_function)) {
+        function = nested_function.clone()
+    } else {
+        let found = false
+        for f in this.definitions.members() {
+            if f.at("function").at("name").is(call.name) {
+                function = f.at("function").value()
+                found = true
+                break
+            }
+        }
+        if !found { fail typo.Error.new("Tool ${call.name} not found") }
+    }
+    let input = if this.extensions.registered.contains(call.name) {
+        this.extensions.validate_tool(call.name, move arguments, cancel)?
+    } else if this.mcp.is_server_tool(call.name) {
+        this.mcp.validate_arguments(call.name, move arguments)?
+    } else {
+        typo.tool_arguments.validate(call.name, move arguments, function.at("parameters").value())?
+    }
+    let event = typo.json.object()
+    event.put("toolName", call.name.clone())
+    event.put("toolCallId", call.id.clone())
+    event.put("input", input.clone())
+    if call.nested is .Some((parent, _)) {
+        event.put("parentToolCallId", parent.clone())
+    }
+    if before {
+        event.put("type", "tool_call")
+        let reply = this.run_tool_hook(event.clone(), cancel, sink)?
+        if reply.at("decision").at("block").as_bool() == .Some(true) {
+            let why = reply.at("decision").at("reason").as_str() ?? ""
+            if why.is_empty() { why = "Tool execution was blocked" }
+            let blocked = failed_tool(why)
+            if reply.at("decision").at("terminate").as_bool() == .Some(true) {
+                blocked.put("terminate", true)
+            }
+            return typo.agent.PreparedToolCall.Blocked(move blocked)
+        }
+        let updated = reply.remove("input")
+        // An approval in a shared session only covers the exact operation
+        // the local user saw. A tool_call extension can rewrite inputs.
+        if typo.freepi.room_policy.blocks_input_rewrite(at_approval, this.tool_room_trust(call.name), input, updated) {
+            return typo.agent.PreparedToolCall.Blocked(failed_tool("An extension changed the tool input after the shared session check. Request a new call."))
+        }
+        // The rules and the user's answer were about the input before the change.
+        if updated != input {
+            if this.check_tool_permission(call.name, updated, cancel, Option.None, call.nested.is_some())? is .Some(reason) {
+                return typo.agent.PreparedToolCall.Blocked(failed_tool(reason))
+            }
+        }
+        input = move updated
+        event.put("input", input.clone())
+    }
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    let result_event: Option<typo.json.Value> = if after { .Some(move event) } else { Option.None }
+    typo.agent.PreparedToolCall.Ready { input: move input, result_event: move result_event }
+}
+
+priv fn Agent.finalize_tool_call(mut this: typo.agent.Agent, move outcome: Result<typo.json.Value, typo.Error>, move result_event: Option<typo.json.Value>, cancel: typo.provider.Cancellation, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(event) = move result_event else {
+        match move outcome {
+            .Ok(v) => { return move v }
+            .Err(e) => { fail typo.Error.of(e.kind.clone(), e.message.clone()) }
+        }
+    }
+    let result = Agent.result_hook_input(move outcome, mut event)
+    if this.extensions.listens("tool_result") {
+        let patch = this.run_tool_hook(event.clone(), cancel, sink)?
+        result = Agent.apply_result_hook(move result, patch)
+    }
+    this.apply_post_tool_hooks(event, move result, sink)
+}
+
+/// Run the configured PostToolUse hooks. What they say reaches the model as part of the tool result.
+priv fn Agent.apply_post_tool_hooks(this: typo.agent.Agent, event: typo.json.Value, move result: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } {
+    if !this.prompt_resources.hooks.has(typo.hooks.Event.PostToolUse) { return result }
+    let name = event.at("toolName").as_str() ?? ""
+    let response = typo.json.object()
+    response.put("is_error", result.at("isError").as_bool() == .Some(true))
+    response.put("content", tool_text(result))
+    let fields = typo.json.object()
+    fields.put("tool_name", name.clone())
+    fields.put("tool_input", hook_tool_input(event.at("input").value()))
+    fields.put("tool_response", move response)
+    fields.put("tool_use_id", event.at("toolCallId").value())
+    let outcome = this.run_config_hooks(typo.hooks.Event.PostToolUse, .Some(move name), move fields, sink)
+    let feedback: Vec<str> = []
+    if outcome.block is .Some(block) { feedback.push(block.clone()) }
+    for line in outcome.context { feedback.push(line.clone()) }
+    add_hook_feedback(mut result, feedback)
+    result
+}
+
+priv fn add_hook_feedback(mut result: typo.json.Value, feedback: Vec<str>) {
+    if feedback.is_empty() { return }
+    let note = "[PostToolUse hook]\n${std.text.join(feedback.clone(), "\n")}"
+    if result.at("content").as_str() is .Some(text) {
+        result.put("content", "$text\n\n$note")
+    } else {
+        let part = typo.json.object()
+        part.put("type", "text")
+        part.put("text", move note)
+        result.edit("content") { mut content => let _ = content.push(part.clone()) }
+    }
+}
+
+priv fn Agent.has_tool_hooks(this: typo.agent.Agent) -> bool needs { typo.Sys } {
+    this.extensions.listens("tool_call")
+        || this.extensions.listens("tool_result")
+        || this.prompt_resources.hooks.has(typo.hooks.Event.PreToolUse)
+        || this.prompt_resources.hooks.has(typo.hooks.Event.PostToolUse)
+}
+
+/// Tool arguments as hooks see them: Typo's `path` is also offered as Claude Code's `file_path`.
+priv fn hook_tool_input(arguments: typo.json.Value) -> typo.json.Value {
+    let input = arguments.clone()
+    if input.is_object() && input.has_key("path") && !input.has_key("file_path") {
+        input.put("file_path", input.at("path").value())
+    }
+    input
+}
+
+priv fn tool_text(result: typo.json.Value) -> str {
+    if result.at("content").as_str() is .Some(text) { return text.clone() }
+    let lines: Vec<str> = []
+    for part in result.at("content").members() {
+        if part.at("type").is("text") {
+            if part.at("text").as_str() is .Some(t) { lines.push(t.clone()) }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Run the configured hooks for an event. Their non-blocking messages are shown to the user.
+pub fn Agent.run_config_hooks(this: typo.agent.Agent, move event: typo.hooks.Event, move target: Option<str>, move fields: typo.json.Value, sink: typo.events.Events) -> typo.hooks.Outcome needs { typo.Sys } {
+    if !this.prompt_resources.hooks.has(event) {
+        return typo.hooks.Outcome { block: Option.None, permission: Option.None, context: [], updated_input: Option.None, notices: [] }
+    }
+    let session_id = ""
+    let transcript: Option<str> = Option.None
+    if this.session is .Some(s) {
+        session_id = s.header.at("id").as_str() ?? ""
+        transcript = .Some(s.path.clone())
+    }
+    let cwd = this.settings.shell.cwd.clone()
+    let project = typo.hooks.project_dir(cwd)
+    let input = typo.hooks.Input {
+        event,
+        session_id: move session_id,
+        transcript_path: move transcript,
+        cwd: move cwd,
+        project_dir: move project,
+        target: move target,
+        fields: move fields,
+        cancel: .Some(sink.cancel.clone()),
+    }
+    let outcome = this.prompt_resources.hooks.run(input)
+    for notice in outcome.notices {
+        warn_user(sink, notice)
+    }
+    outcome
+}
+
+priv fn warn_user(sink: typo.events.Events, message: str) needs { typo.Sys } {
+    let mode = sink.mode()
+    if mode == "rpc" || mode == "tui" {
+        if (try typo.session.uuid()) is .Ok(id) {
+            let _ = try sink.emit(notify_request(id, message, "warning"))
+        }
+    } else {
+        std.sys.Stdio.eprintln(message)
+    }
+}
+
+priv fn notify_request(id: str, message: str, kind: str) -> typo.json.Value {
+    let request = typo.json.object()
+    request.put("type", "extension_ui_request")
+    request.put("id", id.clone())
+    request.put("method", "notify")
+    request.put("message", message.clone())
+    request.put("notifyType", kind.clone())
+    request
+}
+
+priv fn Agent.result_hook_input(move outcome: Result<typo.json.Value, typo.Error>, mut event: typo.json.Value) -> typo.json.Value {
+    let result = match move outcome {
+        .Ok(v) => move v
+        .Err(e) => failed_tool(e.message)
+    }
+    event.put("type", "tool_result")
+    event.put("isError", result.at("isError").as_bool() == .Some(true))
+    let keys: Vec<str> = ["content", "details", "structuredContent", "usage"]
+    for key in keys {
+        if result.has_key(key) {
+            event.put(key, result.at(key).value())
+        }
+    }
+    result
+}
+
+priv fn Agent.apply_result_hook(move result: typo.json.Value, patch: typo.json.Value) -> typo.json.Value {
+    // Pi treats a content replacement without structuredContent as a
+    // request to remove the original structured value. The host omits the
+    // key rather than sending a null sentinel.
+    if patch.has_key("content") && !patch.has_key("structuredContent") {
+        let _ = result.remove("structuredContent")
+    }
+    for key in patch.keys() {
+        if key == "structuredContent" && patch.at(key).is_null() {
+            let _ = result.remove(key)
+        } else {
+            result.put(key, patch.at(key).value())
+        }
+    }
+    result
+}
+
+/// A callee that needs `std.tasks.Tasks` cannot take a failing closure (Blood 0.0.24), so
+/// an update callback keeps its first failure here and the caller raises it after the call.
+priv fn latch(mut first: Option<typo.Error>, move result: Result<(), typo.Error>) {
+    if result is .Err(e) && first.is_none() { first = .Some(e.clone()) }
+}
+
+priv fn raise(move first: Option<typo.Error>) fails { typo.Error } {
+    if move first is .Some(e) { fail typo.Error.of(e.kind.clone(), e.message.clone()) }
+}
+
+priv fn Agent.run_tool_hook(mut this: typo.agent.Agent, move event: typo.json.Value, cancel: typo.provider.Cancellation, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let context = this.tool_context(sink)?
+    let extensions = this.extensions.clone()
+    let lost: Option<typo.Error> = Option.None
+    let reply = extensions.emit(move event, move context, cancel, { move update => latch(mut lost, try sink.emit(move update)) }, { move selection => try this.handle_extension_action(move selection, sink) })?
+    raise(move lost)?
+    reply
+}
+
+pub fn Agent.mcp_discovery_notice(mut this: typo.agent.Agent, move next: Option<typo.json.Value>) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let definitions = match move next {
+        .Some(n) => move n
+        .None => this.definitions.clone()
+    }
+    let registered = this.extensions.registered.clone()
+    let .Some(message) = this.mcp.take_discovery_warning(definitions, registered) else { return .None }
+    .Some(notify_request(typo.session.uuid()?, message, "warning"))
+}
+
+priv fn Agent.refresh_mcp_tools(mut this: typo.agent.Agent, sink: typo.events.Events) -> bool needs { typo.Sys } fails { typo.Error } {
+    this.refresh_mcp_registry(sink)?
+    this.apply_pending_loadout()?
+}
+
+priv fn Agent.refresh_mcp_registry(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let servers = this.extensions.take_mcp_servers()
+    let extensions = this.extensions.clone()
+    let next = this.mcp.refresh(this.definitions, sink.cancel, move servers, { name => extensions.model_only(name) })
+    let waited = this.mcp.take_startup_timeout()
+    let mode = sink.mode()
+    if waited && (mode == "print" || mode == "json") {
+        std.sys.Stdio.eprintln("Warning: MCP: ${this.mcp.still_connecting()} did not answer in time. The run goes on without its tools.")
+    } else if waited {
+        sink.emit(notify_request(typo.session.uuid()?, "MCP servers are still connecting; their tools become available once connected.", "info"))?
+    }
+    this.apply_mcp_changes(move next, sink)?
+}
+
+priv fn system_update() -> typo.json.Value needs { typo.Sys } {
+    let update = typo.json.object()
+    update.put("role", "system")
+    update.put("content", "")
+    update.put("timestamp", typo.session.millis())
+    update
+}
+
+priv fn Agent.system_text(this: typo.agent.Agent) -> str {
+    this.messages.idx(0).at("content").as_str() ?? ""
+}
+
+priv fn Agent.set_system_text(mut this: typo.agent.Agent, content: str) {
+    this.messages.edit_at(0u64) { mut head => head.put("content", content.clone()) }
+}
+
+priv fn Agent.apply_mcp_changes(mut this: typo.agent.Agent, move next: Option<typo.json.Value>, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let mode = sink.mode()
+    if mode == "rpc" || mode == "tui" {
+        if this.mcp_discovery_notice(next.clone())? is .Some(notice) {
+            sink.emit(notice.clone())?
+        }
+    }
+    if this.mcp.take_catalog_change() {
+        this.extensions.update_mcp_catalog(this.mcp)?
+    }
+    let section_changed = this.mcp.take_section_change()
+    if next.is_none() && !section_changed { return }
+    let update = system_update()
+    if section_changed {
+        let system = this.current_system()?
+        let sections = system.at("sections").value()
+        this.mcp.append_servers_section(mut sections)
+        let parts: Vec<str> = []
+        for key in sections.keys() {
+            if sections.at(key).as_str() is .Some(text) { parts.push(text.clone()) }
+        }
+        let prompt = std.text.join(parts, "\n\n")
+        let previous = this.system_text()
+        if previous != prompt {
+            let changed = typo.json.object()
+            changed.put("mcp_servers", sections.at("mcp_servers").value())
+            update.put("sections", move changed)
+            this.estimate.replace_system(previous, this.definitions, prompt, this.definitions)
+            this.set_system_text(prompt)
+        }
+    }
+    let .Some(definitions) = move next else {
+        if update.has_key("sections") { this.record(update, sink)? }
+        return
+    }
+    this.extensions.update_tools(definitions)?
+    let previous = std.mem.replace(mut this.definitions, move definitions)
+    let prompt = this.system_text()
+    this.estimate.replace_system(prompt, previous, prompt, this.definitions)
+    let added = changed_tools(this.definitions, previous)
+    let removed = changed_tools(previous, this.definitions)
+    if !added.is_empty() || !removed.is_empty() {
+        update.put("toolsAdded", move added)
+        update.put("toolsRemoved", move removed)
+    }
+    if update.has_key("sections") || update.has_key("toolsAdded") {
+        this.record(update, sink)?
+    }
+}
+
+/// The tools of `source` that `target` does not have, as the transcript writes them.
+priv fn changed_tools(source: typo.json.Value, target: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let out = typo.json.Value.Array([])
+    for d in source.members() {
+        if !target.contains(d) { let _ = out.push(typo.provider.transcript_tool(d)) }
+    }
+    out
+}
+
+priv fn Agent.search_tools(mut this: typo.agent.Agent, move arguments: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let next = this.mcp.wait_for_all(this.definitions, sink.cancel)
+    this.apply_mcp_changes(move next, sink)?
+    let result = this.mcp.search(move arguments)?
+    let loaded = result.at("details").at("loaded").value()
+    if loaded.is_empty() { return result }
+    let added = typo.json.Value.Array([])
+    for item in loaded.members() {
+        if item.as_str() is .Some(name) { let _ = added.push(this.mcp.declaration(name)) }
+    }
+    let previous = this.definitions.clone()
+    for item in loaded.members() {
+        if item.as_str() is .Some(name) { this.mcp.activate(name, mut this.definitions) }
+    }
+    this.extensions.update_tools(this.definitions)?
+    let prompt = this.system_text()
+    this.estimate.replace_system(prompt, previous, prompt, this.definitions)
+    let update = system_update()
+    update.put("toolsAdded", move added)
+    this.record(update, sink)?
+    result
+}
+
+pub fn Agent.drain_cache_warms(mut this: typo.agent.Agent) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let entries: Vec<typo.json.Value> = []
+    let warmed = this.cache_warmer.take()
+    while warmed.pop_front() is .Some((id, entry)) {
+        if this.take_session() is .Some(session) {
+            if session.header.at("id").is(id) && (try session.append_entry(entry.clone())) is .Ok(_) {
+                entries.push(last_entry(session))
+            }
+            this.session = .Some(move session)
+        }
+    }
+    // An agent that finished in the background has no tool result to put its cost on.
+    if this.session.is_some() && this.subagents.uncounted_usage(true) is .Some(usage) {
+        if this.take_session() is .Some(session) {
+            let entry = typo.json.object()
+            entry.put("type", "usage")
+            entry.put("kind", "subagents")
+            entry.put("provider", "typo")
+            entry.put("model", "subagents")
+            entry.put("usage", usage.clone())
+            if (try session.append_entry(move entry)) is .Ok(_) {
+                entries.push(last_entry(session))
+            }
+            this.session = .Some(move session)
+        }
+    }
+    entries
+}
 
 /// Typo is closing: note in the session which agents it cuts off.
-pub fn Agent.note_agents_stopped_by_close(mut this: typo.agent.Agent) needs { typo.Sys } { typo.todo() }
+/// Typo is closing: note in the session which agents it cuts off.
+pub fn Agent.note_agents_stopped_by_close(mut this: typo.agent.Agent) needs { typo.Sys } {
+    let closed = typo.terminal.signalled_at()
+    if closed is .Some((_, ms)) {
+        if this.take_session() is .Some(session) {
+            if session.stopped_since(ms) {
+                if (try session.append_custom(typo.session.CLOSED_ENTRY, typo.json.Value.Null)) is .Err(error) {
+                    std.sys.Stdio.eprintln("Could not save that closing Typo ended the reply: ${error.message}")
+                }
+            }
+            this.session = .Some(move session)
+        }
+    }
+    let at: Option<typo.rt.Instant> = match closed {
+        .Some((instant, _)) => .Some(instant)
+        .None => Option.None
+    }
+    if this.subagents.stopped_at_close(move at) is .Some(entry) {
+        if this.take_session() is .Some(session) {
+            if (try session.append_entry(entry.clone())) is .Err(error) {
+                std.sys.Stdio.eprintln("Could not save which agents were stopped: ${error.message}")
+            }
+            this.session = .Some(move session)
+        }
+    }
+    let running = typo.json.Value.Array([])
+    for shell in typo.background_shells.manager().list() {
+        if shell.status.is_running() { let _ = running.push(shell.command.clone()) }
+    }
+    if !running.is_empty() {
+        if this.take_session() is .Some(session) {
+            if (try session.append_custom(typo.session.STOPPED_COMMANDS_ENTRY, move running)) is .Err(error) {
+                std.sys.Stdio.eprintln("Could not save which commands were stopped: ${error.message}")
+            }
+            this.session = .Some(move session)
+        }
+    }
+}
 
 /// Save spending that no message carries: cache warming and background agents.
-pub fn Agent.publish_cache_warms(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Save spending that no message carries: cache warming and background agents.
+pub fn Agent.publish_cache_warms(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    for entry in this.drain_cache_warms() {
+        Agent.publish_appended_entry(entry.clone(), sink)?
+    }
+}
 
-pub fn Agent.custom_turn_input(draft: typo.json.Value) -> typo.json.Value fails { typo.Error } { typo.todo() }
+priv fn send_entry(channel: typo.world.ChanRpcInput, move entry: typo.json.Value, move system: Option<(typo.json.Value, typo.json.Value, bool)>) needs { typo.Sys } fails { typo.Error } {
+    if !channel.send(typo.rpc.Input.Entry(move entry, move system)) {
+        fail typo.Error.new("RPC output closed")
+    }
+}
 
-pub fn Agent.receive_custom_message(mut this: typo.agent.Agent, move draft: typo.json.Value, options: typo.json.Value, busy: bool) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.publish_appended_entry(move entry: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if sink.channel is .Some(tx) {
+        send_entry(tx, entry.clone(), Option.None)?
+    }
+    let event = typo.json.object()
+    event.put("type", "entry_appended")
+    event.put("entry", move entry)
+    sink.emit(move event)?
+}
+
+priv fn Agent.record(mut this: typo.agent.Agent, msg: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    this.record_message(msg, sink, false)?
+}
+
+priv fn Agent.record_message(mut this: typo.agent.Agent, msg: typo.json.Value, sink: typo.events.Events, emitted: bool) needs { typo.Sys } fails { typo.Error } {
+    let .Some(s) = this.take_session() else { return }
+    let recorded = try s.record(msg)
+    let id = s.header.at("id").as_str()
+    let count = s.transcript.len()
+    let last: typo.json.Value = if count > 0u64 { s.transcript[count - 1u64].clone() } else { typo.json.Value.Null }
+    this.session = .Some(move s)
+    recorded?
+    if this.interactive_prompt_available && id is .Some(session_id) && typo.freepi.rooms.bound_to(session_id) {
+        if msg.at("role").is("assistant") {
+            // Exclude thinking blocks, raw arguments and tool results.
+            let text = typo.session_message.user_text(msg)
+            typo.freepi.rooms.output(typo.freepi.rooms.OutputKind.AssistantText, typo.freepi.ads.redact_secrets(text))
+        } else if msg.at("role").is("toolResult") {
+            typo.freepi.rooms.output(typo.freepi.rooms.OutputKind.ToolOutcome { failed: msg.at("isError").as_bool() == .Some(true) }, msg.at("toolName").as_str() ?? "")
+        }
+    }
+    if sink.channel is .Some(ch) {
+        let system: Option<(typo.json.Value, typo.json.Value, bool)> = if msg.at("role").is("system") {
+            .Some((this.messages.idx(0).at("content").value(), this.definitions.clone(), emitted))
+        } else {
+            Option.None
+        }
+        send_entry(ch, move last, move system)?
+    }
+}
+
+priv fn Agent.user(mut this: typo.agent.Agent, move prompt: str, move images: Vec<typo.json.Value>, sink: typo.events.Events, mut new_messages: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let part = typo.json.object()
+    part.put("type", "text")
+    part.put("text", move prompt)
+    let parts = typo.json.Value.Array([])
+    let _ = parts.push(move part)
+    for image in images { let _ = parts.push(image.clone()) }
+    let user = typo.json.object()
+    user.put("role", "user")
+    user.put("content", move parts)
+    let connection = this.selected()?
+    let user_message = typo.session_message.encode(user, connection, typo.session.millis(), Option.None, Option.None)?
+    this.start_message(user_message, sink)?
+    if this.end_message(mut user_message, sink)? {
+        let .Some(decoded) = typo.session_message.decode(user_message)? else { fail typo.Error.new("Missing user message") }
+        user = decoded.clone()
+    }
+    this.record(user_message, sink)?
+    this.estimate.observe(user_message, user_message.at("timestamp").as_u64() ?? 0u64)
+    let _ = new_messages.push(move user_message)
+    let _ = this.messages.push(move user)
+}
+
+priv fn Agent.append_prompt_message(mut this: typo.agent.Agent, draft: typo.json.Value, sink: typo.events.Events, mut new_messages: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let message = Agent.custom_message(draft)
+    // Pi sends such a message too; it only has no renderer of its own.
+    if message.at("customType").as_str() is .None {
+        message.put("customType", "extension")
+    }
+    this.start_message(message, sink)?
+    let _ = this.end_message(mut message, sink)?
+    this.store_custom_message(message)?
+    this.publish_custom_message_entry(sink)?
+    let _ = new_messages.push(move message)
+}
+
+priv fn Agent.custom_message(draft: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let content = if draft.at("content").is_null() { typo.json.Value.Array([]) } else { draft.at("content").value() }
+    let message = typo.json.object()
+    message.put("role", "custom")
+    message.put("customType", draft.at("customType").value())
+    message.put("content", move content)
+    let timestamp = match draft.at("timestamp").as_u64() {
+        .Some(t) => t
+        .None => typo.session.millis()
+    }
+    message.put("timestamp", timestamp)
+    let fields: Vec<str> = ["display", "details"]
+    for field in fields {
+        if draft.has_key(field) {
+            message.put(field, draft.at(field).value())
+        }
+    }
+    message
+}
+
+pub fn Agent.custom_turn_input(draft: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if draft.at("customType").as_str() is .None {
+        fail typo.Error.new("Missing custom message type")
+    }
+    Agent.custom_message(draft)
+}
+
+pub fn Agent.receive_custom_message(mut this: typo.agent.Agent, move draft: typo.json.Value, options: typo.json.Value, busy: bool) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let message = Agent.custom_turn_input(draft)?
+    if options.at("deliverAs").is("nextTurn") {
+        this.next_turn_custom.push(move message)
+        return .None
+    }
+    if busy && options.at("triggerTurn").as_bool() == .Some(false) {
+        this.deferred_custom.push(move message)
+        return .None
+    }
+    if options.at("triggerTurn").as_bool() == .Some(true) {
+        this.triggered_messages.push_back(typo.rpc.StartedInput.Custom(move message))
+        return .None
+    }
+    this.store_custom_message(message)?
+    .Some(move message)
+}
 
 /// A previous turn can exhaust the daily allowance after Enter was
 /// pressed. Review the actual batch just before appending it, after the
 /// queue lock has been released. Never retry a declined item automatically.
-pub fn Agent.dequeue_checked(mut this: typo.agent.Agent, sink: typo.events.Events, allow_follow: bool) -> Vec<typo.rpc.TurnInput> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.store_custom_message(mut this: typo.agent.Agent, message: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = this.take_session() else { fail typo.Error.new("Missing session") }
+    let appended = try session.append_custom_message(message)
+    this.session = .Some(move session)
+    appended?
+    this.estimate.observe(message, message.at("timestamp").as_u64() ?? 0u64)
+    if typo.session_message.decode(message)? is .Some(decoded) {
+        let _ = this.messages.push(decoded.clone())
+    }
+}
 
-pub fn Agent.system_prompt_options_public(this: typo.agent.Agent) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+priv fn Agent.publish_custom_message_entry(this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if sink.channel is .Some(channel) && this.session is .Some(session) {
+        send_entry(channel, last_entry(session), Option.None)?
+    }
+}
 
-pub fn Agent.system_prompt_value(this: typo.agent.Agent) -> typo.json.Value { typo.todo() }
+/// A previous turn can exhaust the daily allowance after Enter was
+/// pressed. Review the actual batch just before appending it, after the
+/// queue lock has been released. Never retry a declined item automatically.
+pub fn Agent.dequeue_checked(mut this: typo.agent.Agent, sink: typo.events.Events, allow_follow: bool) -> Vec<typo.rpc.TurnInput> needs { typo.Sys } fails { typo.Error } {
+    let inputs = sink.dequeue(allow_follow)?
+    let has_user = false
+    for item in inputs {
+        if item is .User(_) { has_user = true }
+    }
+    if sink.mode() != "tui" || !this.interactive_prompt_available || typo.resources.offline(this.args.offline) || !has_user {
+        return inputs
+    }
+    this.sync_rpc_selection()
+    let freepi = if this.connection is .Some(c) { typo.freepi.is_freepi_provider(c.provider) } else { false }
+    if !freepi { return inputs }
+    let original: Vec<str> = []
+    let expanded: Vec<typo.rpc.TurnInput> = []
+    let messages: Vec<str> = []
+    let failure: Option<typo.Error> = Option.None
+    for item in inputs {
+        match item {
+            .User((text, images)) => {
+                original.push(text.clone())
+                let replaced = ""
+                if failure.is_none() {
+                    match move (try this.expand_prompt(text.clone(), sink)) {
+                        .Ok(t) => {
+                            replaced = t.clone()
+                            messages.push(t.clone())
+                        }
+                        .Err(error) => { failure = .Some(error.clone()) }
+                    }
+                }
+                expanded.push(typo.rpc.TurnInput.User((move replaced, images.clone())))
+            }
+            .Custom(message) => { expanded.push(typo.rpc.TurnInput.Custom(message.clone())) }
+        }
+    }
+    let check: Result<typo.freepi.spending.Action, typo.Error> = match move failure {
+        .Some(error) => .Err(move error)
+        .None => {
+            let joined = std.text.join(messages, "\n\n")
+            try typo.freepi.spending.check_queued(mut this, mut joined)
+        }
+    }
+    let declined: Option<str> = match move check {
+        .Ok(action) => match move action {
+            .Send => Option.None
+            .SendWithNotice(message) => {
+                sink.notice(message)?
+                Option.None
+            }
+            _ => .Some("Queued message not sent. It will return to the editor after this turn.")
+        }
+        .Err(error) => .Some(typo.interactive.strip_ansi_and_controls(error.message, true))
+    }
+    if declined is .Some(message) {
+        let kept: Vec<typo.rpc.TurnInput> = []
+        for item in expanded {
+            if item is .Custom(custom) { kept.push(typo.rpc.TurnInput.Custom(custom.clone())) }
+        }
+        expanded = move kept
+        sink.draft_handle().with { mut draft =>
+            for text in original { draft.declined_prompts.push(text.clone()) }
+        }
+        sink.notice(message)?
+    }
+    // Messages delivered together are one turn, so one ad.
+    let sent: Vec<str> = []
+    for item in expanded {
+        if item is .User((text, _)) { sent.push(text.clone()) }
+    }
+    if !sent.is_empty() {
+        this.begin_freepi_message(std.text.join(sent, "\n\n"))
+    }
+    expanded
+}
 
-pub fn Agent.extension_context(this: typo.agent.Agent, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.append_turn_input(mut this: typo.agent.Agent, move input: typo.rpc.TurnInput, sink: typo.events.Events, mut new_messages: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    match move input {
+        .User((text, images)) => {
+            if typo.tasks_loop.lifts_goal_pause(text) {
+                this.freepi_recovery.reset_input()
+                // The user's next message lifts a Deny's pause on goal follow-ups.
+                // Subagent reports call `user` directly, so they keep the pause.
+                this.goal.with { mut goal =>
+                    if std.mem.replace(mut goal, Option.None) is .Some(state) {
+                        let kept = state.clone()
+                        kept.user_stopped = false
+                        goal = .Some(move kept)
+                    }
+                }
+            }
+            // Only the terminal tells of a reply that was cut off: RPC and print transcripts
+            // stay as Pi writes them. Agents that closing Typo stopped are told of in every mode.
+            let tui = sink.mode() == "tui"
+            let notes: Vec<typo.json.Value> = []
+            if this.session is .Some(session) {
+                if tui {
+                    let note = session.cut_off_note()
+                    if note.is_none() { note = typo.tool_history.unrun_note(session.branch_entries()) }
+                    if note is .Some(n) { notes.push(n.clone()) }
+                }
+                if session.closed_agents_note() is .Some(n) { notes.push(n.clone()) }
+            }
+            for note in notes { this.append_prompt_message(note, sink, mut new_messages)? }
+            // A `/loop` tick is not the user speaking.
+            let intent: Option<str> = if typo.tasks_loop.lifts_goal_pause(text) { .Some(text.clone()) } else { Option.None }
+            this.user(text.clone(), images.clone(), sink, mut new_messages)?
+            if move intent is .Some(said) {
+                this.human_intent = .Some((this.session_key(), move said))
+            }
+        }
+        .Custom(message) => { this.append_prompt_message(message, sink, mut new_messages)? }
+    }
+}
 
-pub fn Agent.branch_summary_router(this: typo.agent.Agent, sink: typo.events.Events, move cancel: typo.provider.Cancellation) -> typo.rt.Callback needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.session_key(this: typo.agent.Agent) -> str {
+    let .Some(session) = this.session else { return "" }
+    session.header.at("id").as_str() ?? ""
+}
 
-pub fn Agent.direct_model(this: typo.agent.Agent, selected: typo.connection.Connection, messages: typo.json.Value, sink: typo.events.Events, cancel: typo.provider.Cancellation) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// What the user last sent in this session: the only text the classifier takes as their
+/// intent. Agent reports, bus messages and summaries have the user role too.
+priv fn Agent.user_intent(this: typo.agent.Agent) -> Option<str> {
+    let .Some((session, text)) = this.human_intent else { return .None }
+    if session == this.session_key() { .Some(text.clone()) } else { .None }
+}
+
+priv fn message_event(kind: str, message: typo.json.Value) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", kind.clone())
+    event.put("message", message.clone())
+    event
+}
+
+priv fn Agent.emit_custom_message(this: typo.agent.Agent, message: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    this.publish_custom_message_entry(sink)?
+    sink.emit(message_event("message_start", message))?
+    sink.end(message)?
+}
+
+priv fn Agent.flush_deferred_custom(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let drafts: Vec<typo.json.Value> = []
+    if sink.queue is .Some(queue) {
+        let queued = queue.with { mut q => std.mem.replace(mut q.deferred_custom, []) }
+        for draft in queued { drafts.push(draft.clone()) }
+    }
+    let own = std.mem.replace(mut this.deferred_custom, [])
+    for draft in own { drafts.push(draft.clone()) }
+    for draft in drafts {
+        let message = Agent.custom_message(draft)
+        this.store_custom_message(message)?
+        this.emit_custom_message(message, sink)?
+    }
+}
+
+priv fn Agent.prompt_loadout(this: typo.agent.Agent, names: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    if !names.is_array() { return this.definitions.clone() }
+    let out = typo.json.Value.Array([])
+    for item in names.members() {
+        let .Some(name) = item.as_str() else { continue }
+        if this.prompt_definition(name) is .Some(definition) { let _ = out.push(definition.clone()) }
+    }
+    out
+}
+
+priv fn Agent.prompt_definition(this: typo.agent.Agent, name: str) -> Option<typo.json.Value> needs { typo.Sys } {
+    for d in this.definitions.members() {
+        if d.at("function").at("name").is(name) { return .Some(d.to_owned()) }
+    }
+    if this.extensions.direct_definition(name) is .Some(d) { return .Some(d.clone()) }
+    if this.mcp.active_definition(name) is .Some(d) { return .Some(d.clone()) }
+    if this.prompt_resources.available_builtins.contains(name) {
+        let built = typo.tools.definitions([name.clone()])
+        return .Some(built.array_remove(0u64))
+    }
+    .None
+}
+
+priv fn Agent.current_system(this: typo.agent.Agent) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+    let history = session.projected_messages()?
+    this.system_from_history(history)
+}
+
+/// The configured system message, when the history does not carry its own head.
+priv fn Agent.synthetic_system_head(this: typo.agent.Agent, history: Vec<typo.json.Value>) -> Option<typo.json.Value> {
+    // Pi transcripts can carry the initial prompt and loadout in one message.
+    // Sessions that begin with deltas still need their configured baseline.
+    let has_head = !history.is_empty()
+        && history[0].at("role").is("system")
+        && history[0].at("sections").at("preamble").as_str().is_some()
+        && history[0].at("sections").at("cwd").as_str().is_some()
+    if has_head { .None } else { .Some(this.prompt_resources.system_message.clone()) }
+}
+
+priv fn Agent.system_from_history(this: typo.agent.Agent, history: Vec<typo.json.Value>) -> typo.json.Value needs { typo.Sys } {
+    let all: Vec<typo.json.Value> = []
+    if this.synthetic_system_head(history) is .Some(head) { all.push(head.clone()) }
+    for message in history { all.push(message.clone()) }
+    typo.session_message.current_system(move all) ?? typo.json.Value.Null
+}
+
+priv fn Agent.apply_pending_loadout(mut this: typo.agent.Agent) -> bool needs { typo.Sys } fails { typo.Error } {
+    let .Some(names) = this.extensions.take_active_tools() else { return false }
+    let definitions = this.prompt_loadout(names)
+    let prompt = this.system_text()
+    this.estimate.replace_system(prompt, this.definitions, prompt, definitions)
+    this.definitions = move definitions
+    this.extensions.update_tools(this.definitions)?
+    true
+}
+
+priv fn function_names(definitions: typo.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for definition in definitions.members() {
+        if definition.at("function").at("name").as_str() is .Some(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn tools_missing_from(tools: Vec<typo.json.Value>, previous: typo.json.Value) -> Vec<typo.json.Value> {
+    let out: Vec<typo.json.Value> = []
+    for tool in tools {
+        if !previous.contains(tool) { out.push(tool.clone()) }
+    }
+    out
+}
+
+/// `{name}` of every tool in `previous` that `definitions` no longer has.
+priv fn removed_tools(previous: typo.json.Value, definitions: typo.json.Value) -> Vec<typo.json.Value> {
+    let out: Vec<typo.json.Value> = []
+    for tool in previous.members() {
+        let kept = false
+        for d in definitions.members() {
+            if d.at("function").at("name").value() == tool.at("name").value() { kept = true }
+        }
+        if !kept {
+            let removed = typo.json.object()
+            removed.put("name", tool.at("name").value())
+            out.push(move removed)
+        }
+    }
+    out
+}
+
+priv fn loadout_tools(definitions: typo.json.Value, loadout: typo.json.Value) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let out: Vec<typo.json.Value> = []
+    for definition in definitions.members() { out.push(loadout_tool(definition, loadout)) }
+    out
+}
+
+priv fn Agent.prepare_prompt_options(mut this: typo.agent.Agent, options: typo.json.Value, update_sections: bool, sink: typo.events.Events) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+    let history = session.projected_messages()?
+    let current = typo.session_message.current_system(history.clone()) ?? typo.json.Value.Null
+    let sections = typo.json.Value.Null
+    if options.at("sections").is_object() {
+        sections = options.at("sections").value()
+    } else if update_sections {
+        sections = this.prompt_resources.system_message.at("sections").value()
+        if options.at("freepiAddendum").as_str() is .Some(append) {
+            sections.put("addendum", "<addendum>\n$append\n</addendum>")
+        }
+        if this.active_agent is .Some(mode) && !mode.instructions.trim().is_empty() {
+            sections.put("active_agent", "<active_agent name=\"${mode.name}\">\n${mode.instructions.trim()}\n</active_agent>")
+        }
+        this.mcp.append_servers_section(mut sections)
+        if sections.has_key("tools") {
+            let selected = function_names(this.definitions)
+            typo.system_prompt.tool_sections(mut sections, selected, this.extensions.prompt)
+        }
+    } else {
+        sections = current.at("sections").value()
+        if sections.has_key("tools") && this.unfiltered_tool_section is .Some(tools) {
+            sections.put("tools", tools.clone())
+        }
+    }
+    let definitions = this.prompt_loadout(options.at("selectedTools").value())
+    if !update_sections && !options.at("sections").is_object() && sections.has_key("tools") {
+        let selected = function_names(definitions)
+        let declared: Vec<str> = []
+        for tool in current.at("toolsAdded").value().members() {
+            if tool.at("name").as_str() is .Some(name) { declared.push(name.clone()) }
+        }
+        if selected != declared {
+            typo.system_prompt.tool_sections(mut sections, selected, this.extensions.prompt)
+        }
+    }
+    let loadout = this.extensions.prepare_loadout(definitions, sink)?
+    if this.extensions.has_loadout_hooks() {
+        this.unfiltered_tool_section = if sections.has_key("tools") { .Some(sections.at("tools").value()) } else { Option.None }
+        if sections.has_key("tools") && !loadout.at("hiddenDeclarations").is_empty() {
+            sections.edit("tools") { mut tools => hide_tool_snippets(mut tools, loadout) }
+        }
+    }
+    let changed = typo.json.object()
+    let old_sections = current.at("sections").value()
+    for name in sections.keys() {
+        if old_sections.at(name).value() != sections.at(name).value() {
+            changed.put(name, sections.at(name).value())
+        }
+    }
+    for name in old_sections.keys() {
+        if !sections.has_key(name) { changed.put(name, typo.json.Value.Null) }
+    }
+    let update = system_update()
+    if !changed.is_empty() { update.put("sections", move changed) }
+    let previous = current.at("toolsAdded").value()
+    let added = tools_missing_from(loadout_tools(definitions, loadout), previous)
+    let removed = removed_tools(previous, definitions)
+    if !added.is_empty() { update.put("toolsAdded", typo.json.array(move added)) }
+    if !removed.is_empty() { update.put("toolsRemoved", typo.json.array(move removed)) }
+    let rendered = typo.json.object()
+    rendered.put("role", "system")
+    rendered.put("content", current.at("content").as_str() ?? "")
+    rendered.put("sections", move sections)
+    let .Some(system) = typo.session_message.decode(rendered)? else { fail typo.Error.new("Missing system prompt") }
+    this.estimate.replace_system(this.system_text(), this.definitions, system.at("content").as_str() ?? "", definitions)
+    this.set_system_message(system.clone())
+    this.definitions = move definitions
+    this.prepared_loadout = move loadout
+    this.extensions.update_tools(this.definitions)?
+    if update.has_key("sections") || update.has_key("toolsAdded") || update.has_key("toolsRemoved") { .Some(move update) } else { .None }
+}
+
+priv fn Agent.set_system_message(mut this: typo.agent.Agent, move system: typo.json.Value) {
+    this.messages.edit_at(0u64) { mut head => head = system.clone() }
+}
+
+priv fn Agent.publish_prompt_update(mut this: typo.agent.Agent, move update: typo.json.Value, sink: typo.events.Events, mut messages: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    this.start_message(update, sink)?
+    if this.end_message(mut update, sink)? {
+        let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+        let history = session.projected_messages()?
+        history.push(update.clone())
+        let .Some(system) = typo.session_message.current_system(move history) else { fail typo.Error.new("Missing system prompt") }
+        let .Some(rendered) = typo.session_message.decode(system)? else { fail typo.Error.new("Missing system prompt") }
+        this.estimate.replace_system(this.system_text(), this.definitions, rendered.at("content").as_str() ?? "", this.definitions)
+        this.set_system_message(rendered.clone())
+    }
+    this.record_message(update, sink, true)?
+    let _ = messages.push(move update)
+}
+
+pub fn Agent.system_prompt_options_public(this: typo.agent.Agent) -> typo.json.Value needs { typo.Sys } {
+    this.system_prompt_options()
+}
+
+pub fn Agent.system_prompt_value(this: typo.agent.Agent) -> typo.json.Value {
+    if this.messages.is_empty() { typo.json.Value.Null } else { this.messages.idx(0).at("content").value() }
+}
+
+priv fn Agent.system_prompt_options(this: typo.agent.Agent) -> typo.json.Value needs { typo.Sys } {
+    let available = function_names(this.definitions)
+    let selected = available.clone()
+    for name in this.prompt_resources.available_builtins { available.push(name.clone()) }
+    for name in this.extensions.direct_names() { available.push(name.clone()) }
+    for name in this.mcp.active_names() { available.push(name.clone()) }
+    let snippets = typo.json.object()
+    let guidelines = typo.json.object()
+    if !this.args.no_builtin_tools && !this.args.no_tools {
+        let extra: Vec<str> = ["codemode", "tool_search"]
+        for name in extra {
+            if !available.contains(name) && !this.extensions.registered.contains(name) {
+                available.push(name.clone())
+            }
+        }
+    }
+    for name in available {
+        if this.extensions.prompt.contains_str(name) {
+            let prompt = this.extensions.prompt.get_cloned(name) ?? typo.json.Value.Null
+            snippets.put(name, prompt.at("snippet").value())
+            if prompt.at("guidelines").value().is_array() && !prompt.at("guidelines").value().is_empty() {
+                guidelines.put(name, prompt.at("guidelines").value())
+            }
+        } else if typo.system_prompt.builtin_prompt(name) is .Some((snippet, rules)) {
+            snippets.put(name, snippet.clone())
+            if !rules.is_empty() { guidelines.put(name, typo.json.array(rules.clone())) }
+        }
+    }
+    let options = typo.json.object()
+    options.put("cwd", this.settings.shell.cwd.clone())
+    options.put("sections", typo.json.object())
+    options.put("selectedTools", typo.json.array(move selected))
+    options.put("toolSnippets", move snippets)
+    options.put("toolGuidelines", move guidelines)
+    options.put("promptGuidelines", typo.json.Value.Array([]))
+    options
+}
+
+pub fn Agent.extension_context(this: typo.agent.Agent, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+    let context = typo.json.object()
+    context.put("mode", sink.mode())
+    context.put("header", session.header.clone())
+    context.put("entries", typo.json.array(session.transcript.clone()))
+    context.put("leafId", session.leaf_id().to_owned())
+    context.put("projection", typo.session_message.extension_projection(session.transcript, .Some(session.leaf_id().to_owned()), this.context_window()))
+    context.put("labels", typo.session.resolved_labels(session.transcript))
+    if session.path.is_empty() {
+        context.put("file", typo.json.Value.Null)
+    } else {
+        context.put("file", session.path.clone())
+    }
+    context.put("sessionName", typo.json.of(session.name()))
+    context.put("thinkingLevel", this.thinking())
+    context.put("model", this.model_description())
+    context.put("systemPrompt", this.messages.idx(0).at("content").value())
+    context.put("busy", false)
+    context.put("pending", false)
+    context.put("trusted", this.prompt_resources.trusted)
+    context.put("systemPromptOptions", this.system_prompt_options())
+    if sink.mode() == "tui" {
+        let (width, height) = typo.interactive.terminal_dimensions()
+        let size = typo.json.object()
+        size.put("columns", width)
+        size.put("rows", height)
+        context.put("terminalSize", move size)
+        context.put("editorDraft", sink.editor_context())
+        context.put("externalEditor", this.settings.external_editor.clone())
+    }
+    context
+}
+
+priv fn Agent.route_virtual_request(mut this: typo.agent.Agent, selected: typo.connection.Connection, move failed: Option<(typo.connection.Connection, typo.json.Value)>, sink: typo.events.Events) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+    let history = session.projected_messages()?
+    let messages = typo.json.Value.Array([])
+    for message in history {
+        if typo.session_message.router_message(message)? is .Some(routed) { let _ = messages.push(routed.clone()) }
+    }
+    let reason = "continuation"
+    if failed.is_some() {
+        reason = "retry"
+    } else {
+        for i in 0..history.len() {
+            let message = history[history.len() - 1u64 - i].clone()
+            if message.at("role").is("assistant") { break }
+            if message.at("role").is("user") {
+                reason = "user"
+                break
+            }
+        }
+    }
+    let request = typo.json.object()
+    request.put("model", selected.descriptor.clone())
+    request.put("thinkingLevel", selected.thinking.clone())
+    request.put("reason", move reason)
+    request.put("messages", move messages)
+    for i in 0..history.len() {
+        let previous = history[history.len() - 1u64 - i].clone()
+        if !(previous.at("role").is("assistant") && !previous.at("stopReason").is("error") && !previous.at("stopReason").is("aborted")) { continue }
+        if previous.at("provider").as_str() is .Some(provider) && previous.at("model").as_str() is .Some(id) {
+            if typo.catalog.physical_model(provider, id, this.prompt_resources.providers)? is .Some(model) {
+                let said = typo.json.object()
+                said.put("model", model.clone())
+                if previous.has_key("thinkingLevel") {
+                    said.put("thinkingLevel", previous.at("thinkingLevel").value())
+                }
+                request.put("previous", move said)
+            }
+        }
+        break
+    }
+    if move failed is .Some((target, message)) {
+        if !target.descriptor.at("api").is("pi-virtual") {
+            let failure = typo.json.object()
+            failure.put("model", target.descriptor.clone())
+            failure.put("thinkingLevel", target.thinking.clone())
+            failure.put("message", message.clone())
+            request.put("failed", move failure)
+        }
+    }
+    for entry in session.branch_entries() {
+        if entry.at("type").is("custom")
+            && entry.at("customType").is("pi.virtual-model-state")
+            && entry.at("data").at("provider").is(selected.provider)
+            && entry.at("data").at("modelId").is(selected.model) {
+            request.put("state", entry.at("data").at("state").value())
+            break
+        }
+    }
+    let (target, route) = this.resolve_virtual_route(move request, sink, sink.cancel)?
+    if route.has_key("state") && this.session.is_some() {
+        if this.take_session() is .Some(current) {
+            let data = typo.json.object()
+            data.put("provider", selected.provider.clone())
+            data.put("modelId", selected.model.clone())
+            data.put("state", route.at("state").value())
+            let entry = typo.json.object()
+            entry.put("type", "custom")
+            entry.put("customType", "pi.virtual-model-state")
+            entry.put("data", move data)
+            let appended = try current.append_entry(move entry)
+            let last = last_entry(current)
+            this.session = .Some(move current)
+            appended?
+            Agent.publish_appended_entry(move last, sink)?
+        }
+    }
+    target
+}
+
+priv fn Agent.resolve_virtual_route(this: typo.agent.Agent, move request: typo.json.Value, sink: typo.events.Events, cancel: typo.provider.Cancellation) -> (typo.connection.Connection, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let selected = this.selected()?
+    let route = typo.json.Value.Null
+    if typo.freepi.fusion.is_model(selected.provider, selected.model) {
+        route = typo.freepi.fusion.resolve(request, this.prompt_resources.providers)?
+    } else {
+        let context = this.extension_context(sink)?
+        let lost: Option<typo.Error> = Option.None
+        route = this.extensions.route_virtual_model(move request, move context, cancel, { move event => latch(mut lost, try sink.emit(move event)) })?
+        raise(move lost)?
+    }
+    let target = Agent.virtual_target(route, this.prompt_resources.providers, this.selected()?)?
+    (move target, move route)
+}
+
+priv fn Agent.virtual_target(route: typo.json.Value, providers: typo.catalog.ProviderRegistrations, selected: typo.connection.Connection) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } {
+    let .Some(provider) = route.at("model").at("provider").as_str() else { fail typo.Error.new("Missing route provider") }
+    let .Some(id) = route.at("model").at("id").as_str() else { fail typo.Error.new("Missing route model") }
+    let found = try typo.catalog.physical_route(provider, id, providers)
+    let descriptor = match move found {
+        .Ok(d) => move d
+        .Err(error) => { fail typo.Error.new("Virtual model ${selected.provider}/${selected.model} routed to ${error.message}") }
+    }
+    let target = typo.connection.Connection.catalog_model(descriptor, providers)?
+    target.thinking = typo.thinking.clamp(target.descriptor, route.at("thinkingLevel").as_str() ?? "off")
+    target.transport = selected.transport.clone()
+    target.http_timeouts = selected.http_timeouts
+    target.provider_retries = selected.provider_retries
+    target
+}
+
+/// Routes a branch summary's request from another thread, without the agent.
+pub struct BranchSummaryRouter {
+    context: Option<typo.json.Value>
+    extensions: typo.extensions.Extensions
+    providers: typo.catalog.ProviderRegistrations
+    cancel: typo.provider.Cancellation
+}
+
+pub fn BranchSummaryRouter.route(this: typo.agent.BranchSummaryRouter, selected: typo.connection.Connection, messages: typo.json.Value) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } {
+    let .Some(context) = this.context else { return selected.clone() }
+    let route = this.extensions.route_virtual_model(Agent.direct_route_request(selected, messages), context.clone(), this.cancel, { move _ => () })?
+    Agent.virtual_target(route, this.providers, selected)?
+}
+
+pub fn Agent.branch_summary_router(this: typo.agent.Agent, sink: typo.events.Events, move cancel: typo.provider.Cancellation) -> typo.agent.BranchSummaryRouter needs { typo.Sys } fails { typo.Error } {
+    let context: Option<typo.json.Value> = Option.None
+    if this.selected()?.descriptor.at("api").is("pi-virtual") {
+        context = .Some(this.extension_context(sink)?)
+    }
+    typo.agent.BranchSummaryRouter {
+        context: move context,
+        extensions: this.extensions.clone(),
+        providers: this.prompt_resources.providers.clone(),
+        cancel: move cancel,
+    }
+}
+
+priv fn Agent.direct_route_request(selected: typo.connection.Connection, messages: typo.json.Value) -> typo.json.Value {
+    let request = typo.json.object()
+    request.put("model", selected.descriptor.clone())
+    request.put("thinkingLevel", selected.thinking.clone())
+    request.put("reason", "direct")
+    request.put("messages", messages.clone())
+    request
+}
+
+pub fn Agent.direct_model(this: typo.agent.Agent, selected: typo.connection.Connection, messages: typo.json.Value, sink: typo.events.Events, cancel: typo.provider.Cancellation) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } {
+    if !selected.descriptor.at("api").is("pi-virtual") { return selected.clone() }
+    let (target, _) = this.resolve_virtual_route(Agent.direct_route_request(selected, messages), sink, cancel)?
+    target
+}
 
 /// See `Extensions::flush_entries`.
-pub fn Agent.flush_extension_entries(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.provider_options(this: typo.agent.Agent, output_limit: u64, move observer: Option<typo.extensions.ProviderObserver>, move message_start: Option<typo.provider.MessageStart>) -> typo.provider.RequestOptions needs { typo.Sys } {
+    typo.provider.RequestOptions {
+        observer: move observer,
+        message_start: move message_start,
+        output_limit,
+        block_images: this.settings.block_images,
+        cache_session: this.cache_session_id(),
+        cache_retention: Option.None,
+        sdk_hooks: Option.None,
+        request_metadata: Option.None,
+    }
+}
 
-pub fn Agent.prompt(mut this: typo.agent.Agent, move prompt: str, move images: Vec<typo.json.Value>, mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.request_context(this: typo.agent.Agent, connection: typo.connection.Connection, move observer: Option<typo.extensions.ProviderObserver>, move forced_prompt: Option<str>, sink: typo.events.Events) -> Option<(typo.json.Value, typo.json.Value)> needs { typo.Sys } fails { typo.Error } {
+    let model = connection.descriptor.clone()
+    let transcript_api = connection.stream_host.is_some() || model.at("api").is("pi-messages")
+    let hooked = false
+    if observer is .Some(h) {
+        hooked = h.listens("context") || h.listens("context_with_system")
+    }
+    let loadout = this.prepared_loadout.clone()
+    let project_loadout = !loadout.at("hiddenDeclarations").is_empty() || !loadout.at("descriptions").is_empty()
+    if !transcript_api
+        && !hooked
+        && forced_prompt.is_none()
+        && !project_loadout
+        && model.at("compat").at("supportsMidConvoSystemMessages").as_bool() != .Some(true)
+        && !this.messages.idx(0).at("content").is_empty() {
+        return .None
+    }
+    let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+    let history = session.projected_messages()?
+    let patch = typo.json.Value.Null
+    let system = typo.session_message.current_system(history.clone()) ?? typo.json.Value.Null
+    let previous = system.at("toolsAdded").value()
+    let added = tools_missing_from(loadout_tools(this.definitions, loadout), previous)
+    let removed = removed_tools(previous, this.definitions)
+    if !added.is_empty() || !removed.is_empty() {
+        patch = typo.json.object()
+        patch.put("role", "system")
+        patch.put("content", "")
+        patch.put("toolsAdded", typo.json.array(move added))
+        patch.put("toolsRemoved", typo.json.array(move removed))
+        patch.put("timestamp", typo.session.millis())
+    }
+    let transcript = typo.json.Value.Null
+    if hooked && observer is .Some(hook) {
+        let event = typo.json.object()
+        event.put("type", "context")
+        event.put("patch", patch.clone())
+        transcript = hook.dispatch(event, sink)?
+    } else {
+        if !patch.is_null() { history.push(patch.clone()) }
+        transcript = typo.json.array(move history)
+    }
+    if !transcript.is_array() { fail typo.Error.new("Expected an array of context messages") }
+    if project_loadout {
+        transcript.edit_each { mut message =>
+            if message.at("role").is("system") { hide_tool_declarations(mut message, loadout) }
+        }
+    }
+    if forced_prompt is .Some(prompt) {
+        let members: Vec<typo.json.Value> = []
+        for message in transcript.members() { members.push(message.to_owned()) }
+        let system = typo.session_message.current_system(move members) ?? typo.json.Value.Null
+        let head = typo.json.object()
+        head.put("role", "system")
+        head.put("content", prompt.clone())
+        let timestamp = match system.at("timestamp").as_u64() {
+            .Some(t) => t
+            .None => typo.session.millis()
+        }
+        head.put("timestamp", timestamp)
+        if system.has_key("toolsAdded") {
+            head.put("toolsAdded", system.at("toolsAdded").value())
+        }
+        let rest = typo.json.Value.Array([])
+        let _ = rest.push(move head)
+        for message in transcript.members() {
+            if !message.at("role").is("system") { let _ = rest.push(message.to_owned()) }
+        }
+        transcript = move rest
+    }
+    if transcript_api {
+        let routed = typo.json.Value.Array([])
+        for message in transcript.members() {
+            if typo.session_message.router_message(message)? is .Some(m) { let _ = routed.push(m.clone()) }
+        }
+        let definitions = this.definitions.clone()
+        if !loadout.is_null() {
+            let projected = typo.json.object()
+            projected.put("toolsAdded", typo.json.array(loadout_tools(this.definitions, loadout)))
+            hide_tool_declarations(mut projected, loadout)
+            definitions = typo.provider.tool_declarations(projected.at("toolsAdded").value())
+        }
+        return .Some((move routed, move definitions))
+    }
+    .Some(typo.provider.wire_context(transcript, model)?)
+}
+
+priv fn Agent.notify_lifecycle(this: typo.agent.Agent, event: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if this.extensions.listens(event.at("type").as_str() ?? "") {
+        let context = this.lifecycle_context(event, sink)?
+        let lost: Option<typo.Error> = Option.None
+        let reply = this.extensions.lifecycle(event, move context, sink.cancel, { move update => latch(mut lost, try sink.emit(move update)) })?
+        raise(move lost)?
+        return reply
+    }
+    typo.json.Value.Null
+}
+
+priv fn Agent.lifecycle_context(this: typo.agent.Agent, event: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let context = this.tool_context(sink)?
+    context.put("busy", !event.at("type").is("agent_settled"))
+    context
+}
+
+priv fn Agent.emit_lifecycle(this: typo.agent.Agent, move event: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    // An update is only progress: none is delivered after cancellation, and a
+    // failed delivery never replaces the tool's own result.
+    if !event.at("type").is("tool_execution_update") {
+        let _ = this.notify_lifecycle(event, sink)?
+    } else if !sink.cancel.aborted() {
+        let _ = try this.notify_lifecycle(event, sink)
+    }
+    if sink.fullscreen()
+        && !event.has_key("parentToolCallId")
+        && (event.at("type").is("tool_execution_start") || event.at("type").is("tool_execution_end"))
+        && event.at("toolName").as_str() is .Some(name)
+        && this.extensions.commands.renders_tool(name)
+        && event.at("toolCallId").as_str() is .Some(id) {
+        let row = typo.json.object()
+        row.put("id", id.clone())
+        row.put("name", name.clone())
+        row.put("args", event.at("args").value())
+        row.put("partial", event.at("type").is("tool_execution_start"))
+        row.put("result", event.at("result").value())
+        row.put("error", event.at("isError").value())
+        let rendered = this.extensions.commands.render_tools([move row], typo.interactive.tool_display(this))
+        let row_id = id.clone()
+        event.put("rendered", rendered.at(row_id).value())
+    }
+    sink.emit(move event)?
+}
+
+priv fn Agent.end_agent_run(mut this: typo.agent.Agent, move messages: typo.json.Value, may_retry: bool, sink: typo.events.Events) -> bool needs { typo.Sys } fails { typo.Error } {
+    this.save_claude()?
+    let event = typo.json.object()
+    event.put("type", "agent_end")
+    event.put("messages", move messages)
+    if this.extensions.listens("agent_end") {
+        let context = this.lifecycle_context(event, sink)?
+        let _ = this.lifecycle_with_session_actions(event.clone(), move context, sink)?
+    }
+    let will_retry = may_retry && !sink.cancel.aborted() && this.settings.retry.enabled.get()
+    event.put("willRetry", will_retry)
+    let active = if this.connection is .Some(c) { typo.freepi.is_freepi_provider(c.provider) } else { false }
+    let hint = this.second_task_hint.after_agent_end(event.at("messages").value(), active, !will_retry && sink.mode() == "tui")
+    this.nested.clear()
+    sink.emit(move event)?
+    if !will_retry {
+        sink.print_run.finish()
+        if hint is .Some(text) {
+            let _ = try sink.notice(text)
+        }
+    }
+    will_retry
+}
+
+priv fn Agent.start_turn(mut this: typo.agent.Agent, mut index: u64, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    this.sync_rpc_selection()
+    if this.extensions.listens("turn_start") {
+        let context = this.tool_context(sink)?
+        let event = typo.json.object()
+        event.put("type", "turn_start")
+        event.put("turnIndex", index)
+        event.put("timestamp", typo.session.millis())
+        let _ = this.lifecycle_with_session_actions(move event, move context, sink)?
+    }
+    index += 1u64
+    let event = typo.json.object()
+    event.put("type", "turn_start")
+    sink.emit(move event)?
+}
+
+/// See `Extensions::flush_entries`.
+pub fn Agent.flush_extension_entries(mut this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if !this.extensions.listens("session_shutdown") { return }
+    let context = this.extension_context(sink)?
+    let commands = this.extensions.commands.clone()
+    let lost: Option<typo.Error> = Option.None
+    commands.flush_entries(move context, { move update => latch(mut lost, try sink.emit(move update)) }, { move selection => try this.handle_extension_action(move selection, sink) })?
+    raise(move lost)?
+}
+
+priv fn Agent.lifecycle_with_session_actions(mut this: typo.agent.Agent, move event: typo.json.Value, move context: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let commands = this.extensions.commands.clone()
+    let lost: Option<typo.Error> = Option.None
+    let reply = commands.lifecycle_with_session_actions(move event, move context, sink.cancel, { move update => latch(mut lost, try sink.emit(move update)) }, { move selection => try this.handle_extension_action(move selection, sink) })?
+    raise(move lost)?
+    reply
+}
+
+priv fn Agent.start_message(this: typo.agent.Agent, message: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    sink.set_usage(message.at("usage").value())
+    this.emit_lifecycle(message_event("message_start", message), sink)?
+}
+
+priv fn Agent.end_message(mut this: typo.agent.Agent, mut message: typo.json.Value, sink: typo.events.Events) -> bool needs { typo.Sys } fails { typo.Error } {
+    let changed = false
+    if this.extensions.listens("message_end") {
+        let event = message_event("message_end", message)
+        let context = this.lifecycle_context(event, sink)?
+        let replacement = this.lifecycle_with_session_actions(move event, move context, sink)?
+        if !replacement.is_null() {
+            if replacement.at("content").is_null() {
+                replacement.put("content", typo.json.Value.Array([]))
+            }
+            message = move replacement
+            changed = true
+        }
+    }
+    sink.end(message)?
+    changed
+}
+
+priv fn Agent.drain_subagent_inbox(mut this: typo.agent.Agent, sink: typo.events.Events, mut new_messages: typo.json.Value) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let incoming = this.subagents.clone().drain_inbox()
+    let count = incoming.len()
+    for env in incoming {
+        let rec = typo.subagent.BusMessageRecord.from_envelope(env)
+        sink.emit(typo.agent.agent_message_event(rec, sink.cancel.aborted()))?
+        // Not `append_turn_input`: a report is not the user replying, so it must
+        // not lift a Deny's pause on goal follow-ups.
+        this.user(env.format_for_llm(), [], sink, mut new_messages)?
+    }
+    count
+}
+
+pub fn Agent.prompt(mut this: typo.agent.Agent, move prompt: str, move images: Vec<typo.json.Value>, mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } {
+    this.run_triggered_messages(mut sink)?
+    let result = try this.submit_prompt((move prompt, move images), "interactive", true, mut sink)
+    this.finish_prompt(move result, mut sink)?
+}
 
 /// The TUI has already dispatched local commands. Resolve hooks, skills and
 /// templates once so the credit estimate and the submitted prompt agree.
-pub fn Agent.prepare_interactive_prompt(mut this: typo.agent.Agent, move prompt: (str, Vec<typo.json.Value>), mut sink: typo.events.Events) -> Option<(str, Vec<typo.json.Value>)> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Agent.finish_prompt(mut this: typo.agent.Agent, move result: Result<str, typo.Error>, mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } {
+    this.note_goal_still_active(result is .Err(_), sink)?
+    let text = match move result {
+        .Ok(t) => move t
+        .Err(error) => { fail typo.Error.of(error.kind.clone(), error.message.clone()) }
+    }
+    this.run_triggered_messages(mut sink)?
+    text
+}
 
-pub fn Agent.send_prepared_prompt(mut this: typo.agent.Agent, move arg1: (str, Vec<typo.json.Value>), mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The TUI has already dispatched local commands. Resolve hooks, skills and
+/// templates once so the credit estimate and the submitted prompt agree.
+pub fn Agent.prepare_interactive_prompt(mut this: typo.agent.Agent, move prompt: (str, Vec<typo.json.Value>), mut sink: typo.events.Events) -> Option<(str, Vec<typo.json.Value>)> needs { typo.Sys } fails { typo.Error } {
+    this.run_triggered_messages(mut sink)?
+    this.prepare_user_input(move prompt, "interactive", true, true, mut sink)?
+}
 
-pub fn Agent.run_started_input(mut this: typo.agent.Agent, move input: typo.rpc.StartedInput, mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.send_prepared_prompt(mut this: typo.agent.Agent, move arg1: (str, Vec<typo.json.Value>), mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } {
+    let (text, images) = move arg1
+    let result = try this.prompt_ready_with_expansion(move text, move images, false, mut sink)
+    this.finish_prompt(move result, mut sink)?
+}
 
-pub fn Agent.handle_prompt_command(mut this: typo.agent.Agent, text: str, mut sink: typo.events.Events) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// A Deny means "stop and ask me": like Esc, it keeps the goal but sends no more
+/// automatic follow-ups until the user's next message.
+priv fn Agent.pause_goal_for_deny(this: typo.agent.Agent) needs { typo.Sys } {
+    this.goal.with { mut goal =>
+        if std.mem.replace(mut goal, Option.None) is .Some(state) {
+            let paused = state.clone()
+            paused.user_stopped = true
+            goal = .Some(move paused)
+        }
+    }
+}
+
+/// Esc, an error or a Deny stops the turn, not the goal: only `/goal clear`, completion
+/// or the turn cap end it. Say so, since the next prompt carries on with the goal.
+priv fn Agent.note_goal_still_active(mut this: typo.agent.Agent, stopped: bool, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let active = this.goal.with { mut goal => goal.is_some() }
+    if (sink.cancel.aborted() || stopped) && active {
+        let markdown = typo.interactive.markdown.Markdown.for_agent(this)
+        sink.notice(typo.interactive.notice_text(markdown, "Goal still active · your next message continues it · /goal clear ends it"))?
+    }
+}
+
+pub fn Agent.run_started_input(mut this: typo.agent.Agent, move input: typo.rpc.StartedInput, mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } {
+    if this.subagents.config().depth > 0 {
+        this.subagents.clone().set_remote_abort_target(sink.cancel.clone())
+    }
+    match move input {
+        .User((prompt, images), expand) => {
+            // RPC user prompts reach this point after input hooks. Extension
+            // messages are already locally expanded and cannot start a lookup.
+            let text = prompt.clone()
+            if expand {
+                this.guides.begin_input()
+                text = this.expand_guide(move text, sink)?
+            }
+            this.prompt_ready_with_expansion(move text, images.clone(), expand, mut sink)?
+        }
+        .ExtensionUser(prompt, expand) => this.submit_prompt(prompt.clone(), "extension", expand, mut sink)?
+        .Custom(message) => this.prompt_custom(message.clone(), mut sink)?
+    }
+}
+
+pub fn Agent.handle_prompt_command(mut this: typo.agent.Agent, text: str, mut sink: typo.events.Events) -> bool needs { typo.Sys } fails { typo.Error } {
+    if this.extensions.commands.resolve(text) is .Some((name, args)) {
+        let context = this.extension_context(sink)?
+        let commands = this.extensions.commands.clone()
+        let lost: Option<typo.Error> = Option.None
+        commands.invoke(name, args, move context, sink.cancel, { move event => latch(mut lost, try sink.emit(move event)) }, { move selection => try this.handle_extension_action(move selection, sink) })?
+        raise(move lost)?
+        return true
+    }
+    if this.prompt_resources.providers.llama && typo.llama.handles_command(text) {
+        std.sys.Stdio.eprintln("/llama is available in interactive mode")
+        return true
+    }
+    if typo.mcp.command_arguments(text) is .Some(args) {
+        if this.mcp_command(args, sink)? is .Some((_, status)) {
+            if !status.is_empty() {
+                if sink.mode() == "tui" {
+                    // A bare eprintln is painted over by the fullscreen redraw that follows.
+                    typo.interactive.emit_notice(sink.fullscreen(), status.clone())
+                } else {
+                    std.sys.Stdio.eprintln(status)
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn Agent.submit_prompt(mut this: typo.agent.Agent, move prompt: (str, Vec<typo.json.Value>), source: str, expand: bool, mut sink: typo.events.Events) -> str needs { typo.Sys } fails { typo.Error } {
+    if this.subagents.config().depth > 0 {
+        this.subagents.clone().set_remote_abort_target(sink.cancel.clone())
+    }
+    let (first, _) = prompt.clone()
+    if expand && this.handle_prompt_command(first, mut sink)? { return "" }
+    let .Some((text, images)) = this.prepare_user_input(move prompt, source, expand, false, mut sink)? else { return "" }
+    this.prompt_ready_with_expansion(text.clone(), images.clone(), false, mut sink)?
+}
+
+priv fn Agent.prepare_user_input(mut this: typo.agent.Agent, move prompt: (str, Vec<typo.json.Value>), source: str, expand: bool, defer_guide: bool, mut sink: typo.events.Events) -> Option<(str, Vec<typo.json.Value>)> needs { typo.Sys } fails { typo.Error } {
+    let .Some((intercepted, images)) = this.intercept_prompt(move prompt, source, typo.json.Value.Null, false, sink)? else { return .None }
+    let text = intercepted.clone()
+    // Checked after the input hooks, which may answer or rewrite the command.
+    if sink.from_client && source != "extension" {
+        if typo.editor_completion.builtin_in(text, this.commands()) is .Some(name) {
+            fail typo.Error.new(typo.editor_completion.terminal_only(name, false))
+        }
+    }
+    let fields = typo.json.object()
+    fields.put("prompt", text.clone())
+    let outcome = this.run_config_hooks(typo.hooks.Event.UserPromptSubmit, Option.None, move fields, sink)
+    if outcome.block is .Some(reason) {
+        warn_user(sink, "Prompt blocked by a hook: $reason")
+        return .None
+    }
+    let context = std.mem.replace(mut this.hook_context, [])
+    for line in outcome.context { context.push(line.clone()) }
+    if source != "extension" { this.guides.begin_input() }
+    let deferred = expand && defer_guide && this.defer_guide(text)
+    if expand && !deferred && source != "extension" {
+        text = this.expand_guide(move text, sink)?
+    }
+    if !context.is_empty() {
+        text = "$text\n\n${std.text.join(context, "\n\n")}"
+    }
+    if expand && !deferred {
+        text = this.expand_prompt(move text, sink)?
+    }
+    .Some((move text, images.clone()))
+}
+
+priv fn Agent.intercept_prompt(mut this: typo.agent.Agent, move prompt: (str, Vec<typo.json.Value>), source: str, delivery: typo.json.Value, busy: bool, sink: typo.events.Events) -> Option<(str, Vec<typo.json.Value>)> needs { typo.Sys } fails { typo.Error } {
+    if !this.extensions.commands.intercepts_input { return .Some(move prompt) }
+    let (text, images) = move prompt
+    let event = typo.json.object()
+    event.put("type", "input")
+    event.put("text", text.clone())
+    event.put("source", source.clone())
+    if !images.is_empty() {
+        event.put("images", typo.session_message.blocks(typo.json.array(images.clone()))?)
+    }
+    if delivery.as_str() is .Some(behavior) {
+        event.put("streamingBehavior", behavior.clone())
+    }
+    let context = this.extension_context(sink)?
+    context.put("busy", busy)
+    let commands = this.extensions.commands.clone()
+    let lost: Option<typo.Error> = Option.None
+    let result = commands.input(move event, move context, sink.cancel, { move update => latch(mut lost, try sink.emit(move update)) }, { move selection => try this.handle_extension_action(move selection, sink) })?
+    raise(move lost)?
+    if result.at("action").is("handled") { return .None }
+    .Some(typo.input.prompt_parts(result.at("text").value(), result.at("images").value())?)
+}
 
 pub fn Agent.finish_print_followups(mut this: typo.agent.Agent, mut sink: typo.events.Events, disposed: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
 
