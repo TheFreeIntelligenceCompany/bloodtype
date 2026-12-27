@@ -1,0 +1,3339 @@
+/// typo's Markdown parser: a port of pulldown-cmark 0.13 (`vendor/pulldown-cmark`), with CommonMark and
+/// the three extensions typo turns on: tables, task lists and strikethrough.
+///
+///     let options = typo.crates.cmark.Options { enable_tables: true }
+///     for event in typo.crates.cmark.parse(source, options) { ... }
+///     for (event, start, end) in typo.crates.cmark.parse_offsets(source, options) { ... }
+///
+/// Offsets are byte offsets into `source`, as `into_offset_iter` gives them.
+namespace typo.crates.cmark
+
+/// The crate's `Options` flags; the default is `Options::empty()`.
+@derive(Copy, Eq) pub struct Options {
+    enable_tables: bool = false,
+    enable_strikethrough: bool = false,
+    enable_tasklists: bool = false,
+}
+
+@derive(Copy, Eq) pub enum HeadingLevel { H1, H2, H3, H4, H5, H6 }
+
+/// Only ever `.None` in a `Tag`: the GitHub tags are an extension typo leaves off.
+@derive(Copy, Eq) pub enum BlockQuoteKind { Note, Tip, Important, Warning, Caution }
+
+@derive(Eq) pub enum CodeBlockKind {
+    Indented,
+    /// The info string, which may be empty.
+    Fenced(str),
+}
+
+/// Table column text alignment.
+@derive(Copy, Eq) pub enum Alignment { None, Left, Center, Right }
+
+@derive(Copy, Eq) pub enum LinkType { Inline, Reference, Collapsed, Shortcut, Autolink, Email }
+
+@derive(Eq) pub enum Tag {
+    Paragraph,
+    /// `id`, `classes` and `attrs` belong to an extension typo leaves off, so they are always empty.
+    Heading { level: HeadingLevel, id: Option<str> = .None, classes: Vec<str> = [], attrs: Vec<(str, Option<str>)> = [] },
+    BlockQuote(Option<BlockQuoteKind>),
+    CodeBlock(CodeBlockKind),
+    HtmlBlock,
+    /// The first number of an ordered list.
+    List(Option<u64>),
+    Item,
+    Table(Vec<Alignment>),
+    TableHead,
+    TableRow,
+    TableCell,
+    Emphasis,
+    Strong,
+    Strikethrough,
+    Link { link_type: LinkType, dest_url: str, title: str, id: str },
+    Image { link_type: LinkType, dest_url: str, title: str, id: str },
+}
+
+@derive(Copy, Eq) pub enum TagEnd {
+    Paragraph,
+    Heading(HeadingLevel),
+    BlockQuote(Option<BlockQuoteKind>),
+    CodeBlock,
+    HtmlBlock,
+    /// `true` for ordered lists.
+    List(bool),
+    Item,
+    Table,
+    TableHead,
+    TableRow,
+    TableCell,
+    Emphasis,
+    Strong,
+    Strikethrough,
+    Link,
+    Image,
+}
+
+pub fn Tag.to_end(t: Tag) -> TagEnd {
+    match t {
+        .Paragraph => TagEnd.Paragraph,
+        .Heading { level, .. } => TagEnd.Heading(level),
+        .BlockQuote(kind) => TagEnd.BlockQuote(kind),
+        .CodeBlock(_) => TagEnd.CodeBlock,
+        .HtmlBlock => TagEnd.HtmlBlock,
+        .List(number) => TagEnd.List(number.is_some()),
+        .Item => TagEnd.Item,
+        .Table(_) => TagEnd.Table,
+        .TableHead => TagEnd.TableHead,
+        .TableRow => TagEnd.TableRow,
+        .TableCell => TagEnd.TableCell,
+        .Emphasis => TagEnd.Emphasis,
+        .Strong => TagEnd.Strong,
+        .Strikethrough => TagEnd.Strikethrough,
+        .Link { .. } => TagEnd.Link,
+        .Image { .. } => TagEnd.Image,
+    }
+}
+
+@derive(Eq) pub enum Event {
+    Start(Tag),
+    End(TagEnd),
+    Text(str),
+    Code(str),
+    /// A line of an HTML block, with its line break.
+    Html(str),
+    InlineHtml(str),
+    SoftBreak,
+    HardBreak,
+    Rule,
+    TaskListMarker(bool),
+}
+
+/// The events of `source`.
+pub fn parse(source: str, options: Options) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    walk(source, options, mut events, mut starts, mut ends)
+    events
+}
+
+/// The events of `source`, each with the byte range it came from.
+pub fn parse_offsets(source: str, options: Options) -> Vec<(Event, u64, u64)> {
+    let events: Vec<Event> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    walk(source, options, mut events, mut starts, mut ends)
+    let out: Vec<(Event, u64, u64)> = Vec.with_capacity(events.len())
+    events.reverse()
+    for i in 0..starts.len() {
+        let event = (try events.pop()).ok() ?? Event.Rule
+        out.push((event, starts[i], ends[i]))
+    }
+    out
+}
+
+// Tree (tree.rs). Index 0 is a dummy node and stands for Rust's `None`.
+
+/// Allowing arbitrary depth nested parentheses inside link destinations can create denial of service
+/// vulnerabilities, so their depth is limited.
+const LINK_MAX_NESTED_PARENS: u64 = 32
+
+@derive(Copy, Eq) priv enum ItemBody {
+    // Possible inline items, resolved in the second pass.
+    MaybeEmphasis(u64, bool, bool),
+    MaybeCode(u64, bool),
+    MaybeHtml,
+    MaybeLinkOpen,
+    MaybeLinkClose(bool),
+    MaybeImage,
+    // Inline items after resolution.
+    Emphasis,
+    Strong,
+    Strikethrough,
+    Code(u64),
+    Link(u64),
+    Image(u64),
+    TaskListMarker(bool),
+    InlineHtml,
+    OwnedInlineHtml(u64),
+    SynthesizeText(u64),
+    Html,
+    /// `true` if a backslash escaped its first character.
+    Text(bool),
+    SoftBreak,
+    /// `true` for a backslash.
+    HardBreak(bool),
+    Root,
+    // Block items.
+    Paragraph,
+    TightParagraph,
+    Rule,
+    Heading(HeadingLevel),
+    FencedCodeBlock(u64),
+    IndentCodeBlock,
+    HtmlBlock,
+    BlockQuote,
+    /// is_tight, list character, list start index
+    List(bool, u8, u64),
+    /// indent level
+    ListItem(u64),
+    Table(u64),
+    TableHead,
+    TableRow,
+    TableCell,
+}
+
+priv fn is_maybe_inline(body: ItemBody) -> bool {
+    body is .MaybeEmphasis(_, _, _) | .MaybeCode(_, _) | .MaybeHtml | .MaybeLinkOpen | .MaybeLinkClose(_) | .MaybeImage
+}
+
+priv fn is_inline(body: ItemBody) -> bool {
+    is_maybe_inline(body) ||
+        body is .Emphasis | .Strong | .Strikethrough | .Code(_) | .Link(_) | .Image(_) | .TaskListMarker(_) |
+            .InlineHtml | .OwnedInlineHtml(_) | .SynthesizeText(_) | .Html | .Text(_) | .SoftBreak | .HardBreak(_)
+}
+
+@derive(Copy) priv struct Item {
+    start: u64,
+    end: u64,
+    body: ItemBody,
+}
+
+@derive(Copy) priv struct Node {
+    child: u64 = 0,
+    next: u64 = 0,
+    item: Item,
+}
+
+priv struct Tree {
+    nodes: Vec<Node>,
+    spine: Vec<u64>,
+    cur: u64,
+}
+
+priv fn Tree.new() -> Tree {
+    let nodes: Vec<Node> = []
+    nodes.push(Node { item: Item { start: 0, end: 0, body: ItemBody.Root } })
+    Tree { nodes, spine: [], cur: 0 }
+}
+
+priv fn Tree.create_node(mut t: Tree, item: Item) -> u64 {
+    let this = t.nodes.len()
+    t.nodes.push(Node { item })
+    this
+}
+
+/// Append one item to the current position in the tree.
+priv fn Tree.append(mut t: Tree, item: Item) -> u64 {
+    let ix = t.create_node(item)
+    if t.cur != 0 {
+        t.nodes[t.cur].next = ix
+    } else if t.spine.len() > 0 {
+        t.nodes[t.spine[t.spine.len() - 1]].child = ix
+    }
+    t.cur = ix
+    ix
+}
+
+/// Push down one level, so that new items become children of the current node.
+priv fn Tree.push(mut t: Tree) -> u64 {
+    let cur_ix = t.cur
+    t.spine.push(cur_ix)
+    t.cur = t.nodes[cur_ix].child
+    cur_ix
+}
+
+/// Pop back up a level. The spine is not empty.
+priv fn Tree.pop(mut t: Tree) -> u64 {
+    let ix = t.peek_up()
+    t.spine.truncate(t.spine.len() - 1)
+    t.cur = ix
+    ix
+}
+
+/// Remove the last node, as `pop` but removing it.
+priv fn Tree.remove_node(mut t: Tree) {
+    let ix = t.pop()
+    t.nodes.truncate(t.nodes.len() - 1)
+    t.nodes[ix].child = 0
+}
+
+priv fn Tree.peek_up(t: Tree) -> u64 {
+    if t.spine.len() > 0 { t.spine[t.spine.len() - 1] } else { 0 }
+}
+
+priv fn Tree.peek_grandparent(t: Tree) -> u64 {
+    if t.spine.len() >= 2 { t.spine[t.spine.len() - 2] } else { 0 }
+}
+
+priv fn Tree.reset(mut t: Tree) {
+    t.cur = if t.nodes.len() <= 1 { 0 } else { 1 }
+    t.spine.clear()
+}
+
+priv fn Tree.next_sibling(mut t: Tree, cur_ix: u64) {
+    t.cur = t.nodes[cur_ix].next
+}
+
+priv fn Tree.append_text(mut t: Tree, start: u64, end: u64, backslash_escaped: bool) {
+    if end > start {
+        let ix = t.cur
+        if ix != 0 && t.nodes[ix].item.body is .Text(_) && t.nodes[ix].item.end == start {
+            t.nodes[ix].item.end = end
+            return
+        }
+        let _ = t.append(Item { start, end, body: ItemBody.Text(backslash_escaped) })
+    }
+}
+
+/// Returns true if the current node is inside a table.
+priv fn Tree.is_in_table(t: Tree) -> bool {
+    let i = t.spine.len()
+    while i > 0 {
+        i -= 1
+        let body = t.nodes[t.spine[i]].item.body
+        if body is .Table(_) { return true }
+        if !(is_inline(body) || body is .TableHead | .TableRow | .TableCell) { return false }
+    }
+    false
+}
+
+// Allocations
+
+priv struct LinkRec {
+    link_type: LinkType,
+    url: str,
+    title: str,
+    id: str,
+}
+
+priv struct LinkDef {
+    dest: str,
+    title: str = "",
+}
+
+priv struct Allocs {
+    /// Reference definitions by case-folded label.
+    // ponytail: `Map` is not seeded, so crafted labels could collide; typo renders model and user text only.
+    refdefs: Map<str, LinkDef>,
+    links: Vec<LinkRec>,
+    cows: Vec<str>,
+    alignments: Vec<Vec<Alignment>>,
+}
+
+priv fn Allocs.cow(mut a: Allocs, move s: str) -> u64 {
+    a.cows.push(move s)
+    a.cows.len() - 1
+}
+
+priv fn Allocs.link(mut a: Allocs, link_type: LinkType, move url: str, move title: str, move id: str) -> u64 {
+    a.links.push(LinkRec { link_type, url, title, id })
+    a.links.len() - 1
+}
+
+// Characters
+
+priv fn is_ascii_whitespace(c: u8) -> bool { (c >= 9 && c <= 13) || c == ' ' }
+
+priv fn is_ascii_whitespace_no_nl(c: u8) -> bool { c == '\t' || c == 11 || c == 12 || c == ' ' }
+
+priv fn is_ascii_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_ascii_alphanumeric(c: u8) -> bool { is_ascii_alpha(c) || is_digit(c) }
+
+priv fn is_ascii_letterdigitdash(c: u8) -> bool { c == '-' || is_ascii_alphanumeric(c) }
+
+priv fn is_ascii_punctuation(c: u8) -> bool {
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+/// Rust's `char::is_whitespace`: the Unicode `White_Space` property.
+priv fn is_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn is_punctuation(cp: u32) -> bool {
+    if cp < 128 { return is_ascii_punctuation(cp.to_u8()) }
+    if cp > 0x1FBCA { return false }
+    let high = cp.to_u64() / 16
+    let lo: u64 = 0
+    let hi: u64 = PUNCT_TAB.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = PUNCT_TAB[mid].to_u64()
+        if key == high { return (PUNCT_MASKS[mid].to_u64() & (1 << (cp.to_u64() & 15))) != 0 }
+        if key < high { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// The character starting at `i`. `i` is on a character boundary and below the length.
+priv fn char_at(b: [u8], i: u64) -> u32 {
+    let c = b[i].to_u32()
+    if c < 0x80 { return c }
+    let n: u64 = if c >= 0xF0 { 3 } else if c >= 0xE0 { 2 } else { 1 }
+    let v: u32 = if c >= 0xF0 { c & 7 } else if c >= 0xE0 { c & 15 } else { c & 31 }
+    for k in 1..=n {
+        v = (v << 6) | (b[i + k].to_u32() & 63)
+    }
+    v
+}
+
+/// The character ending before `i`, which is above 0.
+priv fn char_before(b: [u8], i: u64) -> u32 {
+    let j = i - 1
+    while j > 0 && (b[j] & 0xC0) == 0x80 { j -= 1 }
+    char_at(b, j)
+}
+
+priv fn push_char(mut s: str, c: u32) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+    s.push(out.to_str() ?? "")
+}
+
+/// Unicode full case folding, as the `unicase` crate applies it to link labels.
+priv fn fold_label(label: str) -> str {
+    let b: [u8] = label
+    let out = ""
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let width: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if c >= 'A' && c <= 'Z' {
+            out.push(label[mark..i])
+            push_char(mut out, c.to_u32() + 32)
+            mark = i + 1
+        } else if c >= 0x80 {
+            let cp = char_at(b, i)
+            let lo: u64 = 0
+            let hi: u64 = FOLD_FROM.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if FOLD_FROM[mid] == cp {
+                    out.push(label[mark..i])
+                    out.push(FOLD_TO[mid])
+                    mark = i + width
+                    break
+                }
+                if FOLD_FROM[mid] < cp { lo = mid + 1 } else { hi = mid }
+            }
+        }
+        i += width
+    }
+    out.push(label[mark..])
+    out
+}
+
+/// A string that owns its bytes, from a slice of one that may not outlive it.
+priv fn owned(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+// Scanners (scanners.rs)
+
+priv fn starts_with(data: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if data.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if data[i] != p[i] { return false }
+    }
+    true
+}
+
+/// `prefix` is lower case.
+priv fn starts_with_ignore_case(data: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if data.len() < p.len() { return false }
+    for i in 0..p.len() {
+        let c = data[i]
+        let low: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != p[i] { return false }
+    }
+    true
+}
+
+priv fn find_byte(data: [u8], from: u64, c: u8) -> Option<u64> {
+    let i = from
+    while i < data.len() {
+        if data[i] == c { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_ch(data: [u8], c: u8) -> u64 {
+    if data.len() > 0 && data[0] == c { 1 } else { 0 }
+}
+
+priv fn scan_ch_repeat(data: [u8], c: u8) -> u64 {
+    let i: u64 = 0
+    while i < data.len() && data[i] == c { i += 1 }
+    i
+}
+
+priv fn scan_whitespace_no_nl(data: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < data.len() && is_ascii_whitespace_no_nl(data[i]) { i += 1 }
+    i
+}
+
+priv fn scan_rev_whitespace_no_nl(data: [u8]) -> u64 {
+    let i = data.len()
+    while i > 0 && is_ascii_whitespace_no_nl(data[i - 1]) { i -= 1 }
+    data.len() - i
+}
+
+priv fn scan_eol(bytes: [u8]) -> Option<u64> {
+    if bytes.len() == 0 { return .Some(0) }
+    if bytes[0] == '\n' { return .Some(1) }
+    if bytes[0] == '\r' { return .Some(if bytes.len() > 1 && bytes[1] == '\n' { 2 } else { 1 }) }
+    .None
+}
+
+priv fn scan_blank_line(bytes: [u8]) -> Option<u64> {
+    let i = scan_whitespace_no_nl(bytes)
+    match scan_eol(bytes[i..]) {
+        .Some(n) => .Some(i + n),
+        .None => .None,
+    }
+}
+
+priv fn scan_nextline(bytes: [u8]) -> u64 {
+    match find_byte(bytes, 0, '\n') {
+        .Some(x) => x + 1,
+        .None => bytes.len(),
+    }
+}
+
+priv fn scan_closing_code_fence(bytes: [u8], fence_char: u8, n_fence_char: u64) -> Option<u64> {
+    if bytes.len() == 0 { return .Some(0) }
+    let i = scan_ch_repeat(bytes, fence_char)
+    if i < n_fence_char { return .None }
+    i += scan_ch_repeat(bytes[i..], ' ')
+    if scan_eol(bytes[i..]).is_some() { .Some(i) } else { .None }
+}
+
+/// `(true, size of the line)` for a thematic break, else `(false, offset before which none can appear)`.
+priv fn scan_hrule(bytes: [u8]) -> (bool, u64) {
+    if bytes.len() < 3 { return (false, 0) }
+    let c = bytes[0]
+    if !(c == '*' || c == '-' || c == '_') { return (false, 0) }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c2 = bytes[i]
+        if c2 == '\n' || c2 == '\r' {
+            i += scan_eol(bytes[i..]) ?? 0
+            break
+        } else if c2 == c {
+            n += 1
+        } else if !(c2 == ' ' || c2 == '\t') {
+            return (false, i)
+        }
+        i += 1
+    }
+    (n >= 3, i)
+}
+
+priv fn heading_level(n: u64) -> Option<HeadingLevel> {
+    if n == 1 { .Some(HeadingLevel.H1) } else if n == 2 { .Some(HeadingLevel.H2) } else if n == 3 {
+        .Some(HeadingLevel.H3)
+    } else if n == 4 { .Some(HeadingLevel.H4) } else if n == 5 { .Some(HeadingLevel.H5) } else if n == 6 {
+        .Some(HeadingLevel.H6)
+    } else { .None }
+}
+
+priv fn level_number(level: HeadingLevel) -> u64 {
+    match level { .H1 => 1, .H2 => 2, .H3 => 3, .H4 => 4, .H5 => 5, .H6 => 6 }
+}
+
+priv fn scan_atx_heading(data: [u8]) -> Option<HeadingLevel> {
+    let level = scan_ch_repeat(data, '#')
+    if level >= data.len() || is_ascii_whitespace(data[level]) { heading_level(level) } else { .None }
+}
+
+priv fn scan_setext_heading(data: [u8]) -> Option<(u64, HeadingLevel)> {
+    if data.len() == 0 { return .None }
+    let c = data[0]
+    if c != '=' && c != '-' { return .None }
+    let level = if c == '=' { HeadingLevel.H1 } else { HeadingLevel.H2 }
+    let i = 1 + scan_ch_repeat(data[1..], c)
+    match scan_blank_line(data[i..]) {
+        .Some(n) => .Some((i + n, level)),
+        .None => .None,
+    }
+}
+
+/// Returns number of bytes in line (including trailing newline) and fills the column alignments.
+priv fn scan_table_head(data: [u8], mut cols: Vec<Alignment>) -> u64 {
+    // calc_indent(data, 4)
+    let i: u64 = 0
+    let spaces: u64 = 0
+    for k in 0..data.len() {
+        i = k
+        let c = data[k]
+        if c == ' ' {
+            spaces += 1
+            if spaces == 4 { break }
+        } else if c == '\t' {
+            let new_spaces = spaces + 4 - (spaces & 3)
+            if new_spaces > 4 { break }
+            spaces = new_spaces
+        } else {
+            break
+        }
+    }
+    if spaces > 3 || i == data.len() { return 0 }
+    let active_col = Alignment.None
+    let start_col = true
+    let found_pipe = false
+    let found_hyphen = false
+    let found_hyphen_in_col = false
+    if data[i] == '|' {
+        i += 1
+        found_pipe = true
+    }
+    // The bytes are read from where the loop starts, while `i` counts them.
+    let from = i
+    for k in from..data.len() {
+        let c = data[k]
+        if scan_eol(data[i..]) is .Some(n) {
+            i += n
+            break
+        }
+        if c == ':' {
+            if start_col && active_col == Alignment.None {
+                active_col = Alignment.Left
+            } else if !start_col && active_col == Alignment.Left {
+                active_col = Alignment.Center
+            } else if !start_col && active_col == Alignment.None {
+                active_col = Alignment.Right
+            }
+            start_col = false
+        } else if c == '-' {
+            start_col = false
+            found_hyphen = true
+            found_hyphen_in_col = true
+        } else if c == '|' {
+            start_col = true
+            found_pipe = true
+            cols.push(active_col)
+            active_col = Alignment.None
+            // It isn't a table head if it has back-to-back pipes.
+            if !found_hyphen_in_col { return 0 }
+            found_hyphen_in_col = false
+        } else if c != ' ' {
+            return 0
+        }
+        i += 1
+    }
+    if !start_col { cols.push(active_col) }
+    if !found_pipe || !found_hyphen { return 0 }
+    i
+}
+
+priv fn scan_code_fence(data: [u8]) -> Option<(u64, u8)> {
+    if data.len() == 0 { return .None }
+    let c = data[0]
+    if !(c == '`' || c == '~') { return .None }
+    let i = 1 + scan_ch_repeat(data[1..], c)
+    if i < 3 { return .None }
+    if c == '`' {
+        let next_line = i + scan_nextline(data[i..])
+        if find_byte(data[..next_line], i, '`').is_some() { return .None }
+    }
+    .Some((i, c))
+}
+
+priv fn scan_blockquote_start(data: [u8]) -> bool {
+    data.len() > 0 && data[0] == '>'
+}
+
+/// Number of bytes scanned, delimiter, start index.
+priv fn scan_listitem(bytes: [u8]) -> Option<(u64, u8, u64)> {
+    if bytes.len() == 0 { return .None }
+    let c = bytes[0]
+    let w: u64 = 1
+    let start: u64 = 0
+    if is_digit(c) {
+        let length: u64 = 0
+        while length < 9 && length < bytes.len() && is_digit(bytes[length]) {
+            start = start * 10 + (bytes[length] - '0').to_u64()
+            length += 1
+        }
+        if length >= bytes.len() { return .None }
+        c = bytes[length]
+        if !(c == '.' || c == ')') { return .None }
+        w = length + 1
+    } else if !(c == '-' || c == '+' || c == '*') {
+        return .None
+    }
+    // calc_indent(&bytes[w..], 5)
+    let postn: u64 = 0
+    let postindent: u64 = 0
+    for k in w..bytes.len() {
+        postn = k - w
+        let s = bytes[k]
+        if s == ' ' {
+            postindent += 1
+            if postindent == 5 { break }
+        } else if s == '\t' {
+            let new_spaces = postindent + 4 - (postindent & 3)
+            if new_spaces > 5 { break }
+            postindent = new_spaces
+        } else {
+            break
+        }
+    }
+    if postindent == 0 {
+        if scan_eol(bytes[w..]).is_none() { return .None }
+    } else if postindent > 4 {
+        postn = 1
+    }
+    if scan_blank_line(bytes[w..]).is_some() { postn = 0 }
+    .Some((w + postn, c, start))
+}
+
+priv fn entity_value(name: str) -> Option<str> {
+    let lo: u64 = 0
+    let hi: u64 = ENTITY_NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let order = std.text.cmp(ENTITY_NAMES[mid], name)
+        if order is .Equal { return .Some(ENTITY_VALUES[mid].clone()) }
+        if order is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// The length and value of the entity at the start of `text`, whose first byte is `&`.
+priv fn scan_entity(text: str) -> Option<(u64, str)> {
+    let bytes: [u8] = text
+    let end: u64 = 1
+    if end < bytes.len() && bytes[end] == '#' {
+        end += 1
+        let hex = end < bytes.len() && (bytes[end] | 0x20) == 'x'
+        if hex { end += 1 }
+        let limit: u64 = if hex { 6 } else { 7 }
+        let bytecount: u64 = 0
+        let codepoint: u64 = 0
+        while bytecount < limit && end + bytecount < bytes.len() {
+            let c = bytes[end + bytecount]
+            let low = c | 0x20
+            if is_digit(c) {
+                codepoint = codepoint * (if hex { 16 } else { 10 }) + (c - '0').to_u64()
+            } else if hex && low >= 'a' && low <= 'f' {
+                codepoint = codepoint * 16 + (low - 'a').to_u64() + 10
+            } else {
+                break
+            }
+            bytecount += 1
+        }
+        end += bytecount
+        if bytecount == 0 || end >= bytes.len() || bytes[end] != ';' { return .None }
+        let valid = codepoint != 0 && codepoint <= 0x10FFFF && !(codepoint >= 0xD800 && codepoint <= 0xDFFF)
+        let out = ""
+        push_char(mut out, if valid { codepoint.to_u32() } else { 0xFFFD })
+        return .Some((end + 1, out))
+    }
+    while end < bytes.len() && is_ascii_alphanumeric(bytes[end]) { end += 1 }
+    if end < bytes.len() && bytes[end] == ';' {
+        // The longest name is 31 bytes.
+        if end <= 40 {
+            if entity_value(text[1..end]) is .Some(value) { return .Some((end + 1, value.clone())) }
+        }
+    }
+    .None
+}
+
+/// Returns (length, start and end of the destination). The destination is still escaped.
+priv fn scan_link_dest(data: [u8], start_ix: u64) -> Option<(u64, u64, u64)> {
+    let bytes: [u8] = data[start_ix..]
+    let i = scan_ch(bytes, '<')
+    if i != 0 {
+        // pointy links
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c == '\n' || c == '\r' || c == '<' { return .None }
+            if c == '>' { return .Some((i + 1, start_ix + 1, start_ix + i)) }
+            if c == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) { i += 1 }
+            i += 1
+        }
+        return .None
+    }
+    // non-pointy links
+    let nest: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c <= 0x20 {
+            break
+        } else if c == '(' {
+            if nest > LINK_MAX_NESTED_PARENS { return .None }
+            nest += 1
+        } else if c == ')' {
+            if nest == 0 { break }
+            nest -= 1
+        } else if c == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+            i += 1
+        }
+        i += 1
+    }
+    if nest != 0 { return .None }
+    .Some((i, start_ix, start_ix + i))
+}
+
+priv fn scan_attribute_name(data: [u8]) -> Option<u64> {
+    if data.len() == 0 { return .None }
+    let c = data[0]
+    if !(is_ascii_alpha(c) || c == '_' || c == ':') { return .None }
+    let i: u64 = 1
+    while i < data.len() && (is_ascii_alphanumeric(data[i]) || data[i] == '_' || data[i] == '.' || data[i] == ':' || data[i] == '-') {
+        i += 1
+    }
+    .Some(i)
+}
+
+/// The html of a tag, without the container markers of the lines it runs over.
+priv struct HtmlBuffer {
+    out: std.bytes.Bytes,
+    mark: u64 = 0,
+}
+
+/// Past the whitespace and line breaks at `i`. `handler` gives the bytes of container markers to skip
+/// after a line break; without `multiline` a line break ends the scan.
+priv fn scan_html_space(
+    data: [u8],
+    start: u64,
+    multiline: bool,
+    handler: [u8] -> u64 from { handler },
+    keep: bool,
+    mut buffer: HtmlBuffer,
+) -> Option<u64> {
+    let i = start
+    while i < data.len() {
+        if !is_ascii_whitespace(data[i]) { return .Some(i) }
+        if scan_eol(data[i..]) is .Some(eol_bytes) {
+            if !multiline { return .None }
+            i += eol_bytes
+            let skipped = handler(data[i..])
+            if keep && skipped > 0 {
+                buffer.out.push_bytes(data[buffer.mark..i])
+                buffer.mark = i + skipped
+            }
+            i += skipped
+        } else {
+            i += 1
+        }
+    }
+    .Some(i)
+}
+
+/// Returns the index immediately following the attribute value on success.
+priv fn scan_attribute_value(
+    data: [u8],
+    start: u64,
+    multiline: bool,
+    handler: [u8] -> u64 from { handler },
+    mut buffer: HtmlBuffer,
+) -> Option<u64> {
+    let i = start
+    if i >= data.len() { return .None }
+    let b = data[i]
+    if b == '"' || b == '\'' {
+        i += 1
+        while i < data.len() {
+            if data[i] == b { return .Some(i + 1) }
+            if scan_eol(data[i..]) is .Some(eol_bytes) {
+                if !multiline { return .None }
+                i += eol_bytes
+                let skipped = handler(data[i..])
+                if skipped > 0 {
+                    buffer.out.push_bytes(data[buffer.mark..i])
+                    buffer.mark = i + skipped
+                }
+                i += skipped
+            } else {
+                i += 1
+            }
+        }
+        return .None
+    }
+    if b == ' ' || b == '=' || b == '>' || b == '<' || b == '`' || b == '\n' || b == '\r' { return .None }
+    // unquoted attribute value
+    while i < data.len() {
+        let c = data[i]
+        if c == '\'' || c == '"' || c == ' ' || c == '=' || c == '>' || c == '<' || c == '`' || c == '\n' || c == '\r' { break }
+        i += 1
+    }
+    .Some(i)
+}
+
+priv fn scan_attribute(
+    data: [u8],
+    start: u64,
+    multiline: bool,
+    handler: [u8] -> u64 from { handler },
+    mut buffer: HtmlBuffer,
+) -> Option<u64> {
+    let name = scan_attribute_name(data[start..])?
+    let after = start + name
+    let ix = scan_html_space(data, after, multiline, handler, false, mut buffer)?
+    if ix < data.len() && data[ix] == '=' {
+        ix = scan_html_space(data, after, multiline, handler, true, mut buffer)?
+        ix += 1
+        ix = scan_html_space(data, ix, multiline, handler, true, mut buffer)?
+        ix = scan_attribute_value(data, ix, multiline, handler, mut buffer)?
+        .Some(ix)
+    } else {
+        // Leave whitespace for next attribute.
+        .Some(after)
+    }
+}
+
+/// `data` starts with `<`. Returns the number of bytes scanned; `buffer` gets the html when bytes were
+/// skipped, and stays empty when the html is a subslice of the input.
+priv fn scan_html_block_inner(
+    data: [u8],
+    multiline: bool,
+    handler: [u8] -> u64 from { handler },
+    mut buffer: HtmlBuffer,
+) -> Option<u64> {
+    let close_tag_bytes = scan_ch(data[1..], '/')
+    let i = 1 + close_tag_bytes
+    while i < data.len() && is_ascii_alpha(data[i]) { i += 1 }
+    if i == 1 + close_tag_bytes { return .None }
+    while i < data.len() && is_ascii_letterdigitdash(data[i]) { i += 1 }
+
+    if close_tag_bytes == 0 {
+        while true {
+            let old_i = i
+            while true {
+                i += scan_whitespace_no_nl(data[i..])
+                if scan_eol(data[i..]) is .Some(eol_bytes) {
+                    if eol_bytes == 0 || !multiline { return .None }
+                    i += eol_bytes
+                    let skipped = handler(data[i..])
+                    if skipped > 0 {
+                        buffer.out.push_bytes(data[buffer.mark..i])
+                        i += skipped
+                        buffer.mark = i
+                    }
+                } else {
+                    break
+                }
+            }
+            if i < data.len() && (data[i] == '/' || data[i] == '>') { break }
+            // No whitespace, which is mandatory.
+            if old_i == i { return .None }
+            i = scan_attribute(data, i, multiline, handler, mut buffer)?
+        }
+    }
+
+    i += scan_whitespace_no_nl(data[i..])
+    if close_tag_bytes == 0 { i += scan_ch(data[i..], '/') }
+    if i >= data.len() || data[i] != '>' { return .None }
+    i += 1
+    if buffer.out.len() > 0 { buffer.out.push_bytes(data[buffer.mark..i]) }
+    .Some(i)
+}
+
+/// `data` starts with `<`.
+priv fn scan_html_type_7(data: [u8]) -> bool {
+    let buffer = HtmlBuffer { out: std.bytes.Bytes.new() }
+    match scan_html_block_inner(data, false, { _ => 0 }, mut buffer) {
+        .Some(i) => scan_blank_line(data[i..]).is_some(),
+        .None => false,
+    }
+}
+
+/// `data` is preceded by `<`.
+priv fn starts_html_block_type_6(data: [u8]) -> bool {
+    let i = scan_ch(data, '/')
+    let tail: [u8] = data[i..]
+    let n: u64 = 0
+    while n < tail.len() && is_ascii_alphanumeric(tail[n]) { n += 1 }
+    let known = false
+    for tag in HTML_TAGS {
+        if tag.len() == n && starts_with_ignore_case(tail, tag) {
+            known = true
+            break
+        }
+    }
+    if !known { return false }
+    // The next byte must be a space, a tab, the end of the line, `>` or `/>`.
+    n >= tail.len() || tail[n] == ' ' || tail[n] == '\t' || tail[n] == '\r' || tail[n] == '\n' || tail[n] == '>' ||
+        starts_with(tail[n..], "/>")
+}
+
+/// `data` is preceded by `<`.
+priv fn get_html_end_tag(data: [u8]) -> Option<str> {
+    for i in 0..BEGIN_TAGS.len() {
+        let tag_len = BEGIN_TAGS[i].len()
+        // begin tags are increasing in size
+        if data.len() < tag_len { break }
+        if !starts_with_ignore_case(data, BEGIN_TAGS[i]) { continue }
+        if data.len() == tag_len { return .Some(END_TAGS[i].clone()) }
+        let s = data[tag_len]
+        if is_ascii_whitespace(s) || s == '>' { return .Some(END_TAGS[i].clone()) }
+    }
+    if starts_with(data, "!--") { return .Some("-->") }
+    if starts_with(data, "?") { return .Some("?>") }
+    if starts_with(data, "![CDATA[") { return .Some("]]>") }
+    if data.len() > 1 && data[0] == '!' && is_ascii_alpha(data[1]) { .Some(">") } else { .None }
+}
+
+/// Returns (next byte offset, start and end of the uri, type).
+priv fn scan_autolink(bytes: [u8], start_ix: u64) -> Option<(u64, u64, u64, LinkType)> {
+    if scan_uri(bytes[start_ix..]) is .Some(n) { return .Some((start_ix + n + 1, start_ix, start_ix + n, LinkType.Autolink)) }
+    if scan_email(bytes[start_ix..]) is .Some(n) { return .Some((start_ix + n + 1, start_ix, start_ix + n, LinkType.Email)) }
+    .None
+}
+
+/// The length of the uri before its `>`.
+priv fn scan_uri(bytes: [u8]) -> Option<u64> {
+    // scheme's first byte must be an ascii letter
+    if bytes.len() == 0 || !is_ascii_alpha(bytes[0]) { return .None }
+    let i: u64 = 1
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if c == ':' { break }
+        if !(is_ascii_alphanumeric(c) || c == '.' || c == '-' || c == '+') { return .None }
+    }
+    // scheme length is between 2 and 32 characters, followed by a colon
+    if i < 3 || i > 33 { return .None }
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '>' { return .Some(i) }
+        if c <= ' ' || c == '<' { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_email_punctuation(c: u8) -> bool {
+    c == '.' || c == '!' || c == '#' || c == 36 || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' ||
+        c == '/' || c == '=' || c == '?' || c == '^' || c == '_' || c == '`' || c == '{' || c == '|' || c == '}' ||
+        c == '~' || c == '-'
+}
+
+/// The length of the address before its `>`.
+priv fn scan_email(bytes: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if is_ascii_alphanumeric(c) || is_email_punctuation(c) { continue }
+        if c == '@' && i > 1 { break }
+        return .None
+    }
+    while true {
+        let label_start = i
+        let fresh_label = true
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c == '-' {
+                if fresh_label { return .None }
+            } else if !is_ascii_alphanumeric(c) {
+                break
+            }
+            fresh_label = false
+            i += 1
+        }
+        if i == label_start || i - label_start > 63 || bytes[i - 1] == '-' { return .None }
+        if i >= bytes.len() || bytes[i] != '.' { break }
+        i += 1
+    }
+    if i >= bytes.len() || bytes[i] != '>' { return .None }
+    .Some(i)
+}
+
+/// Positions before which scans for the end of a comment, CDATA section, processing instruction or
+/// declaration are known to fail.
+@derive(Copy) priv struct HtmlScanGuard {
+    cdata: u64 = 0,
+    processing: u64 = 0,
+    declaration: u64 = 0,
+    comment: u64 = 0,
+}
+
+/// Scan a comment, declaration or CDATA section, with the initial `<!` already consumed.
+priv fn scan_inline_html_comment(bytes: [u8], start: u64, mut guard: HtmlScanGuard) -> Option<u64> {
+    let ix = start
+    if ix >= bytes.len() { return .None }
+    let c = bytes[ix]
+    ix += 1
+    if c == '-' && ix > guard.comment {
+        if ix >= bytes.len() || bytes[ix] != '-' { return .None }
+        // Going backwards on purpose, so that `<!-->` is covered by the loop.
+        ix -= 1
+        while find_byte(bytes, ix, '-') is .Some(x) {
+            ix = x + 1
+            guard.comment = ix
+            if ix + 1 < bytes.len() && bytes[ix] == '-' && bytes[ix + 1] == '>' { return .Some(ix + 2) }
+        }
+        .None
+    } else if c == '[' && starts_with(bytes[ix..], "CDATA[") && ix > guard.cdata {
+        ix += 6
+        ix = find_byte(bytes, ix, ']') ?? bytes.len()
+        let close_brackets = scan_ch_repeat(bytes[ix..], ']')
+        ix += close_brackets
+        if close_brackets == 0 || ix >= bytes.len() || bytes[ix] != '>' {
+            guard.cdata = ix
+            .None
+        } else {
+            .Some(ix + 1)
+        }
+    } else if is_ascii_alpha(c) && ix > guard.declaration {
+        ix = find_byte(bytes, ix, '>') ?? bytes.len()
+        if ix >= bytes.len() {
+            guard.declaration = ix
+            .None
+        } else {
+            .Some(ix + 1)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Scan a processing instruction, with the initial `<?` already consumed.
+priv fn scan_inline_html_processing(bytes: [u8], start: u64, mut guard: HtmlScanGuard) -> Option<u64> {
+    let ix = start
+    if ix <= guard.processing { return .None }
+    while find_byte(bytes, ix, '?') is .Some(x) {
+        ix = x + 1
+        if ix < bytes.len() && bytes[ix] == '>' { return .Some(ix + 1) }
+    }
+    guard.processing = ix
+    .None
+}
+
+/// Remove backslash escapes and resolve entities.
+priv fn unescape(input: str, is_in_table: bool) -> str {
+    let bytes: [u8] = input
+    let result = ""
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        // Tables are parsed as if `\|` had first been changed to `|`.
+        if is_in_table && c == '\\' && i + 2 < bytes.len() && bytes[i + 1] == '\\' && bytes[i + 2] == '|' {
+            result.push(input[mark..i])
+            mark = i + 2
+            i += 3
+        } else if c == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+            result.push(input[mark..i])
+            mark = i + 1
+            i += 2
+        } else if c == '&' {
+            if scan_entity(input[i..]) is .Some(found) {
+                result.push(input[mark..i])
+                result.push(found.1)
+                i += found.0
+                mark = i
+            } else {
+                i += 1
+            }
+        } else if c == '\r' {
+            result.push(input[mark..i])
+            i += 1
+            mark = i
+        } else {
+            i += 1
+        }
+    }
+    if mark == 0 { return owned(input) }
+    result.push(input[mark..])
+    result
+}
+
+// Link labels (linklabel.rs)
+
+priv fn is_label_space(c: u8) -> bool { c == ' ' || c == '\r' || c == '\n' || c == '\t' }
+
+/// Assumes the opening bracket has already been scanned. `handler` gets the bytes after a line break and
+/// returns how many to skip, or `.None` to give up. Returns the bytes read, closing bracket included.
+priv fn scan_link_label_rest(
+    source: str,
+    start: u64,
+    end: u64,
+    handler: [u8] -> Option<u64> from { handler },
+    is_in_table: bool,
+) -> Option<(u64, str)> {
+    let text: view str = source[start..end]
+    let bytes: [u8] = text
+    let ix: u64 = 0
+    let only_white_space = true
+    let codepoints: u64 = 0
+    let label = ""
+    let mark: u64 = 0
+    while true {
+        if codepoints >= 1000 { return .None }
+        if ix >= bytes.len() { return .None }
+        let b = bytes[ix]
+        if b == '[' { return .None }
+        if b == ']' { break }
+        if b == '|' && is_in_table && ix != 0 && bytes[ix - 1] == '\\' {
+            // only way to reach this spot is to have `\\|`
+            label.push(text[mark..ix - 1])
+            label.push("|")
+            ix += 1
+            only_white_space = false
+            mark = ix
+        } else if b == '\\' && is_in_table && ix + 1 < bytes.len() && bytes[ix + 1] == '|' {
+            // only way to reach this spot is to have `\|`
+            label.push(text[mark..ix])
+            label.push("|")
+            ix += 2
+            codepoints += 1
+            only_white_space = false
+            mark = ix
+        } else if b == '\\' && ix + 1 >= bytes.len() {
+            return .None
+        } else if b == '\\' && is_ascii_punctuation(bytes[ix + 1]) {
+            ix += 2
+            codepoints += 2
+            only_white_space = false
+        } else if is_ascii_whitespace(b) {
+            // normalize labels by collapsing whitespaces, including linebreaks
+            let whitespaces: u64 = 0
+            let linebreaks: u64 = 0
+            let whitespace_start = ix
+            while ix < bytes.len() && is_ascii_whitespace(bytes[ix]) {
+                if scan_eol(bytes[ix..]) is .Some(eol_bytes) {
+                    linebreaks += 1
+                    if linebreaks > 1 { return .None }
+                    ix += eol_bytes
+                    let skipped = handler(bytes[ix..])?
+                    ix += skipped
+                    whitespaces += 2
+                } else {
+                    whitespaces += if bytes[ix] == ' ' { 1 } else { 2 }
+                    ix += 1
+                }
+            }
+            if whitespaces > 1 {
+                label.push(text[mark..whitespace_start])
+                label.push(" ")
+                mark = ix
+                codepoints += ix - whitespace_start
+            } else {
+                codepoints += 1
+            }
+        } else {
+            only_white_space = false
+            ix += 1
+            if (b & 0x80) != 0 { codepoints += 1 }
+        }
+    }
+    if only_white_space { return .None }
+    if mark == 0 {
+        let from: u64 = 0
+        let to = ix
+        while from < to && is_label_space(bytes[from]) { from += 1 }
+        while to > from && is_label_space(bytes[to - 1]) { to -= 1 }
+        let kept = owned(text[from..to])
+        return .Some((ix + 1, kept))
+    }
+    label.push(text[mark..ix])
+    let lb: [u8] = label
+    let from: u64 = 0
+    let to = lb.len()
+    while to > 0 && is_label_space(lb[to - 1]) { to -= 1 }
+    while from < to && is_label_space(lb[from]) { from += 1 }
+    let kept = owned(label[from..to])
+    .Some((ix + 1, kept))
+}
+
+// Line starts
+
+/// Analysis of the beginning of a line, including indentation and container markers. The methods take the
+/// bytes it was made for.
+@derive(Copy) priv struct LineStart {
+    ix: u64 = 0,
+    /// The index after the last tab scanned.
+    tab_start: u64 = 0,
+    /// Columns of a partly consumed tab.
+    spaces_remaining: u64 = 0,
+    /// No thematic breaks can occur before this offset.
+    min_hrule_offset: u64 = 0,
+}
+
+/// Returns unused remainder of spaces.
+priv fn LineStart.scan_space_inner(mut l: LineStart, b: [u8], n: u64) -> u64 {
+    let n_space = n
+    let n_from_remaining = std.num.min(l.spaces_remaining, n_space)
+    l.spaces_remaining -= n_from_remaining
+    n_space -= n_from_remaining
+    while n_space > 0 && l.ix < b.len() {
+        let c = b[l.ix]
+        if c == ' ' {
+            l.ix += 1
+            n_space -= 1
+        } else if c == '\t' {
+            let spaces = 4 - (l.ix - l.tab_start) % 4
+            l.ix += 1
+            l.tab_start = l.ix
+            let taken = std.num.min(spaces, n_space)
+            n_space -= taken
+            l.spaces_remaining = spaces - taken
+        } else {
+            break
+        }
+    }
+    n_space
+}
+
+priv fn LineStart.scan_space(mut l: LineStart, b: [u8], n_space: u64) -> bool {
+    l.scan_space_inner(b, n_space) == 0
+}
+
+priv fn LineStart.scan_space_upto(mut l: LineStart, b: [u8], n_space: u64) -> u64 {
+    n_space - l.scan_space_inner(b, n_space)
+}
+
+priv fn LineStart.scan_all_space(mut l: LineStart, b: [u8]) {
+    l.spaces_remaining = 0
+    while l.ix < b.len() && (b[l.ix] == ' ' || b[l.ix] == '\t') { l.ix += 1 }
+}
+
+priv fn LineStart.is_at_eol(l: LineStart, b: [u8]) -> bool {
+    l.ix >= b.len() || b[l.ix] == '\r' || b[l.ix] == '\n'
+}
+
+priv fn LineStart.scan_blockquote_marker(mut l: LineStart, b: [u8]) -> bool {
+    if l.ix < b.len() && b[l.ix] == '>' {
+        l.ix += 1
+        let _ = l.scan_space(b, 1)
+        true
+    } else {
+        false
+    }
+}
+
+/// The character, the start index, and the indent in spaces.
+priv fn LineStart.scan_list_marker_with_indent(mut l: LineStart, b: [u8], indent: u64) -> Option<(u8, u64, u64)> {
+    let save = l
+    if l.ix < b.len() {
+        let c = b[l.ix]
+        if c == '-' || c == '+' || c == '*' {
+            if l.ix >= l.min_hrule_offset {
+                // there could be an hrule here
+                let hrule = scan_hrule(b[l.ix..])
+                if hrule.0 {
+                    l = save
+                    return .None
+                }
+                l.min_hrule_offset = hrule.1
+            }
+            l.ix += 1
+            if l.scan_space(b, 1) || l.is_at_eol(b) { return .Some(l.finish_list_marker(b, c, 0, indent + 2)) }
+        } else if is_digit(c) {
+            let start_ix = l.ix
+            let ix = l.ix + 1
+            let val = (c - '0').to_u64()
+            while ix < b.len() && ix - start_ix < 10 {
+                let d = b[ix]
+                ix += 1
+                if is_digit(d) {
+                    val = val * 10 + (d - '0').to_u64()
+                } else if d == ')' || d == '.' {
+                    l.ix = ix
+                    if l.scan_space(b, 1) || l.is_at_eol(b) {
+                        return .Some(l.finish_list_marker(b, d, val, indent + 1 + ix - start_ix))
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    l = save
+    .None
+}
+
+priv fn LineStart.finish_list_marker(mut l: LineStart, b: [u8], c: u8, start: u64, indent: u64) -> (u8, u64, u64) {
+    let save = l
+    // skip the rest of the line if it's blank
+    if scan_blank_line(b[l.ix..]).is_some() { return (c, start, indent) }
+    let post_indent = l.scan_space_upto(b, 4)
+    if post_indent < 4 { return (c, start, indent + post_indent) }
+    l = save
+    (c, start, indent)
+}
+
+/// `is_checked` when a task list marker was found; resets itself otherwise.
+priv fn LineStart.scan_task_list_marker(mut l: LineStart, b: [u8]) -> Option<bool> {
+    let save = l
+    let _ = l.scan_space_upto(b, 3)
+    let checked = false
+    let found = false
+    if l.ix + 1 < b.len() && b[l.ix] == '[' {
+        let c = b[l.ix + 1]
+        if is_ascii_whitespace_no_nl(c) || c == 'x' || c == 'X' {
+            checked = !is_ascii_whitespace_no_nl(c)
+            found = l.ix + 3 < b.len() && b[l.ix + 2] == ']' && is_ascii_whitespace(b[l.ix + 3])
+        }
+    }
+    if !found {
+        l = save
+        return .None
+    }
+    l.ix += 3
+    .Some(checked)
+}
+
+// Containers
+
+/// Returns number of containers scanned.
+priv fn scan_containers(t: Tree, b: [u8], mut line_start: LineStart) -> u64 {
+    let i: u64 = 0
+    for node_ix in t.spine {
+        let body = t.nodes[node_ix].item.body
+        if body is .BlockQuote {
+            let save = line_start
+            let _ = line_start.scan_space(b, 3)
+            if !line_start.scan_blockquote_marker(b) {
+                line_start = save
+                break
+            }
+        } else if body is .ListItem(indent) {
+            let save = line_start
+            if !line_start.scan_space(b, indent) && !line_start.is_at_eol(b) {
+                line_start = save
+                break
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn skip_container_prefixes(t: Tree, bytes: [u8]) -> u64 {
+    let line_start = LineStart {}
+    let _ = scan_containers(t, bytes, mut line_start)
+    line_start.ix
+}
+
+// First pass (firstpass.rs): block structure.
+
+/// Computes the number of header columns in a table line from the number of dividing pipes.
+priv fn count_header_cols(bytes: [u8], pipes_in: u64, start_in: u64, last_pipe_ix: u64) -> u64 {
+    let pipes = pipes_in
+    let start = start_in + scan_whitespace_no_nl(bytes[start_in..])
+    // was first pipe preceded by whitespace? if so, subtract one
+    if bytes[start] == '|' { pipes -= 1 }
+    // was last pipe followed by whitespace? if so, sub one
+    if scan_blank_line(bytes[last_pipe_ix + 1..]).is_some() { pipes } else { pipes + 1 }
+}
+
+/// Whether to break a paragraph on the given input, tables aside.
+priv fn scan_paragraph_interrupt_no_table(t: Tree, bytes: [u8], current_container: bool) -> bool {
+    if scan_eol(bytes).is_some() || scan_hrule(bytes).0 || scan_atx_heading(bytes).is_some() ||
+        scan_code_fence(bytes).is_some() || scan_blockquote_start(bytes) {
+        return true
+    }
+    if scan_listitem(bytes) is .Some(found) {
+        // we don't allow interruption by either empty lists or numbered lists starting at an index other than 1
+        if !current_container || t.is_in_table() ||
+            ((found.1 == '*' || found.1 == '-' || found.1 == '+' || found.2 == 1) && scan_blank_line(bytes[found.0..]).is_none()) {
+            return true
+        }
+    }
+    bytes.len() > 0 && bytes[0] == '<' &&
+        (get_html_end_tag(bytes[1..]).is_some() || starts_html_block_type_6(bytes[1..]))
+}
+
+priv struct FirstPass {
+    tree: Tree,
+    begin_list_item: Option<u64>,
+    last_line_blank: bool,
+    allocs: Allocs,
+    options: Options,
+}
+
+/// Whether to break a paragraph on the given input. Tables with a `|` on the header row may interrupt.
+priv fn FirstPass.scan_paragraph_interrupt(f: FirstPass, bytes: [u8], current_container: bool) -> bool {
+    if scan_paragraph_interrupt_no_table(f.tree, bytes, current_container) { return true }
+    if !f.options.enable_tables || !(bytes.len() > 0 && bytes[0] == '|') { return false }
+    let pipes: u64 = 0
+    let next_line_ix: u64 = 0
+    let bsesc = false
+    let last_pipe_ix: u64 = 0
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte == '\\' {
+            bsesc = true
+            continue
+        }
+        if byte == '|' && !bsesc {
+            pipes += 1
+            last_pipe_ix = i
+        } else if byte == '\r' || byte == '\n' {
+            next_line_ix = i + (scan_eol(bytes[i..]) ?? 0)
+            break
+        }
+        bsesc = false
+    }
+    if next_line_ix == 0 { return false }
+    let line_start = LineStart {}
+    if scan_containers(f.tree, bytes[next_line_ix..], mut line_start) != f.tree.spine.len() { return false }
+    let table_head_ix = next_line_ix + line_start.ix
+    let alignment: Vec<Alignment> = []
+    if scan_table_head(bytes[table_head_ix..], mut alignment) == 0 { return false }
+    alignment.len() == count_header_cols(bytes, pipes, 0, last_pipe_ix)
+}
+
+priv fn FirstPass.run(mut f: FirstPass, text: str) {
+    let ix: u64 = 0
+    while ix < text.len() {
+        ix = f.parse_block(text, ix)
+    }
+    while f.tree.spine.len() > 0 {
+        f.pop(ix)
+    }
+}
+
+/// Returns offset after block.
+priv fn FirstPass.parse_block(mut f: FirstPass, text: str, start: u64) -> u64 {
+    let bytes: [u8] = text
+    let start_ix = start
+    // The line's bytes are `bytes[start_ix..]`.
+    let line_start = LineStart {}
+
+    let i = scan_containers(f.tree, bytes[start_ix..], mut line_start)
+    let depth = f.tree.spine.len()
+    for _ in i..depth {
+        f.pop(start_ix)
+    }
+
+    // Process new containers
+    while true {
+        let save = line_start
+        let outer_indent = line_start.scan_space_upto(bytes[start_ix..], 4)
+        if outer_indent >= 4 {
+            line_start = save
+            break
+        }
+        let container_start = start_ix + line_start.ix
+        if line_start.scan_list_marker_with_indent(bytes[start_ix..], outer_indent) is .Some(marker) {
+            let after_marker_index = start_ix + line_start.ix
+            f.continue_list(container_start - outer_indent, marker.0, marker.1)
+            let _ = f.tree.append(Item {
+                start: container_start - outer_indent,
+                end: after_marker_index,
+                body: ItemBody.ListItem(marker.2),
+            })
+            let _ = f.tree.push()
+            if scan_blank_line(bytes[after_marker_index..]) is .Some(n) {
+                f.begin_list_item = .Some(after_marker_index + n)
+                return after_marker_index + n
+            }
+            if f.options.enable_tasklists {
+                if line_start.scan_task_list_marker(bytes[start_ix..]) is .Some(checked) {
+                    let marker_end = start_ix + line_start.ix
+                    let task = Item { start: after_marker_index, end: marker_end, body: ItemBody.TaskListMarker(checked) }
+                    if scan_blank_line(bytes[marker_end..]) is .Some(n) {
+                        let _ = f.tree.append(task)
+                        f.begin_list_item = .Some(marker_end + n)
+                        return marker_end + n
+                    }
+                    line_start.scan_all_space(bytes[start_ix..])
+                    return f.parse_paragraph(text, start_ix + line_start.ix, .Some(task))
+                }
+            }
+        } else if line_start.scan_blockquote_marker(bytes[start_ix..]) {
+            f.finish_list(start_ix)
+            let _ = f.tree.append(Item { start: container_start, end: 0, body: ItemBody.BlockQuote })
+            let _ = f.tree.push()
+        } else {
+            line_start = save
+            break
+        }
+    }
+
+    let ix = start_ix + line_start.ix
+
+    if scan_blank_line(bytes[ix..]) is .Some(n) {
+        let node_ix = f.tree.peek_up()
+        if node_ix != 0 {
+            let body = f.tree.nodes[node_ix].item.body
+            if body is .ListItem(_) && f.begin_list_item.is_some() {
+                f.last_line_blank = true
+                // A blank list item cannot nest anything else, so its indentation is not subtracted.
+                f.tree.nodes[node_ix].item.body = ItemBody.ListItem(0)
+            } else if !(body is .BlockQuote) {
+                f.last_line_blank = true
+            }
+        } else {
+            f.last_line_blank = true
+        }
+        return ix + n
+    }
+
+    // Save `remaining_space` here to avoid needing to backtrack `line_start` for HTML blocks
+    let remaining_space = line_start.spaces_remaining
+
+    let indent = line_start.scan_space_upto(bytes[start_ix..], 4)
+    if indent == 4 {
+        f.finish_list(start_ix)
+        let code_ix = start_ix + line_start.ix
+        return f.parse_indented_code_block(text, code_ix, line_start.spaces_remaining)
+    }
+
+    let ix = start_ix + line_start.ix
+
+    // HTML Blocks
+    if bytes[ix] == '<' {
+        // Types 1-5 all end with the same pattern
+        if get_html_end_tag(bytes[ix + 1..]) is .Some(html_end_tag) {
+            f.finish_list(start_ix)
+            return f.parse_html_block_type_1_to_5(text, ix, html_end_tag, remaining_space, indent)
+        }
+        // Types 6 and 7
+        if starts_html_block_type_6(bytes[ix + 1..]) || scan_html_type_7(bytes[ix..]) {
+            f.finish_list(start_ix)
+            return f.parse_html_block_type_6_or_7(text, ix, remaining_space, indent)
+        }
+    }
+
+    let hrule = scan_hrule(bytes[ix..])
+    if hrule.0 {
+        f.finish_list(start_ix)
+        let _ = f.tree.append(Item { start: ix, end: ix + hrule.1, body: ItemBody.Rule })
+        return ix + hrule.1
+    }
+
+    if scan_atx_heading(bytes[ix..]) is .Some(level) {
+        f.finish_list(start_ix)
+        return f.parse_atx_heading(text, ix, level)
+    }
+
+    if scan_code_fence(bytes[ix..]) is .Some(fence) {
+        f.finish_list(start_ix)
+        return f.parse_fenced_code_block(text, ix, indent, fence.1, fence.0)
+    }
+
+    // parse refdef
+    while f.parse_refdef_total(text, start_ix + line_start.ix) is .Some(def) {
+        if !f.allocs.refdefs.contains(def.1) {
+            f.allocs.refdefs.insert(def.1.clone(), LinkDef { dest: def.2.clone(), title: def.3.clone() })
+        }
+        let def_ix = start_ix + line_start.ix + def.0
+        // Refdefs act as if they were contained within a paragraph, for lazy continuations.
+        if scan_blank_line(bytes[def_ix..]) is .Some(nl) {
+            def_ix += nl
+        } else {
+            f.finish_list(start_ix)
+            return def_ix
+        }
+        if f.scan_next_line_or_lazy_continuation(bytes[def_ix..]) is .Some(lazy) {
+            line_start = lazy
+            start_ix = def_ix
+        } else {
+            f.finish_list(start_ix)
+            return def_ix
+        }
+    }
+
+    f.parse_paragraph(text, start_ix + line_start.ix, .None)
+}
+
+priv fn FirstPass.scan_next_line_or_lazy_continuation(f: FirstPass, bytes: [u8]) -> Option<LineStart> {
+    let line_start = LineStart {}
+    let current_container = scan_containers(f.tree, bytes, mut line_start) == f.tree.spine.len()
+    if !line_start.scan_space(bytes, 4) && f.scan_paragraph_interrupt(bytes[line_start.ix..], current_container) {
+        .None
+    } else {
+        line_start.scan_all_space(bytes)
+        .Some(line_start)
+    }
+}
+
+/// The current focus is a table element and the header matches the separator line.
+priv fn FirstPass.parse_table(mut f: FirstPass, text: str, table_cols: u64, head_start: u64, body_start: u64) -> Option<u64> {
+    // filled empty cells are limited to protect against quadratic growth
+    let missing_empty_cells: u64 = 0
+    let head = f.parse_table_row_inner(text, head_start, table_cols, mut missing_empty_cells)?
+    f.tree.nodes[head.1].item.body = ItemBody.TableHead
+    let ix = body_start
+    while f.parse_table_row(text, ix, table_cols, mut missing_empty_cells) is .Some(row) {
+        ix = row.0
+    }
+    f.pop(ix)
+    .Some(ix)
+}
+
+/// Returns the offset after the row and the tree index of the row.
+priv fn FirstPass.parse_table_row_inner(
+    mut f: FirstPass,
+    text: str,
+    start: u64,
+    row_cells: u64,
+    mut missing_empty_cells: u64,
+) -> Option<(u64, u64)> {
+    let bytes: [u8] = text
+    let ix = start
+    let cells: u64 = 0
+    let final_cell_ix: u64 = 0
+
+    let old_cur = f.tree.cur
+    let row_ix = f.tree.append(Item { start: ix, end: 0, body: ItemBody.TableRow })
+    let _ = f.tree.push()
+
+    while true {
+        ix += scan_ch(bytes[ix..], '|')
+        let start_ix = ix
+        ix += scan_whitespace_no_nl(bytes[ix..])
+
+        if scan_eol(bytes[ix..]) is .Some(eol_bytes) {
+            ix += eol_bytes
+            break
+        }
+
+        let cell_ix = f.tree.append(Item { start: start_ix, end: ix, body: ItemBody.TableCell })
+        let _ = f.tree.push()
+        let line = f.parse_line(text, ix, TableParseMode.Active)
+
+        f.tree.nodes[cell_ix].item.end = line.0
+        let _ = f.tree.pop()
+
+        ix = line.0
+        cells += 1
+
+        if cells == row_cells { final_cell_ix = cell_ix }
+    }
+
+    if old_cur != 0 && cells == 0 {
+        f.pop(ix)
+        f.tree.nodes[old_cur].next = 0
+        return .None
+    }
+
+    // fill empty cells if needed, following GFM
+    for _ in cells..row_cells {
+        // MAX_AUTOCOMPLETED_CELLS
+        if missing_empty_cells >= 0x40000 { return .None }
+        missing_empty_cells += 1
+        let _ = f.tree.append(Item { start: ix, end: ix, body: ItemBody.TableCell })
+    }
+
+    // drop excess cells
+    if final_cell_ix != 0 { f.tree.nodes[final_cell_ix].next = 0 }
+
+    f.pop(ix)
+
+    .Some((ix, row_ix))
+}
+
+priv fn FirstPass.parse_table_row(
+    mut f: FirstPass,
+    text: str,
+    start: u64,
+    row_cells: u64,
+    mut missing_empty_cells: u64,
+) -> Option<(u64, u64)> {
+    let bytes: [u8] = text
+    let line_start = LineStart {}
+    if scan_containers(f.tree, bytes[start..], mut line_start) != f.tree.spine.len() { return .None }
+    line_start.scan_all_space(bytes[start..])
+    let ix = start + line_start.ix
+    if scan_paragraph_interrupt_no_table(f.tree, bytes[ix..], true) { return .None }
+    f.parse_table_row_inner(text, ix, row_cells, mut missing_empty_cells)
+}
+
+/// Returns offset of line start after paragraph.
+priv fn FirstPass.parse_paragraph(mut f: FirstPass, text: str, start_ix: u64, tasklist_marker: Option<Item>) -> u64 {
+    f.finish_list(start_ix)
+    let node_ix = f.tree.append(Item { start: start_ix, end: 0, body: ItemBody.Paragraph })
+    let _ = f.tree.push()
+
+    if tasklist_marker is .Some(item) {
+        let _ = f.tree.append(item)
+    }
+
+    let bytes: [u8] = text
+    let ix = start_ix
+    while true {
+        let scan_mode = if f.options.enable_tables && ix == start_ix { TableParseMode.Scan } else { TableParseMode.Disabled }
+        let line = f.parse_line(text, ix, scan_mode)
+        let next_ix = line.0
+        let brk = line.1
+
+        // break out when we find a table
+        if brk is .Some(found) {
+            if found.body is .Table(alignment_ix) {
+                let table_cols = f.allocs.alignments[alignment_ix].len()
+                f.tree.nodes[node_ix].item.body = ItemBody.Table(alignment_ix)
+                // this clears out any stuff we may have appended
+                f.tree.nodes[node_ix].child = 0
+                let _ = f.tree.pop()
+                let _ = f.tree.push()
+                if f.parse_table(text, table_cols, ix, next_ix) is .Some(after) { return after }
+            }
+        }
+
+        ix = next_ix
+        let line_start = LineStart {}
+        let current_container = scan_containers(f.tree, bytes[ix..], mut line_start) == f.tree.spine.len()
+        let backslash_pos: Option<u64> = .None
+        if brk is .Some(found) {
+            if found.body is .HardBreak(true) && bytes[found.start] == '\\' { backslash_pos = .Some(found.start) }
+        }
+        if !line_start.scan_space(bytes[ix..], 4) {
+            let ix_new = ix + line_start.ix
+            if current_container {
+                if f.parse_setext_heading(text, ix_new, node_ix, backslash_pos.is_some()) is .Some(ix_setext) {
+                    if backslash_pos is .Some(pos) { f.tree.append_text(pos, pos + 1, false) }
+                    f.pop(ix_setext)
+                    return ix_setext
+                }
+            }
+            // first check for non-empty lists, then for other interrupts
+            if f.scan_paragraph_interrupt(bytes[ix_new..], current_container) {
+                if backslash_pos is .Some(pos) { f.tree.append_text(pos, pos + 1, false) }
+                break
+            }
+        }
+        line_start.scan_all_space(bytes[ix..])
+        if line_start.is_at_eol(bytes[ix..]) {
+            if backslash_pos is .Some(pos) { f.tree.append_text(pos, pos + 1, false) }
+            break
+        }
+        ix = next_ix + line_start.ix
+        if brk is .Some(item) {
+            let _ = f.tree.append(item)
+        }
+    }
+
+    f.pop(ix)
+    ix
+}
+
+/// Returns end ix of setext_heading on success.
+priv fn FirstPass.parse_setext_heading(
+    mut f: FirstPass,
+    text: str,
+    ix: u64,
+    node_ix: u64,
+    has_trailing_content: bool,
+) -> Option<u64> {
+    let bytes: [u8] = text
+    let found = scan_setext_heading(bytes[ix..])?
+    let cur_ix = f.tree.cur
+    if cur_ix != 0 {
+        let header_start = f.tree.nodes[f.tree.peek_up()].item.start
+        let header_end = f.tree.nodes[cur_ix].item.end
+        // strip trailing whitespace
+        let new_end = if has_trailing_content {
+            header_end
+        } else {
+            header_end - scan_rev_whitespace_no_nl(bytes[header_start..header_end])
+        }
+        f.tree.nodes[cur_ix].item.end = new_end
+    }
+    f.tree.nodes[node_ix].item.body = ItemBody.Heading(found.1)
+    .Some(ix + found.0)
+}
+
+@derive(Copy, Eq) priv enum TableParseMode {
+    /// Inside a paragraph, scanning for table headers.
+    Scan,
+    /// Inside a table.
+    Active,
+    /// Inside a paragraph, not scanning for table headers.
+    Disabled,
+}
+
+/// Whether the delimiter run at `ix` of `s` is left-flanking (and isn't intraword for `_`).
+priv fn delim_run_can_open(s: [u8], ix: u64, run_len: u64, mode: TableParseMode) -> bool {
+    if ix + run_len >= s.len() { return false }
+    let next_char = char_at(s, ix + run_len)
+    if is_whitespace(next_char) { return false }
+    if ix == 0 { return true }
+    if mode == TableParseMode.Active {
+        if s[ix - 1] == '|' && !(ix >= 2 && s[ix - 2] == '\\') { return true }
+        if next_char == '|' { return false }
+    }
+    let delim = s[ix]
+    // `*` and `~~` can be intraword, `_` and `~` cannot
+    if delim == '*' && !is_punctuation(next_char) { return true }
+    if delim == '~' && run_len > 1 { return true }
+    let prev_char = char_before(s, ix)
+    if delim == '~' && prev_char == '~' && !is_punctuation(next_char) { return true }
+    is_whitespace(prev_char) || is_punctuation(prev_char)
+}
+
+/// Whether the delimiter run at `ix` of `s` is right-flanking.
+priv fn delim_run_can_close(s: [u8], ix: u64, run_len: u64, mode: TableParseMode) -> bool {
+    if ix == 0 { return false }
+    let prev_char = char_before(s, ix)
+    if is_whitespace(prev_char) { return false }
+    if ix + run_len >= s.len() { return true }
+    let next_char = char_at(s, ix + run_len)
+    if mode == TableParseMode.Active {
+        if s[ix - 1] == '|' && !(ix >= 2 && s[ix - 2] == '\\') { return false }
+        if next_char == '|' { return true }
+    }
+    let delim = s[ix]
+    if (delim == '*' || (delim == '~' && run_len > 1)) && !is_punctuation(prev_char) { return true }
+    if delim == '~' && prev_char == '~' { return true }
+    is_whitespace(next_char) || is_punctuation(next_char)
+}
+
+/// Parse a line of input, appending text and items to tree. Returns the index after the line and an item
+/// representing the break.
+priv fn FirstPass.parse_line(mut f: FirstPass, text: str, start: u64, mode: TableParseMode) -> (u64, Option<Item>) {
+    let bytes: [u8] = text
+    let bytes_len = bytes.len()
+    let pipes: u64 = 0
+    let last_pipe_ix = start
+    let begin_text = start
+    let backslash_escaped = false
+    let ix = start
+    let tables = f.options.enable_tables
+    let strikethrough = f.options.enable_strikethrough
+
+    while ix < bytes_len {
+        let byte = bytes[ix]
+        if byte == '\n' || byte == '\r' {
+            if mode == TableParseMode.Active { break }
+            let i = ix
+            let eol_bytes = scan_eol(bytes[ix..]) ?? 0
+            let end_ix = ix + eol_bytes
+            let trailing_backslashes: u64 = 0
+            while trailing_backslashes < ix && bytes[ix - 1 - trailing_backslashes] == '\\' { trailing_backslashes += 1 }
+            if trailing_backslashes % 2 == 1 && end_ix < bytes_len {
+                i -= 1
+                f.tree.append_text(begin_text, i, backslash_escaped)
+                return (end_ix, .Some(Item { start: i, end: end_ix, body: ItemBody.HardBreak(true) }))
+            }
+            if mode == TableParseMode.Scan && pipes > 0 {
+                // check if we may be parsing a table
+                let next_line_ix = ix + eol_bytes
+                let line_start = LineStart {}
+                if scan_containers(f.tree, bytes[next_line_ix..], mut line_start) == f.tree.spine.len() {
+                    let table_head_ix = next_line_ix + line_start.ix
+                    let alignment: Vec<Alignment> = []
+                    let table_head_bytes = scan_table_head(bytes[table_head_ix..], mut alignment)
+                    if table_head_bytes > 0 {
+                        // the header count must match the number of columns in the separator line
+                        if alignment.len() == count_header_cols(bytes, pipes, start, last_pipe_ix) {
+                            f.allocs.alignments.push(move alignment)
+                            let alignment_ix = f.allocs.alignments.len() - 1
+                            let table_end = table_head_ix + table_head_bytes
+                            return (table_end, .Some(Item { start: i, end: table_end, body: ItemBody.Table(alignment_ix) }))
+                        }
+                    }
+                }
+            }
+            let trailing_whitespace = scan_rev_whitespace_no_nl(bytes[..ix])
+            if trailing_whitespace >= 2 {
+                i -= trailing_whitespace
+                f.tree.append_text(begin_text, i, backslash_escaped)
+                return (end_ix, .Some(Item { start: i, end: end_ix, body: ItemBody.HardBreak(false) }))
+            }
+            f.tree.append_text(begin_text, ix - trailing_whitespace, backslash_escaped)
+            return (end_ix, .Some(Item { start: i, end: end_ix, body: ItemBody.SoftBreak }))
+        } else if byte == '\\' {
+            if ix + 1 < bytes_len && is_ascii_punctuation(bytes[ix + 1]) {
+                f.tree.append_text(begin_text, ix, backslash_escaped)
+                if bytes[ix + 1] == '`' {
+                    let count = 1 + scan_ch_repeat(bytes[ix + 2..], '`')
+                    let _ = f.tree.append(Item { start: ix + 1, end: ix + count + 1, body: ItemBody.MaybeCode(count, true) })
+                    begin_text = ix + 1 + count
+                    backslash_escaped = false
+                    ix += count
+                } else if bytes[ix + 1] == '|' && mode == TableParseMode.Active {
+                    // Backslash escaped pipes in tables are as if stripped out in a separate pass.
+                    begin_text = ix + 1
+                    backslash_escaped = false
+                    ix += 1
+                } else if ix + 2 < bytes_len && bytes[ix + 1] == '\\' && bytes[ix + 2] == '|' && mode == TableParseMode.Active {
+                    // To parse `\\|`, discard the backslashes and parse the `|` that follows.
+                    begin_text = ix + 2
+                    backslash_escaped = true
+                    ix += 2
+                } else {
+                    begin_text = ix + 1
+                    backslash_escaped = true
+                    ix += 1
+                }
+            }
+        } else if byte == '*' || byte == '_' || (byte == '~' && strikethrough) {
+            let count = 1 + scan_ch_repeat(bytes[ix + 1..], byte)
+            let can_open = delim_run_can_open(bytes[start..], ix - start, count, mode)
+            let can_close = delim_run_can_close(bytes[start..], ix - start, count, mode)
+            let is_valid_seq = byte != '~' || count <= 2
+            if (can_open || can_close) && is_valid_seq {
+                f.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                for i in 0..count {
+                    let _ = f.tree.append(Item {
+                        start: ix + i,
+                        end: ix + i + 1,
+                        body: ItemBody.MaybeEmphasis(count - i, can_open, can_close),
+                    })
+                }
+                begin_text = ix + count
+            }
+            ix += count - 1
+        } else if byte == '`' {
+            f.tree.append_text(begin_text, ix, backslash_escaped)
+            backslash_escaped = false
+            let count = 1 + scan_ch_repeat(bytes[ix + 1..], '`')
+            let _ = f.tree.append(Item { start: ix, end: ix + count, body: ItemBody.MaybeCode(count, false) })
+            begin_text = ix + count
+            ix += count - 1
+        } else if byte == '<' && !(ix + 1 < bytes_len && bytes[ix + 1] == '\\') {
+            f.tree.append_text(begin_text, ix, backslash_escaped)
+            backslash_escaped = false
+            let _ = f.tree.append(Item { start: ix, end: ix + 1, body: ItemBody.MaybeHtml })
+            begin_text = ix + 1
+        } else if byte == '!' {
+            if ix + 1 < bytes_len && bytes[ix + 1] == '[' {
+                f.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                let _ = f.tree.append(Item { start: ix, end: ix + 2, body: ItemBody.MaybeImage })
+                begin_text = ix + 2
+                ix += 1
+            }
+        } else if byte == '[' || byte == ']' {
+            f.tree.append_text(begin_text, ix, backslash_escaped)
+            backslash_escaped = false
+            let body = if byte == '[' { ItemBody.MaybeLinkOpen } else { ItemBody.MaybeLinkClose(true) }
+            let _ = f.tree.append(Item { start: ix, end: ix + 1, body })
+            begin_text = ix + 1
+        } else if byte == '&' {
+            if scan_entity(text[ix..]) is .Some(found) {
+                f.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                let cow = f.allocs.cow(found.1.clone())
+                let _ = f.tree.append(Item { start: ix, end: ix + found.0, body: ItemBody.SynthesizeText(cow) })
+                begin_text = ix + found.0
+                ix += found.0 - 1
+            }
+        } else if byte == '|' && tables {
+            if !(ix != 0 && bytes[ix - 1] == '\\') {
+                if mode == TableParseMode.Active { break }
+                last_pipe_ix = ix
+                pipes += 1
+            }
+        }
+        ix += 1
+    }
+
+    let trailing_whitespace = scan_rev_whitespace_no_nl(bytes[begin_text..ix])
+    // need to close text at eof
+    f.tree.append_text(begin_text, ix - trailing_whitespace, backslash_escaped)
+    (ix, .None)
+}
+
+priv fn FirstPass.parse_html_block_type_1_to_5(
+    mut f: FirstPass,
+    text: str,
+    start_ix: u64,
+    html_end_tag: str,
+    remaining: u64,
+    indent_in: u64,
+) -> u64 {
+    let remaining_space = remaining
+    let indent = indent_in
+    let _ = f.tree.append(Item { start: start_ix, end: 0, body: ItemBody.HtmlBlock })
+    let _ = f.tree.push()
+
+    let bytes: [u8] = text
+    let ix = start_ix
+    let end_ix: u64 = 0
+    while true {
+        let line_start_ix = ix
+        ix += scan_nextline(bytes[ix..])
+        f.append_html_line(text, std.num.max(remaining_space, indent), line_start_ix, ix)
+
+        let line_start = LineStart {}
+        if scan_containers(f.tree, bytes[ix..], mut line_start) < f.tree.spine.len() {
+            end_ix = ix
+            break
+        }
+
+        if text[line_start_ix..ix].contains(html_end_tag) {
+            end_ix = ix
+            break
+        }
+
+        let next_line_ix = ix + line_start.ix
+        if next_line_ix == text.len() {
+            end_ix = next_line_ix
+            break
+        }
+        ix = next_line_ix
+        remaining_space = line_start.spaces_remaining
+        indent = 0
+    }
+    f.pop(end_ix)
+    ix
+}
+
+/// Consumes lines until a blank line.
+priv fn FirstPass.parse_html_block_type_6_or_7(mut f: FirstPass, text: str, start_ix: u64, remaining: u64, indent_in: u64) -> u64 {
+    let remaining_space = remaining
+    let indent = indent_in
+    let _ = f.tree.append(Item { start: start_ix, end: 0, body: ItemBody.HtmlBlock })
+    let _ = f.tree.push()
+
+    let bytes: [u8] = text
+    let ix = start_ix
+    let end_ix: u64 = 0
+    while true {
+        let line_start_ix = ix
+        ix += scan_nextline(bytes[ix..])
+        f.append_html_line(text, std.num.max(remaining_space, indent), line_start_ix, ix)
+
+        let line_start = LineStart {}
+        let n_containers = scan_containers(f.tree, bytes[ix..], mut line_start)
+        if n_containers < f.tree.spine.len() || line_start.is_at_eol(bytes[ix..]) {
+            end_ix = ix
+            break
+        }
+
+        let next_line_ix = ix + line_start.ix
+        if next_line_ix == text.len() || scan_blank_line(bytes[next_line_ix..]).is_some() {
+            end_ix = next_line_ix
+            break
+        }
+        ix = next_line_ix
+        remaining_space = line_start.spaces_remaining
+        indent = 0
+    }
+    f.pop(end_ix)
+    ix
+}
+
+priv fn FirstPass.parse_indented_code_block(mut f: FirstPass, text: str, start_ix: u64, remaining: u64) -> u64 {
+    let remaining_space = remaining
+    let _ = f.tree.append(Item { start: start_ix, end: 0, body: ItemBody.IndentCodeBlock })
+    let _ = f.tree.push()
+    let bytes: [u8] = text
+    let last_nonblank_child: u64 = 0
+    let last_nonblank_ix: u64 = 0
+    let end_ix: u64 = 0
+    f.last_line_blank = false
+
+    let ix = start_ix
+    while true {
+        let line_start_ix = ix
+        ix += scan_nextline(bytes[ix..])
+        f.append_code_text(bytes, remaining_space, line_start_ix, ix)
+
+        if !f.last_line_blank {
+            last_nonblank_child = f.tree.cur
+            last_nonblank_ix = ix
+            end_ix = ix
+        }
+
+        let line_start = LineStart {}
+        let n_containers = scan_containers(f.tree, bytes[ix..], mut line_start)
+        if n_containers < f.tree.spine.len() || !(line_start.scan_space(bytes[ix..], 4) || line_start.is_at_eol(bytes[ix..])) {
+            break
+        }
+        let next_line_ix = ix + line_start.ix
+        if next_line_ix == text.len() { break }
+        ix = next_line_ix
+        remaining_space = line_start.spaces_remaining
+        f.last_line_blank = scan_blank_line(bytes[ix..]).is_some()
+    }
+
+    // Trim trailing blank lines.
+    if last_nonblank_child != 0 {
+        f.tree.nodes[last_nonblank_child].next = 0
+        f.tree.nodes[last_nonblank_child].item.end = last_nonblank_ix
+    }
+    f.pop(end_ix)
+    ix
+}
+
+priv fn FirstPass.parse_fenced_code_block(
+    mut f: FirstPass,
+    text: str,
+    start_ix: u64,
+    indent: u64,
+    fence_ch: u8,
+    n_fence_char: u64,
+) -> u64 {
+    let bytes: [u8] = text
+    let info_start = start_ix + n_fence_char
+    info_start += scan_whitespace_no_nl(bytes[info_start..])
+    let ix = info_start + scan_nextline(bytes[info_start..])
+    let info_end = ix
+    while info_end > info_start && is_ascii_whitespace(bytes[info_end - 1]) { info_end -= 1 }
+    let info_string = unescape(text[info_start..info_end], f.tree.is_in_table())
+    let cow = f.allocs.cow(move info_string)
+    let _ = f.tree.append(Item { start: start_ix, end: 0, body: ItemBody.FencedCodeBlock(cow) })
+    let _ = f.tree.push()
+    while true {
+        let line_start = LineStart {}
+        if scan_containers(f.tree, bytes[ix..], mut line_start) < f.tree.spine.len() {
+            // this line will get parsed again as not being part of the code
+            f.pop(ix)
+            return ix
+        }
+        let _ = line_start.scan_space(bytes[ix..], indent)
+        let close_line_start = line_start
+        if !close_line_start.scan_space(bytes[ix..], 4 - indent) {
+            let close_ix = ix + close_line_start.ix
+            if scan_closing_code_fence(bytes[close_ix..], fence_ch, n_fence_char) is .Some(n) {
+                ix = close_ix + n
+                f.pop(ix)
+                // read trailing whitespace or it will register as a completely blank line
+                return ix + (scan_blank_line(bytes[ix..]) ?? 0)
+            }
+        }
+        let remaining_space = line_start.spaces_remaining
+        ix += line_start.ix
+        let next_ix = ix + scan_nextline(bytes[ix..])
+        f.append_code_text(bytes, remaining_space, ix, next_ix)
+        ix = next_ix
+    }
+    ix
+}
+
+priv fn FirstPass.append_spaces(mut f: FirstPass, remaining_space: u64, start: u64) {
+    if remaining_space > 0 {
+        let spaces = "   "
+        let cow = f.allocs.cow(owned(spaces[..remaining_space]))
+        let _ = f.tree.append(Item { start, end: start, body: ItemBody.SynthesizeText(cow) })
+    }
+}
+
+priv fn FirstPass.append_code_text(mut f: FirstPass, bytes: [u8], remaining_space: u64, start: u64, end: u64) {
+    f.append_spaces(remaining_space, start)
+    if end >= 2 && bytes[end - 2] == '\r' {
+        // Normalize CRLF to LF
+        f.tree.append_text(start, end - 2, false)
+        f.tree.append_text(end - 1, end, false)
+    } else {
+        f.tree.append_text(start, end, false)
+    }
+}
+
+priv fn FirstPass.append_html_line(mut f: FirstPass, text: str, remaining_space: u64, start: u64, end: u64) {
+    let bytes: [u8] = text
+    f.append_spaces(remaining_space, start)
+    if end >= 2 && bytes[end - 2] == '\r' {
+        // Normalize CRLF to LF
+        let _ = f.tree.append(Item { start, end: end - 2, body: ItemBody.Html })
+        let _ = f.tree.append(Item { start: end - 1, end, body: ItemBody.Html })
+    } else {
+        let _ = f.tree.append(Item { start, end, body: ItemBody.Html })
+    }
+}
+
+/// Pop a container, setting its end.
+priv fn FirstPass.pop(mut f: FirstPass, ix: u64) {
+    let cur_ix = f.tree.pop()
+    f.tree.nodes[cur_ix].item.end = ix
+    if f.tree.nodes[cur_ix].item.body is .List(true, _, _) {
+        surgerize_tight_list(mut f.tree, cur_ix)
+        f.begin_list_item = .None
+    }
+}
+
+priv fn surgerize_tight_list(mut t: Tree, list_ix: u64) {
+    let list_item = t.nodes[list_ix].child
+    while list_item != 0 {
+        let node_ix = t.nodes[list_item].child
+        while node_ix != 0 {
+            if t.nodes[node_ix].item.body is .Paragraph { t.nodes[node_ix].item.body = ItemBody.TightParagraph }
+            node_ix = t.nodes[node_ix].next
+        }
+        list_item = t.nodes[list_item].next
+    }
+}
+
+/// Close a list if it's open. Also set loose if the last line was blank, and end the current list if it's
+/// a lone, empty item.
+priv fn FirstPass.finish_list(mut f: FirstPass, ix: u64) {
+    f.finish_empty_list_item()
+    let node_ix = f.tree.peek_up()
+    if node_ix != 0 && f.tree.nodes[node_ix].item.body is .List(_, _, _) { f.pop(ix) }
+    if f.last_line_blank {
+        let grand = f.tree.peek_grandparent()
+        if grand != 0 {
+            if f.tree.nodes[grand].item.body is .List(_, c, first) {
+                f.tree.nodes[grand].item.body = ItemBody.List(false, c, first)
+            }
+        }
+        f.last_line_blank = false
+    }
+}
+
+priv fn FirstPass.finish_empty_list_item(mut f: FirstPass) {
+    if f.begin_list_item is .Some(begin) {
+        if f.last_line_blank {
+            // A list item can begin with at most one blank line.
+            let node_ix = f.tree.peek_up()
+            if node_ix != 0 && f.tree.nodes[node_ix].item.body is .ListItem(_) { f.pop(begin) }
+        }
+    }
+    f.begin_list_item = .None
+}
+
+/// Continue an existing list or start a new one if there's not an open list that matches.
+priv fn FirstPass.continue_list(mut f: FirstPass, start: u64, ch: u8, index: u64) {
+    f.finish_empty_list_item()
+    let node_ix = f.tree.peek_up()
+    if node_ix != 0 {
+        if f.tree.nodes[node_ix].item.body is .List(_, existing_ch, first) {
+            if existing_ch == ch {
+                if f.last_line_blank {
+                    f.tree.nodes[node_ix].item.body = ItemBody.List(false, existing_ch, first)
+                    f.last_line_blank = false
+                }
+                return
+            }
+        }
+        f.finish_list(start)
+    }
+    let _ = f.tree.append(Item { start, end: 0, body: ItemBody.List(true, ch, index) })
+    let _ = f.tree.push()
+    f.last_line_blank = false
+}
+
+/// Returns offset of line start after the heading.
+priv fn FirstPass.parse_atx_heading(mut f: FirstPass, text: str, start: u64, atx_level: HeadingLevel) -> u64 {
+    let ix = start
+    let heading_ix = f.tree.append(Item { start, end: 0, body: ItemBody.Root })
+    ix += level_number(atx_level)
+    // next char is space or eol (guaranteed by scan_atx_heading)
+    let bytes: [u8] = text
+    if scan_eol(bytes[ix..]) is .Some(eol_bytes) {
+        f.tree.nodes[heading_ix].item.end = ix + eol_bytes
+        f.tree.nodes[heading_ix].item.body = ItemBody.Heading(atx_level)
+        return ix + eol_bytes
+    }
+    // skip leading spaces
+    ix += scan_whitespace_no_nl(bytes[ix..])
+
+    // now handle the header text
+    let header_start = ix
+    let header_node_idx = f.tree.push()
+
+    let line = f.parse_line(text, ix, TableParseMode.Disabled)
+    let end = line.0
+    // Backslash at end is actually hard line break
+    if line.1 is .Some(brk) {
+        if brk.body is .HardBreak(true) { f.tree.append_text(brk.start, brk.end, false) }
+    }
+    f.tree.nodes[header_node_idx].item.end = end
+
+    // remove trailing matter from header text
+    let empty_text_node = false
+    let cur_ix = f.tree.cur
+    if cur_ix != 0 {
+        // remove closing of the ATX heading
+        let header_text: [u8] = bytes[header_start..end]
+        let limit = header_text.len()
+        while limit > 0 && (header_text[limit - 1] == '\n' || header_text[limit - 1] == '\r' || header_text[limit - 1] == ' ') {
+            limit -= 1
+        }
+        let closer = limit
+        while closer > 0 && header_text[closer - 1] == '#' { closer -= 1 }
+        if closer == 0 {
+            limit = closer
+        } else {
+            let spaces: u64 = 0
+            while spaces < closer && header_text[closer - 1 - spaces] == ' ' { spaces += 1 }
+            if spaces > 0 { limit = closer - spaces }
+        }
+        // if text is only spaces, then remove them
+        f.tree.nodes[cur_ix].item.end = limit + header_start
+        // limit = 0 when text is empty after removing spaces
+        if limit == 0 { empty_text_node = true }
+    }
+
+    if empty_text_node {
+        f.tree.remove_node()
+    } else {
+        let _ = f.tree.pop()
+    }
+    f.tree.nodes[heading_ix].item.body = ItemBody.Heading(atx_level)
+    end
+}
+
+/// A label that may run over several lines, unless a new block interrupts it.
+priv fn FirstPass.parse_refdef_label(f: FirstPass, text: str, start: u64) -> Option<(u64, str)> {
+    scan_link_label_rest(
+        text,
+        start,
+        text.len(),
+        { bytes => f.refdef_continuation(bytes) },
+        f.tree.is_in_table(),
+    )
+}
+
+priv fn FirstPass.refdef_continuation(f: FirstPass, bytes: [u8]) -> Option<u64> {
+    let line_start = LineStart {}
+    let current_container = scan_containers(f.tree, bytes, mut line_start) == f.tree.spine.len()
+    if line_start.scan_space(bytes, 4) { return .Some(line_start.ix) }
+    let suffix: [u8] = bytes[line_start.ix..]
+    if f.scan_paragraph_interrupt(suffix, current_container) || (current_container && scan_setext_heading(suffix).is_some()) {
+        .None
+    } else {
+        .Some(line_start.ix)
+    }
+}
+
+/// Returns number of bytes scanned, folded label, destination and title.
+priv fn FirstPass.parse_refdef_total(f: FirstPass, text: str, start: u64) -> Option<(u64, str, str, str)> {
+    let bytes: [u8] = text
+    if start >= bytes.len() || bytes[start] != '[' { return .None }
+    let scanned = f.parse_refdef_label(text, start + 1)?
+    let label = owned(scanned.1)
+    let i = scanned.0 + 1
+    if start + i >= bytes.len() || bytes[start + i] != ':' { return .None }
+    i += 1
+    let def = f.scan_refdef(text, start + i)?
+    .Some((def.0 + i, fold_label(label), owned(def.1), owned(def.2)))
+}
+
+/// Returns the new offset and the number of newlines.
+priv fn FirstPass.scan_refdef_space(f: FirstPass, bytes: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    let newlines: u64 = 0
+    while true {
+        i += scan_whitespace_no_nl(bytes[i..])
+        if scan_eol(bytes[i..]) is .Some(eol_bytes) {
+            i += eol_bytes
+            newlines += 1
+            if newlines > 1 { return .None }
+        } else {
+            break
+        }
+        let line_start = LineStart {}
+        let current_container = scan_containers(f.tree, bytes[i..], mut line_start) == f.tree.spine.len()
+        if !line_start.scan_space(bytes[i..], 4) {
+            let suffix: [u8] = bytes[i + line_start.ix..]
+            if f.scan_paragraph_interrupt(suffix, current_container) || scan_setext_heading(suffix).is_some() {
+                return .None
+            }
+        }
+        i += line_start.ix
+    }
+    .Some((i, newlines))
+}
+
+/// Returns (byte length, title).
+priv fn FirstPass.scan_refdef_title(f: FirstPass, text: str) -> Option<(u64, str)> {
+    let bytes: [u8] = text
+    if bytes.len() == 0 { return .None }
+    let first = bytes[0]
+    if !(first == '\'' || first == '"' || first == '(') { return .None }
+    let closing_delim: u8 = if first == '(' { ')' } else { first }
+    let bytecount: u64 = 1
+    let linestart: u64 = 1
+    let linebuf = ""
+
+    while bytecount < bytes.len() {
+        let c = bytes[bytecount]
+        if c == '(' && closing_delim == ')' {
+            return .None
+        } else if c == '\n' || c == '\r' {
+            // strips the block formatting of the line
+            linebuf.push(text[linestart..bytecount])
+            linebuf.push("\n")
+            bytecount += 1
+            if c == '\r' && bytecount < bytes.len() && bytes[bytecount] == '\n' { bytecount += 1 }
+            let line_start = LineStart {}
+            let current_container = scan_containers(f.tree, bytes[bytecount..], mut line_start) == f.tree.spine.len()
+            if !line_start.scan_space(bytes[bytecount..], 4) {
+                let suffix: [u8] = bytes[bytecount + line_start.ix..]
+                if f.scan_paragraph_interrupt(suffix, current_container) || scan_setext_heading(suffix).is_some() {
+                    return .None
+                }
+            }
+            line_start.scan_all_space(bytes[bytecount..])
+            bytecount += line_start.ix
+            linestart = bytecount
+            // blank line - not allowed
+            if scan_blank_line(bytes[bytecount..]).is_some() { return .None }
+        } else if c == '\\' {
+            bytecount += 1
+            if bytecount < bytes.len() && bytes[bytecount] != '\r' && bytes[bytecount] != '\n' { bytecount += 1 }
+        } else if c == closing_delim {
+            linebuf.push(text[linestart..bytecount])
+            return .Some((bytecount + 1, linebuf))
+        } else {
+            bytecount += 1
+        }
+    }
+    .None
+}
+
+/// Returns number of bytes, destination and title. The label and colon have been scanned.
+priv fn FirstPass.scan_refdef(f: FirstPass, text: str, start: u64) -> Option<(u64, str, str)> {
+    let bytes: [u8] = text
+    // whitespace between label and url (including up to one newline)
+    let before = f.scan_refdef_space(bytes, start)?
+    let i = before.0
+
+    let found = scan_link_dest(bytes, i)?
+    if found.0 == 0 { return .None }
+    let dest = unescape(text[found.1..found.2], f.tree.is_in_table())
+    i += found.0
+
+    // no title
+    let backup = i - start
+
+    // scan whitespace between dest and label
+    let newlines: u64 = 0
+    if f.scan_refdef_space(bytes, i) is .Some(space) {
+        newlines = space.1
+        if i == text.len() { newlines += 1 }
+        if space.0 == i && newlines == 0 { return .None }
+        if newlines > 1 { return .Some((backup, dest, "")) }
+        i = space.0
+    } else {
+        return .Some((backup, dest, ""))
+    }
+
+    // if the title fails but there was a newline, return a refdef without title
+    if f.scan_refdef_title(text[i..]) is .Some(title) {
+        i += title.0
+        if scan_blank_line(bytes[i..]).is_some() {
+            return .Some((i - start, dest, unescape(title.1, f.tree.is_in_table())))
+        }
+    }
+    if newlines > 0 { .Some((backup, dest, "")) } else { .None }
+}
+
+// Second pass (parse.rs): inline structure.
+
+@derive(Copy) priv struct InlineEl {
+    /// offset of tree node
+    start: u64,
+    /// number of delimiters available for matching
+    count: u64,
+    /// length of the run that these delimiters came from
+    run_length: u64,
+    c: u8,
+    /// can both open and close
+    both: bool,
+}
+
+const UNDERSCORE_NOT_BOTH: u64 = 0
+const ASTERISK_NOT_BOTH: u64 = 1
+const ASTERISK_BASE: u64 = 2
+const TILDES: u64 = 5
+const UNDERSCORE_BASE: u64 = 6
+
+priv struct InlineStack {
+    stack: Vec<InlineEl>,
+    /// Lower bounds for matching indices in the stack.
+    lower_bounds: [u64; 9],
+}
+
+priv fn InlineStack.pop_all(mut s: InlineStack, mut tree: Tree) {
+    for el in s.stack {
+        for i in 0..el.count {
+            tree.nodes[el.start + i].item.body = ItemBody.Text(false)
+        }
+    }
+    s.stack.clear()
+    for i in 0..9 {
+        s.lower_bounds[i] = 0
+    }
+}
+
+priv fn InlineStack.get_lowerbound(s: InlineStack, c: u8, count: u64, both: bool) -> u64 {
+    if c == '_' {
+        let mod3_lower = s.lower_bounds[UNDERSCORE_BASE + count % 3]
+        if both { mod3_lower } else { std.num.min(mod3_lower, s.lower_bounds[UNDERSCORE_NOT_BOTH]) }
+    } else if c == '*' {
+        let mod3_lower = s.lower_bounds[ASTERISK_BASE + count % 3]
+        if both { mod3_lower } else { std.num.min(mod3_lower, s.lower_bounds[ASTERISK_NOT_BOTH]) }
+    } else {
+        s.lower_bounds[TILDES]
+    }
+}
+
+priv fn InlineStack.set_lowerbound(mut s: InlineStack, c: u8, count: u64, both: bool, new_bound: u64) {
+    if c == '_' {
+        if both {
+            s.lower_bounds[UNDERSCORE_BASE + count % 3] = new_bound
+        } else {
+            s.lower_bounds[UNDERSCORE_NOT_BOTH] = new_bound
+        }
+    } else if c == '*' {
+        s.lower_bounds[ASTERISK_BASE + count % 3] = new_bound
+        if !both { s.lower_bounds[ASTERISK_NOT_BOTH] = new_bound }
+    } else {
+        s.lower_bounds[TILDES] = new_bound
+    }
+}
+
+// ponytail: as in the crate, one-sided `_` closers leave their mod-3 bounds at 0, so a long run like
+// `*a_ *a_ ...` is quadratic. Raise those bounds here too if such input ever matters.
+priv fn InlineStack.find_match(mut s: InlineStack, mut tree: Tree, c: u8, run_length: u64, both: bool) -> Option<InlineEl> {
+    let lowerbound = std.num.min(s.stack.len(), s.get_lowerbound(c, run_length, both))
+    let k = s.stack.len()
+    while k > lowerbound {
+        k -= 1
+        let el = s.stack[k]
+        if c == '~' && run_length != el.run_length { continue }
+        if el.c == c && ((!both && !el.both) || (run_length + el.run_length) % 3 != 0 || run_length % 3 == 0) {
+            for j in (k + 1)..s.stack.len() {
+                let above = s.stack[j]
+                for i in 0..above.count {
+                    tree.nodes[above.start + i].item.body = ItemBody.Text(false)
+                }
+            }
+            s.stack.truncate(k)
+            for i in 0..9 {
+                if s.lower_bounds[i] > k { s.lower_bounds[i] = k }
+            }
+            return .Some(el)
+        }
+    }
+    s.set_lowerbound(c, run_length, both, s.stack.len())
+    .None
+}
+
+priv fn InlineStack.push(mut s: InlineStack, el: InlineEl) {
+    if el.c == '~' { s.lower_bounds[TILDES] = std.num.min(s.lower_bounds[TILDES], s.stack.len()) }
+    s.stack.push(el)
+}
+
+@derive(Copy, Eq) priv enum LinkStackTy { Link, Image, Disabled }
+
+@derive(Copy) priv struct LinkStackEl {
+    node: u64,
+    ty: LinkStackTy,
+}
+
+priv struct LinkStack {
+    inner: Vec<LinkStackEl>,
+    disabled_ix: u64,
+}
+
+priv fn LinkStack.disable_all_links(mut s: LinkStack) {
+    for i in s.disabled_ix..s.inner.len() {
+        if s.inner[i].ty == LinkStackTy.Link { s.inner[i].ty = LinkStackTy.Disabled }
+    }
+    s.disabled_ix = s.inner.len()
+}
+
+priv struct DelimQueue {
+    items: Vec<u64> = [],
+    head: u64 = 0,
+}
+
+/// Tracks tree indices of code span delimiters of each length, to avoid quadratic scanning.
+priv struct CodeDelims {
+    slots: Map<u64, u64>,
+    queues: Vec<DelimQueue>,
+    seen_first: bool,
+}
+
+priv fn CodeDelims.insert(mut d: CodeDelims, count: u64, ix: u64) {
+    if !d.seen_first {
+        // The first delimiter is always an opener and not a closer.
+        d.seen_first = true
+        return
+    }
+    let slot = d.queues.len()
+    if d.slots.lookup(count) is .Some(found) {
+        slot = found
+    } else {
+        d.slots.insert(count, slot)
+        d.queues.push(DelimQueue {})
+    }
+    d.queues[slot].items.push(ix)
+}
+
+priv fn CodeDelims.find(mut d: CodeDelims, open_ix: u64, count: u64) -> Option<u64> {
+    let slot = d.slots.lookup(count)?
+    while d.queues[slot].head < d.queues[slot].items.len() {
+        let ix = d.queues[slot].items[d.queues[slot].head]
+        d.queues[slot].head += 1
+        if ix > open_ix { return .Some(ix) }
+    }
+    .None
+}
+
+priv fn CodeDelims.clear(mut d: CodeDelims) {
+    // Clearing an empty map each time would cost its capacity on every block.
+    if d.queues.len() > 0 {
+        d.slots = Map.new()
+        d.queues.clear()
+    }
+    d.seen_first = false
+}
+
+priv struct Parser {
+    tree: Tree,
+    allocs: Allocs,
+    html_scan_guard: HtmlScanGuard,
+    /// Limits the quadratic growth of many references to one long definition.
+    link_ref_expansion_limit: u64,
+    inline_stack: InlineStack,
+    link_stack: LinkStack,
+    code_delims: CodeDelims,
+}
+
+/// Skips forward within a block to a node which spans (ends inclusive) the given index.
+priv fn scan_nodes_to_ix(tree: Tree, start: u64, ix: u64) -> u64 {
+    let node = start
+    while node != 0 && tree.nodes[node].item.end <= ix {
+        node = tree.nodes[node].next
+    }
+    node
+}
+
+/// An inline link label, which cannot be interrupted. Returns bytes (brackets included) and label.
+priv fn scan_link_label(tree: Tree, text: str, start: u64, end: u64) -> Option<(u64, str)> {
+    let bytes: [u8] = text
+    if end - start < 2 || bytes[start] != '[' { return .None }
+    let found = scan_link_label_rest(text, start + 1, end, { rest => Option.Some(skip_container_prefixes(tree, rest)) }, tree.is_in_table())?
+    .Some((found.0 + 1, owned(found.1)))
+}
+
+priv enum RefScan {
+    /// label, source index of its end
+    LinkLabel(str, u64),
+    /// next node index
+    Collapsed(u64),
+    Failed,
+}
+
+priv fn scan_reference(tree: Tree, text: str, cur: u64) -> RefScan {
+    if cur == 0 { return RefScan.Failed }
+    let start = tree.nodes[cur].item.start
+    let bytes: [u8] = text
+    if starts_with(bytes[start..], "[]") {
+        let closing_node = tree.nodes[cur].next
+        RefScan.Collapsed(tree.nodes[closing_node].next)
+    } else if scan_link_label(tree, text, start, text.len()) is .Some(found) {
+        RefScan.LinkLabel(found.1.clone(), start + found.0)
+    } else {
+        RefScan.Failed
+    }
+}
+
+/// Use a link label to fetch a url and title, consuming some of the expansion limit.
+priv fn Parser.fetch_url_title(mut p: Parser, label: str) -> Option<(str, str)> {
+    if p.link_ref_expansion_limit == 0 { return .None }
+    let key = fold_label(label)
+    let def = p.allocs.refdefs.get_view(key)?
+    let url = def.dest.clone()
+    let title = def.title.clone()
+    let used = url.len() + title.len()
+    p.link_ref_expansion_limit = if used >= p.link_ref_expansion_limit { 0 } else { p.link_ref_expansion_limit - used }
+    .Some((url, title))
+}
+
+priv fn Parser.make_text(mut p: Parser, ix: u64) {
+    p.tree.nodes[ix].item.body = ItemBody.Text(false)
+}
+
+/// Handle inline HTML, code spans, and links. Inline HTML and code spans have the same precedence; links
+/// are handled with them because their URL must not be processed.
+priv fn Parser.handle_inline_pass1(mut p: Parser, text: str) {
+    let cur = p.tree.cur
+    let prev: u64 = 0
+
+    let block_end = p.tree.nodes[p.tree.peek_up()].item.end
+    let block_text: view str = text[..block_end]
+    let block: [u8] = block_text
+
+    while cur != 0 {
+        let cur_ix = cur
+        let body = p.tree.nodes[cur_ix].item.body
+        if body is .MaybeHtml {
+            let next = p.tree.nodes[cur_ix].next
+            let autolink: Option<(u64, u64, u64, LinkType)> = .None
+            if next != 0 { autolink = scan_autolink(block, p.tree.nodes[next].item.start) }
+            if autolink is .Some(found) {
+                let ix = found.0
+                let node = scan_nodes_to_ix(p.tree, next, ix)
+                let text_node = p.tree.create_node(Item {
+                    start: p.tree.nodes[cur_ix].item.start + 1,
+                    end: ix - 1,
+                    body: ItemBody.Text(false),
+                })
+                let link_ix = p.allocs.link(found.3, owned(block_text[found.1..found.2]), "", "")
+                p.tree.nodes[cur_ix].item.body = ItemBody.Link(link_ix)
+                p.tree.nodes[cur_ix].item.end = ix
+                p.tree.nodes[cur_ix].next = node
+                p.tree.nodes[cur_ix].child = text_node
+                prev = cur
+                cur = node
+                if cur != 0 { p.tree.nodes[cur].item.start = std.num.max(p.tree.nodes[cur].item.start, ix) }
+                continue
+            }
+            if next != 0 {
+                let buffer = HtmlBuffer { out: std.bytes.Bytes.new() }
+                if p.scan_inline_html(block, p.tree.nodes[next].item.start, mut buffer) is .Some(ix) {
+                    let node = scan_nodes_to_ix(p.tree, next, ix)
+                    if buffer.out.len() > 0 {
+                        let converted = buffer.out.to_str() ?? ""
+                        let cow = p.allocs.cow(move converted)
+                        p.tree.nodes[cur_ix].item.body = ItemBody.OwnedInlineHtml(cow)
+                    } else {
+                        p.tree.nodes[cur_ix].item.body = ItemBody.InlineHtml
+                    }
+                    p.tree.nodes[cur_ix].item.end = ix
+                    p.tree.nodes[cur_ix].next = node
+                    prev = cur
+                    cur = node
+                    if cur != 0 { p.tree.nodes[cur].item.start = std.num.max(p.tree.nodes[cur].item.start, ix) }
+                    continue
+                }
+            }
+            p.make_text(cur_ix)
+        } else if body is .MaybeCode(count, preceded_by_backslash) {
+            let search_count = count
+            if preceded_by_backslash {
+                search_count -= 1
+                if search_count == 0 {
+                    p.make_text(cur_ix)
+                    prev = cur
+                    cur = p.tree.nodes[cur_ix].next
+                    continue
+                }
+            }
+            if p.code_delims.queues.len() > 0 {
+                // all delimiters were scanned before, so reuse that work
+                if p.code_delims.find(cur_ix, search_count) is .Some(scan_ix) {
+                    p.make_code_span(text, cur_ix, scan_ix, preceded_by_backslash)
+                } else {
+                    p.make_text(cur_ix)
+                }
+            } else {
+                let scan: u64 = if search_count > 0 { p.tree.nodes[cur_ix].next } else { 0 }
+                while scan != 0 {
+                    if p.tree.nodes[scan].item.body is .MaybeCode(delim_count, _) {
+                        if search_count == delim_count {
+                            p.make_code_span(text, cur_ix, scan, preceded_by_backslash)
+                            p.code_delims.clear()
+                            break
+                        }
+                        p.code_delims.insert(delim_count, scan)
+                    }
+                    scan = p.tree.nodes[scan].next
+                }
+                if scan == 0 { p.make_text(cur_ix) }
+            }
+        } else if body is .MaybeLinkOpen {
+            p.make_text(cur_ix)
+            p.link_stack.inner.push(LinkStackEl { node: cur_ix, ty: LinkStackTy.Link })
+        } else if body is .MaybeImage {
+            p.make_text(cur_ix)
+            p.link_stack.inner.push(LinkStackEl { node: cur_ix, ty: LinkStackTy.Image })
+        } else if body is .MaybeLinkClose(could_be_ref) {
+            p.make_text(cur_ix)
+            if (try p.link_stack.inner.pop()).ok() is .Some(tos) {
+                p.link_stack.disabled_ix = std.num.min(p.link_stack.disabled_ix, p.link_stack.inner.len())
+                // skip rendering if already in a link, unless it's an image
+                if tos.ty != LinkStackTy.Image && p.tree.nodes[p.tree.peek_up()].item.body is .Link(_) { continue }
+                if tos.ty == LinkStackTy.Disabled { continue }
+                let next = p.tree.nodes[cur_ix].next
+                if p.scan_inline_link(block_text, p.tree.nodes[cur_ix].item.end, next) is .Some(found) {
+                    let next_ix = found.0
+                    let next_node = scan_nodes_to_ix(p.tree, next, next_ix)
+                    if prev != 0 { p.tree.nodes[prev].next = 0 }
+                    cur = tos.node
+                    cur_ix = tos.node
+                    let link_ix = p.allocs.link(LinkType.Inline, found.1.clone(), found.2.clone(), "")
+                    p.tree.nodes[cur_ix].item.body = if tos.ty == LinkStackTy.Image { ItemBody.Image(link_ix) } else { ItemBody.Link(link_ix) }
+                    p.tree.nodes[cur_ix].child = p.tree.nodes[cur_ix].next
+                    p.tree.nodes[cur_ix].next = next_node
+                    p.tree.nodes[cur_ix].item.end = next_ix
+                    if next_node != 0 {
+                        p.tree.nodes[next_node].item.start = std.num.max(p.tree.nodes[next_node].item.start, next_ix)
+                    }
+                    if tos.ty == LinkStackTy.Link { p.link_stack.disable_all_links() }
+                } else {
+                    // not an inline link; maybe a reference to a defined link
+                    let node_after_link = next
+                    let link_type = LinkType.Shortcut
+                    let has_label = false
+                    let label = ""
+                    let label_end_ix: u64 = 0
+                    match scan_reference(p.tree, block_text, next) {
+                        // [label][reference]
+                        .LinkLabel(l, end_ix) => {
+                            // Toggle reference viability of the last closing bracket, so that we can
+                            // skip it on future iterations in case it fails in this one.
+                            let close_node = scan_nodes_to_ix(p.tree, next, end_ix - 1)
+                            if close_node == 0 { continue }
+                            p.tree.nodes[close_node].item.body = ItemBody.MaybeLinkClose(false)
+                            node_after_link = p.tree.nodes[close_node].next
+                            link_type = LinkType.Reference
+                            has_label = true
+                            label = l.clone()
+                            label_end_ix = end_ix
+                        }
+                        // [reference][]
+                        .Collapsed(node) => {
+                            if !could_be_ref { continue }
+                            node_after_link = node
+                            link_type = LinkType.Collapsed
+                        }
+                        // [shortcut]
+                        .Failed => {
+                            if !could_be_ref { continue }
+                        }
+                    }
+                    if !has_label {
+                        // No label? maybe it is a shortcut reference
+                        let label_start = p.tree.nodes[tos.node].item.end - 1
+                        let label_end = p.tree.nodes[cur_ix].item.end
+                        if scan_link_label(p.tree, text, label_start, label_end) is .Some(found) {
+                            if label_start + found.0 == label_end {
+                                has_label = true
+                                label = found.1.clone()
+                                label_end_ix = label_end
+                            }
+                        }
+                    }
+                    if has_label {
+                        if p.fetch_url_title(label) is .Some(found) {
+                            let link_ix = p.allocs.link(link_type, found.0.clone(), found.1.clone(), label.clone())
+                            p.tree.nodes[tos.node].item.body = if tos.ty == LinkStackTy.Image { ItemBody.Image(link_ix) } else { ItemBody.Link(link_ix) }
+                            let label_node = p.tree.nodes[tos.node].next
+
+                            // 1st: skip the label node and close node
+                            p.tree.nodes[tos.node].next = node_after_link
+
+                            // then, if it exists, add the label node as a child to the link node
+                            if label_node != cur {
+                                p.tree.nodes[tos.node].child = label_node
+                                // finally: disconnect list of children
+                                if prev != 0 { p.tree.nodes[prev].next = 0 }
+                            }
+
+                            p.tree.nodes[tos.node].item.end = label_end_ix
+                            cur = tos.node
+                            cur_ix = tos.node
+
+                            if tos.ty == LinkStackTy.Link { p.link_stack.disable_all_links() }
+                        }
+                    }
+                }
+            }
+        }
+        prev = cur
+        cur = p.tree.nodes[cur_ix].next
+    }
+    p.link_stack.inner.clear()
+    p.link_stack.disabled_ix = 0
+    p.code_delims.clear()
+}
+
+priv fn Parser.handle_emphasis_and_hard_break(mut p: Parser, text: str) {
+    let bytes: [u8] = text
+    let prev: u64 = 0
+    let cur = p.tree.cur
+
+    while cur != 0 {
+        let cur_ix = cur
+        let body = p.tree.nodes[cur_ix].item.body
+        if body is .MaybeEmphasis(run, can_open, can_close) {
+            let count = run
+            let run_length = run
+            let c = bytes[p.tree.nodes[cur_ix].item.start]
+            let both = can_open && can_close
+            if can_close {
+                while p.inline_stack.find_match(mut p.tree, c, run_length, both) is .Some(el) {
+                    // have a match!
+                    if prev != 0 { p.tree.nodes[prev].next = 0 }
+                    let match_count = std.num.min(count, el.count)
+                    // start, end are tree node indices
+                    let end = cur_ix - 1
+                    let start = el.start + el.count
+
+                    // work from the inside out
+                    while start > el.start + el.count - match_count {
+                        let inc: u64 = if start > el.start + el.count - match_count + 1 { 2 } else { 1 }
+                        let ty = if c == '~' {
+                            ItemBody.Strikethrough
+                        } else if inc == 2 {
+                            ItemBody.Strong
+                        } else {
+                            ItemBody.Emphasis
+                        }
+                        let root = start - inc
+                        end = end + inc
+                        p.tree.nodes[root].item.body = ty
+                        p.tree.nodes[root].item.end = p.tree.nodes[end].item.end
+                        p.tree.nodes[root].child = start
+                        p.tree.nodes[root].next = 0
+                        start = root
+                    }
+
+                    // set next for top most emph level
+                    prev = el.start + el.count - match_count
+                    cur = p.tree.nodes[cur_ix + match_count - 1].next
+                    p.tree.nodes[prev].next = cur
+
+                    if el.count > match_count {
+                        p.inline_stack.push(InlineEl {
+                            start: el.start,
+                            count: el.count - match_count,
+                            run_length: el.run_length,
+                            c: el.c,
+                            both: el.both,
+                        })
+                    }
+                    count -= match_count
+                    if count > 0 {
+                        cur_ix = cur
+                    } else {
+                        break
+                    }
+                }
+            }
+            if count > 0 {
+                if can_open {
+                    p.inline_stack.push(InlineEl { start: cur_ix, run_length, count, c, both })
+                } else {
+                    for i in 0..count {
+                        p.make_text(cur_ix + i)
+                    }
+                }
+                prev = cur_ix + count - 1
+                cur = p.tree.nodes[prev].next
+            }
+        } else {
+            if body is .HardBreak(true) {
+                if p.tree.nodes[cur_ix].next == 0 {
+                    let cow = p.allocs.cow("\\")
+                    p.tree.nodes[cur_ix].item.body = ItemBody.SynthesizeText(cow)
+                }
+            }
+            prev = cur
+            cur = p.tree.nodes[cur_ix].next
+        }
+    }
+    p.inline_stack.pop_all(mut p.tree)
+}
+
+/// Returns next byte index, url and title.
+priv fn Parser.scan_inline_link(p: Parser, underlying: str, start: u64, node: u64) -> Option<(u64, str, str)> {
+    let bytes: [u8] = underlying
+    let ix = start
+    if ix >= bytes.len() || bytes[ix] != '(' { return .None }
+    ix += 1
+
+    ix = p.scan_separator(bytes, ix)
+
+    let found = scan_link_dest(bytes, ix)?
+    let dest = unescape(underlying[found.1..found.2], p.tree.is_in_table())
+    ix += found.0
+
+    ix = p.scan_separator(bytes, ix)
+
+    let title = ""
+    if p.scan_link_title(underlying, ix, node) is .Some(t) {
+        ix += t.0
+        title = t.1.clone()
+        ix = p.scan_separator(bytes, ix)
+    }
+    if ix >= bytes.len() || bytes[ix] != ')' { return .None }
+    .Some((ix + 1, dest, title))
+}
+
+priv fn Parser.scan_separator(p: Parser, bytes: [u8], start: u64) -> u64 {
+    let ix = start + scan_whitespace_no_nl(bytes[start..])
+    if scan_eol(bytes[ix..]) is .Some(bl) {
+        ix += bl
+        ix += skip_container_prefixes(p.tree, bytes[ix..])
+    }
+    ix + scan_whitespace_no_nl(bytes[ix..])
+}
+
+/// Returns (bytes scanned, title).
+priv fn Parser.scan_link_title(p: Parser, text: str, start_ix: u64, node: u64) -> Option<(u64, str)> {
+    let bytes: [u8] = text
+    if start_ix >= bytes.len() { return .None }
+    let open = bytes[start_ix]
+    if !(open == '\'' || open == '"' || open == '(') { return .None }
+    let close: u8 = if open == '(' { ')' } else { open }
+
+    let title = ""
+    let mark = start_ix + 1
+    let i = start_ix + 1
+
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == close {
+            title.push(text[mark..i])
+            return .Some((i - start_ix + 1, title))
+        }
+        if c == open { return .None }
+
+        if c == '\n' || c == '\r' {
+            let node_ix = scan_nodes_to_ix(p.tree, node, i + 1)
+            if node_ix != 0 && p.tree.nodes[node_ix].item.start > i {
+                title.push(text[mark..i])
+                title.push("\n")
+                i = p.tree.nodes[node_ix].item.start
+                mark = i
+                continue
+            }
+        }
+        if c == '&' {
+            if scan_entity(text[i..]) is .Some(found) {
+                title.push(text[mark..i])
+                title.push(found.1)
+                i += found.0
+                mark = i
+                continue
+            }
+        }
+        if c == '\\' && p.tree.is_in_table() && i + 2 < bytes.len() && bytes[i + 1] == '\\' && bytes[i + 2] == '|' {
+            // an even number of pipes in a table
+            title.push(text[mark..i])
+            i += 2
+            mark = i
+        }
+        if bytes[i] == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+            // Rust tests the byte read above, which the branch before this one leaves as `\`.
+            title.push(text[mark..i])
+            i += 1
+            mark = i
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Make a code span. Both `open` and `close` are matching MaybeCode items.
+priv fn Parser.make_code_span(mut p: Parser, text: str, open: u64, close: u64, preceding_backslash: bool) {
+    let span_start = p.tree.nodes[open].item.end
+    let span_end = p.tree.nodes[close].item.start
+    let buf = ""
+    let has_buf = false
+
+    let spanned: view str = text[span_start..span_end]
+    let bytes: [u8] = spanned
+    let start_ix: u64 = 0
+    let ix: u64 = 0
+    while ix < bytes.len() {
+        let c = bytes[ix]
+        if c == '\r' || c == '\n' {
+            has_buf = true
+            buf.push(spanned[start_ix..ix])
+            buf.push(" ")
+            ix += 1
+            ix += skip_container_prefixes(p.tree, bytes[ix..])
+            start_ix = ix
+        } else if c == '\\' && ix + 1 < bytes.len() && bytes[ix + 1] == '|' && p.tree.is_in_table() {
+            has_buf = true
+            buf.push(spanned[start_ix..ix])
+            buf.push("|")
+            ix += 2
+            start_ix = ix
+        } else {
+            ix += 1
+        }
+    }
+    if has_buf {
+        buf.push(spanned[start_ix..])
+    } else {
+        buf.push(spanned)
+    }
+
+    let s: [u8] = buf
+    let all_spaces = scan_ch_repeat(s, ' ') == s.len()
+    let cow = ""
+    if !all_spaces && s[0] == ' ' && s[s.len() - 1] == ' ' {
+        cow.push(buf[1..s.len() - 1])
+    } else {
+        cow.push(buf)
+    }
+
+    let cow_ix = p.allocs.cow(move cow)
+    if preceding_backslash {
+        p.tree.nodes[open].item.body = ItemBody.Text(true)
+        p.tree.nodes[open].item.end = p.tree.nodes[open].item.start + 1
+        p.tree.nodes[open].next = close
+        p.tree.nodes[close].item.body = ItemBody.Code(cow_ix)
+        p.tree.nodes[close].item.start = p.tree.nodes[open].item.start + 1
+    } else {
+        p.tree.nodes[open].item.body = ItemBody.Code(cow_ix)
+        p.tree.nodes[open].item.end = p.tree.nodes[close].item.end
+        p.tree.nodes[open].next = p.tree.nodes[close].next
+    }
+}
+
+/// Returns the offset after the inline html starting after the `<` before `ix`. `buffer` stays empty when
+/// the html is a subslice of the input.
+priv fn Parser.scan_inline_html(mut p: Parser, bytes: [u8], ix: u64, mut buffer: HtmlBuffer) -> Option<u64> {
+    if ix >= bytes.len() { return .None }
+    let c = bytes[ix]
+    if c == '!' {
+        scan_inline_html_comment(bytes, ix + 1, mut p.html_scan_guard)
+    } else if c == '?' {
+        scan_inline_html_processing(bytes, ix + 1, mut p.html_scan_guard)
+    } else {
+        // Subtract 1 to include the < character
+        let n = scan_html_block_inner(bytes[ix - 1..], true, { rest => skip_container_prefixes(p.tree, rest) }, mut buffer)?
+        .Some(n + ix - 1)
+    }
+}
+
+priv fn body_to_tag_end(body: ItemBody) -> TagEnd {
+    match body {
+        .Paragraph => TagEnd.Paragraph,
+        .Emphasis => TagEnd.Emphasis,
+        .Strong => TagEnd.Strong,
+        .Strikethrough => TagEnd.Strikethrough,
+        .Link(_) => TagEnd.Link,
+        .Image(_) => TagEnd.Image,
+        .Heading(level) => TagEnd.Heading(level),
+        .IndentCodeBlock => TagEnd.CodeBlock,
+        .FencedCodeBlock(_) => TagEnd.CodeBlock,
+        .BlockQuote => TagEnd.BlockQuote(.None),
+        .HtmlBlock => TagEnd.HtmlBlock,
+        .List(_, c, _) => TagEnd.List(c == '.' || c == ')'),
+        .ListItem(_) => TagEnd.Item,
+        .TableHead => TagEnd.TableHead,
+        .TableCell => TagEnd.TableCell,
+        .TableRow => TagEnd.TableRow,
+        .Table(_) => TagEnd.Table,
+        _ => TagEnd.Paragraph,
+    }
+}
+
+priv fn item_to_event(item: Item, text: str, mut allocs: Allocs) -> Event {
+    match item.body {
+        .Text(_) => Event.Text(owned(text[item.start..item.end])),
+        .Code(ix) => Event.Code(std.mem.take(mut allocs.cows[ix])),
+        .SynthesizeText(ix) => Event.Text(std.mem.take(mut allocs.cows[ix])),
+        .HtmlBlock => Event.Start(.HtmlBlock),
+        .Html => Event.Html(owned(text[item.start..item.end])),
+        .InlineHtml => Event.InlineHtml(owned(text[item.start..item.end])),
+        .OwnedInlineHtml(ix) => Event.InlineHtml(std.mem.take(mut allocs.cows[ix])),
+        .SoftBreak => Event.SoftBreak,
+        .HardBreak(_) => Event.HardBreak,
+        .TaskListMarker(checked) => Event.TaskListMarker(checked),
+        .Rule => Event.Rule,
+        .Paragraph => Event.Start(.Paragraph),
+        .Emphasis => Event.Start(.Emphasis),
+        .Strong => Event.Start(.Strong),
+        .Strikethrough => Event.Start(.Strikethrough),
+        .Link(ix) => Event.Start(.Link {
+            link_type: allocs.links[ix].link_type,
+            dest_url: std.mem.take(mut allocs.links[ix].url),
+            title: std.mem.take(mut allocs.links[ix].title),
+            id: std.mem.take(mut allocs.links[ix].id),
+        }),
+        .Image(ix) => Event.Start(.Image {
+            link_type: allocs.links[ix].link_type,
+            dest_url: std.mem.take(mut allocs.links[ix].url),
+            title: std.mem.take(mut allocs.links[ix].title),
+            id: std.mem.take(mut allocs.links[ix].id),
+        }),
+        .Heading(level) => Event.Start(.Heading { level }),
+        .FencedCodeBlock(ix) => Event.Start(.CodeBlock(.Fenced(std.mem.take(mut allocs.cows[ix])))),
+        .IndentCodeBlock => Event.Start(.CodeBlock(.Indented)),
+        .BlockQuote => Event.Start(.BlockQuote(.None)),
+        .List(_, c, first) => Event.Start(.List(if c == '.' || c == ')' { Option.Some(first) } else { Option.None })),
+        .ListItem(_) => Event.Start(.Item),
+        .TableHead => Event.Start(.TableHead),
+        .TableCell => Event.Start(.TableCell),
+        .TableRow => Event.Start(.TableRow),
+        .Table(ix) => Event.Start(.Table(std.mem.take(mut allocs.alignments[ix]))),
+        _ => Event.Rule,
+    }
+}
+
+/// Runs both passes and yields the events in order, as `OffsetIter` does.
+priv fn walk(source: str, options: Options, mut events: Vec<Event>, mut starts: Vec<u64>, mut ends: Vec<u64>) {
+    let first = FirstPass {
+        tree: Tree.new(),
+        begin_list_item: .None,
+        last_line_blank: false,
+        allocs: Allocs { refdefs: Map.new(), links: [], cows: [], alignments: [] },
+        options,
+    }
+    first.run(source)
+    first.tree.reset()
+    let p = Parser {
+        tree: std.mem.replace(mut first.tree, Tree.new()),
+        allocs: std.mem.replace(mut first.allocs, Allocs { refdefs: Map.new(), links: [], cows: [], alignments: [] }),
+        html_scan_guard: HtmlScanGuard {},
+        // always allow 100KiB
+        link_ref_expansion_limit: std.num.max(source.len(), 100_000),
+        inline_stack: InlineStack { stack: [], lower_bounds: [0, 0, 0, 0, 0, 0, 0, 0, 0] },
+        link_stack: LinkStack { inner: [], disabled_ix: 0 },
+        code_delims: CodeDelims { slots: Map.new(), queues: [], seen_first: false },
+    }
+
+    while true {
+        if p.tree.cur == 0 {
+            if p.tree.spine.len() == 0 { break }
+            let ix = p.tree.pop()
+            // tight paragraphs emit nothing
+            if p.tree.nodes[ix].item.body is .TightParagraph {
+                p.tree.next_sibling(ix)
+                continue
+            }
+            events.push(Event.End(body_to_tag_end(p.tree.nodes[ix].item.body)))
+            p.tree.next_sibling(ix)
+            starts.push(p.tree.nodes[ix].item.start)
+            ends.push(p.tree.nodes[ix].item.end)
+        } else {
+            let cur_ix = p.tree.cur
+            if p.tree.nodes[cur_ix].item.body is .TightParagraph {
+                let _ = p.tree.push()
+                cur_ix = p.tree.cur
+                // A link definition before trailing spaces leaves an empty tight paragraph, on which the
+                // crate panics. It draws nothing.
+                if cur_ix == 0 { continue }
+            }
+            if is_maybe_inline(p.tree.nodes[cur_ix].item.body) {
+                p.handle_inline_pass1(source)
+                p.handle_emphasis_and_hard_break(source)
+            }
+            let item = p.tree.nodes[cur_ix].item
+            let event = item_to_event(item, source, mut p.allocs)
+            if event is .Start(_) {
+                let _ = p.tree.push()
+            } else {
+                p.tree.next_sibling(cur_ix)
+            }
+            events.push(move event)
+            starts.push(item.start)
+            ends.push(item.end)
+        }
+    }
+}
+
+// Tables generated from the crate's `entities.rs` and `puncttable.rs`, and from `unicase` 2.10.0's case folding.
+
+const BEGIN_TAGS: [str; 4] = ["pre", "style", "script", "textarea"]
+const END_TAGS: [str; 4] = ["</pre>", "</style>", "</script>", "</textarea>"]
