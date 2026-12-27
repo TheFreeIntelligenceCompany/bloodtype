@@ -19,5 +19,904 @@ pub struct VisibleTree {
     children: Vec<Vec<u64>>
 }
 
-pub fn run(mut agent: typo.agent.Agent, sink: typo.events.Events, has_draft: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Colour a tree row like Pi's tree selector (tree-selector.js:551-708): the cursor,
+/// fold and active-path markers in accent, the label in warning before the text, the
+/// role prefix in its role colour. Segments end by restoring the base foreground (not
+/// a full reset), so the selection background and bold carry across the whole row.
+priv fn paint_tree_row(cursor: str, indent: str, markers: str, label: str, tone: str, text: str, selected: bool) -> str needs { typo.Sys } {
+    let theme = typo.canvas.current()
+    if !theme.styled { return "$cursor$indent$markers$label$text" }
+    let fg = if theme.fg.is_empty() { "\u{1b}[39m" } else { theme.fg.clone() }
+    let bold = if selected { "\u{1b}[1m" } else { "" }
+    let base = "$fg\u{1b}[22m$bold"
+    let prefix = ""
+    let body = text.clone()
+    if tone == "user" || tone == "assistant" || tone == "summary" || tone == "custom" {
+        if typo.text.split_once(text, ": ") is .Some((head, rest)) {
+            prefix = text[..head.len() + 2].clone()
+            body = rest.clone()
+        }
+    }
+    let prefix_color = match tone {
+        "user" | "custom" => theme.accent.clone()
+        "assistant" => theme.success.clone()
+        "summary" => theme.warning.clone()
+        _ => ""
+    }
+    body = match tone {
+        "tool" => segment(theme.muted, body, base)
+        "bash" | "meta" => segment(theme.dim, body, base)
+        "compaction" => segment(if theme.border_accent.is_empty() { theme.accent.clone() } else { theme.border_accent.clone() }, body, base)
+        "assistant" => if body == "(aborted)" { segment(theme.muted, body, base) } else { body.clone() }
+        _ => body.clone()
+    }
+    let background = if selected { theme.selected_bg.clone() } else { "" }
+    "$background$base${segment(theme.accent, cursor, base)}${segment(theme.dim, indent, base)}${segment(theme.accent, markers, base)}${segment(theme.warning, label, base)}${segment(prefix_color, prefix, base)}$body${theme.reset_to_base()}"
+}
 
+priv fn segment(color: str, text: str, base: str) -> str {
+    if text.is_empty() || color.is_empty() { text.clone() } else { "$color$text$base" }
+}
+
+/// `trim_end_matches(['/', '\\'])`.
+priv fn without_separators(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    path[..end].clone()
+}
+
+/// The path argument `key` of a tool call, with the home folder shortened to `~`.
+priv fn argument_path(args: typo.json.Value, key: str, default: str, home: str) -> str {
+    let given = args.at(key).as_str()
+    if given.is_none() && key == "path" { given = args.at("file_path").as_str() }
+    let p = given ?? default.clone()
+    // Only at a path boundary: HOME=/home/al must not shorten /home/alice.
+    let home = without_separators(home)
+    if typo.text.strip_prefix(p, home) is .Some(rest) && !home.is_empty() && (rest.is_empty() || rest.starts_with("/") || rest.starts_with("\\")) {
+        return "~$rest"
+    }
+    p
+}
+
+/// Pi's `formatToolCall`: a short `[tool: target]` summary of a tool call.
+priv fn tool_call_label(call: typo.json.Value) -> str needs { typo.Sys } {
+    let args = call.at("arguments").value()
+    let home = typo.rt.var("HOME") ?? ""
+    let name = call.at("name").as_str() ?? "tool"
+    match name {
+        "read" => {
+            let display = argument_path(args, "path", "", home)
+            let offset = args.at("offset").as_u64()
+            let limit = args.at("limit").as_u64()
+            if offset.is_some() || limit.is_some() {
+                let start = offset ?? 1
+                display.push(":$start")
+                if limit is .Some(limit) {
+                    display.push("-${std.u64.saturating_add(start, std.num.max(limit, 1) - 1)}")
+                }
+            }
+            "[read: $display]"
+        }
+        "write" | "edit" => "[$name: ${argument_path(args, "path", "", home)}]"
+        "bash" => {
+            let raw = args.at("command").as_str() ?? ""
+            let cmd = flat(raw)
+            let short = typo.text.take_chars(cmd, 50)
+            let count: u64 = 0
+            for _c in raw.chars() { count += 1 }
+            let more = if count > 50 { "..." } else { "" }
+            "[bash: $short$more]"
+        }
+        "grep" => "[grep: /${args.at("pattern").as_str() ?? ""}/ in ${argument_path(args, "path", ".", home)}]"
+        "find" => "[find: ${args.at("pattern").as_str() ?? ""} in ${argument_path(args, "path", ".", home)}]"
+        _ => "[$name]"
+    }
+}
+
+priv fn flat(s: str) -> str { std.text.join(typo.text.words(s), " ") }
+
+priv fn is_assistant_message(e: typo.json.Value) -> bool { e.at("type").is("message") && e.at("message").at("role").is("assistant") }
+
+/// The tool call `id` in the assistant message this entry descends from.
+priv fn call_for(entries: Vec<typo.json.Value>, by_id: Map<str, u64>, entry: typo.json.Value, id: str) -> Option<typo.json.Value> {
+    let cursor = parent_index(by_id, entry)
+    let steps: u64 = 0
+    while cursor is .Some(at) {
+        steps += 1
+        if steps > entries.len() { break }
+        if is_assistant_message(entries[at]) {
+            for part in entries[at].at("message").at("content").members() {
+                if part.at("type").is("toolCall") && part.at("id").is(id) { return .Some(part.to_owned()) }
+            }
+            return .None
+        }
+        cursor = parent_index(by_id, entries[at])
+    }
+    .None
+}
+
+priv fn parent_index(by_id: Map<str, u64>, entry: typo.json.Value) -> Option<u64> {
+    let parent = entry.at("parentId").as_str()?
+    if by_id.get_view(parent) is .Some(at) { .Some(at + 0) } else { .None }
+}
+
+/// The entries in `indices`, those on the active branch first.
+priv fn active_first(entries: Vec<typo.json.Value>, active: Set<str>, indices: Vec<u64>) -> Vec<u64> {
+    let on: Vec<u64> = []
+    let off: Vec<u64> = []
+    for i in indices {
+        if entries[i].at("id").as_str() is .Some(id) && active.contains(id) { on.push(i) } else { off.push(i) }
+    }
+    for i in off { on.push(i) }
+    on
+}
+
+priv struct Pending {
+    index: u64
+    depth: u64
+    parent: Option<u64>
+}
+
+priv fn hoist(mut pending: Vec<Pending>, children: Vec<u64>, depth: u64, parent: Option<u64>) {
+    let at = children.len()
+    while at > 0 {
+        at -= 1
+        pending.push(Pending { index: children[at], depth, parent: parent.clone() })
+    }
+}
+
+fn rows(session: typo.session.Session) -> Vec<typo.interactive.tree.Row> needs { typo.Sys } {
+    let labels = typo.session.resolved_labels(session.transcript)
+    let active: Set<str> = Set.new()
+    for e in session.branch_entries() { if e.at("id").as_str() is .Some(id) { active.insert(id.clone()) } }
+    let tool_calls: Map<str, typo.json.Value> = Map.new()
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..session.transcript.len() {
+        if is_assistant_message(session.transcript[i]) {
+            for part in session.transcript[i].at("message").at("content").members() {
+                if !part.at("type").is("toolCall") { continue }
+                if part.at("id").as_str() is .Some(id) { tool_calls.insert(id.clone(), part.to_owned()) }
+            }
+        }
+        if session.transcript[i].at("id").as_str() is .Some(id) { by_id.insert(id.clone(), i) }
+    }
+    // Providers may reuse call IDs across turns or branches, so find the call
+    // in the assistant message this result descends from; the global map is
+    // only a fallback for results whose parent chain is broken.
+    let forest = typo.session_tree.forest(session.transcript)
+    let pending: Vec<Pending> = []
+    hoist(mut pending, active_first(session.transcript, active, forest.roots), 0, .None)
+    let rows: Vec<typo.interactive.tree.Row> = []
+    while !pending.is_empty() {
+        let .Ok(next) = try pending.pop() else { break }
+        let i = next.index
+        let depth = next.depth
+        let parent = next.parent.clone()
+        let children = active_first(session.transcript, active, forest.children[i])
+        let child_depth = depth + (if children.len() > 1 { 1 } else { 0 })
+
+        let e = session.transcript[i].clone()
+        let kind = e.at("type").as_str() ?? "entry"
+        let id = e.at("id").as_str()
+        let label = ""
+        let label_time = ""
+        if id is .Some(id) {
+            label = labels.at(id).at("label").as_str() ?? ""
+            label_time = labels.at(id).at("timestamp").as_str() ?? ""
+        }
+        // A cost record is bookkeeping: hoist its children.
+        if kind == "usage" {
+            hoist(mut pending, children, child_depth, parent)
+            continue
+        }
+        let role = e.at("message").at("role").as_str()
+        // Labels follow Pi's tree selector (getEntryDisplayText).
+        let text = ""
+        match kind {
+            "message" => {
+                let msg = e.at("message").value()
+                let role = msg.at("role").as_str() ?? "message"
+                let said = flat(typo.session_message.user_text(msg))
+                match role {
+                    "user" => text = "user: ${typo.tasks_loop.goal_label(typo.session_message.user_text(msg)) ?? said}"
+                    "assistant" => {
+                        if !said.is_empty() {
+                            text = "assistant: ${trim_heading(said).replace("**", "")}"
+                        } else if msg.at("stopReason").is("aborted") {
+                            text = "assistant: (aborted)"
+                        } else if msg.at("stopReason").is("error") {
+                            let summary = typo.interactive.transcript.error_summary(msg.at("errorMessage").as_str() ?? "(error)", msg.at("provider").as_str() ?? "")
+                            text = "assistant: ${typo.text.take_chars(flat(summary), 80)}"
+                        } else {
+                            // Tool-call-only turns are structure, not content: hoist their children.
+                            hoist(mut pending, children, child_depth, parent)
+                            continue
+                        }
+                    }
+                    "toolResult" => {
+                        let call: Option<typo.json.Value> = .None
+                        if msg.at("toolCallId").as_str() is .Some(call_id) {
+                            call = call_for(session.transcript, by_id, e, call_id)
+                            if call.is_none() && tool_calls.get_view(call_id) is .Some(found) { call = .Some(found.to_owned()) }
+                        }
+                        text = match call {
+                            .Some(call) => tool_call_label(call)
+                            .None => "[${msg.at("toolName").as_str() ?? "tool"}]"
+                        }
+                    }
+                    "bashExecution" => text = "[bash]: ${flat(msg.at("command").as_str() ?? "")}"
+                    _ => text = "[$role]"
+                }
+            }
+            "custom_message" => text = "[${field(e, "customType")}]: ${flat(typo.session_message.user_text(e))}"
+            "compaction" => text = "[compaction: ${((e.at("tokensBefore").as_f64() ?? 0.0) / 1000.0 + 0.5).to_u64()}k tokens]"
+            "branch_summary" => text = "[branch summary]: ${flat(field(e, "summary"))}"
+            "model_change" => text = "[model: ${field(e, "modelId")}]"
+            "thinking_level_change" => text = "[thinking: ${field(e, "thinkingLevel")}]"
+            "custom" => text = "[custom: ${field(e, "customType")}]"
+            "context_edit" => text = "[context ${if e.at("replacement").is_null() { "omit" } else { "replace" }}: ${field(e, "targetId")}]"
+            "label" => text = "[label: ${e.at("label").as_str() ?? "(cleared)"}]"
+            "session_info" => {
+                let name = e.at("name").as_str() ?? ""
+                text = if name.is_empty() { "[title: empty]" } else { "[title: $name]" }
+            }
+            _ => text = "[$kind]"
+        }
+        let tone = match kind {
+            "message" => match role {
+                .Some(r) => match r {
+                    "user" => "user"
+                    "assistant" => "assistant"
+                    "toolResult" => "tool"
+                    "bashExecution" => "bash"
+                    _ => "meta"
+                }
+                .None => "meta"
+            }
+            "custom_message" => "custom"
+            "compaction" => "compaction"
+            "branch_summary" => "summary"
+            _ => "meta"
+        }
+        hoist(mut pending, children, child_depth, .Some(rows.len()))
+        // The system prompt is bookkeeping, not a message anyone wrote.
+        let settings = (kind == "message" && e.at("message").at("role").is("system"))
+            || (kind == "custom_message" && (e.at("customType").is("cut-off-reply") || e.at("customType").is("agents-stopped-note")))
+            || kind == "label" || kind == "context_edit" || kind == "custom" || kind == "model_change"
+            || kind == "thinking_level_change" || kind == "session_info"
+        rows.push(typo.interactive.tree.Row { entry: i, parent, depth, label_time, text, label, settings, tone })
+    }
+    rows
+}
+
+priv fn field(e: typo.json.Value, name: str) -> str { e.at(name).as_str() ?? "" }
+
+/// `trim_start_matches(['#', ' '])`.
+priv fn trim_heading(text: str) -> str {
+    let from: u64 = 0
+    while from < text.len() && (text.byte(from) == '#' || text.byte(from) == ' ') { from += 1 }
+    text[from..].clone()
+}
+
+priv fn visible_tree(rows: Vec<typo.interactive.tree.Row>, entries: Vec<typo.json.Value>, query: str, mode: u64, folded: Set<u64>) -> typo.interactive.tree.VisibleTree {
+    let words = typo.text.words(std.text.lower(query))
+    let visible: Vec<typo.interactive.tree.Row> = []
+    let visible_parents: Vec<Option<u64>> = []
+    let children: Vec<Vec<u64>> = []
+    let nearest: Vec<Option<u64>> = []
+    for row in rows {
+        let parent: Option<u64> = if row.parent is .Some(i) { nearest[i].clone() } else { .None }
+        if parent is .Some(i) && folded.contains(visible[i].entry) {
+            nearest.push(parent)
+            continue
+        }
+        let role = entries[row.entry].at("message").at("role")
+        let show = match mode {
+            1 => !row.settings && !role.is("toolResult")
+            2 => role.is("user")
+            3 => !row.label.is_empty()
+            4 => true
+            _ => !row.settings
+        }
+        let matches = show
+        if matches && !query_is_empty(query) {
+            let text = std.text.lower("${row.text} ${row.label}")
+            for word in words { if !text.contains(word) { matches = false } }
+        }
+        if matches {
+            let next = visible.len()
+            if parent is .Some(p) { children[p].push(next) }
+            visible_parents.push(parent)
+            children.push([])
+            visible.push(row.clone())
+            nearest.push(.Some(next))
+        } else {
+            nearest.push(parent)
+        }
+    }
+    typo.interactive.tree.VisibleTree { rows: visible, parents: visible_parents, children }
+}
+
+priv fn query_is_empty(query: str) -> bool { query.is_empty() }
+
+priv fn modes() -> Vec<str> { ["default", "no-tools", "user-only", "labeled-only", "all"] }
+
+/// Every entry on the path to the leaf.
+priv fn path_to_leaf(parents: Map<str, Option<str>>, move leaf: Option<str>) -> Set<str> {
+    let path: Set<str> = Set.new()
+    let walk = move leaf
+    while walk is .Some(id) {
+        if path.contains(id) { break }
+        path.insert(id.clone())
+        walk = parent_of(parents, id)
+    }
+    path
+}
+
+priv fn parent_of(parents: Map<str, Option<str>>, id: str) -> Option<str> {
+    if parents.get_view(id) is .Some(parent) { parent.to_owned() } else { .None }
+}
+
+priv fn entry_id(entries: Vec<typo.json.Value>, visible: Vec<typo.interactive.tree.Row>, index: u64) -> Option<str> {
+    if index < visible.len() { entries[visible[index].entry].at("id").as_str() } else { .None }
+}
+
+priv fn display_width(text: str) -> u64 { typo.interactive.markdown.latex.visible_width(text) }
+
+/// Pi's label input (tree-selector.js:1222-1235): the tree header stays,
+/// the list is replaced by the target entry and a `> ` input.
+priv fn label_input(mut term: typo.terminal.Terminal, mode: u64, row: typo.interactive.tree.Row) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let save = typo.canvas.muted(term.key_label(.Enter, "Enter"))
+    let cancel = typo.canvas.muted(term.key_label(.Cancel, "Esc"))
+    let label_hint = "$save ${typo.canvas.muted("save")}   $cancel ${typo.canvas.muted("cancel")}"
+    let back = typo.modal.esc_says("back")
+    defer back.dispose()
+    // Input-mode keys: in the tree, Ctrl+U is the filter key.
+    let input = typo.terminal.Terminal.open(.DialogInput)?
+    defer input.dispose()
+    let head: Vec<(typo.session_picker.HeadStyle, str)> = [
+        (.BoldAccent, "Session tree · ${modes()[mode]}")
+        (.Plain, "")
+        (.Plain, "→ ${row.text}")
+        (.Muted, "Label (empty to remove):")
+    ]
+    typo.session_picker.line_input(mut input, head, "› ", label_hint, row.label, true)?
+}
+
+priv fn select(mut session: typo.session.Session, move selected_id: Option<str>, initial_mode: str) -> Option<u64> needs { typo.Sys } fails { typo.Error } {
+    let term = typo.terminal.Terminal.open(.TreeSelector)?
+    defer term.dispose()
+    let query = ""
+    let mode: u64 = 0
+    for i in 0..modes().len() { if modes()[i] == initial_mode { mode = i } }
+    let initial_id: Option<str> = match move selected_id {
+        .Some(id) => .Some(id)
+        .None => session.leaf_id().as_str()
+    }
+    let folded: Set<u64> = Set.new()
+    let show_times = false
+    loop {
+        let all_rows = rows(session)
+        let parents: Map<str, Option<str>> = Map.new()
+        for e in session.transcript {
+            if e.at("id").as_str() is .Some(id) { parents.insert(id.clone(), e.at("parentId").as_str()) }
+        }
+        // Like Pi: mark every entry on the path to the leaf, so the marker shows
+        // even when the leaf itself (a label, a model change) is filtered out.
+        let active_path = path_to_leaf(parents, session.leaf_id().as_str())
+        let selected = initial_id.clone()
+        loop {
+            let tree = visible_tree(all_rows, session.transcript, query, mode, folded)
+            let visible_indices: Map<str, u64> = Map.new()
+            for i in 0..tree.rows.len() {
+                if entry_id(session.transcript, tree.rows, i) is .Some(id) { visible_indices.insert(id.clone(), i) }
+            }
+            let index: u64 = 0
+            let cursor = selected.clone()
+            for _i in 0..session.transcript.len() {
+                let .Some(id) = cursor.clone() else { break }
+                if visible_indices.get_view(id) is .Some(found) {
+                    index = found + 0
+                    break
+                }
+                cursor = parent_of(parents, id)
+            }
+            let layout = typo.modal.Layout.of(term)
+            let w = layout.width
+            let full_hint = term.selection_hint("open", true)
+            let (hint, key_text) = typo.text.split_once(full_hint, "\r\n") ?? (full_hint.clone(), "")
+            let pairs: Vec<(str, str)> = []
+            for part in key_text.split("   ") {
+                if typo.text.split_once(part, " ") is .Some((key, verb)) { pairs.push((key.clone(), verb.clone())) }
+            }
+            let keys: Vec<str> = if layout.rows >= 12 { typo.session_picker.key_lines(pairs, w, 2) } else { [] }
+            let taken = 1 + layout.gap * 2 + keys.len()
+            let count = std.num.max(if layout.rows > taken { layout.rows - taken } else { 0 }, 1)
+            let total = tree.rows.len()
+            let start = std.num.min(if index > count / 2 { index - count / 2 } else { 0 }, if total > count { total - count } else { 0 })
+            let modal = typo.modal.Modal.new("Session tree · ${modes()[mode]}")
+            modal.counter = typo.session_picker.position(index, total, count)
+            modal.rows = [typo.modal.search(query, w)]
+            modal.min_rows = layout.rows
+            modal.hint = hint.clone()
+            for _i in 0..layout.gap { modal.rows.push("") }
+            for j in start..std.num.min(total, std.num.min(total, count) + start) {
+                let row = tree.rows[j].clone()
+                let active = if session.transcript[row.entry].at("id").as_str() is .Some(id) { active_path.contains(id) } else { false }
+                // Pi's order: cursor, indent, fold, active-path marker, [label], text.
+                let label = ""
+                if !row.label.is_empty() {
+                    let time = if show_times && !row.label_time.is_empty() { " · ${row.label_time}" } else { "" }
+                    label = "[${row.label}$time] "
+                }
+                let marker = if j == index { "→ " } else { "  " }
+                let indent = "  ".repeat(std.num.min(row.depth, 12))
+                let fold_mark = if folded.contains(row.entry) { "⊞ " } else { "" }
+                let active_mark = if active { "• " } else { "" }
+                let markers = "$fold_mark$active_mark"
+                let lead_w = display_width("$marker$indent$markers$label")
+                // The text is clipped first; the markers and label stay unless very narrow,
+                // where the whole row is clipped as one (deep indents can exceed the width).
+                // clipped_ellipsis also replaces control characters, so a label from an
+                // imported session cannot drive the terminal.
+                let styled = ""
+                if lead_w + 4 <= w {
+                    let clipped_label = typo.session_picker.clipped_ellipsis(label, w)
+                    let body = typo.session_picker.clipped_ellipsis(row.text, w - lead_w)
+                    if j == index {
+                        // The bar spans the box, as in every other list.
+                        let used = display_width(body)
+                        body.push(" ".repeat(if w - lead_w > used { w - lead_w - used } else { 0 }))
+                    }
+                    styled = paint_tree_row(marker, indent, markers, clipped_label, row.tone, body, j == index)
+                } else {
+                    let whole = typo.session_picker.clipped_ellipsis("$marker$indent$markers$label${row.text}", w)
+                    styled = paint_tree_row("", "", "", "", "plain", whole, j == index)
+                }
+                modal.rows.push(styled)
+            }
+            if total == 0 { modal.rows.push(typo.canvas.muted("No entries match. Esc clears the search.")) }
+            let above_keys = if layout.rows > keys.len() { layout.rows - keys.len() } else { 0 }
+            while modal.rows.len() < above_keys { modal.rows.push("") }
+            for line in keys { modal.rows.push(typo.canvas.muted(line)) }
+            modal.draw(mut term)?
+            // Remember the shown row only when it is the selected entry itself.
+            // When a filter hides that entry the cursor falls back to an ancestor
+            // or the first row; keeping the original lets the next Ctrl+O find it.
+            let remember = if selected is .Some(id) { visible_indices.get_view(id).is_some() } else { true }
+            if remember { selected = entry_id(session.transcript, tree.rows, index) }
+            match term.key()? {
+                .Enter => {
+                    if index < total { return .Some(tree.rows[index].entry) }
+                }
+                .Cancel | .Interrupt => {
+                    if query.is_empty() { return .None }
+                    folded = Set.new()
+                    query = ""
+                    continue
+                }
+                .Eof => return .None
+                .Text(c) => {
+                    if c == 'L' {
+                        if index < total {
+                            let row = tree.rows[index].clone()
+                            if label_input(mut term, mode, row)? is .Some(label) {
+                                let target = session.transcript[row.entry].at("id").value()
+                                let entry = typo.json.object()
+                                entry.put("type", "label")
+                                entry.put("targetId", target.clone())
+                                let trimmed = typo.text.trim(label)
+                                if !trimmed.is_empty() { entry.put("label", trimmed) }
+                                initial_id = target.as_str()
+                                session.append_entry(move entry)?
+                                break
+                            }
+                        }
+                        continue
+                    }
+                    if c == 'T' {
+                        show_times = !show_times
+                        continue
+                    }
+                    if !(c < 32 || (c >= 127 && c < 160)) {
+                        folded = Set.new()
+                        query.push(std.text.from_scalar(c))
+                    }
+                    continue
+                }
+                .TreeFold(fold) => {
+                    if total == 0 { continue }
+                    if fold {
+                        let entry = tree.rows[index].entry
+                        let branches = !tree.children[index].is_empty()
+                            && (if tree.parents[index] is .Some(p) { tree.children[p].len() > 1 } else { true })
+                        if branches && !folded.contains(entry) {
+                            folded.insert(entry)
+                            continue
+                        }
+                        let old = index
+                        while tree.parents[index] is .Some(p) {
+                            if tree.children[p].len() > 1 && index < old { break }
+                            index = p
+                        }
+                    } else {
+                        let entry = tree.rows[index].entry
+                        if folded.contains(entry) {
+                            let _ = folded.remove(entry)
+                            continue
+                        }
+                        while !tree.children[index].is_empty() {
+                            let fork = tree.children[index].len() > 1
+                            index = tree.children[index][0]
+                            if fork { break }
+                        }
+                    }
+                }
+                .TreeCopy => {
+                    if index < total {
+                        let e = session.transcript[tree.rows[index].entry].clone()
+                        let text = match e.at("type").as_str() ?? "" {
+                            "message" => typo.session_message.user_text(e.at("message").value())
+                            "custom_message" => typo.session_message.user_text(e)
+                            _ => e.at("summary").as_str() ?? ""
+                        }
+                        if !text.is_empty() { typo.clipboard.r#copy(text)? }
+                    }
+                    continue
+                }
+                .Up => {
+                    if total == 0 { continue }
+                    index = (index + total - 1) % total
+                }
+                .Down => {
+                    if total == 0 { continue }
+                    index = (index + 1) % total
+                }
+                .PageUp | .Left => index = if index > count { index - count } else { 0 }
+                .PageDown | .Right => index = std.num.min(index + count, if total > 0 { total - 1 } else { 0 })
+                .TreeFilter(n) => {
+                    folded = Set.new()
+                    mode = if n == 0 || mode != n { n } else { 0 }
+                    continue
+                }
+                .TreeCycle(forward) => {
+                    folded = Set.new()
+                    mode = (mode + (if forward { 1 } else { modes().len() - 1 })) % modes().len()
+                    continue
+                }
+                .Erase => {
+                    folded = Set.new()
+                    drop_last_char(mut query)
+                    continue
+                }
+                .Paste => {
+                    folded = Set.new()
+                    query.push(term.paste_line()?)
+                    continue
+                }
+                _ => continue
+            }
+            selected = entry_id(session.transcript, tree.rows, index)
+        }
+    }
+}
+
+priv fn drop_last_char(mut text: str) {
+    if text.is_empty() { return }
+    let end = text.len() - 1
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    let kept = text[..end].clone()
+    text = kept
+}
+
+priv fn summary_request() -> typo.json.Value {
+    let options: Vec<str> = ["No summary", "Summarize", "Summarize with custom prompt"]
+    let request = typo.json.object()
+    request.put("method", "select")
+    request.put("title", "Summarize branch?")
+    request.put("message", "The conversation continues from there. Your files do not change.")
+    request.put("options", typo.json.array(options))
+    request
+}
+
+priv fn pick_summary() -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let picker = typo.session_picker.ExtensionSelector.open(summary_request())?
+    defer picker.term.dispose()
+    loop {
+        if picker.poll()? is .Some(value) { return value.clone() }
+        typo.rt.sleep(typo.rt.millis(10))
+    }
+}
+
+/// `None` when the user backed out; `Some(None)` for no summary.
+priv fn summary_choice() -> Option<Option<str>> needs { typo.Sys } fails { typo.Error } {
+    loop {
+        let choice = pick_summary()?
+        match choice.at("value").as_str() {
+            .Some(value) => {
+                if value == "No summary" { return .Some(.None) }
+                if value == "Summarize" { return .Some(.Some("")) }
+                let request = typo.json.object()
+                request.put("method", "editor")
+                request.put("title", "Custom summarization instructions")
+                if typo.editor.Editor.read_dialog(request, { mut t => t.key()? })? is .Some(text) {
+                    return .Some(.Some(text.clone()))
+                }
+            }
+            .None => return .None
+        }
+    }
+}
+
+pub fn run(mut agent: typo.agent.Agent, sink: typo.events.Events, has_draft: bool) needs { typo.Sys } fails { typo.Error } {
+    let cfg = typo.resources.Resources.load(agent.settings.shell.cwd, .Some(agent.prompt_resources.trusted))?
+    let settings = cfg.setting("branchSummary").value()
+    let filter_mode = agent.settings.tree_filter_mode.clone()
+    let selected: Option<str> = .None
+    loop {
+        let .Some(session) = std.mem.replace(mut agent.session, Option.None) else { fail typo.Error.new("Missing session") }
+        let empty = session.transcript.is_empty() || (filter_mode != "all" && all_settings(rows(session)))
+        if empty {
+            agent.session = .Some(move session)
+            typo.interactive.emit_notice(agent.settings.fullscreen, "No messages yet. Send one, then /tree shows its branches.")
+            return
+        }
+        let chosen = try select(mut session, selected.clone(), filter_mode)
+        let at_leaf = false
+        let index: Option<u64> = .None
+        if chosen is .Ok(.Some(found)) {
+            index = .Some(found + 0)
+            at_leaf = session.transcript[found].at("id").value() == session.leaf_id().clone()
+            if !at_leaf { selected = session.transcript[found].at("id").as_str() }
+        }
+        agent.session = .Some(move session)
+        if chosen is .Err(error) { fail error.clone() }
+        let .Some(index) = index else { return }
+        if at_leaf {
+            typo.interactive.emit_notice(agent.settings.fullscreen, "Already at this point")
+            return
+        }
+        let instructions: Option<str> = .None
+        if settings.at("skipPrompt").as_bool() != Option.Some(true) {
+            // Esc returns to the tree.
+            let back = typo.modal.esc_says("back")
+            defer back.dispose()
+            let .Some(choice) = summary_choice()? else { continue }
+            instructions = choice.clone()
+        }
+        if navigate(mut agent, sink, has_draft, index, move instructions, settings.at("reserveTokens").as_u64() ?? 16384)? { return }
+    }
+}
+
+priv fn all_settings(rows: Vec<typo.interactive.tree.Row>) -> bool {
+    for row in rows { if !row.settings { return false } }
+    true
+}
+
+/// The branch summary's thread: what it needs, where retry events go, and where the outcome goes.
+pub struct SummaryJob {
+    entries: Vec<typo.json.Value>
+    connection: typo.connection.Connection
+    instructions: str
+    replace: bool
+    reserve: u64
+    cancel: typo.provider.Cancellation
+    router: typo.agent.BranchSummaryRouter
+    policy: typo.retry.Retry
+    retries: typo.world.ChanJsonValue
+    result: typo.world.ChanResultTypoJsonValueTypoError
+}
+
+priv fn summarize(job: typo.interactive.tree.SummaryJob) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let source = typo.json.object()
+    source.put("source", "branchSummary")
+    typo.compaction.branch_summary(
+        job.entries,
+        job.connection,
+        job.instructions,
+        job.replace,
+        job.reserve,
+        job.cancel,
+        { selected, messages => try job.router.route(selected, messages) },
+        typo.compaction.SummaryRetry { policy: job.policy.clone(), source },
+        { event => let _ = job.retries.send(event.clone()) },
+    )?
+}
+
+pub fn run_job(move job: typo.interactive.tree.SummaryJob) needs { typo.Sys } {
+    let outcome: Result<typo.json.Value, typo.Error> = try summarize(job)
+    let _ = job.result.send(move outcome)
+}
+
+/// Show the retry countdown and watch for Esc until the worker ends.
+priv fn watch_summary(mut terminal: typo.terminal.Terminal, sink: typo.events.Events, cancel: typo.provider.Cancellation, worker: typo.rt.JoinHandle, retries: typo.world.ChanJsonValue) needs { typo.Sys } fails { typo.Error } {
+    // A scheduled retry replaces the status with Pi's countdown.
+    let retry: Option<(u64, u64, typo.rt.Instant)> = .None
+    let shown: Option<u64> = .None
+    while !worker.is_finished() {
+        while retries.try_recv() is .Ok(event) {
+            if event.at("type").is("summarization_retry_scheduled") {
+                let delay = event.at("delayMs").as_u64() ?? 0
+                retry = .Some((
+                    event.at("attempt").as_u64() ?? 0,
+                    event.at("maxAttempts").as_u64() ?? 0,
+                    typo.rt.Instant.now().plus(typo.rt.millis(delay)),
+                ))
+                shown = .None
+            } else if std.mem.replace(mut retry, Option.None).is_some() {
+                terminal.summary_status(typo.terminal.Terminal.SUMMARIZING)?
+            }
+            sink.emit(event.clone())?
+        }
+        if retry is .Some((attempt, max, due)) {
+            let left = due.since(typo.rt.Instant.now())
+            let seconds = (left.as_millis() + 999) / 1000
+            if shown != Option.Some(seconds) {
+                shown = .Some(seconds)
+                terminal.summary_status("Retrying ($attempt/$max) in ${seconds}s... (escape to cancel)")?
+            }
+        }
+        match try terminal.summary_cancelled() {
+            .Ok(cancelled) => {
+                if cancelled || sink.cancel.aborted() {
+                    cancel.abort()
+                    break
+                }
+            }
+            .Err(error) => {
+                cancel.abort()
+                fail error.clone()
+            }
+        }
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+}
+
+priv fn run_summary(mut agent: typo.agent.Agent, sink: typo.events.Events, abandoned: Vec<typo.json.Value>, hook: typo.json.Value, text: str, reserve: u64, cancel: typo.provider.Cancellation) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let terminal = typo.terminal.Terminal.branch_summary()?
+    defer terminal.dispose()
+    let connection = agent.selected()?
+    let instructions = hook.at("customInstructions").as_str() ?? text.clone()
+    let replace = hook.at("replaceInstructions").as_bool() == Option.Some(true)
+    let router = agent.branch_summary_router(sink, cancel.clone())?
+    let policy = agent.settings.retry.clone()
+    let retries = typo.world.ChanJsonValue.new()
+    let result = typo.world.ChanResultTypoJsonValueTypoError.new()
+    defer retries.close()
+    defer result.close()
+    let job = typo.interactive.tree.SummaryJob {
+        entries: abandoned.clone()
+        connection: move connection
+        instructions
+        replace
+        reserve
+        cancel: cancel.clone()
+        router: move router
+        policy: move policy
+        retries
+        result
+    }
+    let worker = typo.rt.spawn(typo.jobs.Job.TreeSummary(move job))
+    // The worker is waited for even when watching it fails.
+    let watched = try watch_summary(mut terminal, sink, cancel, worker, retries)
+    worker.join()
+    if watched is .Err(error) { fail error.clone() }
+    let .Ok(outcome) = result.try_recv() else { fail typo.Error.new("Branch summary worker stopped") }
+    while retries.try_recv() is .Ok(event) { sink.emit(event.clone())? }
+    if cancel.aborted() { return .None }
+    match outcome {
+        .Ok(value) => .Some(value.clone())
+        .Err(error) => fail error.clone()
+    }
+}
+
+priv fn navigate(mut agent: typo.agent.Agent, sink: typo.events.Events, has_draft: bool, index: u64, move instructions: Option<str>, reserve: u64) -> bool needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = agent.session else { fail typo.Error.new("Missing session") }
+    let target = session.transcript[index].clone()
+    let old = session.leaf_id().to_owned()
+    let .Some(id) = target.at("id").as_str() else { fail typo.Error.new("Missing tree entry ID") }
+    let ancestors: Set<str> = Set.new()
+    for e in typo.session.branch_entries(session.transcript, .Some(id.clone())) {
+        if e.at("id").as_str() is .Some(ancestor) { ancestors.insert(ancestor.clone()) }
+    }
+    let abandoned: Vec<typo.json.Value> = []
+    let common = typo.json.Value.Null
+    for e in session.branch_entries() {
+        if e.at("id").as_str() is .Some(seen) && ancestors.contains(seen) {
+            common = e.at("id").value()
+            break
+        }
+        abandoned.push(e.clone())
+    }
+    abandoned.reverse()
+    let preparation = typo.json.object()
+    preparation.put("targetId", id.clone())
+    preparation.put("oldLeafId", old.clone())
+    preparation.put("commonAncestorId", common)
+    preparation.put("userWantsSummary", instructions.is_some())
+    if instructions is .Some(text) && !text.is_empty() { preparation.put("customInstructions", text.clone()) }
+    let cancel = typo.provider.Cancellation.new()
+    let hook = typo.json.Value.Null
+    if agent.listens("session_before_tree") {
+        preparation.put("entriesToSummarize", typo.json.Value.Array(abandoned.clone()))
+        let event = typo.json.object()
+        event.put("type", "session_before_tree")
+        event.put("preparation", preparation.clone())
+        let context = agent.extension_context(sink)?
+        let outcome = try agent.extension_commands().lifecycle(event, move context, cancel, { move update => sink.emit(move update)? })
+        if cancel.aborted() {
+            print_line("Branch summarization cancelled")
+            return false
+        }
+        match outcome {
+            .Ok(value) => hook = value.clone()
+            .Err(error) => fail error.clone()
+        }
+    }
+    if hook.at("cancel").as_bool() == Option.Some(true) {
+        print_line("Navigation cancelled")
+        return true
+    }
+    let leaf: Option<str> = .Some(id.clone())
+    let draft = ""
+    let custom = target.at("type").is("custom_message")
+    if custom || target.at("message").at("role").is("user") {
+        leaf = target.at("parentId").as_str()
+        draft = typo.session_message.user_text(if custom { target.clone() } else { target.at("message").value() })
+    }
+    let summary: Option<typo.json.Value> = .None
+    let from_hook = false
+    if instructions is .Some(text) {
+        let value = typo.json.Value.Null
+        if hook.at("summary").at("summary").is_string() {
+            from_hook = true
+            value = hook.at("summary").value()
+        } else if !abandoned.is_empty() {
+            let .Some(made) = run_summary(mut agent, sink, abandoned, hook, text, reserve, cancel)? else {
+                typo.interactive.emit_notice(agent.settings.fullscreen, "Branch summarization cancelled")
+                return false
+            }
+            value = made.clone()
+        }
+        summary = typo.compaction.branch_summary_entry(value, old, from_hook)
+    }
+    let .Some(session) = std.mem.replace(mut agent.session, Option.None) else { fail typo.Error.new("Missing session") }
+    let summarized = summary.is_some()
+    let event = typo.json.object()
+    event.put("type", "session_tree")
+    event.put("oldLeafId", old.clone())
+    let label = hook.at("label").as_str() ?? ""
+    let moved = try record_navigation(mut session, leaf, move summary, mut event, label, id, summarized, from_hook)
+    agent.session = .Some(move session)
+    if moved is .Err(error) { fail error.clone() }
+    agent.restore_tree_loadout()?
+    agent.rebuild_session_history()?
+    agent.session_event(move event, sink)?
+    if !has_draft && !typo.text.trim(draft).is_empty() {
+        sink.edit_draft(.Set(typo.interactive.printable(draft)))
+    }
+    if !agent.settings.fullscreen { typo.interactive.show_history(agent, false) }
+    typo.editor.unpin_notices()
+    typo.interactive.emit_notice(agent.settings.fullscreen, "Navigated to selected point")
+    true
+}
+
+/// Move the session to the chosen entry and complete the `session_tree` event.
+priv fn record_navigation(mut session: typo.session.Session, move leaf: Option<str>, move summary: Option<typo.json.Value>, mut event: typo.json.Value, label: str, id: str, summarized: bool, from_hook: bool) needs { typo.Sys } fails { typo.Error } {
+    session.navigate(move leaf, move summary)?
+    if summarized {
+        event.put("summaryEntry", session.transcript[session.transcript.len() - 1].clone())
+        event.put("fromExtension", from_hook)
+    }
+    if !label.is_empty() {
+        let target = if summarized { session.leaf_id().to_owned() } else { typo.json.Value.Str(id.clone()) }
+        let entry = typo.json.object()
+        entry.put("type", "label")
+        entry.put("targetId", target)
+        entry.put("label", label.clone())
+        session.append_entry(move entry)?
+    }
+    event.put("newLeafId", session.leaf_id().clone())
+}
+
+priv fn print_line(text: str) needs { typo.Sys } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) }
