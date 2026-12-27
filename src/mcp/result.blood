@@ -1,6 +1,219 @@
 namespace typo.mcp.result
 
-pub fn truncate_middle(text: str, limit: u64) -> str needs { typo.Sys } { typo.todo() }
+priv fn save(bytes: Vec<u8>, ext: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let nonce = match try std.sys.Random.bytes(8) {
+        .Ok(random) => move random
+        .Err(_) => fail typo.Error.new("the system random source failed")
+    }
+    let hex = "0123456789abcdef"
+    let digits: Vec<u8> = []
+    for byte in nonce {
+        digits.push(hex.byte((byte / 16).to_u64()))
+        digits.push(hex.byte((byte % 16).to_u64()))
+    }
+    let path = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "pi-mcp-${typo.rt.lossy(digits)}.$ext")
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.write_all(fd, bytes)) is .Err(e) {
+            let _ = try std.sys.Fs.remove(path)
+            fail e
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+    path
+}
 
-pub fn convert(server: str, tool: str, move result: typo.json.Value, readable: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let kilo = bytes < 1024 * 1024
+    let out = ""
+    std.text.push_f64_ties_even(mut out, bytes.to_f64() / (if kilo { 1024.0 } else { 1048576.0 }), 1)
+    out.push(if kilo { "KB" } else { "MB" })
+    out
+}
 
+priv fn text(s: str) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", s.clone())
+    block
+}
+
+/// Servers wrap lines, leave out padding or use the URL alphabet; all say the same bytes.
+priv fn decode_blob(blob: str) -> Option<Vec<u8>> {
+    let kept: Vec<u8> = []
+    for c in std.bytes.of_str(blob) {
+        if c == ' ' || c == '\t' || c == '\n' || c == 12 || c == '\r' || c == '=' { continue }
+        kept.push(if c == '-' { '+' } else if c == '_' { '/' } else { c })
+    }
+    (try std.enc.base64_decode_vec(kept, .StandardNoPad)).ok()
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] >= 'A' && bytes[i] <= 'Z' { bytes[i] = bytes[i] + 32 }
+    }
+    typo.rt.lossy(bytes)
+}
+
+/// The part of a MIME type before its parameters, trimmed.
+priv fn essence(mime: str) -> str {
+    let head = match typo.text.split_once(mime, ";") { .Some((head, _)) => head.clone(), .None => mime.clone() }
+    typo.text.trim(head)
+}
+
+/// An image a provider takes, with padded base64 data. A wrong one would be refused on every
+/// later turn, because the result stays in the session: SVG is read as text, anything else is named.
+priv fn image(data: typo.json.Ref, declared: typo.json.Ref, server: str, what: str) -> typo.json.Value needs { typo.Sys } {
+    let mime = declared.as_str() ?? "unknown type"
+    let lowered = ascii_lowercase(essence(mime))
+    let ty = if lowered == "image/jpg" { "image/jpeg" } else { lowered.clone() }
+    let decoded: Option<Vec<u8>> = match data.as_str() { .Some(encoded) => decode_blob(encoded), .None => Option.None }
+    let reason = "it has no valid base64 data"
+    if decoded is .Some(bytes) && !bytes.is_empty() {
+        if ty == "image/svg+xml" { return text(typo.rt.lossy(bytes.clone())) }
+        if ty == "image/png" || ty == "image/jpeg" || ty == "image/gif" || ty == "image/webp" {
+            return image_block(std.enc.base64_str(bytes, .Standard), ty)
+        }
+        // Named by another type, such as a BMP screenshot: converted when the bytes are an image.
+        if typo.image.mime(bytes) is .Some(found) {
+            let converted = typo.image.process(bytes, found, typo.json.Value.Null, false)
+            if converted.encoded is .Some(encoded) { return image_block(encoded.clone(), converted.mime) }
+        }
+        reason = "the type is not PNG, JPEG, GIF or WebP"
+    }
+    text("[$what ($mime) from MCP server $server omitted: $reason]")
+}
+
+priv fn image_block(data: str, mime: str) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "image")
+    block.put("data", data.clone())
+    block.put("mimeType", mime.clone())
+    block
+}
+
+priv fn block_content(block: typo.json.Value, server: str, readable: bool) -> typo.json.Value needs { typo.Sys } {
+    let resource = block.at("resource")
+    let kind = block.at("type").as_str()
+    let name = kind ?? ""
+    if kind.is_some() && name == "text" { return text(block.at("text").as_str() ?? "") }
+    if name == "audio" { return text("[audio ${block.at("mimeType").as_str() ?? "undefined"} omitted]") }
+    if name == "image" { return image(block.at("data"), block.at("mimeType"), server, "image") }
+    if name == "resource" && resource.at("text").is_string() { return text(resource.at("text").as_str() ?? "") }
+    if name == "resource" && resource.at("blob").is_string() {
+        let mime = resource.at("mimeType").as_str() ?? "unknown type"
+        let blob = resource.at("blob").as_str() ?? ""
+        if ascii_lowercase(mime).starts_with("image/") {
+            let what = "resource ${resource.at("uri").as_str() ?? "undefined"}"
+            return image(resource.at("blob"), resource.at("mimeType"), server, what)
+        }
+        let .Some(data) = decode_blob(blob) else {
+            // One bad block must not take the rest of the result with it.
+            let uri = resource.at("uri").as_str() ?? "undefined"
+            return text("[resource $uri ($mime) from MCP server $server omitted: it is not valid base64]")
+        }
+        let ty = std.text.lower(essence(mime))
+        if ty.starts_with("text/") || ty == "application/json" || ty.ends_with("+json") || ty.ends_with("+xml") {
+            return text(typo.rt.lossy(data.clone()))
+        }
+        let uri = resource.at("uri").as_str() ?? ""
+        let ext = extension_of(uri)
+        let size_text = size(data.len())
+        let status = match try save(data, ext) {
+            .Ok(p) => "saved to $p"
+            .Err(e) => "could not be saved: ${e.message}"
+        }
+        return text("[Binary resource $uri ($mime, $size_text) $status]")
+    }
+    if name == "resource_link" {
+        let details: Vec<str> = []
+        if block.at("mimeType").as_str() is .Some(mime) { details.push(mime.clone()) }
+        if block.at("size").as_u64() is .Some(bytes) { details.push(size(bytes)) }
+        let shown = if details.is_empty() { "" } else { " (${std.text.join(details, ", ")})" }
+        let described = block.at("description").as_str() ?? ""
+        let description = if described.is_empty() { "" } else { ": $described" }
+        let read = if readable { ". Read it with read_mcp_resource (server \"$server\")" } else { "" }
+        let uri = block.at("uri").as_str() ?? ""
+        let title = match block.at("title").as_str() { .Some(t) => t.clone(), .None => block.at("name").as_str() ?? "" }
+        return text("[Resource $uri \"$title\"$shown$description$read]")
+    }
+    text("[unsupported MCP content ${block.at("type").as_str() ?? "undefined"}]")
+}
+
+/// The extension a saved resource gets, from its address.
+priv fn extension_of(uri: str) -> str {
+    let bytes = std.bytes.of_str(uri)
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != '?' && bytes[end] != '#' { end += 1 }
+    let path = bytes[..end].to_vec()
+    let dot = path.len()
+    while dot > 0 && path[dot - 1] != '.' { dot -= 1 }
+    let length = path.len() - dot
+    if dot == 0 || length == 0 || length > 8 { return "bin" }
+    for i in dot..path.len() {
+        let b = path[i]
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return "bin" }
+    }
+    typo.rt.lossy(path[dot..].to_vec())
+}
+
+pub fn truncate_middle(text: str, limit: u64) -> str needs { typo.Sys } {
+    if text.len() <= limit { return text.clone() }
+    let head = limit / 2
+    while !text.is_char_boundary(head) { head -= 1 }
+    let tail = text.len() - (limit - limit / 2)
+    while !text.is_char_boundary(tail) { tail += 1 }
+    let removed: u64 = 0
+    for i in head..tail {
+        if text.byte(i) / 64 != 2 { removed += 1 }
+    }
+    "${text[0..head]}…$removed chars truncated…${text[tail..text.len()]}"
+}
+
+pub fn convert(server: str, tool: str, move result: typo.json.Value, readable: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let _ = result.remove("_meta")
+    let content: Vec<typo.json.Value> = []
+    for block in result.at("content").members() { content.push(block_content(block, server, readable)) }
+    if content.is_empty() && result.has_key("structuredContent") {
+        content.push(text(result.at("structuredContent").pretty(2)))
+    }
+    let failed = result.at("isError").as_bool() ?? false
+    let texts: Vec<str> = []
+    for v in content {
+        if v.at("text").as_str() is .Some(t) { texts.push(t.clone()) }
+    }
+    let combined = std.text.join(texts, "\n")
+    if combined.is_empty() && failed {
+        combined = "MCP tool $server/$tool returned an error"
+        content.push(text(combined))
+    }
+    let details = typo.json.object()
+    details.put("server", server.clone())
+    details.put("tool", tool.clone())
+    let limit: u64 = 20 * 1024
+    if combined.len() > limit {
+        let location = match try save(std.bytes.of_str(combined), "txt") {
+            .Ok(path) => {
+                details.put("fullOutputPath", path.clone())
+                "[Full output: $path (read it with offset/limit)]"
+            }
+            .Err(e) => "[Could not save the full output: ${e.message}]"
+        }
+        let summary = "Warning: truncated output (original token count: ${(combined.len() + 3) / 4})\nTotal output lines: ${typo.text.lines(combined).len()}\n\n${truncate_middle(combined, limit)}\n\n$location"
+        let kept: Vec<typo.json.Value> = [text(summary)]
+        for v in content {
+            if v.at("type").is("image") { kept.push(v.clone()) }
+        }
+        content = move kept
+    }
+    let payload = typo.json.object()
+    payload.put("content", typo.json.array(move content))
+    payload.put("details", move details)
+    payload.put("structuredContent", move result)
+    if failed { payload.put("isError", true) }
+    payload
+}
