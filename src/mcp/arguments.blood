@@ -1,15 +1,481 @@
+//! Validation and coercion of ordinary JSON Schemas advertised by MCP servers.
+///
+/// Rust reads both documents into `serde_json`, whose maps are sorted by key: `canonical`
+/// gives a `typo.json.Value` that order and `serde_json`'s spelling of numbers.
 namespace typo.mcp.arguments
 
 pub struct Schema {
     source: typo.json.Value
-    validator: typo.rt.Opaque
+    validator: typo.crates.schema.Validator
 }
 
-pub fn Schema.new(schema: typo.json.Value) -> typo.mcp.arguments.Schema needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// A float as Rust's `Display` writes it: never an exponent.
+pub fn plain_float(x: f64) -> str {
+    let (digits, k) = shortest(x)
+    let sign = if x < 0.0 { "-" } else { "" }
+    let kk = digits.len().to_i64() + k
+    if k >= 0 { return "$sign$digits${std.text.repeat("0", k.to_u64())}" }
+    if kk > 0 { return "$sign${digits[0..kk.to_u64()]}.${digits[kk.to_u64()..digits.len()]}" }
+    "${sign}0.${std.text.repeat("0", (-kk).to_u64())}$digits"
+}
 
-pub fn Schema.validate(this: typo.mcp.arguments.Schema, name: str, move args: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The shortest decimal of a finite float: digits without trailing zeros, and the power of ten.
+priv fn shortest(x: f64) -> (str, i64) {
+    let n = typo.json.Number.from_f64(if x < 0.0 { -x } else { x })
+    if n.mantissa == 0 { return ("0", 0) }
+    let m = n.mantissa
+    let e = n.exponent
+    while m % 10 == 0 {
+        m /= 10
+        e += 1
+    }
+    ("$m", e)
+}
+
+/// `format!("{n:e}")`.
+priv fn exponent_form(x: f64) -> str {
+    let (digits, k) = shortest(x)
+    let sign = if x < 0.0 { "-" } else { "" }
+    let rest = if digits.len() > 1 { ".${digits[1..digits.len()]}" } else { "" }
+    let e = digits.len().to_i64() + k - 1
+    "$sign${digits[0..1]}${rest}e$e"
+}
+
+/// A float as `serde_json` writes it.
+priv fn serde_float(x: f64) -> str {
+    let (digits, k) = shortest(x)
+    let sign = if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { "-" } else { "" }
+    let len = digits.len().to_i64()
+    let kk = len + k
+    if x == 0.0 { return "${sign}0.0" }
+    if k >= 0 && kk <= 16 { return "$sign$digits${std.text.repeat("0", k.to_u64())}.0" }
+    if kk > 0 && kk <= 16 { return "$sign${digits[0..kk.to_u64()]}.${digits[kk.to_u64()..digits.len()]}" }
+    if kk > -5 && kk <= 0 { return "${sign}0.${std.text.repeat("0", (-kk).to_u64())}$digits" }
+    let rest = if len > 1 { ".${digits[1..digits.len()]}" } else { "" }
+    let e = kk - 1
+    let plus = if e >= 0 { "+" } else { "" }
+    "$sign${digits[0..1]}${rest}e$plus$e"
+}
+
+/// The number that `text` spells.
+priv fn spelled(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(v) => v.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn serde_number(value: typo.json.Value) -> typo.json.Value {
+    let text = value.dump()
+    let plain = !text.contains(".") && !text.contains("e") && !text.contains("E")
+    if plain {
+        let negative = text.starts_with("-")
+        let digits = if negative { text[1..text.len()].clone() } else { text.clone() }
+        let limit = if negative { "9223372036854775808" } else { "18446744073709551615" }
+        if digits != "0" || !negative {
+            if digits.len() < limit.len() || (digits.len() == limit.len() && std.Ord.cmp(digits, limit) != .Greater) {
+                return value.clone()
+            }
+        }
+    }
+    let f = (try std.num.parse_f64(text)).ok() ?? (value.as_f64() ?? 0.0)
+    if !std.f64.is_finite(f) { return value.clone() }
+    spelled(serde_float(f))
+}
+
+priv fn canonical(value: typo.json.Value) -> typo.json.Value {
+    match value {
+        .Object(_) => {
+            let keys = value.keys()
+            keys.sort()
+            let out = typo.json.object()
+            for key in keys { out.put(key, canonical(value.at(key).value())) }
+            out
+        }
+        .Array(_) => {
+            let out: Vec<typo.json.Value> = []
+            for item in value.members() { out.push(canonical(item)) }
+            typo.json.array(move out)
+        }
+        .Number(_) => serde_number(value)
+        _ => value.clone()
+    }
+}
+
+// Pi accepts both positional draft-07 items and 2020-12 prefixItems. Translate
+// the old spelling for schemas without a declared dialect, including local defs.
+priv fn modernize(mut schema: typo.json.Value) {
+    if !schema.is_object() { return }
+    if schema.at("items").is_array() {
+        let tuple = schema.remove("items")
+        if !schema.has_key("prefixItems") { schema.put("prefixItems", move tuple) }
+        if schema.has_key("additionalItems") {
+            let additional = schema.remove("additionalItems")
+            schema.put("items", move additional)
+        }
+    }
+    // Draft-07 dependencies splits into two different keywords in 2020-12.
+    if schema.has_key("dependencies") {
+        let dependencies = schema.remove("dependencies")
+        if dependencies.is_object() {
+            let clauses: Vec<typo.json.Value> = []
+            let keys = dependencies.keys()
+            keys.sort()
+            for key in keys {
+                let dependency = dependencies.at(key).value()
+                let keyword = if dependency.is_array() { "dependentRequired" } else { "dependentSchemas" }
+                let one = typo.json.object()
+                one.put(key, move dependency)
+                let clause = typo.json.object()
+                clause.put(keyword, move one)
+                clauses.push(move clause)
+            }
+            if !schema.has_key("allOf") {
+                let empty: Vec<typo.json.Value> = []
+                schema.put("allOf", typo.json.array(move empty))
+            }
+            if schema.at("allOf").is_array() {
+                schema.edit("allOf") { mut all => for clause in clauses { let _ = all.push(clause.clone()) } }
+            }
+        }
+    }
+    for key in ["properties", "patternProperties", "$$defs", "definitions", "dependentSchemas"] {
+        if schema.at(key).is_object() {
+            schema.edit(key) { mut children => children.edit_each { mut child => modernize(mut child) } }
+        }
+    }
+    for key in ["prefixItems", "anyOf", "oneOf", "allOf"] {
+        if schema.at(key).is_array() {
+            schema.edit(key) { mut children => children.edit_each { mut child => modernize(mut child) } }
+        }
+    }
+    for key in ["items", "contains", "additionalProperties", "unevaluatedItems", "unevaluatedProperties", "propertyNames", "if", "then", "else", "not"] {
+        if schema.has_key(key) {
+            schema.edit(key) { mut child => modernize(mut child) }
+        }
+    }
+}
+
+priv fn compile(source: typo.json.Value) -> typo.crates.schema.Validator fails { typo.Error } {
+    let schema = source.clone()
+    if !schema.has_key("$$schema") { modernize(mut schema) }
+    typo.crates.schema.Validator.new(canonical(schema))?
+}
+
+pub fn Schema.new(schema: typo.json.Value) -> typo.mcp.arguments.Schema needs { typo.Sys } fails { typo.Error } {
+    let source = canonical(typo.json.parse(schema.dump())?)
+    let validator = compile(source)?
+    Schema { source: move source, validator: move validator }
+}
+
+priv fn describe(error: typo.crates.schema.ValidationError, mut path: str) -> str {
+    match error.kind {
+        .Required(key) => {
+            if !path.is_empty() { path.push(".") }
+            path.push(key.clone())
+            "must have required properties $key"
+        }
+        .TypeSingle(ty) => "must be $ty"
+        .TypeMultiple(types) => "must be either ${std.text.join(types.clone(), " or ")}"
+        .AnyOf => "must match a schema in anyOf"
+        .OneOfMultipleValid => "must match exactly one schema in oneOf"
+        .OneOfNotValid => "must match exactly one schema in oneOf"
+        .Not => "must not be valid"
+        .Enum => "must be equal to one of the allowed values"
+        .Constant => "must be equal to constant"
+        .FalseSchema => "schema is false"
+        .MultipleOf(multiple_of) => "must be multiple of $multiple_of"
+        .MinItems(limit) => "must not have fewer than $limit items"
+        .MaxItems(limit) => "must not have more than $limit items"
+        .Minimum(limit) => "must be >= $limit"
+        .Maximum(limit) => "must be <= $limit"
+        .ExclusiveMinimum(limit) => "must be > $limit"
+        .ExclusiveMaximum(limit) => "must be < $limit"
+        .MinLength(limit) => "must not have fewer than $limit characters"
+        .MaxLength(limit) => "must not have more than $limit characters"
+        .Pattern(pattern) => "must match pattern \"$pattern\""
+        .Format(format) => "must match format \"$format\""
+        .AdditionalProperties => "must not have additional properties"
+        .UniqueItems => "must not have duplicate items"
+        .Other => error.message.clone()
+    }
+}
+
+pub fn Schema.validate(this: typo.mcp.arguments.Schema, name: str, move args: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let value = canonical(typo.json.parse(args.dump())?)
+    let branches = Branches { v0: Map.new() }
+    normalize(mut value, this.source, mut branches)
+    coerce(mut value, this.source, mut branches)
+    // Coercion adds numbers of its own; give them `serde_json`'s spelling too.
+    let value = canonical(value)
+    let errors: Vec<str> = []
+    for found in this.validator.iter_errors(value) {
+        let error = found.clone()
+        let start: u64 = 0
+        while start < error.instance_path.len() && error.instance_path.byte(start) == '/' { start += 1 }
+        let path = error.instance_path[start..error.instance_path.len()].clone().replace("/", ".").clone()
+        let message = describe(error, mut path)
+        errors.push("  - ${if path.is_empty() { "root" } else { path.clone() }}: $message")
+    }
+    if errors.is_empty() {
+        typo.json.parse(value.dump())?
+    } else {
+        fail typo.Error.new("Validation failed for tool \"$name\":\n${std.text.join(errors, "\n")}\n\nReceived arguments:\n${args.pretty(2)}")
+    }
+}
 
 pub struct Branches {
-    v0: Map<typo.json.Value, Option<typo.rt.Opaque>>
+    /// Compiled branch schemas by their text.
+    v0: Map<str, Option<typo.crates.schema.Validator>>
 }
 
+priv fn Branches.accepts(mut this: typo.mcp.arguments.Branches, schema: typo.json.Value, value: typo.json.Value) -> Option<bool> {
+    let key = schema.dump()
+    if !this.v0.contains(key) {
+        let compiled: Option<typo.crates.schema.Validator> = match try compile(schema) {
+            .Ok(v) => Option.Some(v.clone())
+            .Err(_) => Option.None
+        }
+        this.v0.insert(key.clone(), move compiled)
+    }
+    if this.v0.get_view(key) is .Some(entry) {
+        if entry is .Some(validator) { return .Some(validator.is_valid(value)) }
+    }
+    .None
+}
+
+priv fn item(schema: typo.json.Value, index: u64) -> Option<typo.json.Value> {
+    if !schema.has_key("items") { return .None }
+    if schema.at("items").is_array() {
+        if index < schema.at("items").len() { .Some(schema.at("items").idx(index).value()) } else { Option.None }
+    } else {
+        .Some(schema.at("items").value())
+    }
+}
+
+priv fn normalize(mut value: typo.json.Value, schema: typo.json.Value, mut branches: typo.mcp.arguments.Branches) {
+    if value.is_array() {
+        for index in 0..value.len() {
+            if item(schema, index) is .Some(s) {
+                value.edit_at(index) { mut child => normalize(mut child, s, mut branches) }
+            }
+        }
+    } else if value.is_object() && schema.at("properties").is_object() {
+        let props = schema.at("properties").value()
+        for key in props.keys() {
+            if !value.has_key(key) { continue }
+            let s = props.at(key).value()
+            let required = false
+            if schema.at("required").is_array() {
+                for p in schema.at("required").members() { if p.is(key) { required = true } }
+            }
+            let drop = false
+            if value.at(key).is_null() && !required && !s.at("$$ref").is_string() {
+                drop = branches.accepts(s, typo.json.Value.Null) == Option.Some(false)
+            }
+            if drop {
+                let _ = value.remove(key)
+            } else {
+                value.edit(key) { mut child => normalize(mut child, s, mut branches) }
+            }
+        }
+    }
+}
+
+priv fn matches_type(value: typo.json.Value, ty: str) -> bool {
+    match ty {
+        "integer" => if value.as_f64() is .Some(n) { n == std.f64.floor(n) } else { false }
+        "number" => value.is_number()
+        "boolean" => value.is_boolean()
+        "string" => value.is_string()
+        "array" => value.is_array()
+        "object" => value.is_object()
+        "null" => value.is_null()
+        _ => false
+    }
+}
+
+/// What Rust's `str::parse::<f64>` takes, apart from `inf` and `nan`.
+pub fn decimal_text(text: str) -> bool {
+    let at: u64 = 0
+    if at < text.len() && (text.byte(at) == '+' || text.byte(at) == '-') { at += 1 }
+    let digits: u64 = 0
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+        at += 1
+        digits += 1
+    }
+    if at < text.len() && text.byte(at) == '.' {
+        at += 1
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+            at += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return false }
+    if at < text.len() && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        at += 1
+        if at < text.len() && (text.byte(at) == '+' || text.byte(at) == '-') { at += 1 }
+        let exponent: u64 = 0
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+            at += 1
+            exponent += 1
+        }
+        if exponent == 0 { return false }
+    }
+    at == text.len()
+}
+
+/// JavaScript's `Number(text)` for the spellings Pi takes; `None` where it gives `NaN` or an infinity.
+priv fn number(raw: str) -> Option<f64> {
+    let text = typo.text.trim(raw)
+    loop {
+        if text.starts_with("\u{feff}") { text = typo.text.trim(text[3..text.len()].clone()) }
+        else if text.ends_with("\u{feff}") { text = typo.text.trim(text[0..text.len() - 3].clone()) }
+        else { break }
+    }
+    let prefix = if text.len() >= 2 && text.is_char_boundary(2) { std.text.ascii_lower_str(text[0..2].clone()) } else { "" }
+    let radix: u64 = if prefix == "0x" { 16 } else if prefix == "0o" { 8 } else if prefix == "0b" { 2 } else { 0 }
+    if radix == 0 {
+        if !decimal_text(text) { return .None }
+        return (try std.num.parse_f64(text)).ok()
+    }
+    if text.len() == 2 { return .None }
+    let n = 0.0
+    for c in text[2..text.len()].chars() {
+        let digit: u64 = if c >= '0' && c <= '9' { (c - 48).to_u64() }
+            else if c >= 'a' && c <= 'z' { (c - 87).to_u64() }
+            else if c >= 'A' && c <= 'Z' { (c - 55).to_u64() }
+            else { 36 }
+        if digit >= radix { return .None }
+        n = n * radix.to_f64() + digit.to_f64()
+    }
+    .Some(n)
+}
+
+priv fn primitive(value: typo.json.Value, ty: str) -> Option<typo.json.Value> {
+    match ty {
+        "number" => numeric(value, false)
+        "integer" => numeric(value, true)
+        "boolean" => {
+            if value.is_null() || value.is("false") { return .Some(typo.json.Value.Bool(false)) }
+            if value.is("true") { return .Some(typo.json.Value.Bool(true)) }
+            if value.as_f64() is .Some(n) {
+                if n == 0.0 { return .Some(typo.json.Value.Bool(false)) }
+                if n == 1.0 { return .Some(typo.json.Value.Bool(true)) }
+            }
+            .None
+        }
+        "string" => {
+            if value.is_null() { return .Some(typo.json.Value.Str("")) }
+            if value.is_boolean() { return .Some(typo.json.Value.Str(value.dump())) }
+            let .Some(n) = value.as_f64() else { return Option.None }
+            let size = if n < 0.0 { -n } else { n }
+            let text = if n == 0.0 {
+                "0"
+            } else if size >= 1e-6 && size < 1e21 {
+                plain_float(n)
+            } else {
+                let exp = exponent_form(n)
+                if size >= 1e21 { exp.replace("e", "e+") } else { exp }
+            }
+            .Some(typo.json.Value.Str(move text))
+        }
+        "null" => {
+            let zero = if value.as_f64() is .Some(n) { n == 0.0 } else { false }
+            if value.is("") || zero || value.as_bool() == Option.Some(false) { .Some(typo.json.Value.Null) } else { Option.None }
+        }
+        _ => .None
+    }
+}
+
+priv fn numeric(value: typo.json.Value, integer: bool) -> Option<typo.json.Value> {
+    let n: f64 = 0.0
+    match value {
+        .Null => {}
+        .Bool(b) => n = if b { 1.0 } else { 0.0 }
+        .Str(s) => {
+            let .Some(parsed) = number(s) else { return Option.None }
+            n = parsed
+        }
+        _ => return .None
+    }
+    if !std.f64.is_finite(n) || (integer && n != std.f64.floor(n)) { return .None }
+    let size = if n < 0.0 { -n } else { n }
+    if n == std.f64.floor(n) && size <= 9007199254740991.0 {
+        let whole = if n < 0.0 { -(size.to_u64().to_i64()) } else { size.to_u64().to_i64() }
+        .Some(typo.json.of(whole))
+    } else {
+        .Some(spelled(serde_float(n)))
+    }
+}
+
+priv fn accepted(choices: Vec<typo.json.Value>, value: typo.json.Value, mut branches: typo.mcp.arguments.Branches) -> bool {
+    for s in choices {
+        if branches.accepts(s, value) == Option.Some(true) { return true }
+    }
+    false
+}
+
+priv fn coerce(mut value: typo.json.Value, schema: typo.json.Value, mut branches: typo.mcp.arguments.Branches) {
+    if schema.at("allOf").is_array() {
+        for branch in schema.at("allOf").members() { coerce(mut value, branch, mut branches) }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if !schema.at(key).is_array() { continue }
+        let choices: Vec<typo.json.Value> = []
+        for s in schema.at(key).members() { choices.push(s.to_owned()) }
+        if !accepted(choices, value, mut branches) {
+            for branch in choices {
+                let candidate = value.clone()
+                coerce(mut candidate, branch, mut branches)
+                if branches.accepts(branch, candidate) == Option.Some(true) {
+                    value = move candidate
+                    break
+                }
+            }
+        }
+    }
+    let types: Vec<str> = []
+    let object = false
+    let array = false
+    let declared = schema.at("type").value()
+    if declared.is_array() {
+        for t in declared.members() { if t.as_str() is .Some(text) { types.push(text.clone()) } }
+    } else if declared.as_str() is .Some(text) {
+        types.push(text.clone())
+    }
+    let fits = false
+    for t in types {
+        if matches_type(value, t) { fits = true }
+        if t == "object" { object = true }
+        if t == "array" { array = true }
+    }
+    if !fits {
+        for t in types {
+            if primitive(value, t) is .Some(candidate) {
+                value = candidate.clone()
+                break
+            }
+        }
+    }
+    if value.is_object() && object {
+        for key in value.keys() {
+            let child_schema: Option<typo.json.Value> = if schema.at("properties").has_key(key) {
+                Option.Some(schema.at("properties").at(key).value())
+            } else if schema.at("additionalProperties").is_object() {
+                Option.Some(schema.at("additionalProperties").value())
+            } else {
+                Option.None
+            }
+            if child_schema is .Some(s) {
+                value.edit(key) { mut child => coerce(mut child, s, mut branches) }
+            }
+        }
+    } else if value.is_array() && array {
+        for i in 0..value.len() {
+            if item(schema, i) is .Some(s) {
+                value.edit_at(i) { mut child => coerce(mut child, s, mut branches) }
+            }
+        }
+    }
+}

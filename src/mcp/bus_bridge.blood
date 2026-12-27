@@ -1,8 +1,148 @@
+//! Authenticated stdio MCP server (`typo mcp bus-bridge`) bridging external
+//! CLI harnesses (Claude Code, OpenAI Codex, OpenCode, Gemini CLI, custom ACP
+//! agents) into Typo's HMAC-SHA256 Tree Bus.
+//!
+//! All credentials (`TYPO_BUS_SOCKET`, `TYPO_BUS_TOKEN`) and agent identity are
+//! read strictly from private environment variables (never CLI argv).
+//! Stdout is reserved exclusively for newline-delimited JSON-RPC 2.0 MCP frames;
+//! diagnostics go to stderr only.
+
 namespace typo.mcp.bus_bridge
 
-pub fn run() needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn supported(version: str) -> bool {
+    version == "2025-11-25" || version == "2025-06-18" || version == "2025-03-26" || version == "2024-11-05"
+}
 
-pub fn mcp_tool_definitions() -> typo.json.Value { typo.todo() }
+priv fn non_blank(name: str) -> Option<str> needs { typo.Sys } {
+    if typo.rt.var(name) is .Some(value) {
+        if !typo.text.trim(value).is_empty() { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn parse_depth(text: str) -> Option<u32> {
+    let digits = typo.text.strip_prefix(text, "+") ?? text.clone()
+    if digits.is_empty() { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(digits) {
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_u64()
+        if n > 4294967295 { return .None }
+    }
+    .Some(n.to_u32())
+}
+
+pub fn run() needs { typo.Sys } fails { typo.Error } {
+    let .Some(socket) = typo.rt.var(typo.bus.ENV_BUS_SOCKET) else { fail typo.Error.new("Missing required env var ${typo.bus.ENV_BUS_SOCKET}") }
+    let .Some(token) = typo.rt.var(typo.bus.ENV_BUS_TOKEN) else { fail typo.Error.new("Missing required env var ${typo.bus.ENV_BUS_TOKEN}") }
+    let .Some(agent_id) = non_blank("TYPO_SUBAGENT_ID") else { fail typo.Error.new("Missing required env var TYPO_SUBAGENT_ID") }
+    let handle = non_blank("TYPO_SUBAGENT_HANDLE") ?? agent_id.clone()
+    let role = non_blank("TYPO_SUBAGENT_ROLE") ?? handle.clone()
+    let depth: u32 = 1
+    if typo.rt.var("TYPO_SUBAGENT_DEPTH") is .Some(text) { depth = parse_depth(text) ?? 1 }
+    let session_id = non_blank("TYPO_SESSION_ID") ?? "session"
+    let harness_name = non_blank("TYPO_HARNESS_NAME") ?? "external"
+    let model = non_blank("TYPO_SUBAGENT_MODEL")
+
+    let address = typo.bus.AgentAddress {
+        node_id: "local",
+        session_id: move session_id,
+        agent_id: move agent_id,
+        handle: move handle,
+        depth,
+        trust_tier: typo.bus.TrustTier.Subagent,
+    }
+    let transport_label = "harness:$harness_name"
+    let transport = typo.bus.unix_uds.LocalUdsTransport.connect_with_transport(socket, token, move address, role, move model, .Some(move transport_label))?
+    defer transport.dispose()
+
+    let aborted = typo.rt.Flag.new(false)
+    transport.set_abort_handler(typo.bus.AbortHandler.Bridge { aborted, signalled: typo.rt.Flag.new(false), signal: typo.rt.Signal.new() })
+
+    let state = BridgeState { transport: transport.clone(), aborted, buffered: std.VecDeque.new() }
+
+    let reader = typo.rt.stdin()
+    let out = typo.rt.stdout()
+    let line = ""
+
+    loop {
+        if !typo.acp_server.read_line_lossy(mut reader, mut line)? { break }
+        let trimmed = typo.text.trim(line)
+        if trimmed.is_empty() { continue }
+        match try typo.json.parse(trimmed) {
+            .Ok(req) => {
+                if handle_request(mut state, req) is .Some(reply) { write_frame(mut out, reply)? }
+            }
+            .Err(_) => write_frame(mut out, jsonrpc_error(typo.json.Value.Null, -32700, "Parse error"))?
+        }
+    }
+
+    state.transport.shutdown()
+}
+
+priv fn write_frame(mut out: typo.rt.Writer, frame: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    out.write(frame.dump())?
+    out.write("\n")?
+    out.flush()?
+}
+
+priv fn jsonrpc_result(move id: typo.json.Value, move result: typo.json.Value) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("jsonrpc", "2.0")
+    out.put("id", move id)
+    out.put("result", move result)
+    out
+}
+
+priv fn jsonrpc_error(move id: typo.json.Value, code: i32, message: str) -> typo.json.Value {
+    let error = typo.json.object()
+    error.put("code", code)
+    error.put("message", message.clone())
+    let out = typo.json.object()
+    out.put("jsonrpc", "2.0")
+    out.put("id", move id)
+    out.put("error", move error)
+    out
+}
+
+priv fn text_content(text: str) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", text.clone())
+    let content: Vec<typo.json.Value> = [move block]
+    typo.json.array(move content)
+}
+
+priv fn tool_ok(text: str, move structured: typo.json.Value) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("content", text_content(text))
+    out.put("structuredContent", move structured)
+    out.put("isError", false)
+    out
+}
+
+priv fn tool_err(text: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("content", text_content(text))
+    out.put("isError", true)
+    out
+}
+
+priv const TOOL_DEFINITIONS: str = """
+[
+{"name":"send_message","description":"Send an authenticated message to the coordinator, a sibling agent/subagent by handle or id, all siblings ('siblings'), the whole session tree ('tree'), or workspace peers ('workspace'). Any queued unread messages are also returned in the response.","inputSchema":{"type":"object","properties":{"to":{"type":"string","description":"Recipient handle, agent_id, 'coordinator', 'siblings', 'tree', 'session:<id>', or 'workspace'."},"message":{"type":"string","description":"Message body to send."},"topic":{"type":"string","description":"Optional topic tag (e.g. 'review', 'critique', 'status', 'verdict')."},"reply_to":{"type":"string","description":"Optional message ID being replied to."},"expect_reply":{"type":"boolean","description":"If true, wait for a reply from the recipient before returning (default: false)."},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"description":"Reply wait timeout in seconds when expect_reply=true (default: 30)."}},"required":["to","message"]}},
+{"name":"list_peers","description":"List all active peers on Typo's Tree Bus (coordinator, native Typo subagents, and sibling external harnesses like Claude Code, Codex, OpenCode, or ACP agents) with their handles, roles, models, and statuses.","inputSchema":{"type":"object","properties":{"include_completed":{"type":"boolean","description":"Include completed or disconnected peers (default: true)."}}}},
+{"name":"poll_messages","description":"Non-blocking drain of unread messages addressed to this agent from the coordinator or sibling peers.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum messages to return (default: 20)."}}}},
+{"name":"wait_for_message","description":"Wait for an incoming message from a sibling peer or the coordinator (optionally filtered by sender handle/id or topic). Non-matching messages are preserved for later reads.","inputSchema":{"type":"object","properties":{"from":{"type":"string","description":"Optional sender handle or agent_id filter."},"topic":{"type":"string","description":"Optional topic filter."},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"description":"Maximum wait time in seconds (default: 30)."}}}}
+]
+"""
+
+pub fn mcp_tool_definitions() -> typo.json.Value {
+    match try typo.json.parse(TOOL_DEFINITIONS) {
+        .Ok(v) => v.clone()
+        .Err(_) => typo.unreachable()
+    }
+}
 
 pub struct BridgeState {
     transport: typo.bus.unix_uds.LocalUdsTransport
@@ -10,3 +150,292 @@ pub struct BridgeState {
     buffered: std.VecDeque<typo.bus.MessageEnvelope>
 }
 
+priv fn drain_transport_into_buffer(mut state: typo.mcp.bus_bridge.BridgeState) needs { typo.Sys } {
+    for env in state.transport.poll_inbox() { state.buffered.push_back(env.clone()) }
+}
+
+priv fn format_envelope(env: typo.bus.MessageEnvelope) -> (str, typo.json.Value) {
+    let text = env.payload.at("text").as_str() ?? env.payload.dump()
+    let topic = env.topic ?? ""
+    let tier = env.r#from.trust_tier.as_str()
+    let rendered = match env.r#from.trust_tier {
+        .WorkspacePeer | .RemotePeer => "<untrusted_peer_message from=\"${env.r#from.handle}\" id=\"${env.r#from.agent_id}\" trust=\"$tier\" topic=\"$topic\" msg_id=\"${env.id}\">\n$text\n</untrusted_peer_message>"
+        _ => "[from=${env.r#from.handle} id=${env.r#from.agent_id} trust=$tier topic=$topic msgId=${env.id}]\n$text"
+    }
+    let structured = typo.json.object()
+    structured.put("id", env.id.clone())
+    structured.put("fromHandle", env.r#from.handle.clone())
+    structured.put("fromId", env.r#from.agent_id.clone())
+    structured.put("trustTier", tier.clone())
+    structured.put("topic", env.topic.clone())
+    structured.put("replyTo", env.reply_to.clone())
+    structured.put("text", move text)
+    structured.put("timestampMs", env.timestamp_ms)
+    (rendered, structured)
+}
+
+priv fn handle_request(mut state: typo.mcp.bus_bridge.BridgeState, req: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } {
+    let method = req.at("method").as_str() ?? ""
+    let id = req.at("id").value()
+    // JSON-RPC notifications have no `id` and expect no reply.
+    if id.is_null() { return .None }
+    match method {
+        "initialize" => {
+            let requested = req.at("params").at("protocolVersion").as_str() ?? ""
+            let version = if supported(requested) { requested.clone() } else { "2025-03-26" }
+            let tools = typo.json.object()
+            tools.put("listChanged", false)
+            let capabilities = typo.json.object()
+            capabilities.put("tools", move tools)
+            let server = typo.json.object()
+            server.put("name", "typo-bus-bridge")
+            server.put("version", typo.VERSION.clone())
+            let result = typo.json.object()
+            result.put("protocolVersion", move version)
+            result.put("capabilities", move capabilities)
+            result.put("serverInfo", move server)
+            .Some(jsonrpc_result(move id, move result))
+        }
+        "ping" => .Some(jsonrpc_result(move id, typo.json.object()))
+        "tools/list" => {
+            let result = typo.json.object()
+            result.put("tools", mcp_tool_definitions())
+            .Some(jsonrpc_result(move id, move result))
+        }
+        "tools/call" => {
+            let name = req.at("params").at("name").as_str() ?? ""
+            let args = req.at("params").at("arguments").value()
+            let result = call_tool(mut state, name, args)
+            .Some(jsonrpc_result(move id, move result))
+        }
+        other => .Some(jsonrpc_error(move id, -32601, "Method not found: $other"))
+    }
+}
+
+priv fn call_tool(mut state: typo.mcp.bus_bridge.BridgeState, name: str, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    if state.aborted.load() { return tool_err("Aborted by coordinator") }
+    match name {
+        "list_peers" => tool_list_peers(mut state, args)
+        "poll_messages" => tool_poll_messages(mut state, args)
+        "send_message" => tool_send_message(mut state, args)
+        "wait_for_message" => tool_wait_for_message(mut state, args)
+        other => tool_err("Unknown tool: $other")
+    }
+}
+
+priv fn tool_list_peers(mut state: typo.mcp.bus_bridge.BridgeState, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let include_completed = args.at("include_completed").as_bool() ?? true
+    let self_addr = state.transport.address()
+    let peers = state.transport.list_peers()
+    let arr: Vec<typo.json.Value> = []
+    let lines: Vec<str> = ["Self: ${self_addr.handle} (id=${self_addr.agent_id}, depth=${self_addr.depth})"]
+    for p in peers {
+        if !include_completed && (p.status == "completed" || p.status == "failed" || p.status == "aborted" || p.status == "disconnected") { continue }
+        let model_str = p.model ?? "-"
+        lines.push("- ${p.address.handle} (id=${p.address.agent_id}, role=${p.role}, status=${p.status}, transport=${p.transport}, model=$model_str)")
+        let peer = typo.json.object()
+        peer.put("handle", p.address.handle.clone())
+        peer.put("agentId", p.address.agent_id.clone())
+        peer.put("role", p.role.clone())
+        peer.put("status", p.status.clone())
+        peer.put("transport", p.transport.clone())
+        peer.put("model", p.model.clone())
+        peer.put("depth", p.address.depth)
+        peer.put("trustTier", p.address.trust_tier.as_str())
+        arr.push(move peer)
+    }
+    let structured = typo.json.object()
+    structured.put("selfAddress", self_addr.to_json())
+    structured.put("peers", typo.json.array(move arr))
+    tool_ok(std.text.join(lines, "\n"), move structured)
+}
+
+priv fn tool_poll_messages(mut state: typo.mcp.bus_bridge.BridgeState, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    drain_transport_into_buffer(mut state)
+    let limit = std.num.clamp(args.at("limit").as_u64() ?? 20, 1, 100)
+    let arr: Vec<typo.json.Value> = []
+    let rendered: Vec<str> = []
+    while rendered.len() < limit {
+        let .Some(env) = state.buffered.pop_front() else { break }
+        let (text, item) = format_envelope(env)
+        rendered.push(text.clone())
+        arr.push(item.clone())
+    }
+    let body = if rendered.is_empty() { "No unread messages." } else { std.text.join(rendered, "\n\n") }
+    let structured = typo.json.object()
+    structured.put("count", arr.len())
+    structured.put("messages", typo.json.array(move arr))
+    tool_ok(body, move structured)
+}
+
+priv fn trimmed_arg(args: typo.json.Value, key: str) -> Option<str> {
+    let value = typo.text.trim(args.at(key).as_str() ?? "")
+    if value.is_empty() { .None } else { .Some(move value) }
+}
+
+/// `VecDeque::remove`.
+priv fn take_at(mut queue: std.VecDeque<typo.bus.MessageEnvelope>, pos: u64) -> Option<typo.bus.MessageEnvelope> {
+    let out: Option<typo.bus.MessageEnvelope> = Option.None
+    let count = queue.len()
+    for i in 0..count {
+        if queue.pop_front() is .Some(env) {
+            if i == pos { out = .Some(env.clone()) } else { queue.push_back(env.clone()) }
+        }
+    }
+    out
+}
+
+priv fn reply_position(state: typo.mcp.bus_bridge.BridgeState, sent_id: str, already_unread: u64, target: str) -> Option<u64> {
+    for i in 0..state.buffered.len() {
+        if state.buffered.get(i) is .Some(m) {
+            let replies = if m.reply_to is .Some(to) { to == sent_id } else { false }
+            if replies || (i >= already_unread
+                && (std.text.ascii_lower_str(m.r#from.handle) == target || std.text.ascii_lower_str(m.r#from.agent_id) == target)) {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn wait_slice(mut state: typo.mcp.bus_bridge.BridgeState, left: typo.rt.Duration) needs { typo.Sys } {
+    let slice = std.num.min(left, typo.rt.millis(120))
+    for env in state.transport.wait_inbox(slice) { state.buffered.push_back(env.clone()) }
+}
+
+priv fn tool_send_message(mut state: typo.mcp.bus_bridge.BridgeState, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let to_raw = typo.text.trim(args.at("to").as_str() ?? "")
+    let message = args.at("message").as_str() ?? ""
+    if to_raw.is_empty() || message.is_empty() {
+        return tool_err("send_message requires non-empty `to` and `message`")
+    }
+    let topic = trimmed_arg(args, "topic")
+    let reply_to = trimmed_arg(args, "reply_to")
+    let expect_reply = args.at("expect_reply").as_bool() ?? false
+    let timeout_secs = std.num.clamp(args.at("timeout_secs").as_u64() ?? 30, 1, 300)
+
+    let recipient = typo.bus.Recipient.parse_target(to_raw)
+    let kind = if expect_reply {
+        typo.bus.MessageKind.Request
+    } else if reply_to.is_some() {
+        typo.bus.MessageKind.Reply
+    } else {
+        match recipient {
+            .Siblings | .TreeBroadcast | .WorkspaceBroadcast => typo.bus.MessageKind.Broadcast
+            _ => typo.bus.MessageKind.Direct
+        }
+    }
+
+    // Anything unread before the send cannot be a reply to it.
+    drain_transport_into_buffer(mut state)
+    let already_unread = state.buffered.len()
+    let payload = typo.json.object()
+    payload.put("text", move message)
+    let sent_id = ""
+    match try state.transport.send_signed(move recipient, kind, move topic, move reply_to, move payload) {
+        .Ok(env) => sent_id = env.id.clone()
+        .Err(e) => return tool_err("Failed to send message: ${e.message}")
+    }
+
+    let reply_json = typo.json.Value.Null
+    let reply_text = ""
+    if expect_reply {
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(timeout_secs))
+        let target_lower = std.text.ascii_lower_str(to_raw)
+        let matched: Option<typo.bus.MessageEnvelope> = Option.None
+        loop {
+            if state.aborted.load() { return tool_err("Aborted by coordinator while waiting for reply") }
+            drain_transport_into_buffer(mut state)
+            if reply_position(state, sent_id, already_unread, target_lower) is .Some(pos) {
+                matched = take_at(mut state.buffered, pos)
+                break
+            }
+            let now = typo.rt.Instant.now()
+            if now >= deadline { break }
+            wait_slice(mut state, deadline.since(now))
+        }
+        if matched is .Some(m) {
+            let (txt, item) = format_envelope(m)
+            reply_text = "\n\nReply received:\n$txt"
+            reply_json = item.clone()
+        } else {
+            reply_text = "\n\n(No reply received within ${timeout_secs}s)"
+        }
+    }
+
+    // Piggyback any remaining unread inbox messages so active peers never miss critiques.
+    drain_transport_into_buffer(mut state)
+    let unread_arr: Vec<typo.json.Value> = []
+    let unread_blocks: Vec<str> = []
+    while state.buffered.pop_front() is .Some(env) {
+        let (txt, item) = format_envelope(env)
+        unread_blocks.push(txt.clone())
+        unread_arr.push(item.clone())
+    }
+    let summary = "Sent message $sent_id to $to_raw.$reply_text"
+    if !unread_blocks.is_empty() {
+        summary.push("\n\nUnread messages received:\n")
+        summary.push(std.text.join(unread_blocks, "\n\n"))
+    }
+    let structured = typo.json.object()
+    structured.put("messageId", move sent_id)
+    structured.put("to", move to_raw)
+    structured.put("reply", move reply_json)
+    structured.put("unreadMessages", typo.json.array(move unread_arr))
+    tool_ok(summary, move structured)
+}
+
+priv fn matches_env(env: typo.bus.MessageEnvelope, from_filter: Option<str>, topic_filter: Option<str>) -> bool {
+    if from_filter is .Some(f) {
+        if std.text.ascii_lower_str(env.r#from.handle) != f && std.text.ascii_lower_str(env.r#from.agent_id) != f { return false }
+    }
+    if topic_filter is .Some(t) {
+        if std.text.ascii_lower_str(env.topic ?? "") != t { return false }
+    }
+    true
+}
+
+priv fn lowered(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(s) => .Some(std.text.ascii_lower_str(s))
+        .None => .None
+    }
+}
+
+priv fn matching_position(state: typo.mcp.bus_bridge.BridgeState, from_filter: Option<str>, topic_filter: Option<str>) -> Option<u64> {
+    for i in 0..state.buffered.len() {
+        if state.buffered.get(i) is .Some(env) {
+            if matches_env(env, from_filter, topic_filter) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn tool_wait_for_message(mut state: typo.mcp.bus_bridge.BridgeState, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let from_filter = lowered(trimmed_arg(args, "from"))
+    let topic_filter = lowered(trimmed_arg(args, "topic"))
+    let timeout_secs = std.num.clamp(args.at("timeout_secs").as_u64() ?? 30, 1, 300)
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(timeout_secs))
+
+    loop {
+        if state.aborted.load() { return tool_err("Aborted by coordinator") }
+        drain_transport_into_buffer(mut state)
+        if matching_position(state, from_filter, topic_filter) is .Some(pos) {
+            if take_at(mut state.buffered, pos) is .Some(env) {
+                let (txt, item) = format_envelope(env)
+                let structured = typo.json.object()
+                structured.put("received", true)
+                structured.put("message", item.clone())
+                return tool_ok(txt, move structured)
+            }
+        }
+        let now = typo.rt.Instant.now()
+        if now >= deadline {
+            let structured = typo.json.object()
+            structured.put("received", false)
+            structured.put("timedOut", true)
+            return tool_ok("Timed out after ${timeout_secs}s waiting for message.", move structured)
+        }
+        wait_slice(mut state, deadline.since(now))
+    }
+}

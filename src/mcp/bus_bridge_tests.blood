@@ -1,0 +1,93 @@
+namespace typo.mcp.bus_bridge
+
+priv fn coordinator(session: str) -> typo.bus.AgentAddress {
+    typo.bus.AgentAddress { node_id: "local", session_id: session.clone(), agent_id: "coordinator", handle: "coordinator", depth: 0, trust_tier: .Coordinator }
+}
+
+priv fn subagent(session: str, agent_id: str, handle: str) -> typo.bus.AgentAddress {
+    typo.bus.AgentAddress { node_id: "local", session_id: session.clone(), agent_id: agent_id.clone(), handle: handle.clone(), depth: 1, trust_tier: .Subagent }
+}
+
+priv fn object(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(v) => v.clone()
+        .Err(_) => typo.unreachable()
+    }
+}
+
+priv fn connect(server: typo.bus.unix_uds.LocalUdsBusServer, move address: typo.bus.AgentAddress, role: str, move model: Option<str>) -> typo.mcp.bus_bridge.BridgeState needs { typo.Sys } fails { typo.Error } {
+    let transport = typo.bus.unix_uds.LocalUdsTransport.connect_with_transport(server.socket_path(), server.token_hex(), move address, role, move model, .Some("harness:claude"))?
+    BridgeState { transport: move transport, aborted: typo.rt.Flag.new(false), buffered: std.VecDeque.new() }
+}
+
+priv fn reconnect_scenario() needs { typo.Sys } fails { typo.Error } {
+    let server = typo.bus.unix_uds.LocalUdsBusServer.start(coordinator("s1"), .Some("mock/coord"))?
+    defer server.shutdown()
+    let peer_addr = subagent("s1", "sa-1", "claude-rev")
+    server.register_local_peer(typo.bus.PeerInfo {
+        address: peer_addr.clone(),
+        role: "Claude Reviewer",
+        status: "running",
+        active_tool: .None,
+        model: .Some("claude-sonnet-4-6"),
+        pid: .None,
+        transport: "harness:claude",
+        started_ms: 1,
+    })
+
+    // Send a message BEFORE the bridge connects — must buffer in pending_mailboxes!
+    let _ = server.send_from_coordinator(.Agent("claude-rev"), .Direct, .Some("brief"), .None, object("{\"text\":\"Early message before bridge connect\"}"))?
+
+    let bridge = connect(server, peer_addr.clone(), "Claude Reviewer", .Some("claude-sonnet-4-6"))?
+
+    // Wait briefly for buffered delivery to arrive over UDS.
+    let waited = call_tool(mut bridge, "wait_for_message", object("{\"from\":\"coordinator\",\"topic\":\"brief\",\"timeout_secs\":5}"))
+    assert waited.at("isError").as_bool() == Option.Some(false)
+    assert (waited.at("content").idx(0).at("text").as_str() ?? "").contains("Early message before bridge connect")
+
+    // Send a message back to coordinator, then disconnect & reconnect to verify nextSeq!
+    let sent1 = call_tool(mut bridge, "send_message", object("{\"to\":\"coordinator\",\"message\":\"First critique\"}"))
+    assert sent1.at("isError").as_bool() == Option.Some(false)
+    bridge.transport.shutdown()
+
+    let bridge2 = connect(server, move peer_addr, "Claude Reviewer", .Some("claude-sonnet-4-6"))?
+    let sent2 = call_tool(mut bridge2, "send_message", object("{\"to\":\"coordinator\",\"message\":\"Second critique after reconnect\"}"))
+    // Reconnect must receive nextSeq and avoid ReplayGuard rejection.
+    assert sent2.at("isError").as_bool() == Option.Some(false)
+    let inbox = server.poll_coordinator_inbox()
+    assert inbox.len() == 2
+    bridge2.transport.shutdown()
+}
+
+test "bus_bridge_delivers_preregistered_messages_and_handles_reconnect_seq" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert (try reconnect_scenario()) is .Ok(_)
+    } }
+}
+
+priv fn unread_scenario() needs { typo.Sys } fails { typo.Error } {
+    let server = typo.bus.unix_uds.LocalUdsBusServer.start(coordinator("s2"), .None)?
+    defer server.shutdown()
+    let bridge = connect(server, subagent("s2", "sa-2", "asker"), "Reviewer", .None)?
+    let _ = server.send_from_coordinator(.Agent("asker"), .Direct, .None, .None, object("{\"text\":\"status?\"}"))?
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(5))
+    while bridge.buffered.is_empty() {
+        // The message never arrived.
+        assert typo.rt.Instant.now() < deadline
+        typo.rt.sleep(typo.rt.millis(10))
+        drain_transport_into_buffer(mut bridge)
+    }
+
+    let sent = call_tool(mut bridge, "send_message", object("{\"to\":\"coordinator\",\"message\":\"approve deploy?\",\"expect_reply\":true,\"timeout_secs\":1}"))
+    let text = sent.at("content").idx(0).at("text").as_str() ?? ""
+    assert text.contains("No reply received")
+    // Still delivered as unread.
+    assert text.contains("status?")
+    bridge.transport.shutdown()
+}
+
+test "expect_reply_ignores_messages_that_were_already_unread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert (try unread_scenario()) is .Ok(_)
+    } }
+}

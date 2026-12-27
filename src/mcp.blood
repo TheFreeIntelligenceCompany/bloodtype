@@ -1,22 +1,401 @@
 namespace typo.mcp
 
-pub fn command_arguments(text: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn command_arguments(text: str) -> Option<str> needs { typo.Sys } {
+    let args = typo.text.strip_prefix(text, "/mcp") ?? return .None
+    if args.is_empty() || typo.text.trim_start(args) != args { .Some(typo.text.trim(args)) } else { Option.None }
+}
 
 pub const COMMAND_USAGE: str = "Usage: /mcp, /mcp add <name> <command or URL>, /mcp remove <name>, /mcp login [server], /mcp logout [server], /mcp reconnect [server], /mcp enable <server>, /mcp disable <server>"
 
-pub fn command_metadata() -> typo.json.Value { typo.todo() }
+pub fn command_metadata() -> typo.json.Value {
+    let source = typo.json.object()
+    source.put("path", "builtin:mcp")
+    source.put("source", "builtin")
+    source.put("scope", "temporary")
+    source.put("origin", "top-level")
+    let out = typo.json.object()
+    out.put("name", "mcp")
+    out.put("description", "Manage MCP servers: add, remove, sign in, reconnect, enable or disable")
+    out.put("source", "extension")
+    out.put("sourceInfo", move source)
+    out
+}
+
+/// The work of each configured server, in configuration order.
+/// ponytail: one after another. Rust ran up to 16 at once, and Blood cannot fork a closure
+/// that needs the system over values that are not Copy; give each caller its own job if
+/// startup with many servers is too slow.
+pub fn map_servers<T, R>(move servers: Vec<T>, check: (move T) -> R fails E) -> Vec<R> fails E {
+    let out: Vec<R> = []
+    for server in move servers { out.push(check(move server)?) }
+    out
+}
+
+priv const HELP: str = "Usage:
+  typo mcp add <server> [options] -- <command> [args...]
+  typo mcp add <server> [options] --url <url>
+  typo mcp remove <server> [-l]
+  typo mcp list [--json]
+  typo mcp login <server> [--timeout <seconds>]
+  typo mcp logout <server>
+  typo mcp serve [options]
+  typo mcp bus-bridge
+
+Configure and check MCP servers and sign in to OAuth servers without starting a session.
+Reads ~/.typo/agent/mcp.json and, in trusted projects, .pi/mcp.json.
+
+Commands:
+  add <server>            Add or replace a server in mcp.json
+  remove <server>         Remove a server from mcp.json
+  list                    Show state, tools, and errors (exits 1 on failure)
+  login <server>          Sign in through the browser
+  logout <server>         Delete the stored OAuth credentials
+  serve [options]         Run Typo as a general-purpose inbound stdio MCP server
+  bus-bridge              Run authenticated stdio MCP server bridging external harnesses to Typo's Tree Bus
+
+Options for add and remove:
+  -l, --local             Use .pi/mcp.json in the current project instead of the global file
+
+Options for add:
+  --url <url>             Streamable HTTP server URL (instead of a command; may be
+                          left out before an http:// or https:// address)
+  --env <KEY=VALUE>       Environment variable for a stdio server (repeatable)
+  --cwd <dir>             Working directory for a stdio server
+  --header <KEY=VALUE>    HTTP header (repeatable)
+  --bearer-token-env-var <NAME>
+                          Send \"Authorization: Bearer $${NAME}\"
+  --oauth-client-id <id>  Pre-registered OAuth client id
+  --oauth-client-secret <secret>
+                          OAuth client secret (may be $${NAME} or !command)
+  --oauth-callback-port <port>
+                          Fixed OAuth callback port
+  --oauth-client-name <name>
+                          Client name sent when registering with the OAuth server
+  --exposure <mode>       codemode (default), deferred, direct, or hidden
+  --description <text>    What the server offers, shown in the system prompt
+
+Other options:
+  --json                  Print the list as JSON
+  --timeout <seconds>     How long login waits for the browser (default: 300)"
+
+pub const HINT: str = "Use \"typo mcp --help\" for usage."
 
 pub struct Options {
     positional: Vec<str>
     values: std.BTreeMap<str, Vec<str>>
 }
 
-pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Options.parse(args: Vec<str>, flags: Vec<str>, options: Vec<str>, limit: u64) -> typo.mcp.Options fails { typo.Error } {
+    let result = Options { positional: [], values: std.BTreeMap.new() }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" {
+            while i < args.len() {
+                result.positional.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if result.positional.len() >= limit {
+            result.positional.push(move arg)
+            while i < args.len() {
+                result.positional.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if arg == "-l" { arg = "--local" }
+        if typo.text.strip_prefix(arg, "--") is .Some(name) {
+            let value = ""
+            if !flags.contains(name) {
+                if !options.contains(name) { fail typo.Error.new("Unknown option $arg.\n$HINT") }
+                if i >= args.len() { fail typo.Error.new("$arg needs a value.") }
+                value = args[i].clone()
+                i += 1
+            }
+            let list: Vec<str> = result.values.remove(name) ?? []
+            list.push(move value)
+            result.values.insert(name.clone(), move list)
+        } else {
+            result.positional.push(move arg)
+        }
+    }
+    result
+}
+
+pub fn Options.value(this: typo.mcp.Options, key: str) -> Option<str> {
+    if this.values.get_view(key) is .Some(list) {
+        if !list.is_empty() { return .Some(list[list.len() - 1].clone()) }
+    }
+    .None
+}
+
+pub fn Options.name(this: typo.mcp.Options, usage: str) -> str fails { typo.Error } {
+    if this.positional.len() == 1 && !this.positional[0].is_empty() { return this.positional[0].clone() }
+    fail typo.Error.new("Usage: typo mcp $usage\n$HINT")
+}
+
+pub fn Options.pairs(this: typo.mcp.Options, key: str) -> typo.json.Value fails { typo.Error } {
+    let map = typo.json.object()
+    let list: Vec<str> = this.values.get_cloned(key) ?? []
+    for pair in list {
+        let parts = typo.text.split_once(pair, "=")
+        let found = false
+        if parts is .Some(p) {
+            if !p.0.is_empty() {
+                map.put(p.0, p.1.clone())
+                found = true
+            }
+        }
+        if !found { fail typo.Error.new("--$key expects KEY=VALUE, got \"$pair\".") }
+    }
+    map
+}
+
+priv fn say(text: str) needs { typo.Sys } fails { typo.Error } {
+    let out = typo.rt.stdout()
+    out.write("$text\n")?
+    out.flush()?
+}
+
+pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    if !args.is_empty() && args[0] == "serve" {
+        typo.mcp.server.run(args[1..args.len()].to_vec())?
+        return 0
+    }
+    let help = args.is_empty() || args[0] == "help"
+    for s in args { if s == "-h" || s == "--help" { help = true } }
+    if help {
+        say(HELP)?
+        return 0
+    }
+    let rest = args[1..args.len()].to_vec()
+    match args[0].clone() {
+        "list" => return typo.mcp.list.run(rest)?
+        "login" => typo.mcp.list.login(rest)?
+        "logout" => typo.mcp.list.logout(rest)?
+        "add" => say("${edit_command(rest, true)?}\nCheck it with: typo mcp list")?
+        "remove" => say(edit_command(rest, false)?)?
+        "bus-bridge" => typo.mcp.bus_bridge.run()?
+        cmd => fail typo.Error.new("Unknown mcp command \"$cmd\".\n$HINT")
+    }
+    0
+}
+
+/// `std::path::absolute`: the current folder in front of a relative path, without `.` parts.
+priv fn absolute(path: str) -> str needs { std.os.Libc } fails { typo.Error } {
+    if path.is_empty() { fail typo.Error.of("InvalidInput", "cannot make an empty path absolute") }
+    let full = if path.starts_with("/") { path.clone() } else { std.path.join(typo.rt.current_dir()?, path) }
+    let double = full.starts_with("//") && !full.starts_with("///")
+    let parts: Vec<str> = []
+    for part in full.split("/") {
+        if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    let out = if double { "//" } else { "/" }
+    out.push(std.text.join(parts, "/"))
+    if full.ends_with("/") && !out.ends_with("/") { out.push("/") }
+    out
+}
 
 /// Whether the file `mcp remove` would edit holds this server. A project that is not
 /// trusted keeps its servers out of the loaded list, yet they can still be removed.
-pub fn defined(local: bool, name: str) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn defined(local: bool, name: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    let dir = if local { std.path.join(typo.rt.current_dir()?, ".pi") } else { absolute(typo.resources.agent_dir()?)? }
+    typo.mcp.list.definition_in(dir, if local { "project" } else { "global" }, name).is_some()
+}
+
+priv fn web(s: str) -> bool { s.starts_with("http://") || s.starts_with("https://") }
+
+priv fn parse_port(text: str) -> typo.json.Value {
+    let text = typo.text.trim(text)
+    if typo.mcp.arguments.decimal_text(text) {
+        if (try std.num.parse_f64(text)) is .Ok(n) {
+            if std.f64.is_finite(n) { return typo.json.of(n) }
+        }
+    }
+    typo.json.Value.Null
+}
 
 /// `mcp add` and `mcp remove`, returning what to say.
-pub fn edit_command(args: Vec<str>, add: bool) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn edit_command(args: Vec<str>, add: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let http: Vec<str> = ["header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name"]
+    let allowed: Vec<str> = []
+    if add {
+        allowed = ["url", "env", "cwd", "header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "exposure", "description"]
+    }
+    let flags: Vec<str> = ["local"]
+    let opts = Options.parse(args, flags, allowed, if add { 2 } else { std.u64.MAX })?
+    // An address where the command would be is the server's URL, and options may follow it.
+    let bare_url = add && opts.value("url").is_none() && opts.positional.len() > 1 && web(opts.positional[1])
+    if bare_url { opts = Options.parse(args, flags, allowed, std.u64.MAX)? }
+    let local = opts.value("local").is_some()
+    let config = typo.json.object()
+    let may_need_login = false
+    let name = ""
+    if add {
+        let usage = "Usage: typo mcp add <server> [options] (--url <url> | -- <command> [args...])\n$HINT"
+        if opts.positional.is_empty() { fail typo.Error.new(move usage) }
+        name = opts.positional[0].clone()
+        let command = opts.positional[1..opts.positional.len()].to_vec()
+        let url = opts.value("url")
+        if bare_url && command.len() == 1 {
+            url = .Some(command[0].clone())
+            command = []
+        }
+        if name.is_empty() || url.is_some() != command.is_empty() || (bare_url && !command.is_empty()) {
+            fail typo.Error.new(move usage)
+        }
+        let misplaced: Vec<str> = []
+        let transport = ""
+        if url.is_some() {
+            misplaced = ["env", "cwd"]
+            transport = "stdio servers"
+        } else {
+            misplaced = http.clone()
+            transport = "HTTP servers (--url)"
+        }
+        for opt in misplaced {
+            if opts.value(opt).is_some() { fail typo.Error.new("--$opt only applies to $transport.") }
+        }
+        if url is .Some(url) {
+            config.put("url", url.clone())
+            let headers = opts.pairs("header")?
+            if opts.value("bearer-token-env-var") is .Some(bearer) {
+                headers.put("Authorization", "Bearer $${$bearer}")
+            }
+            may_need_login = true
+            for k in headers.keys() {
+                if std.text.ascii_lower_str(k) == "authorization" { may_need_login = false }
+            }
+            if !headers.is_empty() { config.put("headers", move headers) }
+            for (key, field) in [("oauth-client-id", "clientId"), ("oauth-client-secret", "clientSecret"), ("oauth-client-name", "clientName")] {
+                if opts.value(key) is .Some(v) {
+                    config.edit("oauth") { mut o => o.put(field, v.clone()) }
+                }
+            }
+            if opts.value("oauth-callback-port") is .Some(port) {
+                config.edit("oauth") { mut o => o.put("callbackPort", parse_port(port)) }
+            }
+        } else {
+            config.put("command", command[0].clone())
+            if command.len() > 1 { config.put("args", typo.json.array(command[1..command.len()].to_vec())) }
+            let env = opts.pairs("env")?
+            if !env.is_empty() { config.put("env", move env) }
+            if opts.value("cwd") is .Some(cwd) { config.put("cwd", cwd.clone()) }
+        }
+        for key in ["exposure", "description"] {
+            if opts.value(key) is .Some(v) { config.put(key, v.clone()) }
+        }
+        typo.mcp.list.validate(name, config, if local { "project" } else { "global" })?
+        if config.at("exposure").is("codemode-deferred") { config.put("exposure", "codemode") }
+    } else {
+        name = opts.name("remove <server> [-l]")?
+    }
+    let cwd = typo.rt.current_dir()?
+    let dir = if local { std.path.join(cwd, ".pi") } else { absolute(typo.resources.agent_dir()?)? }
+    if add {
+        let other = if local { typo.resources.agent_dir()? } else { std.path.join(cwd, ".pi") }
+        if typo.mcp.list.clashing_name(other, if local { "global" } else { "project" }, name) is .Some(taken) {
+            fail typo.Error.new(clash(name, taken))
+        }
+    }
+    let change: Option<typo.json.Value> = if add { Option.Some(move config) } else { Option.None }
+    let said = edit(dir, name, move change, local)?
+    if add && local {
+        let store = typo.resources.config(typo.resources.agent_dir()?, "trust.json")?
+        let trusted = if typo.resources.saved_trust(store, typo.rt.canonicalize(cwd)?)? is .Some(found) { found.1 } else { false }
+        if !trusted {
+            said.push("\nThe project is not trusted, so ${std.path.join(dir, "mcp.json")} is ignored until you start typo in the project and trust it.")
+        }
+    }
+    if add && may_need_login { said.push("\nIf it requires sign-in: typo mcp login $name") }
+    said
+}
 
+priv fn clash(name: str, taken: str) -> str {
+    "Server \"$name\" conflicts with \"$taken\": their tools would have the same names. Choose another name."
+}
+
+priv fn missing(path: str, name: str, local: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let other_dir = if local { typo.resources.agent_dir()? } else { std.path.join(typo.rt.current_dir()?, ".pi") }
+    let other_scope = if local { "global" } else { "project" }
+    let suggestion = if local { "omit --local" } else { "use --local" }
+    let note = match typo.mcp.list.definition_in(other_dir, other_scope, name) {
+        .Some(source) => " It is defined in $source; $suggestion."
+        .None => ""
+    }
+    let scope = if local { "project" } else { "global" }
+    fail typo.Error.new("No $scope MCP server named \"$name\" in $path.$note")
+}
+
+/// The indentation of the file's first indented line, at most ten characters.
+priv fn indentation(text: str) -> str {
+    for line in typo.text.lines(text) {
+        let n: u64 = 0
+        while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+        if n > 0 && n < line.len() { return line[0..std.num.min(n, 10)].clone() }
+    }
+    "  "
+}
+
+priv fn read_config(path: str) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    let bytes: Vec<u8> = []
+    match try std.sys.Fs.read(path) {
+        .Ok(found) => bytes = found.clone()
+        .Err(e) => {
+            if e.kind is .NotFound { return (typo.json.object(), "  ") }
+            fail typo.rt.io_error(e)
+        }
+    }
+    let text = typo.rt.utf8(bytes)?
+    let indent = indentation(text)
+    // Read as `mcp list` and sessions read it, byte order mark and all.
+    let body = text.clone()
+    while body.starts_with("\u{feff}") { body = body[3..body.len()].clone() }
+    (typo.json.parse(body)?, move indent)
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { typo.Error } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(_) => true
+        .Err(e) => {
+            if e.kind is .NotFound { false } else { fail typo.rt.io_error(e) }
+        }
+    }
+}
+
+priv fn edit(dir: str, name: str, move config: Option<typo.json.Value>, local: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let path = std.path.join(dir, "mcp.json")
+    let scope = if local { "project" } else { "global" }
+    if config.is_none() && !there(path)? { return missing(path, name, local)? }
+    let action = "Removed"
+    let found = true
+    let outcome = try typo.resources.update_json_with_indent(dir, "mcp.json", { => read_config(path)? }, { mut doc =>
+        if !doc.is_object() || (doc.has_key("mcpServers") && !doc.at("mcpServers").is_object()) {
+            fail typo.Error.new("expected an object with an \"mcpServers\" object")
+        }
+        let exists = doc.at("mcpServers").has_key(name)
+        if config.is_some() && !exists {
+            for other in doc.at("mcpServers").keys() {
+                if other.replace("-", "_") == name.replace("-", "_") { fail typo.Error.new(clash(name, other)) }
+            }
+        }
+        let keep = true
+        if config is .Some(value) {
+            action = if exists { "Replaced" } else { "Added" }
+            doc.edit("mcpServers") { mut servers => servers.put(name, value.clone()) }
+        } else if exists {
+            doc.edit("mcpServers") { mut servers => { let _ = servers.remove(name) } }
+        } else {
+            found = false
+            keep = false
+        }
+        keep
+    })
+    if outcome is .Err(e) { fail typo.Error.new("Could not update $path: ${e.message}") }
+    if !found { return missing(path, name, local)? }
+    let prep = if action == "Removed" { "from" } else { "in" }
+    "$action $scope MCP server \"$name\" $prep $path."
+}

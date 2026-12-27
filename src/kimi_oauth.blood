@@ -1,6 +1,181 @@
+//! Kimi Code subscription OAuth.
 namespace typo.kimi_oauth
 
-pub fn refresh(stored: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const CLIENT: str = "17e5f671-d194-4dfb-9706-5516cb48c098"
 
-pub fn login() -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `Url::parse`, with the `url` crate's words for the failures a configured host can cause.
+priv fn parse_url(text: str) -> std.url.Url fails { typo.Error } {
+    match try std.url.parse(text) {
+        .Ok(url) => url.clone()
+        .Err(_) => fail typo.Error.new(if text.contains("://") { "empty host" } else { "relative URL without a base" })
+    }
+}
 
+priv fn request(path: str, fields: Vec<(str, str)>, cancel: () -> bool from { cancel }) -> (u16, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let host = "https://auth.kimi.com"
+    for key in ["KIMI_CODE_OAUTH_HOST", "KIMI_OAUTH_HOST"] {
+        if typo.rt.var(key) is .Some(value) {
+            if !value.is_empty() {
+                host = value.clone()
+                break
+            }
+        }
+    }
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '/' { end -= 1 }
+    let endpoint = parse_url("${host[0..end]}/api/oauth/$path")?
+    let form = fields.clone()
+    form.push(("client_id", CLIENT))
+    typo.oauth_http.request(endpoint, form, cancel, 30)?
+}
+
+priv fn field(body: typo.json.Value, key: str) -> str fails { typo.Error } {
+    let value = body.at(key).as_str() ?? ""
+    if value.is_empty() { fail typo.Error.new("Missing Kimi Code token field") }
+    value
+}
+
+priv fn token(body: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let expires = body.at("expires_in").as_f64() ?? 0.0
+    if !(std.f64.is_finite(expires) && expires > 0.0) { fail typo.Error.new("Invalid Kimi Code token expiry") }
+    let access = field(body, "access_token")?
+    let refreshed = field(body, "refresh_token")?
+    let now = typo.session.millis()
+    let millis = expires * 1000.0
+    let ahead = if millis >= 18446744073709551615.0 { std.u64.MAX } else { millis.to_u64() }
+    let at = if ahead > std.u64.MAX - now { std.u64.MAX } else { now + ahead }
+    let out = typo.json.object()
+    out.put("type", "oauth")
+    out.put("access", move access)
+    out.put("refresh", move refreshed)
+    out.put("expires", at)
+    out
+}
+
+pub fn refresh(stored: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let held = stored.at("refresh").as_str() ?? ""
+    if held.is_empty() { fail typo.Error.new("Missing Kimi Code refresh token") }
+    for attempt in 0..4u64 {
+        if attempt > 0 {
+            typo.oauth_http.wait(typo.rt.secs(1u64 << (attempt - 1))) { cancel.aborted() }?
+        }
+        let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", held.clone())]
+        let reply = try request("token", fields) { cancel.aborted() }
+        let status: u16 = 0
+        let body = typo.json.Value.Null
+        match move reply {
+            .Err(error) => {
+                if attempt < 3 && !cancel.aborted() { continue }
+                fail error
+            }
+            .Ok(pair) => {
+                status = pair.0
+                body = pair.1.clone()
+            }
+        }
+        if status >= 200 && status < 300 { return token(body)? }
+        if status == 401 || status == 403 || body.at("error").is("invalid_grant") {
+            fail typo.Error.new("Kimi Code token refresh unauthorized (status $status)")
+        }
+        if attempt == 3 || !(status == 429 || status >= 500) {
+            fail typo.Error.new("Kimi Code token refresh failed with status $status")
+        }
+    }
+    typo.unreachable()
+}
+
+priv fn cancelled(mut term: typo.terminal.Terminal) -> bool needs { typo.Sys } {
+    match try term.poll_key() {
+        .Ok(key) => match key {
+            .Some(k) => match k {
+                .Cancel => true
+                .Interrupt => true
+                .Eof => true
+                _ => false
+            }
+            .None => false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn device_field(device: typo.json.Value, key: str) -> str fails { typo.Error } {
+    let value = device.at(key).as_str() ?? ""
+    if value.is_empty() { fail typo.Error.new("Invalid Kimi Code device authorization response") }
+    value
+}
+
+priv fn trusted(value: str) -> std.url.Url fails { typo.Error } {
+    if (try std.url.parse(value)) is .Ok(url) {
+        if url.scheme == "https" || url.scheme == "http" { return url.clone() }
+    }
+    fail typo.Error.new("Invalid Kimi Code verification URL")
+}
+
+/// `Duration::try_from_secs_f64` of a positive number, with `Duration::MAX` for one too large.
+priv fn from_secs(secs: f64) -> typo.rt.Duration {
+    let ns = secs * 1e9
+    if ns >= 18446744073709551615.0 { typo.rt.Duration { ns: std.u64.MAX } } else { typo.rt.Duration { ns: ns.to_u64() } }
+}
+
+priv fn seconds(device: typo.json.Value, key: str, fallback: f64) -> typo.rt.Duration {
+    let n = device.at(key).as_f64() ?? fallback
+    from_secs(if std.f64.is_finite(n) && n > 0.0 { n } else { fallback })
+}
+
+priv fn flow(mut term: typo.terminal.Terminal) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let none: Vec<(str, str)> = []
+    let (status, device) = request("device_authorization", none) { cancelled(mut term) }?
+    if !(status >= 200 && status < 300) {
+        fail typo.Error.new("Kimi Code device authorization failed with status $status")
+    }
+    let device_code = device_field(device, "device_code")?
+    let user_code = ""
+    for c in device_field(device, "user_code")?.chars() {
+        if !(c < 32 || (c >= 127 && c < 160)) { std.text.push_char(mut user_code, c) }
+    }
+    let _ = trusted(device_field(device, "verification_uri")?)?
+    let uri = trusted(device_field(device, "verification_uri_complete")?)?
+    let lifetime = seconds(device, "expires_in", 900.0)
+    let interval = std.num.max(seconds(device, "interval", 5.0), typo.rt.secs(1))
+    let start = typo.rt.Instant.now()
+    let prompt = typo.interactive.sign_in.Prompt.device(mut term, "Kimi Code", uri, user_code)?
+    let slowed = false
+    loop {
+        typo.oauth_http.wait(std.num.min(interval, lifetime.minus(start.elapsed()))) { prompt.cancelled(mut term) }?
+        if start.elapsed() >= lifetime { fail typo.oauth_http.device_timeout("Kimi Code", slowed) }
+        let fields: Vec<(str, str)> = [("device_code", device_code.clone()), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")]
+        let (status, body) = request("token", fields) { prompt.cancelled(mut term) }?
+        if status >= 200 && status < 300 && body.at("access_token").is_string() { return token(body)? }
+        if status < 500 {
+            match body.at("error").as_str() ?? "" {
+                "authorization_pending" => continue
+                "slow_down" => {
+                    slowed = true
+                    let asked = body.at("interval").as_f64() ?? 0.0
+                    // Too large for a `Duration` falls back to five more seconds.
+                    if asked > 0.0 && asked < 18446744073709551615.0 {
+                        interval = std.num.max(from_secs(asked), typo.rt.secs(1))
+                    } else {
+                        let step = typo.rt.secs(5)
+                        interval = if interval.ns > std.u64.MAX - step.ns { typo.rt.Duration { ns: std.u64.MAX } } else { interval.plus(step) }
+                    }
+                    continue
+                }
+                "expired_token" => fail typo.oauth_http.device_timeout("Kimi Code", slowed)
+                "access_denied" => fail typo.Error.new("Kimi Code login was denied.")
+                _ => {}
+            }
+        }
+        fail typo.Error.new("Kimi Code device token request failed with status $status")
+    }
+}
+
+pub fn login() -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let term = typo.terminal.Terminal.open(.DialogInput)?
+    defer term.dispose()
+    match try flow(mut term) {
+        .Ok(value) => .Some(value.clone())
+        .Err(error) => if error.message == "Login cancelled" { Option.None } else { fail error.clone() }
+    }
+}
