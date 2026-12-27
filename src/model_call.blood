@@ -12,17 +12,171 @@ pub struct Request {
     sdk_options: Option<typo.json.Value>
 }
 
-pub fn failed_operation(name: str, model: typo.json.Value, error: str, aborted: bool) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn failed_operation(name: str, model: typo.json.Value, error: str, aborted: bool) -> typo.json.Value needs { typo.Sys } {
+    let result = model_head(model, typo.session.millis(), if aborted { "aborted" } else { "error" })
+    result.put("errorMessage", error.clone())
+    if name == "models.classify" {
+        result.put("answers", typo.json.object())
+    } else {
+        result.put("output", no_items())
+    }
+    result
+}
 
-pub fn Request.prepare(name: str, args: typo.json.Value, providers: typo.catalog.ProviderRegistrations) -> typo.model_call.Request needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn model_head(model: typo.json.Value, timestamp: u64, stop_reason: str) -> typo.json.Value {
+    let result = typo.json.object()
+    result.put("api", model.at("api").value())
+    result.put("provider", model.at("provider").value())
+    result.put("model", model.at("id").value())
+    result.put("timestamp", timestamp)
+    result.put("stopReason", stop_reason.clone())
+    result
+}
+
+priv fn no_items() -> typo.json.Value {
+    let items: Vec<typo.json.Value> = []
+    typo.json.array(move items)
+}
+
+/// A value as `{}` prints it: a string as it is, anything else as JSON.
+priv fn shown(value: typo.json.Value) -> str { value.as_str() ?? value.dump() }
+
+pub fn Request.prepare(name: str, args: typo.json.Value, providers: typo.catalog.ProviderRegistrations) -> typo.model_call.Request needs { typo.Sys } fails { typo.Error } {
+    let classifier = match name {
+        "models.classify" => true
+        "models.generateImages" => false
+        _ => fail typo.Error.new("Unknown model operation \"$name\"")
+    }
+    let kind = if classifier { "classifier" } else { "image" }
+    let article = if classifier { "a" } else { "an" }
+    let hint = "List $kind models with models.getAvailableOfType(\"$kind\")."
+    let provider = args.idx(0).at("provider").as_str()
+    let id = args.idx(0).at("id").as_str()
+    let (provider, id) = match (provider, id) {
+        (.Some(provider), .Some(id)) => (provider.clone(), id.clone())
+        _ => fail typo.Error.new("$name() expects $article $kind model as its first argument. $hint")
+    }
+    let found = typo.catalog.script_models(kind, .Some(provider.clone()), .Some(id.clone()), false, providers)?
+    let model = match try found.pop() {
+        .Ok(model) => model
+        .Err(_) => fail typo.Error.new("Unknown $kind model \"$provider/$id\". $hint")
+    }
+    from_model(classifier, move model, args, providers.clone(), Option.None)?
+}
 
 /// The JS package SDK passes a fully resolved model and authentication.
 /// Code Mode resolves its model reference against the host catalog in prepare().
-pub fn Request.from_sdk_provider(name: str, args: typo.json.Value) -> typo.model_call.Request needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Request.from_sdk_provider(name: str, args: typo.json.Value) -> typo.model_call.Request needs { typo.Sys } fails { typo.Error } {
+    let model = args.idx(0).value()
+    let provider = match model.at("provider").as_str() {
+        .Some(provider) => provider
+        .None => fail typo.Error.new("Missing provider")
+    }
+    let key = args.idx(2).at("apiKey").as_str() ?? ""
+    if key.is_empty() && !model.at("api").is("llama-cpp-classify") {
+        fail typo.Error.new("No API key for provider: $provider")
+    }
+    let options = args.idx(2).value()
+    from_model(name == "models.classify", move model, args, typo.catalog.ProviderRegistrations.default(), .Some(move options))?
+}
 
-pub fn Request.reference(this: typo.model_call.Request) -> str { typo.todo() }
+priv fn from_model(classifier: bool, move model: typo.json.Value, args: typo.json.Value, move providers: typo.catalog.ProviderRegistrations, move sdk_options: Option<typo.json.Value>) -> typo.model_call.Request needs { typo.Sys } fails { typo.Error } {
+    let context = args.idx(1).value()
+    let body = if classifier {
+        typo.classifier.payload(model, context)?
+    } else {
+        typo.image_generation.payload(model, context)?
+    }
+    let options = args.idx(2).value()
+    Request {
+        model,
+        body,
+        classifier,
+        temperature: options.at("temperature").as_f64() ?? 1.0,
+        timeout_ms: options.at("timeoutMs").as_u64(),
+        retries: options.at("maxRetries").as_u32() ?? (if classifier { 2u32 } else { 0u32 }),
+        max_retry_delay: options.at("maxRetryDelayMs").as_u64() ?? 60000,
+        providers,
+        sdk_options,
+    }
+}
 
-pub fn Request.execute(this: typo.model_call.Request, cancel: typo.provider.Cancellation, move hooks: Option<typo.extensions.ModelHooks>) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Request.reference(this: typo.model_call.Request) -> str {
+    "${shown(this.model.at("provider").value())}/${shown(this.model.at("id").value())}"
+}
+
+pub fn Request.execute(this: typo.model_call.Request, cancel: typo.provider.Cancellation, move hooks: Option<typo.extensions.ModelHooks>) -> typo.json.Value needs { typo.Sys } {
+    let result = model_head(this.model, typo.session.millis(), "stop")
+    if this.classifier {
+        result.put("answers", typo.json.object())
+    } else {
+        result.put("output", no_items())
+    }
+    try {
+        run_request(this, mut result, cancel, move hooks)?
+    } catch {
+        typo.Error { message, kind } => {
+            result.put("stopReason", if cancel.aborted() { "aborted" } else { "error" })
+            result.put("errorMessage", message)
+        }
+    }
+    result
+}
+
+priv fn run_request(this: typo.model_call.Request, mut result: typo.json.Value, cancel: typo.provider.Cancellation, move hooks: Option<typo.extensions.ModelHooks>) needs { typo.Sys } fails { typo.Error } {
+    let connection = match this.sdk_options {
+        .Some(options) => typo.connection.Connection.sdk_model(this.model, this.providers, options)?
+        .None => typo.connection.Connection.catalog_model(this.model, this.providers)?
+    }
+    if this.timeout_ms is .Some(ms) { connection.http_timeouts.provider = .Some(ms) }
+    let hooked: Option<typo.extensions.ModelHooks> = match move hooks {
+        .Some(h) => if h.has_any() { .Some(move h) } else { .None }
+        .None => .None
+    }
+    if this.model.at("api").is("llama-cpp-classify") {
+        let base = trim_slashes(connection.url)
+        let root = if base.ends_with("/v1") { base[0..base.len() - 3].clone() } else { base.clone() }
+        let answers = typo.classifier.llama.classify(root, connection.model, this.body, this.temperature) { path, payload, observe =>
+            try llama_post(this, connection, hooked, "$root/$path", payload, observe, cancel)
+        }?
+        result.put("answers", move answers)
+        return
+    }
+    if hooked is .Some(hooks) {
+        let api: HookApi = if this.classifier {
+            if this.model.at("api").is("cloudflare-workers-ai-system-one") { .Cloudflare } else { .SystemOne }
+        } else {
+            .Image
+        }
+        if this.classifier && hooks.has_payload() {
+            // System One and Cloudflare call onPayload once before the
+            // retry loop. llama.cpp does it per completion request.
+            let payload = hook_payload(hooks, this.body, this.model, cancel)?
+            let response = hook_post_json(hooks, connection, connection.url, this.model, payload, api, cancel, this.retries, this.max_retry_delay, this.timeout_ms, false, true)?
+            typo.classifier.unpack(mut result, this.model, this.body, response)?
+            return
+        }
+        if this.classifier {
+            let response = hook_post_json(hooks, connection, connection.url, this.model, this.body, api, cancel, this.retries, this.max_retry_delay, this.timeout_ms, false, true)?
+            typo.classifier.unpack(mut result, this.model, this.body, response)?
+            return
+        }
+        let payload = if hooks.has_payload() {
+            hook_payload(hooks, this.body, this.model, cancel)?
+        } else {
+            this.body.clone()
+        }
+        let response = hook_post_json(hooks, connection, connection.url, this.model, payload, api, cancel, this.retries, this.max_retry_delay, this.timeout_ms, false, true)?
+        typo.image_generation.unpack(mut result, this.model, response)?
+        return
+    }
+    let response = post(connection, this.body, cancel)?
+    if this.classifier {
+        typo.classifier.unpack(mut result, this.model, this.body, response)?
+    } else {
+        typo.image_generation.unpack(mut result, this.model, response)?
+    }
+}
 
 @derive(Copy, Eq) pub enum HookApi {
     Image
@@ -31,12 +185,374 @@ pub fn Request.execute(this: typo.model_call.Request, cancel: typo.provider.Canc
     Llama
 }
 
-pub fn hook_error(move error: typo.extensions.HookError) -> typo.Error needs { typo.Sys } { typo.todo() }
+priv fn llama_post(this: typo.model_call.Request, connection: typo.connection.Connection, hooked: Option<typo.extensions.ModelHooks>, url: str, payload: typo.json.Value, observe: bool, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    match hooked {
+        .Some(hooks) => hook_post_json(hooks, connection, url, this.model, payload, .Llama, cancel, this.retries, this.max_retry_delay, this.timeout_ms, observe, observe)?
+        .None => typo.provider.classifier_http.post(connection, url, payload, cancel, this.retries, this.max_retry_delay)?
+    }
+}
 
-pub fn hook_payload(hooks: typo.extensions.ModelHooks, payload: typo.json.Value, model: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn api_label(api: HookApi) -> str {
+    match api {
+        .Image => "Image API"
+        .SystemOne => "System One API"
+        .Cloudflare => "Cloudflare Workers AI"
+        .Llama => "llama.cpp"
+    }
+}
 
-pub fn chat(operation: typo.json.Value, providers: typo.catalog.ProviderRegistrations, mut events: typo.events.Events, move hooks: Option<typo.extensions.ModelHooks>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn timeout_message_of(api: HookApi, timeout_ms: u64) -> str {
+    match api {
+        .Image => "Request timed out."
+        _ => "Request timed out after ${timeout_ms}ms"
+    }
+}
+
+priv fn retry_message_of(api: HookApi, status: u16, body: str) -> str needs { typo.Sys } {
+    if api == HookApi.Image { return image_raw_error(status, body) }
+    "${api_label(api)} returned $status"
+}
+
+priv fn final_message_of(api: HookApi, status: u16, body: str) -> str needs { typo.Sys } {
+    if api == HookApi.Image { return image_error(status, body) }
+    let body = typo.provider.http_idle.trim_white_space(body)
+    let label = api_label(api)
+    if body.is_empty() {
+        "$label error ($status): $label returned $status"
+    } else {
+        "$label error ($status): $body"
+    }
+}
+
+/// The `error` object of a body, when it has a non-empty one.
+priv fn error_object(body: str) -> Option<typo.json.Value> {
+    match try typo.json.parse(body) {
+        .Ok(parsed) => {
+            let error = parsed.at("error").value()
+            if error.is_object() && !error.is_empty() { .Some(move error) } else { .None }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn image_error(status: u16, body: str) -> str needs { typo.Sys } {
+    if error_object(body) is .Some(error) { return "$status: ${error.dump()}" }
+    "$status status code (no body)"
+}
+
+priv fn image_raw_error(status: u16, body: str) -> str needs { typo.Sys } {
+    if error_object(body) is .Some(error) {
+        return match error.at("message").as_str() {
+            .Some(message) => "$status $message"
+            .None => "$status ${error.dump()}"
+        }
+    }
+    "$status status code (no body)"
+}
+
+pub fn hook_error(move error: typo.extensions.HookError) -> typo.Error needs { typo.Sys } {
+    match move error {
+        .Aborted => typo.Error.new("Request aborted")
+        .Timeout => typo.Error.new("Request timed out")
+        .Callback(message) => typo.Error.new(move message)
+        .Host(message) => typo.Error.new(move message)
+    }
+}
+
+pub fn hook_payload(hooks: typo.extensions.ModelHooks, payload: typo.json.Value, model: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    match try hooks.on_payload(payload, model, cancel) {
+        .Ok(value) => value
+        .Err(error) => fail hook_error(move error)
+    }
+}
+
+priv fn lower_ascii(text: str) -> str {
+    let out = std.bytes.of_str(text)
+    for b in mut out { b = std.text.ascii_lower(b) }
+    typo.rt.lossy(out)
+}
+
+priv fn fetch_headers(connection: typo.connection.Connection, body: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let headers = typo.json.object()
+    for header in connection.request_headers(body, Option.None)? {
+        match try header.find(":") {
+            .Ok(at) => {
+                let value = header[at + 1..header.len()].clone()
+                if value.is_empty() { continue }
+                let trimmed = typo.provider.http_idle.trim_white_space(value)
+                headers.put(lower_ascii(header[0..at]), trimmed.clone())
+            }
+            .Err(_) => if (try header.find(";")) is .Ok(at) {
+                headers.put(lower_ascii(header[0..at]), "")
+            }
+        }
+    }
+    headers
+}
+
+priv fn hook_post_json(hooks: typo.extensions.ModelHooks, connection: typo.connection.Connection, url: str, model: typo.json.Value, request: typo.json.Value, api: HookApi, cancel: typo.provider.Cancellation, retries: u32, max_retry_delay: u64, move timeout_ms: Option<u64>, transform_payload: bool, observe: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let request = if transform_payload {
+        hook_payload(hooks, request, model, cancel)?
+    } else {
+        request.clone()
+    }
+    let headers = fetch_headers(connection, request)?
+    let attempt: u32 = 0
+    while attempt <= retries {
+        let timeout_message = match timeout_ms {
+            .Some(ms) => timeout_message_of(api, ms)
+            .None => "Request timed out"
+        }
+        let timeout: Option<typo.rt.Duration> = match timeout_ms {
+            .Some(ms) => .Some(typo.rt.millis(ms))
+            .None => .None
+        }
+        let signal = api == HookApi.Image || timeout.is_some() || hooks.has_signal()
+        match try hooks.fetch(url, headers.clone(), typo.unicode.sanitized_dump(request), cancel, move timeout, signal) {
+            .Ok(response) => {
+                if response.status >= 200 && response.status < 300 {
+                    let parsed = typo.json.parse(response.body)?
+                    if observe && hooks.has_response() {
+                        match try hooks.on_response(response.status, response.headers, model, cancel) {
+                            .Ok(_) => {}
+                            .Err(error) => fail hook_error(move error)
+                        }
+                    }
+                    return parsed
+                }
+                let status = response.status
+                let retry = match response.headers.at("x-should-retry").as_str() ?? "" {
+                    "true" => true
+                    "false" => false
+                    _ => status == 408 || status == 409 || status == 429 || status >= 500
+                }
+                let delay = typo.provider.classifier_http.server_delay(response.headers)
+                let retry_message = retry_message_of(api, status, response.body)
+                if retry && attempt < retries && !cancel.aborted() {
+                    if delay is .Some(ms) && max_retry_delay > 0 && ms > max_retry_delay.to_f64() {
+                        let seconds = (ms / 1000.0).ceil().to_u64()
+                        let most = max_retry_delay / 1000 + (if max_retry_delay % 1000 > 0 { 1 } else { 0 })
+                        fail typo.Error.new("Server requested ${seconds}s retry delay (max: ${most}s). $retry_message")
+                    }
+                    let delay = (delay ?? default_retry_delay(attempt)).to_u64()
+                    cancel.begin_retry()
+                    if !cancel.wait_for_retry(delay) { fail typo.Error.new("Request aborted") }
+                    attempt += 1
+                    continue
+                }
+                if cancel.aborted() { fail typo.Error.new("Request aborted") }
+                fail typo.Error.new(final_message_of(api, status, response.body))
+            }
+            .Err(error) => match move error {
+                .Timeout => {
+                    if !(attempt < retries && !cancel.aborted()) { fail typo.Error.new(move timeout_message) }
+                    let delay = default_retry_delay(attempt).to_u64()
+                    cancel.begin_retry()
+                    if !cancel.wait_for_retry(delay) { fail typo.Error.new("Request aborted") }
+                }
+                .Callback(message) => {
+                    if api == HookApi.Image { fail typo.Error.new("Connection error.") }
+                    fail typo.Error.new(move message)
+                }
+                .Aborted => fail hook_error(typo.extensions.HookError.Aborted)
+                .Host(message) => fail typo.Error.new(move message)
+            }
+        }
+        attempt += 1
+    }
+    // "the final attempt returns its response"
+    assert false
+    typo.json.Value.Null
+}
+
+priv fn default_retry_delay(attempt: u32) -> f64 needs { typo.Sys } {
+    let random: u8 = match try std.sys.Random.bytes(1) {
+        .Ok(bytes) => bytes[0]
+        .Err(_) => 0
+    }
+    let base: u64 = 500 << std.num.min(attempt, 4u32).to_u64()
+    base.to_f64() * (1.0 - random.to_u64().to_f64() / 1020.0)
+}
+
+priv fn post(connection: typo.connection.Connection, body: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    typo.provider.post<typo.json.Value>(connection, body, Option.None, cancel) { move stdout =>
+        try parse_response(mut stdout)
+    }?
+}
+
+priv fn parse_response(mut stdout: typo.rt.Reader) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let response = typo.json.parse(typo.rt.utf8(stdout.rest()?)?)?
+    if response.at("error").at("message").as_str() is .Some(error) {
+        fail typo.Error.new(error.clone())
+    }
+    response
+}
+
+pub fn chat(operation: typo.json.Value, providers: typo.catalog.ProviderRegistrations, mut events: typo.events.Events, move hooks: Option<typo.extensions.ModelHooks>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let args = operation.at("args").value()
+    let model = args.idx(0).value()
+    let context = args.idx(1).value()
+    let options = args.idx(2).value()
+    let provider = match model.at("provider").as_str() {
+        .Some(provider) => provider
+        .None => fail typo.Error.new("Missing model provider")
+    }
+    let connection = if operation.at("sdkProvider").value() is .Bool(true) {
+        typo.connection.Connection.sdk_model(model, typo.catalog.ProviderRegistrations.default(), options)?
+    } else {
+        let registry = providers.clone()
+        if options.at("apiKey").as_str() is .Some(key) && !key.is_empty() {
+            registry.runtime_key = .Some((provider.clone(), key.clone()))
+        }
+        typo.connection.Connection.registry_chat_model(model, registry)?
+    }
+    connection.apply_operation_options(options)?
+    let simple = operation.at("name").is("models.streamSimple")
+    let anthropic_sdk = model.at("api").is("anthropic-messages") && connection.stream_host.is_none() && (operation.at("name").is("models.stream") || operation.at("name").is("models.streamSimple"))
+    let cap = std.num.max(model.at("maxTokens").as_u64() ?? 4096, 1)
+    let output_limit = if anthropic_sdk {
+        typo.anthropic.apply_sdk_options(mut connection, model, context, options, simple)
+    } else {
+        std.num.min(options.at("maxTokens").as_u64() ?? cap, cap)
+    }
+    let accepts_sampling_params = connection.stream_host.is_none() && (model.at("api").is("openai-completions") || model.at("api").is("openai-responses") || model.at("api").is("azure-openai-responses"))
+    if accepts_sampling_params && model.at("api").is("openai-responses") {
+        // A ChatGPT sign-in request omits the top-level temperature. Explicit
+        // samplingParams are merged after credential-specific defaults.
+        connection.sdk_temperature = options.at("temperature").as_f64()
+    } else if options.at("temperature").is_number() && (!accepts_sampling_params || !model.at("samplingParams").has_key("temperature")) {
+        set_sampling(mut connection.descriptor, "temperature", options.at("temperature").value())
+    }
+    if accepts_sampling_params {
+        for (field, value) in options.at("samplingParams").entries() {
+            set_sampling(mut connection.descriptor, field.clone(), value.to_owned())
+        }
+    }
+    if connection.stream_host.is_none() && model.at("api").is("mistral-conversations") {
+        for field in ["promptMode", "reasoningEffort"] {
+            if options.at(field).as_str() is .Some(value) && !value.is_empty() {
+                set_sampling(mut connection.descriptor, field, typo.json.Value.Str(value.clone()))
+            }
+        }
+    }
+    if anthropic_sdk && !simple {
+        // Raw Anthropic calls ignore `reasoning`; only `thinkingEnabled` and
+        // the explicit thinking controls reach the wire.
+    } else if options.at("reasoning").as_str() is .Some(level) {
+        connection.thinking = if model.at("api").is("bedrock-converse-stream") {
+            // The Bedrock SDK maps the caller's effort using the physical model.
+            match level {
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => level.clone()
+                _ => "off"
+            }
+        } else {
+            typo.thinking.clamp(model, level)
+        }
+    } else if simple && model.at("api").is("anthropic-messages") && connection.stream_host.is_none() {
+        // The Anthropic simple API explicitly disables thinking when reasoning is omitted.
+        connection.thinking = "off"
+    }
+    if options.at("transport").as_str() is .Some(transport) { connection.transport = transport.clone() }
+    if options.at("timeoutMs").as_u64() is .Some(timeout) {
+        connection.http_timeouts.provider = .Some(timeout)
+    } else if connection.stream_host.is_none() && model.at("api").is("mistral-conversations") {
+        connection.http_timeouts.provider = .Some(60_000)
+    }
+    let transcript = context.at("messages").value()
+    if !transcript.is_array() { fail typo.Error.new("Expected transcript messages") }
+    let (wired, tools) = typo.provider.wire_context(transcript, model)?
+    let messages = if connection.stream_host.is_some() || model.at("api").is("pi-messages") { move transcript } else { move wired }
+    let draft = typo.json.object()
+    draft.put("role", "assistant")
+    draft.put("content", typo.json.Value.Null)
+    let reply = typo.session_message.encode(draft, connection, typo.session.millis(), Option.None, Option.None)?
+    let stream = typo.stream.Stream.default()
+    let start = typo.provider.MessageStart.new(reply) { message, sink => try publish_start(message, sink) }
+    let request_metadata: Option<typo.json.Value> = if options.at("requestMetadata").is_object() { .Some(options.at("requestMetadata").value()) } else { .None }
+    let cache_retention: Option<str> = match options.at("cacheRetention").as_str() {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value.clone()) }
+        .None => .None
+    }
+    let request = typo.provider.RequestOptions {
+        observer: .None,
+        message_start: .Some(start.clone()),
+        output_limit,
+        block_images: false,
+        cache_retention,
+        cache_session: options.at("sessionId").as_str(),
+        sdk_hooks: move hooks,
+        request_metadata,
+    }
+    let result: Result<(typo.json.Value, str), typo.Error> = try typo.provider.complete(connection, messages, tools, request, mut stream, events)
+    let aborted = events.cancel.aborted()
+    let result: Result<(typo.json.Value, str), typo.Error> = match move result {
+        .Ok(done) => .Ok(move done)
+        .Err(error) => if aborted { .Err(typo.Error.new(aborted_error_message(model.at("api").value(), start.emitted()))) } else { .Err(move error) }
+    }
+    finish_chat_reply(move stream, mut reply, model, connection.thinking, move result, aborted)
+    reply
+}
+
+priv fn set_sampling(mut descriptor: typo.json.Value, field: str, move value: typo.json.Value) {
+    if !descriptor.at("samplingParams").is_object() { descriptor.put("samplingParams", typo.json.object()) }
+    descriptor.edit("samplingParams") { mut params => params.put(field, value.clone()) }
+}
+
+priv fn publish_start(message: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let event = typo.json.object()
+    event.put("type", "start")
+    event.put("partial", message.clone())
+    sink.update(move event)?
+}
 
 /// Finalize the assistant message returned by SDK chat operations.
-pub fn finish_chat_reply(move stream: typo.stream.Stream, mut reply: typo.json.Value, descriptor: typo.json.Value, thinking: str, move result: Result<(typo.json.Value, str), typo.Error>, aborted: bool) needs { typo.Sys } { typo.todo() }
+pub fn finish_chat_reply(move stream: typo.stream.Stream, mut reply: typo.json.Value, descriptor: typo.json.Value, thinking: str, move result: Result<(typo.json.Value, str), typo.Error>, aborted: bool) needs { typo.Sys } {
+    let discard_partial = stream.discards_partial_on_failure(descriptor)
+    stream.finish_message(mut reply, descriptor)
+    match move result {
+        .Ok(done) => {
+            let stop = match done.1 {
+                "stop" | "end" => "stop"
+                "length" => "length"
+                "function_call" | "tool_calls" => "toolUse"
+                _ => "error"
+            }
+            reply.put("stopReason", stop)
+        }
+        .Err(error) => {
+            reply.put("stopReason", if aborted { "aborted" } else { "error" })
+            reply.put("errorMessage", error.message.clone())
+        }
+    }
+    if discard_partial && (reply.at("stopReason").is("aborted") || reply.at("stopReason").is("error")) {
+        reply.put("content", no_items())
+    }
+    reply.put("thinkingLevel", thinking.clone())
+}
 
+/// Match the abort diagnostics official Pi exposes for each streaming transport.
+priv fn aborted_error_message(api: typo.json.Value, response_started: bool) -> str {
+    match api.as_str() ?? "" {
+        // Codex reports the same message whether the request was rejected
+        // before connecting or the WebSocket/SSE stream was interrupted.
+        "openai-codex-responses" => "Request was aborted"
+        // Mistral's SDK produces the DOMException wording even for a
+        // pre-aborted signal.
+        "mistral-conversations" => "The operation was aborted."
+        other => if !response_started {
+            "Request aborted"
+        } else {
+            match other {
+                "google-generative-ai" | "google-vertex" | "anthropic-messages" => "The operation was aborted."
+                "openai-responses" | "azure-openai-responses" => "OpenAI Responses stream ended before a terminal response event"
+                _ => "Request was aborted"
+            }
+        }
+    }
+}
+
+priv fn trim_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end]
+}

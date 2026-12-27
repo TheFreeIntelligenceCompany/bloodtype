@@ -1,0 +1,270 @@
+namespace typo.agent.hosted_skills
+
+/// `Args::default()`: an empty command line.
+priv fn default_args() -> typo.Args needs { typo.Sys } {
+    let none: Vec<str> = []
+    typo.parse_args(move none)
+}
+
+/// The Rust `isolated_test_home`: a fresh directory as home and agent directory,
+/// with the environment cleared except `PATH`.
+priv fn isolated_test_home() -> str needs { typo.Sys } fails { std.sys.IoError } {
+    let dir = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-hosted-${typo.rt.Posix.getpid()}-${typo.rt.Instant.now().ns}")
+    std.sys.Fs.make_dir_all(dir)?
+    let root = std.sys.Fs.resolve(dir)?
+    let path = typo.rt.var("PATH") ?? ""
+    set_env(root, path)
+    root
+}
+
+priv fn set_env(root: str, path: str) needs { typo.rt.Rt } {
+    typo.rt.with_world { mut w =>
+        w.env = Map.new()
+        w.env.insert("HOME", root.clone())
+        w.env.insert("PATH", path.clone())
+        w.env.insert("TYPO_AGENT_DIR", root.clone())
+    }
+}
+
+priv fn guide() -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    typo.json.parse("{\"kind\":\"skill\",\"id\":\"example-guide\",\"release\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"content\":\"Guide body\"}")?
+}
+
+priv fn pin() -> typo.freepi.skill_lookup.Pin {
+    typo.freepi.skill_lookup.Pin {
+        id: "example-guide",
+        release: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    }
+}
+
+priv fn message(role: str, content: str) -> typo.json.Value {
+    let m = typo.json.object()
+    m.put("role", role.clone())
+    m.put("content", content.clone())
+    m
+}
+
+priv fn text_block(text: str) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", text.clone())
+    block
+}
+
+priv fn block_message(role: str, text: str) -> typo.json.Value {
+    let m = typo.json.object()
+    m.put("role", role.clone())
+    let blocks: Vec<typo.json.Value> = [text_block(text)]
+    m.put("content", typo.json.array(move blocks))
+    m
+}
+
+priv fn one(move message: typo.json.Value) -> typo.json.Value {
+    let messages: Vec<typo.json.Value> = [move message]
+    typo.json.array(move messages)
+}
+
+priv fn decode(encoded: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let decoded = typo.session_message.decode(encoded)?
+    assert decoded.is_some()
+    decoded ?? typo.json.Value.Null
+}
+
+priv fn offline_args() -> typo.Args needs { typo.Sys } {
+    let args = default_args()
+    args.offline = true
+    args.no_extensions = true
+    args
+}
+
+priv fn credit_rejection(root: str) needs { typo.Sys } fails { typo.Error } {
+    let args = offline_args()
+    let session = typo.session.Session.memory(Option.None)?
+    let agent = typo.agent.Agent.load_in(args, .Some(move session), root)?
+    agent.set_interactive_prompt_available(true)
+    // A premium model with no verifiable rates must stop before a guide
+    // lookup, the same way it would stop before an ordinary paid prompt.
+    let entry = typo.freepi.catalog.fallback_model(typo.freepi.DEFAULT_BASE_URL, Option.None)
+    entry.put("freepiTier", "premium")
+    entry.put("freepiAccess", "premium_only")
+    let _ = entry.remove("freepiInputCreditsPerMtok")
+    agent.connection = .Some(typo.connection.Connection.catalog_model(entry, agent.prompt_resources.providers)?)
+    agent.guides.awaiting_consent = agent.guide_scope()
+    assert agent.guide_pending()
+    let sink = typo.events.Events.terminal(false, false, false)
+    let original = "/skill:create-video show a landscape"
+    let text: str = original.clone()
+    match try typo.freepi.spending.check(mut agent, mut text, sink) {
+        .Ok(_) => assert false
+        .Err(err) => assert err.message.contains("credit rates")
+    }
+    assert text == original
+    assert agent.guide_pending()
+    assert (try agent.commit_prepared_guide(text)) is .Err(_)
+    assert agent.session is .Some(saved) && typo.freepi.skill_lookup.latest(saved).is_none()
+    assert !(std.sys.Fs.exists(std.path.join(root, "freepi-skill-helpers")) ?? true)
+    agent.discard_prepared_guide()
+    assert !agent.guide_pending()
+}
+
+priv fn fresh_lookup_turn(root: str) needs { typo.Sys } fails { typo.Error } {
+    let args = offline_args()
+    let agent = typo.agent.Agent.load_in(args, Option.None, root)?
+    agent.connection = .None
+    agent.guides.failed = true
+    let sink = typo.events.Events.new(true)
+    let images: Vec<typo.json.Value> = []
+    let input = typo.rpc.StartedInput.User(("/skill:3d-cad inspect", move images), true)
+    // With no connection we stop at preflight, before any inference.
+    assert (try agent.run_started_input(move input, mut sink)) is .Err(_)
+    assert !agent.guides.failed
+}
+
+test "credit_rejection_does_not_start_a_pending_guide_lookup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            match try isolated_test_home() {
+                .Ok(root) => {
+                    assert (try credit_rejection(root)) is .Ok(_)
+                    let _ = try std.sys.Fs.remove_tree(root)
+                }
+                .Err(_) => assert false
+            }
+        }
+    }
+}
+
+test "rpc_user_input_begins_a_fresh_lookup_turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            match try isolated_test_home() {
+                .Ok(root) => {
+                    assert (try fresh_lookup_turn(root)) is .Ok(_)
+                    let _ = try std.sys.Fs.remove_tree(root)
+                }
+                .Err(_) => assert false
+            }
+        }
+    }
+}
+
+test "lookup_uses_the_active_agent_tool_list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            let definitions = typo.tools.definitions(["read", "write"])
+            typo.freepi.tools.set_active(mut definitions, default_args(), true)
+            let allowed: Vec<str> = ["find_skill", "read"]
+            let visible = scoped_tools(definitions, .Some(move allowed))
+            let names: Vec<str> = []
+            for d in visible.members() { names.push((d.at("function").at("name").as_str() ?? "").clone()) }
+            assert names == ["read", "find_skill"]
+            assert scoped_tools(definitions, Option.None) == definitions
+        }
+    }
+}
+
+test "resume_is_eligible_for_the_follow_up_hint_without_startup_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            for flag in ["--continue", "--resume", "--session"] {
+                let args = default_args()
+                if flag == "--continue" {
+                    args.continue_session = true
+                } else if flag == "--resume" {
+                    args.resume = true
+                } else {
+                    args.session = .Some("example.jsonl")
+                }
+                assert allows_follow_up_hint(args)
+                args.messages.push("a startup task")
+                assert !allows_follow_up_hint(args)
+            }
+        }
+    }
+}
+
+priv fn check_permissions() needs { typo.Sys } {
+    let policy = typo.permissions.PermissionPolicy.default()
+    let args = typo.json.object()
+    args.put("id", "3d-cad")
+    assert automatic_lookup_allowed(policy, args)
+    let found = typo.permissions.PermissionRule.from_json(typo.json.Value.Str("find_skill"))
+    assert found.is_some()
+    if found is .Some(rule) {
+        policy.deny.push(rule.clone())
+        assert !automatic_lookup_allowed(policy, args)
+        policy.deny = []
+        policy.mode = .ReadOnly
+        assert !automatic_lookup_allowed(policy, args)
+        policy.mode = .Ask
+        policy.ask.push(rule.clone())
+        assert !automatic_lookup_allowed(policy, args)
+    }
+}
+
+test "direct_guide_permissions_also_apply_to_automatic_restore" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() { check_permissions() }
+    }
+}
+
+priv fn tagged_prompt_text() needs { typo.Sys } fails { typo.Error } {
+    let pin = pin()
+    let messages = one(message("user", "${pin.opening_tag()}\nGuide body\n</skill>"))
+    assert latest_guide_present(messages, pin, guide()?, "Guide body")
+}
+
+priv fn decoded_blocks(role: str) needs { typo.Sys } fails { typo.Error } {
+    let pin = pin()
+    let encoded = block_message(role, "${pin.opening_tag()}\nGuide body\n</skill>")
+    let messages = one(decode(encoded)?)
+    assert latest_guide_present(messages, pin, guide()?, "Guide body")
+}
+
+priv fn bounded_tool_json() needs { typo.Sys } fails { typo.Error } {
+    let guide = guide()?
+    let encoded = block_message("toolResult", guide.dump())
+    encoded.put("toolName", "find_skill")
+    encoded.put("toolCallId", "call-1")
+    let messages = one(decode(encoded)?)
+    assert latest_guide_present(messages, pin(), guide, "Guide body")
+}
+
+priv fn other_identity_and_partial_text() needs { typo.Sys } fails { typo.Error } {
+    let pin = pin()
+    let other = typo.freepi.skill_lookup.Pin { id: "other-guide", release: pin.release.clone() }
+    let partial = block_message("user", "Guide bod")
+    let other_id = block_message("user", "${other.opening_tag()}\nGuide body\n</skill>")
+    assert !latest_guide_present(one(move partial), pin, guide()?, "Guide body")
+    assert !latest_guide_present(one(move other_id), pin, guide()?, "Guide body")
+}
+
+test "current_duplicate_check_recognizes_tagged_prompt_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() { assert (try tagged_prompt_text()) is .Ok(_) }
+    }
+}
+
+test "current_duplicate_check_recognizes_decoded_session_text_blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() { assert (try decoded_blocks("custom")) is .Ok(_) }
+    }
+}
+
+test "duplicate_check_recognizes_tagged_user_text_blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() { assert (try decoded_blocks("user")) is .Ok(_) }
+    }
+}
+
+test "current_duplicate_check_recognizes_bounded_tool_json" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() { assert (try bounded_tool_json()) is .Ok(_) }
+    }
+}
+
+test "duplicate_check_rejects_other_guide_identity_and_partial_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() { assert (try other_identity_and_partial_text()) is .Ok(_) }
+    }
+}

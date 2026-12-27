@@ -1,0 +1,315 @@
+namespace typo.tools
+
+priv fn new_cancel() -> typo.provider.Cancellation needs { typo.Sys } {
+    let request = typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }
+    typo.provider.Cancellation { v0: typo.world.CellProviderActiveRequest.new(move request), v1: typo.rt.Signal.new(), v2: .None }
+}
+
+/// `shell::Settings::default()` with a working directory.
+priv fn settings(cwd: str) -> typo.shell.Settings {
+    typo.shell.Settings { cwd: cwd.clone(), shell: .None, prefix: .None, tool_timeout: .None, shared_session: false, deny: [], session_env: [] }
+}
+
+priv fn temp_path(name: str) -> str needs { typo.Sys } {
+    std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "$name-${typo.rt.Posix.getpid()}-${typo.rt.Instant.now().ns}")
+}
+
+/// A new directory under the temporary folder, with links in its path resolved.
+priv fn temp_dir(name: str) -> str needs { typo.Sys } fails { std.sys.IoError } {
+    let dir = temp_path(name)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn put(path: str, text: str) needs { typo.Sys } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn path_args(path: str) -> typo.json.Value {
+    let args = typo.json.object()
+    args.put("path", path.clone())
+    args
+}
+
+priv fn write_args(path: str, content: str) -> typo.json.Value {
+    let args = path_args(path)
+    args.put("content", content.clone())
+    args
+}
+
+priv fn edit_args(path: str, old: str, new: str) -> typo.json.Value {
+    let edit = typo.json.object()
+    edit.put("oldText", old.clone())
+    edit.put("newText", new.clone())
+    let edits: Vec<typo.json.Value> = [move edit]
+    let args = path_args(path)
+    args.put("edits", typo.json.array(move edits))
+    args
+}
+
+priv fn pattern_args(pattern: str) -> typo.json.Value {
+    let args = typo.json.object()
+    args.put("pattern", pattern.clone())
+    args
+}
+
+priv fn run(name: str, move args: typo.json.Value, shell: typo.shell.Settings) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    execute(name, move args, new_cancel(), typo.json.Value.Null, false, shell)?
+}
+
+priv fn error_of(name: str, move args: typo.json.Value, shell: typo.shell.Settings) -> str needs { typo.Sys } {
+    match try run(name, move args, shell) {
+        .Ok(value) => "no error: ${value.dump()}"
+        .Err(error) => error.message.clone()
+    }
+}
+
+priv fn literal_names() needs { typo.Sys } fails { typo.Error, std.sys.IoError } {
+    let dir = temp_dir("typo-literal-path")?
+    std.sys.Fs.make_dir_all("$dir/My\u{a0}Folder")?
+    for name in ["Prix\u{a0}2025.txt", "Prix 2025.txt", "@notes", "notes", "Only plain.txt"] {
+        put("$dir/$name", name)?
+    }
+    for name in ["Prix\u{a0}2025.txt", "Prix 2025.txt", "@notes", "My\u{a0}Folder/new.txt"] {
+        assert resolve_path(dir, name)? == "$dir/$name"
+    }
+    // Not there as given: the mention mark and the pasted space are still read as before.
+    assert resolve_path(dir, "@Only\u{202f}plain.txt")? == "$dir/Only plain.txt"
+    std.sys.Fs.remove_tree(dir)?
+}
+
+priv fn spin_then_abort(cancel: typo.provider.Cancellation, micros: u64) needs { typo.Sys } {
+    let started = typo.rt.Instant.now().ns
+    while typo.rt.Instant.now().ns - started < micros * 1000 {}
+    cancel.abort()
+}
+
+priv fn cancelled_writes() needs { typo.Sys } fails { typo.Error, std.sys.IoError } {
+    let dir = temp_dir("typo-write-cancel")?
+    let shell = settings(dir)
+    for case in 0..600 {
+        let cancel = new_cancel()
+        let name = "$case"
+        scope {
+            // Cancel at a different moment each time.
+            let aborter = fork { spin_then_abort(cancel, case % 120) }
+            let _ = try execute("write", write_args(name, "all"), cancel, typo.json.Value.Null, false, shell)
+            std.tasks.Task.join_ok(move aborter)
+        }
+        if (try std.sys.Fs.read("$dir/$name")) is .Ok(left) {
+            assert left == std.bytes.of_str("all")
+        }
+    }
+    std.sys.Fs.remove_tree(dir)?
+}
+
+priv fn mkfifo(path: str) needs { typo.Sys } {
+    let c = typo.rt.Command.new("mkfifo")
+    c.args = [path.clone()]
+    assert (try c.status()) is .Ok(status) && status.success()
+}
+
+priv fn open_reader(path: str) -> typo.rt.File needs { typo.Sys } fails { std.os.Errno } {
+    typo.rt.File { fd: std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)? }
+}
+
+priv fn read_after_a_while(reader: typo.rt.File) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let _ = try std.tasks.sleep(std.time.millis(200))
+    reader.read_all()?.len()
+}
+
+priv fn pipe_nobody_reads() needs { typo.Sys } fails { typo.Error, std.sys.IoError, std.os.Errno } {
+    let dir = temp_dir("typo-write-pipe")?
+    let fifo = "$dir/stream"
+    mkfifo(fifo)
+    let shell = settings(dir)
+    let error = error_of("write", write_args("stream", "x"), shell)
+    assert error.contains("nothing is reading it")
+    // Far more than a pipe holds, so the write has to wait for the reader.
+    let reader = open_reader(fifo)?
+    std.os.fcntl_nonblocking(reader.fd, false)?
+    let big = std.text.repeat("a", 1 << 20)
+    let received: u64 = 0
+    scope {
+        let done = fork { error_of("write", write_args("stream", big), shell) }
+        let got: Result<u64, typo.Error> = try read_after_a_while(reader)
+        let result = std.tasks.Task.join_ok(move done)
+        received = got?
+        assert result.starts_with("no error: ")
+    }
+    reader.close()
+    std.sys.Fs.remove_tree(dir)?
+    assert received == big.len()
+}
+
+priv fn pipe_stream() needs { typo.Sys } fails { typo.Error, std.sys.IoError, std.os.Errno } {
+    let dir = temp_dir("pi-write-pipe")?
+    let fifo = "$dir/stream"
+    mkfifo(fifo)
+    let reader = open_reader(fifo)?
+    let shell = settings(dir)
+    let result: Result<typo.json.Value, typo.Error> = try run("write", write_args("stream", "test bytes"), shell)
+    let received = reader.read_all()?
+    reader.close()
+    std.sys.Fs.remove_tree(dir)?
+    match result {
+        .Ok(value) => assert value.at("content").idx(0).at("text").is("Successfully wrote to stream")
+        .Err(_) => assert false
+    }
+    assert received == std.bytes.of_str("test bytes")
+}
+
+priv fn file_errors() needs { typo.Sys } fails { typo.Error, std.sys.IoError } {
+    let dir = temp_dir("pi-file-errors")?
+    std.sys.Fs.make_dir_all("$dir/folder")?
+    put("$dir/file.txt", "contents")?
+    let shell = settings(dir)
+    let missing = error_of("read", path_args("absent.txt"), shell)
+    let directory = error_of("read", path_args("folder"), shell)
+    let edit = error_of("edit", edit_args("folder", "x", "y"), shell)
+    let write = error_of("write", write_args("folder", "x"), shell)
+    std.sys.Fs.remove_tree(dir)?
+    assert missing == "ENOENT: no such file or directory, access '$dir/absent.txt'"
+    assert directory == "EISDIR: illegal operation on a directory, read"
+    assert edit == directory
+    assert write == "EISDIR: illegal operation on a directory, open '$dir/folder'"
+}
+
+priv fn loop_and_long_names() needs { typo.Sys } fails { typo.Error, std.sys.IoError } {
+    let dir = temp_dir("pi-loop-errors")?
+    std.sys.Fs.symlink("loop.txt", "$dir/loop.txt")?
+    let shell = settings(dir)
+    let read = error_of("read", path_args("loop.txt"), shell)
+    let long = error_of("read", path_args(std.text.repeat("x", 300)), shell)
+    std.sys.Fs.remove_tree(dir)?
+    assert read == "ELOOP: too many symbolic links encountered, access '$dir/loop.txt'"
+    assert long.starts_with("ENAMETOOLONG: name too long, access '")
+}
+
+priv fn cancelled_parent() needs { typo.Sys } {
+    let parent = temp_path("pi-cancelled-write")
+    let path = "$parent/new.txt"
+    let cancel = new_cancel()
+    cancel.abort()
+    let args = write_args(path, "unused")
+    match try execute("write", move args, cancel, typo.json.Value.Null, false, settings("")) {
+        .Ok(_) => assert false
+        .Err(error) => assert error.message == "Operation aborted"
+    }
+    assert !(std.sys.Fs.exists(parent) ?? true)
+}
+
+priv fn missing_session_folder() needs { typo.Sys } fails { typo.Error, std.sys.IoError } {
+    let base = temp_dir("typo-gone")?
+    let work = "$base/work"
+    let other = "$base/other"
+    std.sys.Fs.make_dir_all(work)?
+    let shell = settings(work)
+    let _ = run("write", write_args("new/sub/a.txt", "a"), shell)?
+    std.sys.Fs.rename(work, "$base/moved")?
+    let inside = "$work/a.txt"
+    let calls: Vec<(str, typo.json.Value)> = [
+        ("write", write_args("a.txt", "a")),
+        ("write", write_args(inside, "a")),
+        ("read", path_args("a.txt")),
+        ("edit", edit_args("a.txt", "a", "b")),
+        ("ls", typo.json.object()),
+        ("find", pattern_args("*")),
+        ("grep", pattern_args("a")),
+    ]
+    for call in calls {
+        let error = error_of(call.0, call.1.clone(), shell)
+        assert error.starts_with("Working directory does not exist: ")
+        assert !(std.sys.Fs.exists(work) ?? true)
+    }
+    let elsewhere = "$other/b.txt"
+    let _ = run("write", write_args(elsewhere, "b"), shell)?
+    let _ = run("write", write_args("../other/c.txt", "c"), shell)?
+    assert std.sys.Fs.exists("$other/c.txt") ?? false
+    std.sys.Fs.remove_tree(base)?
+}
+
+test "a_name_that_exists_as_given_is_the_file_used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            try { literal_names()? } catch {
+                typo.Error { message, kind } => assert false
+                std.sys.IoError { kind, path } => assert false
+            }
+        }
+    }
+}
+
+test "a_cancelled_write_never_leaves_a_new_file_empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            try { cancelled_writes()? } catch {
+                typo.Error { message, kind } => assert false
+                std.sys.IoError { kind, path } => assert false
+            }
+        }
+    }
+}
+
+test "write_to_a_named_pipe_nobody_reads_fails_at_once_and_a_slow_reader_gets_it_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            try { pipe_nobody_reads()? } catch {
+                typo.Error { message, kind } => assert false
+                std.sys.IoError { kind, path } => assert false
+                std.os.Errno { code } => assert false
+            }
+        }
+    }
+}
+
+test "write_streams_to_a_named_pipe" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            try { pipe_stream()? } catch {
+                typo.Error { message, kind } => assert false
+                std.sys.IoError { kind, path } => assert false
+                std.os.Errno { code } => assert false
+            }
+        }
+    }
+}
+
+test "file_tool_failures_report_pi_operations_and_paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            try { file_errors()? } catch {
+                typo.Error { message, kind } => assert false
+                std.sys.IoError { kind, path } => assert false
+            }
+        }
+    }
+}
+
+test "symlink_loop_and_long_names_report_node_error_codes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            try { loop_and_long_names()? } catch {
+                typo.Error { message, kind } => assert false
+                std.sys.IoError { kind, path } => assert false
+            }
+        }
+    }
+}
+
+test "cancelled_write_does_not_create_its_parent_directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() { cancelled_parent() }
+    }
+}
+
+test "a_missing_session_folder_is_refused_and_not_recreated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } {
+        typo.rt.run_test() {
+            try { missing_session_folder()? } catch {
+                typo.Error { message, kind } => assert false
+                std.sys.IoError { kind, path } => assert false
+            }
+        }
+    }
+}
