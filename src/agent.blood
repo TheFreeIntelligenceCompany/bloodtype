@@ -127,6 +127,20 @@ priv fn NestedReply.update(this: typo.agent.NestedReply, move partial: typo.json
     }
 }
 
+/// Call this where Rust drops a reply that was not finished.
+priv fn NestedReply.dispose(move this: typo.agent.NestedReply) needs { typo.Sys } {
+    match move this {
+        .CodeMode(reply) => {
+            let r = move reply
+            r.dispose()
+        }
+        .Extension(reply) => {
+            let r = move reply
+            r.dispose()
+        }
+    }
+}
+
 /// The extension-side call id of an `ctx.executeTool()` call.
 priv fn NestedReply.call_id(this: typo.agent.NestedReply) -> Option<str> {
     match this {
@@ -4539,6 +4553,8 @@ priv struct ToolBatch {
     next_nested_index: u64
     sequential_nested: Option<u64>
     deferred_sequential: std.VecDeque<typo.agent.NestedToolRequest>
+    /// The reply of the nested call being dispatched, so that a failure there still answers it.
+    dispatching: Option<typo.agent.NestedReply>
     deferred_done: Map<u64, (Result<typo.json.Value, typo.Error>, bool)>
     deferred_messages: std.VecDeque<typo.agent.ParallelExtensionMessage>
     pending_entries: Vec<u64>
@@ -4556,6 +4572,15 @@ priv fn end_batch(mut batch: ToolBatch) needs { typo.Sys } {
         close_reply(move message)
     }
     while batch.deferred_messages.pop_front() is .Some(message) { close_reply(move message) }
+    // Answer unfinished nested calls before the joins: a worker may be waiting for one.
+    while batch.deferred_sequential.pop_front() is .Some(request) { drop_request(move request) }
+    for index in batch.nested.keys() {
+        if batch.nested.remove(index) is .Some(child) {
+            let typo.agent.ParallelNestedTool { reply, .. } = move child
+            reply.dispose()
+        }
+    }
+    if move std.mem.replace(mut batch.dispatching, Option.None) is .Some(reply) { reply.dispose() }
     loop {
         let .Ok(handle) = try batch.handles.pop() else { break }
         handle.join()
@@ -4563,7 +4588,20 @@ priv fn end_batch(mut batch: ToolBatch) needs { typo.Sys } {
 }
 
 priv fn close_reply(move message: typo.agent.ParallelExtensionMessage) needs { typo.Sys } {
-    if move message is .Action(_, _, reply) { reply.close() }
+    match move message {
+        .Action(_, _, reply) => reply.close()
+        .RunNested(request) => drop_request(move request)
+        _ => ()
+    }
+}
+
+priv fn drop_request(move request: typo.agent.NestedToolRequest) needs { typo.Sys } {
+    let typo.agent.NestedToolRequest { reply, .. } = move request
+    reply.dispose()
+}
+
+priv fn finish_dispatching(mut batch: ToolBatch, move result: Result<typo.json.Value, typo.Error>) needs { typo.Sys } {
+    if move std.mem.replace(mut batch.dispatching, Option.None) is .Some(reply) { reply.finish(move result) }
 }
 
 priv fn one(move value: typo.json.Value) -> Vec<typo.json.Value> {
@@ -4847,6 +4885,7 @@ pub fn Agent.parallel_tool_batch(mut this: typo.agent.Agent, calls: typo.json.Va
         next_nested_index,
         sequential_nested: Option.None,
         deferred_sequential: std.VecDeque.new(),
+        dispatching: Option.None,
         deferred_done: Map.new(),
         deferred_messages: std.VecDeque.new(),
         pending_entries: [],
@@ -5385,9 +5424,11 @@ priv fn Agent.batch_done(mut this: typo.agent.Agent, mut batch: ToolBatch, index
 
 priv fn Agent.run_nested(mut this: typo.agent.Agent, mut batch: ToolBatch, move request: typo.agent.NestedToolRequest, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
     let typo.agent.NestedToolRequest { parent_index, parent_id, function, id, args, cancel, running, started, holds_queue, record, reply } = move request
+    let from_extension = reply is .Extension(_)
+    batch.dispatching = .Some(move reply)
     let .Some(name) = function.at("name").as_str() else {
         this.nested.finish(id.as_str() ?? "", record, true, "Missing nested tool name", .None)
-        reply.finish(Result.Err(typo.Error.new("Missing nested tool name")))
+        finish_dispatching(mut batch, Result.Err(typo.Error.new("Missing nested tool name")))
         return
     }
     let name = name.clone()
@@ -5429,11 +5470,12 @@ priv fn Agent.run_nested(mut this: typo.agent.Agent, mut batch: ToolBatch, move 
     }
     if !known {
         let finished = try this.finish_nested_call(parent_id, name, id, record, Result.Err(typo.Error.new("Tool $name not found")), sink)
-        reply.finish(move finished)
+        finish_dispatching(mut batch, move finished)
         return
     }
     let sequential = is_extension && this.extensions.requires_sequential_tool_execution(name)
     if sequential && batch.sequential_nested.is_some() && !holds_queue {
+        let .Some(reply) = move std.mem.replace(mut batch.dispatching, Option.None) else { return }
         batch.deferred_sequential.push_back(NestedToolRequest { parent_index, parent_id: move parent_id, function: move function, id: move id, args: move args, cancel: move cancel, running: move running, started, holds_queue, record, reply: move reply })
         return
     }
@@ -5453,7 +5495,7 @@ priv fn Agent.run_nested(mut this: typo.agent.Agent, mut batch: ToolBatch, move 
     }
     if move immediate is .Some(outcome) {
         let finished = try this.finish_nested_call(parent_id, name, id, record, move outcome, sink)
-        reply.finish(move finished)
+        finish_dispatching(mut batch, move finished)
         return
     }
     let nested_shell = this.contextual_shell(this.selected()?)
@@ -5463,7 +5505,7 @@ priv fn Agent.run_nested(mut this: typo.agent.Agent, mut batch: ToolBatch, move 
             .Ok(found) => reservation = move found
             .Err(error) => {
                 let finished = try this.finish_nested_call(parent_id, name, id, record, Result.Err(error.clone()), sink)
-                reply.finish(move finished)
+                finish_dispatching(mut batch, move finished)
                 return
             }
         }
@@ -5472,15 +5514,16 @@ priv fn Agent.run_nested(mut this: typo.agent.Agent, mut batch: ToolBatch, move 
     // call's synchronous dispatch. Deliver it before the worker starts
     // so it stays ahead of sibling MCP progress, just as the nested
     // `tool_execution_start` does.
-    let report_shell_start = is_builtin && (name == "bash" || name == "powershell") && reply is .Extension(_)
+    let report_shell_start = is_builtin && (name == "bash" || name == "powershell") && from_extension
     if report_shell_start {
         let start = typo.json.object()
         start.put("content", typo.json.array(no_values()))
         this.emit_nested_update(parent_id, name, id, args, start.clone(), sink)?
-        reply.update(move start)
+        if batch.dispatching is .Some(reply) { reply.update(move start) }
     }
     let worker_id = id.clone()
     let worker_cancel = cancel.clone()
+    let .Some(reply) = move std.mem.replace(mut batch.dispatching, Option.None) else { return }
     batch.nested.insert(index, ParallelNestedTool {
         parent_id: move parent_id,
         name: name.clone(),
