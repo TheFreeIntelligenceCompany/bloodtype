@@ -2609,6 +2609,16 @@ pub fn SubagentManager.execute_wait_subagent(move this: typo.subagent.SubagentMa
     this.wait_subagent_until(args, cancel) { => false }?
 }
 
+/// The running child `target` names, if it runs.
+priv fn SubagentManager.running_child(this: typo.subagent.SubagentManager, target: str) -> Vec<typo.subagent.RunningChild> needs { typo.Sys } {
+    // Looked up first: `records` is taken before `running`, never while holding it.
+    let .Some(id) = this.resolve_record_id(target) else { return [] }
+    match this.running.with({ mut running => running.lookup(id) }) {
+        .Some(child) => [child.clone()]
+        .None => []
+    }
+}
+
 /// `called` ends the wait early, as when the user has typed a message.
 pub fn SubagentManager.wait_subagent_until(move this: typo.subagent.SubagentManager, args: typo.json.Value, cancel: typo.provider.Cancellation, called: () -> bool from { called }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
     let target: Option<str> = match args.at("subagent_id").as_str() {
@@ -2656,14 +2666,7 @@ pub fn SubagentManager.wait_subagent_until(move this: typo.subagent.SubagentMana
     } else if action == "wait" || action == "wait_all" {
         let deadline = typo.rt.Instant.now().plus(typo.rt.secs(timeout_secs))
         let waiters: Vec<typo.subagent.RunningChild> = if target is .Some(t) {
-            // Looked up first: `records` is taken before `running`, never while holding it.
-            match this.resolve_record_id(t) {
-                .Some(id) => match this.running.with({ mut running => running.lookup(id) }) {
-                    .Some(child) => [child.clone()]
-                    .None => []
-                }
-                .None => []
-            }
+            this.running_child(t)
         } else {
             this.running_children()
         }
@@ -3482,7 +3485,8 @@ pub fn SubagentManager.execute_one(this: typo.subagent.SubagentManager, args: ty
         deadline: rpc_abort_deadline(group_member, this.config.transport, timeout_secs),
     })))
 
-    let outcome = try this.run_child_sync(move spawn_spec, child_cancel, move running_child, on_update)
+    // Copies: Blood ends the life of `on_update` with a value that a closure here has captured.
+    let outcome = try this.run_child_sync(spawn_spec.clone(), child_cancel, running_child.clone(), on_update)
     stop_link.store(true)
     link_thread.join()
     match move outcome {
@@ -3846,13 +3850,13 @@ priv fn build_child_system_prompt(spec: typo.subagent.ChildLaunchSpec) -> str {
     prompt
 }
 
-pub fn SubagentManager.update_record_and_emit(this: typo.subagent.SubagentManager, id: str, move text_delta: Option<str>, mutate: (mut typo.subagent.SubagentRecord) -> () from { mutate }, on_update: (move typo.json.Value) -> () from { on_update }) needs { typo.Sys } {
+pub fn SubagentManager.update_record_and_emit(this: typo.subagent.SubagentManager, id: str, move text_delta: Option<str>, change: typo.subagent.RecordChange, on_update: (move typo.json.Value) -> () from { on_update }) needs { typo.Sys } {
     let details = this.records.with { mut records =>
         let out: Option<typo.json.Value> = .None
         for rec in mut records {
             if rec.id != id { continue }
             if rec.status.is_terminal() { break }
-            mutate(mut rec)
+            change.apply(mut rec)
             let last: Option<typo.rt.Instant> = .None
             let text = ""
             if std.mem.replace(mut rec.sent, .None) is .Some(sent) {
@@ -3882,29 +3886,89 @@ pub fn SubagentManager.update_record_and_emit(this: typo.subagent.SubagentManage
 // Transport C: Official External Subscription Harness (Claude, Codex, OpenCode, ACP)
 // -----------------------------------------------------------------------
 
-/// A tool call starts: it is the active one, and it joins the trace.
-priv fn start_tool(mut r: typo.subagent.SubagentRecord, name: str, summary: str) {
-    r.active_tool = .Some(if summary.is_empty() { name.clone() } else { "$name $summary" })
-    r.tool_calls.push(SubagentToolTrace { name: name.clone(), summary: summary.clone(), status: "running", duration_ms: .None })
+/// One change to a child's record. Plain data: a closure over an event's own values, handed on
+/// beside `on_update`, would end the life of `on_update` with those values.
+pub enum RecordChange {
+    Pid(u32)
+    Model(str)
+    ActiveTool(str)
+    /// Starts a new line in the transcript.
+    NewLine
+    Text(str)
+    Diagnostic(str)
+    Thinking
+    /// Streamed text and its characters.
+    Streamed(str, u64)
+    /// Streamed reasoning: its characters, and whether they are only blanks.
+    StreamedThought(u64, bool)
+    StreamedCall(u64)
+    /// A tool call starts: it is the active one, and it joins the trace.
+    StartTool(str, str)
+    /// A tool call ends: its name, whether an empty name matches the latest running call,
+    /// whether it failed, and how long it took.
+    EndTool(str, bool, bool, Option<u64>)
+    AddUsage(u64, u64, u64, f64)
+    Cost(f64)
+    /// The usage of a finished answer.
+    Answered(typo.json.Value)
 }
 
-/// A tool call ends. An empty `name` matches the latest running call.
-priv fn end_tool(mut r: typo.subagent.SubagentRecord, name: str, any_name: bool, is_error: bool, move duration_ms: Option<u64>) {
-    r.active_tool = .None
-    let i = r.tool_calls.len()
-    while i > 0 {
-        i -= 1
-        if r.tool_calls[i].status == "running" && ((any_name && name.is_empty()) || r.tool_calls[i].name == name) {
-            r.tool_calls[i].status = if is_error { "error" } else { "ok" }
-            r.tool_calls[i].duration_ms = duration_ms
-            break
+priv fn RecordChange.apply(this: typo.subagent.RecordChange, mut r: typo.subagent.SubagentRecord) needs { typo.Sys } {
+    let active = r.active_tool.clone() ?? ""
+    match this {
+        .Pid(pid) => r.pid = .Some(pid)
+        .Model(model) => r.model = model.clone()
+        .ActiveTool(tool) => r.active_tool = .Some(tool.clone())
+        .NewLine => new_line(mut r)
+        .Text(text) => r.transcript.push(text)
+        .Diagnostic(msg) => {
+            new_line(mut r)
+            r.transcript.push("[diagnostic: $msg]\n")
+        }
+        .Thinking => if r.active_tool.is_none() { r.active_tool = .Some("thinking") }
+        .Streamed(text, added) => {
+            r.transcript.push(text)
+            r.stream_chars = std.u64.saturating_add(r.stream_chars, added)
+            if active == "thinking" { r.active_tool = .None }
+        }
+        .StreamedThought(added, blank) => {
+            r.stream_chars = std.u64.saturating_add(r.stream_chars, added)
+            if (r.active_tool.is_none() || active == "preparing tool") && !blank { r.active_tool = .Some("thinking") }
+        }
+        .StreamedCall(added) => {
+            r.stream_chars = std.u64.saturating_add(r.stream_chars, added)
+            if r.active_tool.is_none() || active == "thinking" { r.active_tool = .Some("preparing tool") }
+        }
+        .StartTool(name, summary) => {
+            r.active_tool = .Some(if summary.is_empty() { name.clone() } else { "$name $summary" })
+            r.tool_calls.push(SubagentToolTrace { name: name.clone(), summary: summary.clone(), status: "running", duration_ms: .None })
+        }
+        .EndTool(name, any_name, is_error, duration_ms) => {
+            r.active_tool = .None
+            let i = r.tool_calls.len()
+            while i > 0 {
+                i -= 1
+                if r.tool_calls[i].status == "running" && ((any_name && name.is_empty()) || r.tool_calls[i].name == name) {
+                    r.tool_calls[i].status = if is_error { "error" } else { "ok" }
+                    r.tool_calls[i].duration_ms = duration_ms
+                    break
+                }
+            }
+        }
+        .AddUsage(input, output, total, cost) => {
+            r.usage.input_tokens += input
+            r.usage.output_tokens += output
+            r.usage.total_tokens += total
+            r.usage.cost = r.usage.cost + cost
+        }
+        .Cost(cost) => r.usage.cost = cost
+        .Answered(usage) => {
+            r.usage.add_from_value(usage)
+            r.stream_chars = 0
         }
     }
 }
 
-priv fn set_active_tool(mut r: typo.subagent.SubagentRecord, move tool: str) { r.active_tool = .Some(move tool) }
-
-/// Starts a new line in the transcript.
 priv fn new_line(mut r: typo.subagent.SubagentRecord) {
     if !r.transcript.is_empty() && !r.transcript.ends_with("\n") { r.transcript.push("\n") }
 }
@@ -3954,35 +4018,27 @@ priv fn drive_harness(move run: typo.subagent.HarnessRun) needs { typo.Sys } {
     let outcome = try typo.harness.run_harness(harness_spec, context, cancel,
     { pid =>
         running_child.pid.set(.Some(pid))
-        manager.update_record_and_emit(spec.id, .None, { mut r => r.pid = .Some(pid) }) { move d => publish(updates, move d) }
+        manager.update_record_and_emit(spec.id, .None, .Pid(pid)) { move d => publish(updates, move d) }
     },
     { move ev =>
         match move ev {
-            .ResolvedModel(model) => manager.update_record_and_emit(spec.id, .None, { mut r => r.model = model.clone() }) { move d => publish(updates, move d) }
-            .TextDelta(delta) => manager.update_record_and_emit(spec.id, .Some(delta.clone()), { mut r => r.transcript.push(delta) }) { move d => publish(updates, move d) }
-            .ThinkingDelta => manager.update_record_and_emit(spec.id, .None, { mut r => if r.active_tool.is_none() { r.active_tool = .Some("thinking") } }) { move d => publish(updates, move d) }
+            .ResolvedModel(model) => manager.update_record_and_emit(spec.id, .None, .Model(model.clone())) { move d => publish(updates, move d) }
+            .TextDelta(delta) => manager.update_record_and_emit(spec.id, .Some(delta.clone()), .Text(delta.clone())) { move d => publish(updates, move d) }
+            .ThinkingDelta => manager.update_record_and_emit(spec.id, .None, .Thinking) { move d => publish(updates, move d) }
             .ToolStart { call_id, name, summary } => {
                 if !call_id.is_empty() { tool_starts.insert(call_id.clone(), typo.rt.Instant.now()) }
-                manager.update_record_and_emit(spec.id, .None, { mut r => start_tool(mut r, name, summary) }) { move d => publish(updates, move d) }
+                manager.update_record_and_emit(spec.id, .None, .StartTool(name.clone(), summary.clone())) { move d => publish(updates, move d) }
             }
             .ToolEnd { call_id, name, is_error } => {
                 let dur: Option<u64> = .None
                 if !call_id.is_empty() {
                     if tool_starts.remove(call_id) is .Some(t) { dur = .Some(t.elapsed().as_millis()) }
                 }
-                manager.update_record_and_emit(spec.id, .None, { mut r => end_tool(mut r, name, true, is_error, dur) }) { move d => publish(updates, move d) }
+                manager.update_record_and_emit(spec.id, .None, .EndTool(name.clone(), true, is_error, dur)) { move d => publish(updates, move d) }
             }
-            .Usage { input, output, total, cost } => manager.update_record_and_emit(spec.id, .None, { mut r =>
-                r.usage.input_tokens += input
-                r.usage.output_tokens += output
-                r.usage.total_tokens += total
-                r.usage.cost = r.usage.cost + cost
-            }) { move d => publish(updates, move d) }
-            .SessionCost(cost) => manager.update_record_and_emit(spec.id, .None, { mut r => r.usage.cost = cost }) { move d => publish(updates, move d) }
-            .Diagnostic(msg) => manager.update_record_and_emit(spec.id, .None, { mut r =>
-                new_line(mut r)
-                r.transcript.push("[diagnostic: $msg]\n")
-            }) { move d => publish(updates, move d) }
+            .Usage { input, output, total, cost } => manager.update_record_and_emit(spec.id, .None, .AddUsage(input, output, total, cost)) { move d => publish(updates, move d) }
+            .SessionCost(cost) => manager.update_record_and_emit(spec.id, .None, .Cost(cost)) { move d => publish(updates, move d) }
+            .Diagnostic(msg) => manager.update_record_and_emit(spec.id, .None, .Diagnostic(msg.clone())) { move d => publish(updates, move d) }
         }
     },
     { tool_name, args =>
@@ -3992,11 +4048,11 @@ priv fn drive_harness(move run: typo.subagent.HarnessRun) needs { typo.Sys } {
         } else if !spec.policy.can_ask || cancel.aborted() {
             false
         } else {
-            manager.update_record_and_emit(spec.id, .None, { mut r => set_active_tool(mut r, "waiting for your approval: $tool") }) { move d => publish(updates, move d) }
+            manager.update_record_and_emit(spec.id, .None, .ActiveTool("waiting for your approval: $tool")) { move d => publish(updates, move d) }
             asking.store(true)
             let choice = try typo.permissions.prompt_child_approval(typo.interactive.strip_ansi_and_controls(spec.shown_name(), false), spec.cwd, tool, args, "") { => cancel.aborted() }
             asking.store(false)
-            manager.update_record_and_emit(spec.id, .None, { mut r => set_active_tool(mut r, tool.clone()) }) { move d => publish(updates, move d) }
+            manager.update_record_and_emit(spec.id, .None, .ActiveTool(tool.clone())) { move d => publish(updates, move d) }
             match choice {
                 .Ok(c) => {
                     if c == .AllowSession {
@@ -4227,6 +4283,14 @@ priv fn SubagentManager.rpc_command(this: typo.subagent.SubagentManager, spec: t
     cmd
 }
 
+/// Writes to a child's stdin, if it is still open.
+priv fn send_line(stdin: typo.world.CellOptionTypoRtFile, text: str) needs { typo.Sys } fails { typo.Error } {
+    let sent: Result<(), typo.Error> = stdin.with { mut guard =>
+        if guard is .Some(input) { try input.write_str(text) } else { .Ok(()) }
+    }
+    if sent is .Err(error) { fail error.clone() }
+}
+
 priv fn set_env(mut cmd: typo.rt.Command, name: str, value: str) { cmd.env.push((name.clone(), .Some(value.clone()))) }
 priv fn remove_env(mut cmd: typo.rt.Command, name: str) { cmd.env.push((name.clone(), .None)) }
 
@@ -4248,7 +4312,7 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
     let child = cmd.spawn()?
     let pid = child.pid.to_u32()
     running_child.pid.set(.Some(pid))
-    this.update_record_and_emit(spec.id, .None, { mut r => r.pid = .Some(pid) }, on_update)
+    this.update_record_and_emit(spec.id, .None, .Pid(pid), on_update)
 
     let stdin_cell = typo.world.CellOptionTypoRtFile.new(child.stdin)
     child.stdin = .None
@@ -4272,10 +4336,7 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
     prompt_cmd.put("id", "subagent-task")
     prompt_cmd.put("message", spec.task.clone())
     let prompt = "${prompt_cmd.dump()}\n"
-    let sent: Result<(), typo.Error> = stdin_cell.with { mut guard =>
-        if guard is .Some(input) { try input.write_str(prompt) } else { .Ok(()) }
-    }
-    if sent is .Err(error) { fail error.clone() }
+    send_line(stdin_cell, prompt)?
 
     // Companion watchdog for timeout & cancellation reaping.
     // Waiting for the user or for a free request slot does not use up the agent's time.
@@ -4338,7 +4399,7 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
             "permission_request" => {
                 let tool = event.at("toolName").as_str() ?? "tool"
                 let who = spec.shown_name()
-                this.update_record_and_emit(spec.id, .None, { mut r => set_active_tool(mut r, "waiting for your approval: $tool") }, on_update)
+                this.update_record_and_emit(spec.id, .None, .ActiveTool("waiting for your approval: $tool"), on_update)
                 asking.store(true)
                 let choice: typo.permissions.PromptChoice = .Deny
                 if spec.policy.can_ask && !cancel.aborted() {
@@ -4346,18 +4407,18 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
                     if answered is .Ok(c) { choice = c }
                 }
                 asking.store(false)
-                this.update_record_and_emit(spec.id, .None, { mut r => set_active_tool(mut r, tool.clone()) }, on_update)
+                this.update_record_and_emit(spec.id, .None, .ActiveTool(tool.clone()), on_update)
                 let reply = typo.json.object()
                 reply.put("type", "permission_response")
                 reply.put("id", event.at("id").value())
                 reply.put("choice", typo.subagent.ask.choice_word(choice))
                 // A child that is gone needs no answer.
-                stdin_cell.with { mut guard => if guard is .Some(input) { let _ = try input.write_str("${reply.dump()}\n") } }
+                let _ = try send_line(stdin_cell, "${reply.dump()}\n")
             }
             // The child took a message in: `/tasks` shows it as read.
             "agent_message" => this.note_read(event)
             "message_start" => if event.at("message").at("role").is("assistant") {
-                this.update_record_and_emit(spec.id, .None, { mut r => new_line(mut r) }, on_update)
+                this.update_record_and_emit(spec.id, .None, .NewLine, on_update)
             }
             "response" => if event.at("success").as_bool() is .Some(false) {
                 turn_error = .Some(event.at("error").as_str() ?? "subagent RPC error")
@@ -4368,23 +4429,9 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
                 if delta_ev.at("delta").as_str() is .Some(delta) {
                     let added = char_count(delta)
                     match delta_ev.at("type").as_str() ?? "" {
-                        "text_delta" => this.update_record_and_emit(spec.id, .Some(delta.clone()), { mut r =>
-                            r.transcript.push(delta)
-                            r.stream_chars = std.u64.saturating_add(r.stream_chars, added)
-                            if r.active_tool is .Some(t) && t == "thinking" { r.active_tool = .None }
-                        }, on_update)
-                        "thinking_delta" => this.update_record_and_emit(spec.id, .Some(""), { mut r =>
-                            r.stream_chars = std.u64.saturating_add(r.stream_chars, added)
-                            if (r.active_tool.is_none() || (r.active_tool is .Some(t) && t == "preparing tool")) && !typo.text.trim(delta).is_empty() {
-                                r.active_tool = .Some("thinking")
-                            }
-                        }, on_update)
-                        "toolcall_delta" => this.update_record_and_emit(spec.id, .Some(""), { mut r =>
-                            r.stream_chars = std.u64.saturating_add(r.stream_chars, added)
-                            if r.active_tool.is_none() || (r.active_tool is .Some(t) && t == "thinking") {
-                                r.active_tool = .Some("preparing tool")
-                            }
-                        }, on_update)
+                        "text_delta" => this.update_record_and_emit(spec.id, .Some(delta.clone()), .Streamed(delta.clone(), added), on_update)
+                        "thinking_delta" => this.update_record_and_emit(spec.id, .Some(""), .StreamedThought(added, typo.text.trim(delta).is_empty()), on_update)
+                        "toolcall_delta" => this.update_record_and_emit(spec.id, .Some(""), .StreamedCall(added), on_update)
                         _ => {}
                     }
                 }
@@ -4394,7 +4441,7 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
                 let call_id = event.at("toolCallId").as_str() ?? ""
                 let summary = summarize_tool_args(tname, event.at("args").value())
                 tool_starts.insert(move call_id, typo.rt.Instant.now())
-                this.update_record_and_emit(spec.id, .None, { mut r => start_tool(mut r, tname, summary) }, on_update)
+                this.update_record_and_emit(spec.id, .None, .StartTool(tname.clone(), summary.clone()), on_update)
             }
             "tool_execution_end" => {
                 typo.subagent.group.observe_plan(spec.plan, event)
@@ -4403,7 +4450,7 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
                 let is_err = event.at("isError").as_bool() ?? false
                 let dur: Option<u64> = .None
                 if tool_starts.remove(call_id) is .Some(t) { dur = .Some(t.elapsed().as_millis()) }
-                this.update_record_and_emit(spec.id, .None, { mut r => end_tool(mut r, tname, false, is_err, dur) }, on_update)
+                this.update_record_and_emit(spec.id, .None, .EndTool(tname.clone(), false, is_err, dur), on_update)
             }
             "message_end" => if event.at("message").at("role").is("assistant") {
                 let msg = event.at("message").value()
@@ -4412,10 +4459,7 @@ priv fn SubagentManager.run_child_local_rpc(this: typo.subagent.SubagentManager,
                 let text = extract_assistant_text(msg)
                 if !text.is_empty() { final_text = move text }
                 let usage = msg.at("usage").value()
-                this.update_record_and_emit(spec.id, .None, { mut r =>
-                    r.usage.add_from_value(usage)
-                    r.stream_chars = 0
-                }, on_update)
+                this.update_record_and_emit(spec.id, .None, .Answered(usage.clone()), on_update)
                 // Agents side by side share what is left: together they may not go past it.
                 if wanted_tool && (try this.spend_left()).is_err() {
                     over_limit = true
@@ -4603,13 +4647,13 @@ priv fn SubagentManager.run_child_in_process(this: typo.subagent.SubagentManager
     while events.recv() is .Some(event) {
         match event.at("type").as_str() ?? "" {
             "message_start" => if event.at("message").at("role").is("assistant") {
-                this.update_record_and_emit(spec.id, .None, { mut r => new_line(mut r) }, on_update)
+                this.update_record_and_emit(spec.id, .None, .NewLine, on_update)
             }
             "message_update" => {
                 let delta_ev = event.at("assistantMessageEvent").value()
                 if delta_ev.at("type").is("text_delta") {
                     if delta_ev.at("delta").as_str() is .Some(delta) {
-                        this.update_record_and_emit(spec.id, .Some(delta.clone()), { mut r => r.transcript.push(delta) }, on_update)
+                        this.update_record_and_emit(spec.id, .Some(delta.clone()), .Text(delta.clone()), on_update)
                     }
                 }
             }
@@ -4618,7 +4662,7 @@ priv fn SubagentManager.run_child_in_process(this: typo.subagent.SubagentManager
                 let call_id = event.at("toolCallId").as_str() ?? ""
                 let summary = summarize_tool_args(tname, event.at("args").value())
                 tool_starts.insert(move call_id, typo.rt.Instant.now())
-                this.update_record_and_emit(spec.id, .None, { mut r => start_tool(mut r, tname, summary) }, on_update)
+                this.update_record_and_emit(spec.id, .None, .StartTool(tname.clone(), summary.clone()), on_update)
             }
             "tool_execution_end" => {
                 typo.subagent.group.observe_plan(spec.plan, event)
@@ -4627,14 +4671,11 @@ priv fn SubagentManager.run_child_in_process(this: typo.subagent.SubagentManager
                 let is_err = event.at("isError").as_bool() ?? false
                 let dur: Option<u64> = .None
                 if tool_starts.remove(call_id) is .Some(t) { dur = .Some(t.elapsed().as_millis()) }
-                this.update_record_and_emit(spec.id, .None, { mut r => end_tool(mut r, tname, false, is_err, dur) }, on_update)
+                this.update_record_and_emit(spec.id, .None, .EndTool(tname.clone(), false, is_err, dur), on_update)
             }
             "message_end" => if event.at("message").at("role").is("assistant") {
                 let usage = event.at("message").at("usage").value()
-                this.update_record_and_emit(spec.id, .None, { mut r =>
-                    r.usage.add_from_value(usage)
-                    r.stream_chars = 0
-                }, on_update)
+                this.update_record_and_emit(spec.id, .None, .Answered(usage.clone()), on_update)
             }
             _ => {}
         }
