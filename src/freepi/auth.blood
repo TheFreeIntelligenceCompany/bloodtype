@@ -14,22 +14,59 @@ pub const REPROMPT_CONSENT_TEXT: str = "free-pi is free. In exchange, we show yo
 }
 
 /// Compare two dotted semver strings (`major.minor.patch`).
-pub fn compare_semver(a: str, b: str) -> Ordering needs { typo.Sys } { typo.todo() }
+pub fn compare_semver(a: str, b: str) -> Ordering needs { typo.Sys } {
+    let x = semver_parts(a)
+    let y = semver_parts(b)
+    std.Ord.cmp(x, y)
+}
 
 /// Evaluate `/client-version` against `current`.
-pub fn evaluate_version_gate(current: str, info: typo.freepi.api.ClientVersionResponse) -> typo.freepi.auth.VersionGate needs { typo.Sys } { typo.todo() }
+pub fn evaluate_version_gate(current: str, info: typo.freepi.api.ClientVersionResponse) -> typo.freepi.auth.VersionGate needs { typo.Sys } {
+    if info.min is .Some(min) && compare_semver(current, min) == Ordering.Less {
+        return VersionGate.Block { min: min.clone(), latest: info.latest.clone() }
+    }
+    if info.latest is .Some(latest) && compare_semver(current, latest) == Ordering.Less {
+        return VersionGate.Notice { latest: latest.clone(), message: info.notice.clone() }
+    }
+    .Ok
+}
 
 /// Parse a `y`/`yes` consent answer.
-pub fn parse_consent_answer(answer: str) -> bool { typo.todo() }
+pub fn parse_consent_answer(answer: str) -> bool {
+    let text = std.text.ascii_lower_str(typo.text.trim(answer))
+    text == "y" || text == "yes"
+}
 
 /// Prompt interactively on stdin/stderr for consent.
-pub fn prompt_consent(reprompt: bool) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn prompt_consent(reprompt: bool) -> bool needs { typo.Sys } fails { typo.Error } {
+    if !std.sys.Stdio.is_tty(0) { fail typo.Error.new(NON_INTERACTIVE_CONSENT_TEXT.clone()) }
+    let stderr = typo.rt.stderr()
+    let text = if reprompt { REPROMPT_CONSENT_TEXT } else { CONSENT_TEXT }
+    stderr.write("\n$text\n\n")?
+    stderr.write("Accept? [y/N] ")?
+    stderr.flush()?
+    let input = typo.rt.stdin()
+    let line = input.line()? ?? ""
+    parse_consent_answer(line)
+}
 
 /// Whether a browser started here would open where nobody sees it.
-pub fn headless() -> bool needs { typo.Sys } { typo.todo() }
+pub fn headless() -> bool needs { typo.Sys } {
+    typo.rt.var("SSH_CONNECTION").is_some()
+        || typo.rt.var("SSH_CLIENT").is_some()
+        || typo.rt.var("SSH_TTY").is_some()
+        || (std.os.target() is .Linux && typo.rt.var("DISPLAY").is_none() && typo.rt.var("WAYLAND_DISPLAY").is_none())
+}
 
 /// Best-effort browser opener (never fails if headless/SSH).
-pub fn open_browser(url: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn open_browser(url: str) -> bool needs { typo.Sys } {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    if headless() { return false }
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let command = typo.process_env.command(opener)
+    command.args.push(url.clone())
+    (try command.spawn()).is_ok()
+}
 
 /// A link and code to approve in the browser, already safe to show.
 pub struct SignIn {
@@ -46,23 +83,306 @@ pub enum Step {
 }
 
 /// Run the FreePi browser "Connect this terminal" login flow.
-pub fn run_connect_login(agent_dir: str, base_url: str, move guest_jwt: Option<str>, step: (move typo.freepi.auth.Step) -> bool from { step }) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_connect_login(agent_dir: str, base_url: str, move guest_jwt: Option<str>, step: (move typo.freepi.auth.Step) -> bool from { step }) -> str needs { typo.Sys } fails { typo.Error } {
+    let attr = typo.freepi.credentials.load_attribution(agent_dir)
+    let started = typo.freepi.api.start_connect(base_url, attr.referral_code.clone(), attr.signup_src.clone())?
+
+    let _ = step(Step.Show(sign_in(started.connect_url, started.confirm_code)))
+
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(std.num.max<u64>(started.expires_in, 60)))
+    let interval = typo.rt.secs(std.num.max<u64>(started.interval, 1))
+    let slow_after = typo.rt.Instant.now().plus(typo.rt.secs(600))
+
+    while true {
+        if step(Step.Wait) { fail typo.Error.new("Login cancelled") }
+        if typo.rt.Instant.now() >= deadline { fail typo.Error.new("Sign-in timed out. Run /login to try again.") }
+        if typo.rt.Instant.now() >= slow_after { interval = typo.rt.secs(10) }
+        typo.oauth_http.wait(interval) { => step(Step.Wait) }?
+        let poll = typo.freepi.api.poll_connect(base_url, started.session_id, started.poll_secret, guest_jwt.clone()) { => step(Step.Wait) }?
+        match move poll {
+            .Token(token) => {
+                typo.freepi.credentials.save_credential(agent_dir, token, base_url)?
+                typo.freepi.clear_account_state()
+                typo.freepi.credentials.save_consent_receipt(agent_dir, typo.freepi.CONSENT_VERSION)?
+                let guest = typo.freepi.credentials.token_kind(token) == typo.freepi.credentials.TokenKind.Guest
+                typo.freepi.state().with { mut st =>
+                    st.consent_current = true
+                    st.is_guest = guest
+                }
+                return token.clone()
+            }
+            .Pending { retry_after } => {
+                if retry_after is .Some(secs) { interval = typo.rt.secs(std.num.max<u64>(secs, 1)) }
+            }
+            .ConsentRequired => fail typo.Error.new("Consent required before completing sign-in.")
+            .Denied(msg) => fail typo.Error.new(msg.clone())
+            .Expired(msg) => fail typo.Error.new(msg.clone())
+            .AlreadyUsed(msg) => fail typo.Error.new(msg.clone())
+        }
+    }
+    typo.unreachable<str>()
+}
 
 /// Run the FreePi GitHub device-code login flow (`--device-login` / `FREEPI_DEVICE_LOGIN=1`).
-pub fn run_device_login(agent_dir: str, base_url: str, step: (move typo.freepi.auth.Step) -> bool from { step }) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_device_login(agent_dir: str, base_url: str, step: (move typo.freepi.auth.Step) -> bool from { step }) -> str needs { typo.Sys } fails { typo.Error } {
+    let attr = typo.freepi.credentials.load_attribution(agent_dir)
+    let flow = typo.freepi.api.start_device_flow(base_url)?
+    typo.freepi.api.submit_device_consent(base_url, flow.session_id, attr.referral_code.clone(), attr.signup_src.clone())?
+
+    let browser_url = if flow.verification_uri_complete is .Some(u) { u.clone() } else { flow.verification_uri.clone() }
+    let _ = step(Step.Show(sign_in(browser_url, flow.user_code)))
+
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(std.num.max<u64>(flow.expires_in, 60)))
+    let interval = typo.rt.secs(std.num.max<u64>(flow.interval, 5))
+
+    while true {
+        if step(Step.Wait) { fail typo.Error.new("Login cancelled") }
+        if typo.rt.Instant.now() >= deadline { fail typo.Error.new("FreePi sign-in timed out. Run /login to try again.") }
+        typo.oauth_http.wait(interval) { => step(Step.Wait) }?
+        let poll = typo.freepi.api.poll_device_token(base_url, flow.session_id, flow.poll_secret.clone()) { => step(Step.Wait) }?
+        match move poll {
+            .Token(token) => {
+                typo.freepi.credentials.save_credential(agent_dir, token, base_url)?
+                typo.freepi.clear_account_state()
+                typo.freepi.credentials.save_consent_receipt(agent_dir, typo.freepi.CONSENT_VERSION)?
+                typo.freepi.state().with { mut st =>
+                    st.consent_current = true
+                    st.is_guest = false
+                }
+                return token.clone()
+            }
+            .Pending { retry_after } => {
+                if retry_after is .Some(secs) { interval = typo.rt.secs(std.num.max<u64>(secs, 1)) }
+            }
+            .ConsentRequired => {
+                typo.freepi.api.submit_device_consent(base_url, flow.session_id, attr.referral_code.clone(), attr.signup_src.clone())?
+            }
+            .Denied(msg) => fail typo.Error.new(msg.clone())
+            .Expired(msg) => fail typo.Error.new(msg.clone())
+            .AlreadyUsed(msg) => fail typo.Error.new(msg.clone())
+        }
+    }
+    typo.unreachable<str>()
+}
 
 /// Start and save a FreePi guest trial for the explicit `/login guest` action.
 /// The caller owns the TTY and consent prompts; this function refuses to run
 /// without a current receipt and never replaces an existing FreePi credential.
-pub fn run_guest_login(agent_dir: str) -> typo.freepi.auth.guest.GuestLoginResult needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_guest_login(agent_dir: str) -> typo.freepi.auth.guest.GuestLoginResult needs { typo.Sys } fails { typo.Error } {
+    if !typo.freepi.credentials.has_current_consent_receipt(agent_dir) {
+        fail typo.Error.new("Accept the FreePi terms before starting a guest trial.")
+    }
+    let base_url = typo.freepi.base_url()
+    if typo.freepi.credentials.guest_credential_conflict(agent_dir)? {
+        fail typo.Error.new("A FreePi credential is already stored. Guest sign-in left it unchanged.")
+    }
+
+    let attribution = typo.freepi.credentials.load_attribution(agent_dir)
+    let started = typo.freepi.api.start_guest(base_url, attribution.referral_code.clone(), attribution.signup_src.clone())?
+    let guest = match move started {
+        .Ok(guest) => guest
+        .Err(refused) => {
+            if refused.1 == "region_unavailable" { fail typo.Error.new("FreePi guest access is unavailable in this region.") }
+            fail typo.Error.new("FreePi guest access is currently unavailable.")
+        }
+    }
+    if typo.freepi.credentials.token_kind(guest.token) != typo.freepi.credentials.TokenKind.Guest {
+        fail typo.Error.new("FreePi returned an invalid guest credential.")
+    }
+
+    typo.freepi.credentials.save_guest_credential_if_missing(agent_dir, guest.token, base_url)?
+    typo.freepi.clear_account_state()
+    typo.freepi.state().with { mut state =>
+        state.is_guest = true
+        state.started_guest_this_run = true
+        state.consent_current = true
+    }
+    typo.freepi.auth.guest.GuestLoginResult {
+        token: guest.token.clone(),
+        claim_code: guest.claim_code.clone(),
+        github_bonus_credits: guest.github_bonus_credits,
+        first_task_treatment: guest.first_task_treatment,
+    }
+}
 
 /// Interactive login entrypoint choosing device-code or web connect flow.
-pub fn run_login(agent_dir: str, device_login: bool, step: (move typo.freepi.auth.Step) -> bool from { step }) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_login(agent_dir: str, device_login: bool, step: (move typo.freepi.auth.Step) -> bool from { step }) -> str needs { typo.Sys } fails { typo.Error } {
+    let base_url = typo.freepi.base_url()
+    if !typo.freepi.credentials.has_current_consent_receipt(agent_dir) {
+        if !prompt_consent(false)? { fail typo.Error.new("FreePi consent declined.") }
+        typo.freepi.credentials.save_consent_receipt(agent_dir, typo.freepi.CONSENT_VERSION)?
+    }
+    let guest_jwt: Option<str> = .None
+    if typo.freepi.credentials.load_credential(agent_dir, base_url) is .Some(c)
+        && typo.freepi.credentials.token_kind(c.token) == typo.freepi.credentials.TokenKind.Guest {
+        guest_jwt = .Some(c.token.clone())
+    }
+    if device_login || typo.freepi.force_device_login() {
+        run_device_login(agent_dir, base_url) { move s => step(move s) }?
+    } else {
+        run_connect_login(agent_dir, base_url, move guest_jwt) { move s => step(move s) }?
+    }
+}
 
 /// Ensure a valid FreePi token exists on startup (reusing stored credential,
 /// starting a guest trial if allowed, or prompting interactive login).
-pub fn ensure_authenticated(agent_dir: str, device_login: bool) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn ensure_authenticated(agent_dir: str, device_login: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let base_url = typo.freepi.base_url()
+    if typo.freepi.credentials.load_credential(agent_dir, base_url) is .Some(cred) {
+        let is_guest = typo.freepi.credentials.token_kind(cred.token) == typo.freepi.credentials.TokenKind.Guest
+        let current = typo.freepi.credentials.has_current_consent_receipt(agent_dir)
+        typo.freepi.state().with { mut st =>
+            st.is_guest = is_guest
+            st.consent_current = current
+        }
+        if (try typo.freepi.api.fetch_me(base_url, cred.token)) is .Ok(me) {
+            let accepted = if me.consent_version is .Some(v) { v == typo.freepi.CONSENT_VERSION } else { false }
+            if !accepted && !me.guest {
+                if !prompt_consent(true)? { fail typo.Error.new("FreePi consent declined.") }
+                let _ = try typo.freepi.api.submit_user_consent(base_url, cred.token, typo.freepi.CONSENT_VERSION)
+                let _ = try typo.freepi.credentials.save_consent_receipt(agent_dir, typo.freepi.CONSENT_VERSION)
+            }
+            typo.freepi.state().with { mut st =>
+                st.consent_current = true
+                st.is_guest = me.guest
+                st.latest_me = .Some(me.clone())
+            }
+            return cred.token.clone()
+        }
+    }
+
+    // No valid credential yet: require consent first.
+    if !typo.freepi.credentials.has_current_consent_receipt(agent_dir) {
+        if !prompt_consent(false)? { fail typo.Error.new("FreePi consent declined.") }
+        typo.freepi.credentials.save_consent_receipt(agent_dir, typo.freepi.CONSENT_VERSION)?
+    }
+
+    // Try guest trial first unless user explicitly requested device login.
+    if !device_login && !typo.freepi.force_device_login() {
+        let attr = typo.freepi.credentials.load_attribution(agent_dir)
+        let started = typo.freepi.api.start_guest(base_url, attr.referral_code.clone(), attr.signup_src.clone())?
+        match move started {
+            .Ok(guest) => {
+                typo.freepi.credentials.save_credential(agent_dir, guest.token, base_url)?
+                typo.freepi.state().with { mut st =>
+                    st.is_guest = true
+                    st.consent_current = true
+                }
+                return guest.token.clone()
+            }
+            .Err(refused) => {
+                // Otherwise fall back to interactive browser/device login when guest mode is off.
+                if refused.1 == "region_unavailable" {
+                    fail typo.Error.new("FreePi is not available in your region: ${refused.2}")
+                }
+            }
+        }
+    }
+
+    run_login(agent_dir, device_login) { move s => print_step(move s) }?
+}
 
 /// Revoke server-side sessions (`POST /auth/logout-all`) and clear local credentials.
-pub fn run_logout(agent_dir: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_logout(agent_dir: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let base_url = typo.freepi.base_url()
+    let revoked = false
+    if typo.freepi.credentials.load_credential(agent_dir, base_url) is .Some(cred)
+        && typo.freepi.credentials.token_kind(cred.token) != typo.freepi.credentials.TokenKind.Guest {
+        if (try typo.freepi.api.logout_all(base_url, cred.token)) is .Ok(_) { revoked = true }
+    }
+    typo.freepi.credentials.clear_credentials(agent_dir)?
+    typo.freepi.clear_account_state()
+    if revoked {
+        "Signed out of FreePi (server sessions revoked and local credentials cleared)."
+    } else {
+        "Signed out of FreePi (local credentials cleared)."
+    }
+}
 
+
+priv fn semver_parts(s: str) -> (u64, u64, u64) {
+    let text = typo.text.trim(s)
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == 'v' { start += 1 }
+    let tail = text[start..text.len()].clone()
+    let head = tail.split("-")[0].clone()
+    let core = head.split(".")
+    (semver_part(core, 0), semver_part(core, 1), semver_part(core, 2))
+}
+
+/// `str::parse::<u64>().unwrap_or(0)`, which also takes a leading `+`.
+priv fn semver_part(parts: Vec<str>, i: u64) -> u64 {
+    if i >= parts.len() { return 0 }
+    let digits = typo.text.strip_prefix(parts[i], "+") ?? parts[i].clone()
+    if digits.is_empty() { return 0 }
+    for at in 0..digits.len() {
+        if digits.byte(at) < '0' || digits.byte(at) > '9' { return 0 }
+    }
+    std.num.parse_u64(digits) ?? 0
+}
+
+/// Characters a server-supplied URL or code must not carry to the terminal:
+/// controls (escape sequences), whitespace, and Unicode bidi/format marks that
+/// can make displayed text differ from what is opened or typed.
+priv fn is_unsafe_char(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+        || std.text.is_whitespace(std.text.Char(c))
+        || c == 0x061C || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x2069) || c == 0xFEFF
+}
+
+priv fn sanitized(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !is_unsafe_char(c) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// An http(s) URL with a non-empty host, no userinfo (`user@host`) and no
+/// unsafe characters. Only such a URL is linked or opened in a browser.
+priv fn is_safe_link(url: str) -> bool {
+    let found: Option<str> = if typo.text.strip_prefix(url, "https://") is .Some(r) {
+        .Some(r)
+    } else {
+        typo.text.strip_prefix(url, "http://")
+    }
+    let .Some(rest) = found else { return false }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let authority = rest[0..end].clone()
+    let host = if authority.starts_with("[") { authority.clone() } else { authority.split(":")[0].clone() }
+    for c in url.chars() {
+        if is_unsafe_char(c) { return false }
+    }
+    !authority.contains("@") && !host.is_empty()
+}
+
+/// The URL is validated once: a safe URL is opened in the browser, any other is
+/// sanitised, shown with a warning and never opened.
+priv fn sign_in(url: str, code: str) -> typo.freepi.auth.SignIn needs { typo.Sys } {
+    let safe = is_safe_link(url)
+    SignIn {
+        url: if safe { url.clone() } else { sanitized(url) },
+        code: sanitized(code),
+        guidance: if !safe {
+            "Warning: the server sent a link that is not a plain http(s) address, so Typo did not open it. Check it before visiting."
+        } else if open_browser(url) {
+            "Your browser opened. Approve this terminal there. If nothing opened, use this link:"
+        } else {
+            "Open this link in your browser and approve this terminal:"
+        },
+    }
+}
+
+/// Plain-text sign-in for use outside the full terminal interface.
+priv fn print_step(move step: typo.freepi.auth.Step) -> bool needs { typo.Sys } {
+    if step is .Show(link) {
+        let err = typo.rt.stderr()
+        let _ = try err.write("\n${link.guidance}\n  URL:  ${link.url}\n")
+        if !link.code.is_empty() { let _ = try err.write("  Code: ${link.code}\n") }
+        let _ = try err.write("Waiting for approval...\n")
+        let _ = try err.flush()
+    }
+    false
+}
