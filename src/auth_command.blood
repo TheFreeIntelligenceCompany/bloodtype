@@ -1,5 +1,11 @@
 namespace typo.auth_command
 
+priv const HELP: str = "Usage:\n  typo auth print-api-key [--provider <provider>] [--model <model>]\n  typo auth print-bearer-token [--provider <provider>] [--model <model>] [--min-expiry <duration>]\n  typo auth check [--provider <provider>] [--model <model>] [--json] [--credentials] [--no-refresh]\n\nAuth commands require at least one of --provider or --model. Checks refresh expired OAuth credentials by default; --no-refresh prevents this. --credentials emits the credential, or includes it in JSON output."
+
+/// `Error.kind` of a `UsageError`, and of one printed without the `Error: ` prefix.
+priv const USAGE: str = "UsageError"
+priv const USAGE_PLAIN: str = "UsageError.plain"
+
 @derive(Copy, Eq) pub enum Kind {
     Check
     Key
@@ -21,7 +27,365 @@ pub struct Options {
     show_prefix: bool
 }
 
-pub fn UsageError.display(this: typo.auth_command.UsageError) -> str { typo.todo() }
+pub fn UsageError.display(this: typo.auth_command.UsageError) -> str { this.message.clone() }
 
-pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    if args.is_empty() || args[0] == "help" || args.contains("--help") || args.contains("-h") {
+        say(HELP)
+        return 0
+    }
+    let parsed = try parse_options(args[0], args.slice(1, args.len()))
+    let options = match move parsed {
+        .Ok(options) => options
+        .Err(e) => {
+            if e.kind == USAGE_PLAIN {
+                std.sys.Stdio.eprintln(e.display())
+            } else {
+                std.sys.Stdio.eprintln("Error: ${e.display()}")
+            }
+            let usage = e.kind == USAGE || e.kind == USAGE_PLAIN
+            return if args[0] == "check" && !usage { 2 } else { 1 }
+        }
+    }
+    if options.kind != .Check || options.refresh {
+        typo.resources.initialize_auth_storage()
+    }
+    let registry = typo.catalog.ProviderRegistrations.default()
+    if options.kind != .Check {
+        match try options.print(registry) {
+            .Ok(value) => say(value)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Error: ${e.display()}")
+                return 1
+            }
+        }
+        return 0
+    }
+    let result = match try options.check(registry) {
+        .Ok(result) => result
+        .Err(_) => {
+            let requested = match options.provider {
+                .Some(p) => p.clone()
+                .None => options.model.clone() ?? ""
+            }
+            status_of("invalid", requested, "invalid_state")
+        }
+    }
+    if options.json {
+        say(js_dump(result))
+    } else {
+        say(result.at("credentials").as_str() ?? (result.at("status").as_str() ?? ""))
+        if result.at("warning").as_str() is .Some(warning) {
+            std.sys.Stdio.eprintln("Warning: $warning")
+        }
+    }
+    let status = result.at("status").as_str() ?? ""
+    if status == "ready" { 0 } else if status == "not_ready" { 1 } else { 2 }
+}
 
+
+priv fn say(text: str) needs { typo.Sys } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))
+}
+
+priv fn duration(arg: Option<str>) -> Option<u64> {
+    let .Some(given) = arg else { return .None }
+    let text = std.text.ascii_lower_str(given)
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    if end == 0 || end == text.len() { return .None }
+    let suffix = text[end..].clone()
+    let unit: u64 = if suffix == "ms" { 1 } else if suffix == "s" { 1000 } else if suffix == "m" { 60_000 } else if suffix == "h" { 3_600_000 } else { return .None }
+    // JavaScript's Number() saturates an overflowing duration to Infinity;
+    // u64::MAX behaves the same for expiry comparisons.
+    let amount: Option<u64> = try std.num.parse_u64(text[0..end].clone())
+    .Some(match amount {
+        .Some(amount) => std.u64.saturating_mul(amount, unit)
+        .None => std.u64.MAX
+    })
+}
+
+priv fn usage(move message: str) -> typo.Error { typo.Error.of(USAGE.clone(), move message) }
+
+priv fn parse_options(name: str, args: Vec<str>) -> typo.auth_command.Options needs { typo.Sys } fails { typo.Error } {
+    let kind: typo.auth_command.Kind = if name == "check" {
+        .Check
+    } else if name == "print-api-key" {
+        .Key
+    } else if name == "print-bearer-token" {
+        .Bearer
+    } else {
+        fail typo.Error.new("Unknown auth command \"$name\". Use \"typo auth print-api-key\", \"typo auth print-bearer-token\", or \"typo auth check\".")
+    }
+    let options = typo.auth_command.Options {
+        kind,
+        provider: Option.None,
+        model: Option.None,
+        json: false,
+        credentials: false,
+        refresh: true,
+        validity: if kind == .Bearer { 1_800_000 } else { 300_000 },
+    }
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if (arg == "--json" || arg == "--credentials" || arg == "--no-refresh") && kind != .Check {
+            fail usage("$arg is only supported by auth check")
+        }
+        if arg == "--json" {
+            options.json = true
+        } else if arg == "--credentials" {
+            options.credentials = true
+        } else if arg == "--no-refresh" {
+            options.refresh = false
+        } else if arg == "--min-expiry" {
+            if kind != .Bearer { fail usage("--min-expiry is only supported by print-bearer-token") }
+            let next = args.get_cloned(i)
+            i += 1
+            let .Some(validity) = duration(next) else { fail typo.Error.new("--min-expiry must use a duration such as 30m or 1h") }
+            options.validity = validity
+        } else {
+            rest.push(arg)
+        }
+    }
+    let parsed = typo.parse_args(move rest)
+    if parsed.flag_order.get_cloned(0) is .Some(option) {
+        let suffix = match kind {
+            .Check => " [--json] [--credentials] [--no-refresh]"
+            .Key => " [--model <model>]"
+            .Bearer => " [--model <model>] [--min-expiry <duration>]"
+        }
+        fail typo.Error.of(USAGE_PLAIN.clone(), "Unknown option --$option for \"auth $name\".\nUse \"typo --help\" or \"typo auth $name --provider <provider>$suffix\".")
+    }
+    if !parsed.diagnostic_order.is_empty() {
+        fail typo.Error.new(std.text.join([message.clone() for (_, message) in parsed.diagnostics()], "\n"))
+    }
+    if parsed.api_key.is_some() || !parsed.messages.is_empty() || !parsed.file_args.is_empty() {
+        fail typo.Error.new("Auth commands only accept --provider and --model")
+    }
+    options.provider = trimmed(parsed.provider)
+    options.model = trimmed(parsed.model)
+    if options.provider.is_none() && options.model.is_none() {
+        fail typo.Error.new(if kind == .Check {
+            "Auth checks require --provider <provider> or --model <model>"
+        } else {
+            "Credential printing requires --provider <provider> or --model <model>"
+        })
+    }
+    options
+}
+
+priv fn trimmed(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(raw) => {
+            let text = typo.text.trim(raw)
+            if text.is_empty() { .None } else { .Some(text) }
+        }
+        .None => .None
+    }
+}
+
+priv fn status_of(status: str, provider: str, reason: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("status", status.clone())
+    out.put("provider", provider.clone())
+    out.put("reason", reason.clone())
+    out
+}
+
+priv fn no_cancellation() -> typo.provider.Cancellation needs { typo.Sys } {
+    let request = typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] })
+    typo.provider.Cancellation { v0: request, v1: typo.rt.Signal.new(), v2: Option.None }
+}
+
+priv fn Options.check(this: typo.auth_command.Options, registry: typo.catalog.ProviderRegistrations) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let dir = typo.resources.agent_dir()?
+    let provider: str = match this.model {
+        .Some(model) => {
+            let (all, authorized) = typo.catalog.enumerate(false, registry)?
+            let found = typo.model_scope.cli_model(all, authorized, this.provider.clone(), model, Option.None)?
+            found.provider.clone()
+        }
+        // Validated by `parse_options`: one of the two is set.
+        .None => this.provider.clone() ?? ""
+    }
+    let (config, _) = registry.config(dir)?
+    let custom = config.at("providers").at(provider).value()
+    if registry.has_config_error() {
+        return status_of("invalid", provider, "invalid_state")
+    }
+    if typo.catalog.env_name(provider).is_none() && !custom.is_object() {
+        return status_of("not_ready", provider, "provider_not_found")
+    }
+    // `--no-refresh` mirrors the read-only store: it is strict about the
+    // file contents instead of treating an empty file as an empty store.
+    let auth = if this.refresh {
+        typo.resources.read_auth_config(dir, no_cancellation())?
+    } else {
+        typo.resources.config(dir, "auth.json")?
+    }
+    typo.resources.drop_retired_logins(mut auth)
+    if !this.refresh && !valid_read_only_auth(auth) {
+        return status_of("invalid", provider, "invalid_state")
+    }
+    let record = auth.at(provider).value()
+    if this.refresh && record.at("type").is("api_key") && record.has_key("key") && !record.at("key").is_string() {
+        return status_of("invalid", provider, "invalid_state")
+    }
+    if !typo.catalog.has_credentials(provider, custom, record, this.refresh) {
+        return status_of("not_ready", provider, "credentials_not_configured")
+    }
+    let oauth = record.at("type").is("oauth")
+    let output = typo.json.object()
+    output.put("status", "ready")
+    output.put("provider", provider.clone())
+    output.put("authType", if oauth { "oauth" } else { "api_key" })
+    let written = if record.at("type").is("api_key") { record.at("key") } else { custom.at("apiKey") }
+    if !oauth {
+        if written.as_str() is .Some(key) {
+            if typo.connection.forgotten_dollar(key) is .Some(warning) { output.put("warning", warning) }
+        }
+    }
+    if this.credentials || this.refresh {
+        // Pi's read-only credential store returns command references as written.
+        let command: Option<str> = match record.at("key").as_str() {
+            .Some(key) => if key.starts_with("!") { .Some(key) } else { .None }
+            .None => .None
+        }
+        let value: Option<typo.json.Value> = if !this.refresh && record.at("type").is("api_key") && command.is_some() {
+            match command {
+                .Some(c) => .Some(typo.json.Value.Str(c.clone()))
+                .None => .None
+            }
+        } else if this.refresh && record.at("type").is("oauth") && !valid_read_only_oauth(record) && !typo.extensions.oauth.expires_soon(record, this.validity) {
+            let access = record.at("access").value()
+            if typo.extensions.oauth.js_truthy(access) { .Some(access) } else { .None }
+        } else {
+            let validity: Option<typo.extensions.oauth.Validity> = if this.refresh { .Some(typo.extensions.oauth.Validity.new(this.validity)) } else { .None }
+            match typo.connection.stored_token(provider, registry, move validity, no_cancellation())? {
+                .Some(token) => .Some(typo.json.Value.Str(token))
+                .None => .None
+            }
+        }
+        if this.credentials {
+            match move value {
+                .Some(v) => output.put("credentials", move v)
+                .None => { return status_of("not_ready", provider, "credential_not_available") }
+            }
+        }
+    }
+    output
+}
+
+priv fn Options.print(this: typo.auth_command.Options, registry: typo.catalog.ProviderRegistrations) -> str needs { typo.Sys } fails { typo.Error } {
+    let dir = typo.resources.agent_dir()?
+    let .Ok((models, authenticated)) = try typo.catalog.enumerate(false, registry) else { fail typo.Error.new("Failed to resolve credential") }
+    let .Ok((config, _)) = try registry.config(dir) else { fail typo.Error.new("Failed to resolve credential") }
+    let cancel = typo.provider.Cancellation.r#with_timeout(typo.rt.secs(15))
+    let .Ok(records) = try typo.resources.read_auth_config(dir, cancel) else { fail typo.Error.new("Failed to resolve credential") }
+    typo.resources.drop_retired_logins(mut records)
+    // Listing credentials reads `.type` from every record; a `null` entry
+    // makes the JavaScript store throw before any credential is resolved.
+    for (_, record) in records.entries() {
+        if record.is_null() { fail typo.Error.new("Failed to resolve credential") }
+    }
+    let providers: Vec<str> = []
+    match this.provider {
+        .Some(provider) => {
+            if typo.catalog.env_name(provider).is_none() && !config.at("providers").at(provider).is_object() {
+                fail typo.Error.new("Unknown provider \"$provider\". Use --list-models to see available providers.")
+            }
+            if this.model is .Some(model) {
+                let _ = typo.model_scope.cli_model(models, authenticated, .Some(provider.clone()), model, Option.None)?
+            }
+            providers.push(provider.clone())
+        }
+        .None => {
+            // Validated by `parse_options`: one of the two is set.
+            let input = this.model.clone() ?? ""
+            for (provider, record) in records.entries() {
+                if !(record.at("type").is("api_key") || record.at("type").is("oauth")) { continue }
+                if (try typo.model_scope.cli_model(models, authenticated, .Some(provider.clone()), input, Option.None)) is .Ok(model) {
+                    if model.fallback_template.is_none() { providers.push(provider.clone()) }
+                }
+            }
+            providers.sort()
+            if providers.is_empty() {
+                fail typo.Error.new("Model \"$input\" not found. Use --list-models to see available models.")
+            }
+        }
+    }
+    let credentials: Vec<(str, str)> = []
+    for p in providers {
+        let oauth = records.at(p).at("type").is("oauth")
+        if (this.kind == .Bearer) != oauth {
+            if this.provider.is_some() {
+                let reason = if oauth { "is configured with OAuth, not an API key" } else { "is not configured with an OAuth bearer token" }
+                fail typo.Error.new("Provider \"$p\" $reason")
+            }
+            continue
+        }
+        let validity = typo.extensions.oauth.Validity.require(this.validity)
+        let .Ok(found) = try typo.connection.stored_token(p, registry, .Some(move validity), cancel) else { fail typo.Error.new("Failed to resolve credential") }
+        if found is .Some(value) { credentials.push((p.clone(), value.clone())) }
+    }
+    if credentials.len() == 1 { return credentials[0].1.clone() }
+    if credentials.is_empty() {
+        let what = if this.kind == .Key { "API key" } else { "OAuth bearer token" }
+        fail typo.Error.new("No usable $what is configured")
+    }
+    fail typo.Error.new("Multiple configured providers matched (${std.text.join([p.clone() for (p, _) in credentials], ", ")}). Specify --provider.")
+}
+
+/// Serialize auth output with JavaScript's number spelling. `json::dump`
+/// uses plain decimal notation for values such as 1e21 and 1e-7, which Pi
+/// writes as `1e+21` and `1e-7`.
+priv fn js_dump(value: typo.json.Value) -> str needs { typo.Sys } {
+    match value {
+        .Null => "null"
+        .Bool(b) => "$b"
+        .Object(_) => {
+            let fields: Vec<str> = []
+            for (key, field) in value.entries() {
+                fields.push("${typo.json.Value.Str(key.clone()).dump()}:${js_dump(field)}")
+            }
+            "{${std.text.join(fields, ",")}}"
+        }
+        .Array(_) => {
+            let items: Vec<str> = []
+            for item in value.members() { items.push(js_dump(item)) }
+            "[${std.text.join(items, ",")}]"
+        }
+        .Str(_) => value.dump()
+        .Number(n) => typo.extensions.oauth.js_json_number(n.as_f64())
+    }
+}
+
+priv fn valid_read_only_oauth(record: typo.json.Value) -> bool {
+    record.at("access").is_string() && record.at("refresh").is_string() && (record.at("expires").as_f64() is .Some(n) && std.f64.is_finite(n))
+}
+
+priv fn valid_read_only_auth(auth: typo.json.Value) -> bool {
+    if !auth.is_object() { return false }
+    for (_, record) in auth.entries() {
+        let kind = record.at("type").as_str() ?? ""
+        let valid = if kind == "api_key" {
+            let env_ok = if record.has_key("env") {
+                let all = record.at("env").is_object()
+                for (_, value) in record.at("env").entries() {
+                    if !value.is_string() { all = false }
+                }
+                all
+            } else { true }
+            (!record.has_key("key") || record.at("key").is_string()) && env_ok
+        } else if kind == "oauth" {
+            valid_read_only_oauth(record)
+        } else {
+            false
+        }
+        if !valid { return false }
+    }
+    true
+}

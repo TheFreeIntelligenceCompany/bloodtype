@@ -1,5 +1,11 @@
 namespace typo.auto_update
 
+/// How often to ask GitHub for the latest release.
+priv const CHECK_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000
+
+/// `env!("CARGO_PKG_VERSION")` of the Rust program this ports.
+priv const CURRENT_VERSION: str = "0.1.51"
+
 pub const NOTICE: typo.world.CellOptionStr = typo.world.AUTO_UPDATE_NOTICE
 
 pub const ACTIVE: typo.rt.Flag = typo.world.AUTO_UPDATE_ACTIVE
@@ -15,7 +21,26 @@ pub const ACTIVE: typo.rt.Flag = typo.world.AUTO_UPDATE_ACTIVE
 
 /// `TYPO_AUTO_UPDATE` wins over the `autoUpdate` setting (`"off"`, `"notify"`, `"install"`
 /// or a boolean). The default is `install`.
-pub fn Mode.resolve(move setting: Option<str>) -> typo.auto_update.Mode needs { typo.Sys } { typo.todo() }
+pub fn Mode.resolve(move setting: Option<str>) -> typo.auto_update.Mode needs { typo.Sys } { Mode.choose(typo.rt.var("TYPO_AUTO_UPDATE"), move setting) }
+
+/// A blank variable counts as unset.
+fn Mode.choose(move env: Option<str>, move setting: Option<str>) -> typo.auto_update.Mode {
+    let value: Option<str> = match move env {
+        .Some(v) => if typo.text.trim(v).is_empty() { move setting } else { .Some(move v) }
+        .None => move setting
+    }
+    let .Some(raw) = value else { return .Install }
+    let v = std.text.ascii_lower_str(typo.text.trim(raw))
+    if v == "" || v == "install" || v == "on" || v == "true" || v == "1" || v == "yes" || v == "auto" {
+        .Install
+    } else if v == "off" || v == "false" || v == "0" || v == "no" || v == "never" || v == "disabled" || v == "disable" || v == "none" {
+        .Off
+    } else {
+        // Anything else, a typo included, never installs: replacing the program is the one
+        // thing a misspelled "off" must not do.
+        .Notify
+    }
+}
 
 @derive(Copy, Eq, Show) pub enum Kind {
     /// The install script's `releases/<version>` layout.
@@ -29,17 +54,148 @@ pub fn Mode.resolve(move setting: Option<str>) -> typo.auto_update.Mode needs { 
     Development
 }
 
-pub fn classify(executable: str, managed: bool) -> typo.auto_update.Kind needs { typo.Sys } { typo.todo() }
+pub fn classify(executable: str, managed: bool) -> typo.auto_update.Kind needs { typo.Sys } {
+    if managed { return .Managed }
+    let parts: Vec<str> = []
+    for part in executable.split("/") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    let has_homebrew = parts.contains("Cellar") || parts.contains("linuxbrew") || parts.contains("homebrew")
+    let cargo_bin = false
+    for i in 1..parts.len() {
+        if parts[i - 1] == ".cargo" && parts[i] == "bin" { cargo_bin = true }
+    }
+    // `cargo install` leaves a receipt in its root, wherever `--root` put it.
+    let above: Option<str> = try std.path.parent(std.path.parent(executable) ?? "")
+    let cargo_receipt = match above {
+        .Some(root) => is_plain_file(std.path.join(root, ".crates2.json"))
+        .None => false
+    }
+    if typo.hot_reload.is_development_build(executable) {
+        .Development
+    } else if has_homebrew {
+        .Homebrew
+    } else if parts.contains("node_modules") {
+        .Npm
+    } else if cargo_receipt || cargo_bin {
+        .Cargo
+    } else {
+        .Standalone
+    }
+}
+
+/// `Path::is_file`, which follows symbolic links.
+priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(found) && found.kind is .File
+}
+
+/// What to tell the user when Typo does not update the program itself.
+fn upgrade_command(kind: typo.auto_update.Kind) -> Option<str> {
+    match kind {
+        .Homebrew => .Some("brew upgrade free-typo-code")
+        .Npm => .Some("/update")
+        .Cargo => .Some("cargo install --locked --force free-typo-code")
+        .Managed | .Standalone => .Some("typo update --self")
+        .Development => .None
+    }
+}
 
 /// True once the background check is running, so the idle prompt knows to watch for its result.
-pub fn active() -> bool needs { typo.Sys } { typo.todo() }
+pub fn active() -> bool needs { typo.Sys } { ACTIVE.load() }
 
-pub fn notice_pending() -> bool needs { typo.Sys } { typo.todo() }
+pub fn notice_pending() -> bool needs { typo.Sys } { NOTICE.with { mut notice => notice.is_some() } }
 
 /// A message for the interactive screen, once.
-pub fn take_notice() -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn take_notice() -> Option<str> needs { typo.Sys } { NOTICE.with { mut notice => std.mem.replace(mut notice, Option.None) } }
 
 /// Start the check on a background thread. It never blocks the terminal and never panics the
 /// session: every failure (offline, rate limited, read-only folder) is ignored until next time.
-pub fn start(move mode: typo.auto_update.Mode) needs { typo.Sys } { typo.todo() }
+pub fn start(move mode: typo.auto_update.Mode) needs { typo.Sys } {
+    if mode == .Off || typo.process_env.offline_enabled() { return }
+    ACTIVE.store(true)
+    let _ = typo.rt.spawn(typo.jobs.Job.AutoUpdate(mode))
+}
+
+priv fn notify(move message: str) needs { typo.Sys } { NOTICE.set(.Some(move message)) }
+
+priv fn state_path() -> str needs { typo.Sys } fails { typo.Error } {
+    std.path.join(typo.resources.agent_dir()?, "update-state.json")
+}
+
+fn read_state(path: str) -> (u64, str) needs { typo.Sys } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    match text {
+        .Some(text) => match try typo.json.parse(text) {
+            .Ok(state) => (state.at("checkedAt").as_u64() ?? 0, state.at("latest").as_str() ?? "")
+            .Err(_) => (0, "")
+        }
+        .None => (0, "")
+    }
+}
+
+fn write_state(path: str, checked_at: u64, latest: str) needs { typo.Sys } {
+    let state = typo.json.object()
+    state.put("checkedAt", checked_at)
+    state.put("latest", latest.clone())
+    let text = state.pretty(2)
+    let temporary = std.path.with_extension(path, "json.${std.sys.Process.pid()}.tmp") ?? path.clone()
+    if (try std.sys.write_text(temporary, text)) is .Ok(_) {
+        if (try std.sys.Fs.rename(temporary, path)) is .Err(_) {
+            let _ = try std.sys.Fs.remove(temporary)
+        }
+    }
+}
+
+/// The body of the background thread.
+pub fn run_thread(mode: typo.auto_update.Mode) needs { typo.Sys } {
+    // Let the screen and the first prompt come up before using the network.
+    typo.rt.sleep(typo.rt.secs(3))
+    let _ = try check_once(mode)
+}
+
+priv fn check_once(mode: typo.auto_update.Mode) needs { typo.Sys } fails { typo.Error } {
+    let state_file = state_path()?
+    let directory = std.path.parent(state_file) ?? ""
+    if directory.is_empty() { fail typo.Error.new("No agent directory") }
+    try { std.sys.Fs.make_dir_all(directory)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+    // Many sessions starting together (a fleet) must not all hit the network or all update.
+    let .Some(guard) = typo.fsutil.lock(std.path.join(directory, ".update.lock"), false)? else { return }
+    defer guard.close()
+    let now = typo.session.millis()
+    let (checked_at, cached) = read_state(state_file)
+    let due = std.u64.saturating_sub(now, checked_at) >= CHECK_INTERVAL_MS || cached.is_empty()
+    let latest = if due {
+        let latest = typo.packages.managed_update.latest_version()?
+        write_state(state_file, now, latest)
+        latest
+    } else {
+        cached.clone()
+    }
+    if !(typo.packages.managed_update.is_newer(latest, CURRENT_VERSION) ?? false) { return }
+    let executable = try {
+        std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+    let managed: Option<typo.packages.managed_update.ManagedInstall> = typo.packages.managed_update.detect(executable) ?? Option.None
+    let kind = classify(executable, managed.is_some())
+    // A development build is never touched.
+    if kind == .Development { return }
+    if mode == .Install {
+        // Only the check that found it installs it, so a failure is retried at the next interval.
+        if kind == .Managed && due {
+            if managed is .Some(install) {
+                let _ = typo.packages.managed_update.update_managed(install)?
+            }
+            return
+        }
+        if kind == .Standalone && due {
+            typo.packages.managed_update.update_standalone(executable, latest)?
+            return
+        }
+        if kind == .Managed || kind == .Standalone { return }
+        if kind == .Npm && due && (try typo.packages.self_update.update_npm(executable, latest)) is .Ok(_) { return }
+    }
+    if upgrade_command(kind) is .Some(command) {
+        notify("↻ typo $latest is available (you have $CURRENT_VERSION) · $command")
+    }
+}
 
