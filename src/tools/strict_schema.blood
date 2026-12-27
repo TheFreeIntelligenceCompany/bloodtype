@@ -1,6 +1,135 @@
+/// JSON Schema normalization for provider constrained sampling.
 namespace typo.tools.strict_schema
 
-pub fn tool_parameters(definition: typo.json.Value, supports_strict: bool) -> (typo.json.Value, bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+const UNSUPPORTED: [str; 16] = [
+    "$$ref", "$$defs", "definitions", "allOf", "oneOf", "patternProperties", "dependentSchemas", "dependencies",
+    "unevaluatedProperties", "propertyNames", "contains", "prefixItems", "not", "if", "then", "else",
+]
 
-pub fn tool_parameters_with(definition: typo.json.Value, supports_strict: bool, move unsupported_keyword: Option<fn(str, typo.json.Value) -> bool>) -> (typo.json.Value, bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn allows_null(schema: typo.json.Value) -> bool {
+    if schema.at("type").is("null") { return true }
+    for kind in schema.at("type").members() { if kind.is("null") { return true } }
+    if schema.has_key("const") && schema.at("const").is_null() { return true }
+    for value in schema.at("enum").members() { if value.is_null() { return true } }
+    for variant in schema.at("anyOf").members() { if allows_null(variant.to_owned()) { return true } }
+    false
+}
 
+priv fn container(kind: typo.json.Value) -> bool { kind.is("object") || kind.is("array") }
+
+priv fn check_keywords(schema: typo.json.Value, unsupported_keyword: fn(str, typo.json.Value) -> bool) fails { typo.Error } {
+    for (key, value) in schema.entries() {
+        if unsupported_keyword(key.clone(), value.to_owned()) { fail typo.Error.new("$key: ${value.dump()} is unsupported") }
+    }
+}
+
+priv fn strict(move schema: typo.json.Value, unsupported_keyword: fn(str, typo.json.Value) -> bool) -> typo.json.Value fails { typo.Error } {
+    let out = move schema
+    make_strict_schema(mut out, unsupported_keyword)?
+    out
+}
+
+priv fn make_strict_schema(mut schema: typo.json.Value, unsupported_keyword: fn(str, typo.json.Value) -> bool) fails { typo.Error } {
+    if !schema.is_object() { fail typo.Error.new("boolean schemas are unsupported") }
+    for keyword in UNSUPPORTED { if schema.has_key(keyword) { fail typo.Error.new("$keyword schemas are unsupported") } }
+    check_keywords(schema, unsupported_keyword)?
+    if schema.has_key("anyOf") {
+        let count = schema.at("anyOf").len()
+        if !schema.at("anyOf").is_array() || count == 0 { fail typo.Error.new("anyOf must contain at least one schema") }
+        let variants = schema.pull("anyOf")
+        for i in 0..count {
+            let variant = variants.pull_at(i)
+            let kind = variant.at("type").value()
+            let nested = container(kind) || variant.has_key("properties") || variant.has_key("items")
+            for one in kind.members() { if container(one.to_owned()) { nested = true } }
+            if nested { fail typo.Error.new("object and array unions are unsupported") }
+            let normal = strict(move variant, unsupported_keyword)?
+            variants.edit_at(i) { mut slot => slot = normal.take() }
+        }
+        schema.put("anyOf", move variants)
+    }
+    if schema.has_key("items") {
+        if schema.at("items").is_array() { fail typo.Error.new("tuple schemas are unsupported") }
+        schema.put("items", strict(schema.pull("items"), unsupported_keyword)?)
+    }
+    if !schema.at("type").is("object") {
+        if schema.has_key("properties") { fail typo.Error.new("properties require type object") }
+        return
+    }
+    if schema.has_key("additionalProperties") && schema.at("additionalProperties").as_bool() != .Some(false) {
+        fail typo.Error.new("schema-valued or true additionalProperties is unsupported")
+    }
+    if schema.has_key("properties") && !schema.at("properties").is_object() {
+        fail typo.Error.new("object properties must be a schema map")
+    }
+    let required: Vec<str> = []
+    if schema.has_key("required") {
+        if !schema.at("required").is_array() { fail typo.Error.new("object required must be a string array") }
+        for key in schema.at("required").members() {
+            match key.as_str() {
+                .Some(name) => required.push(name.clone())
+                .None => fail typo.Error.new("object required must be a string array")
+            }
+        }
+    }
+    for name in required {
+        if !schema.at("properties").has_key(name) { fail typo.Error.new("required contains an unknown property") }
+    }
+    let names: Vec<typo.json.Value> = []
+    if schema.has_key("properties") {
+        let properties = schema.pull("properties")
+        for key in properties.keys() {
+            let property = strict(properties.pull(key), unsupported_keyword)?
+            if !required.contains(key) && !allows_null(property) {
+                let null = typo.json.object()
+                null.put("type", "null")
+                let either = typo.json.object()
+                let kinds: Vec<typo.json.Value> = [move property, move null]
+                either.put("anyOf", typo.json.array(move kinds))
+                properties.put(key, move either)
+            } else {
+                properties.put(key, move property)
+            }
+            names.push(typo.json.Value.Str(key.clone()))
+        }
+        schema.put("properties", move properties)
+    }
+    schema.put("required", typo.json.array(move names))
+    schema.put("additionalProperties", false)
+}
+
+priv fn no_check(_key: str, _value: typo.json.Value) -> bool { false }
+
+pub fn tool_parameters(definition: typo.json.Value, supports_strict: bool) -> (typo.json.Value, bool) needs { typo.Sys } fails { typo.Error } {
+    tool_parameters_with(definition, supports_strict, .None)?
+}
+
+pub fn tool_parameters_with(definition: typo.json.Value, supports_strict: bool, move unsupported_keyword: Option<fn(str, typo.json.Value) -> bool>) -> (typo.json.Value, bool) needs { typo.Sys } fails { typo.Error } {
+    let function = definition.at("function").value()
+    let sampling = definition.at("constrainedSampling").value()
+    let parameters = function.at("parameters").value()
+    if !sampling.at("type").is("json_schema") { return (parameters, false) }
+    let demanded = sampling.at("strict").is("require")
+    let name = function.at("name").as_str() ?? function.at("name").dump()
+    if !supports_strict {
+        if demanded {
+            fail typo.Error.new("Tool \"$name\" requires JSON-schema constrained sampling, but strict tools are unsupported.")
+        }
+        return (parameters, false)
+    }
+    let strict_parameters = parameters.clone()
+    let normalized: Result<(), typo.Error> = if strict_parameters.at("type").is("object") {
+        try make_strict_schema(mut strict_parameters, unsupported_keyword ?? no_check)
+    } else {
+        .Err(typo.Error.new("root schema must have type object"))
+    }
+    match normalized {
+        .Ok(_) => (strict_parameters, true)
+        .Err(error) => {
+            if demanded {
+                fail typo.Error.new("Tool \"$name\" requires JSON-schema constrained sampling, but ${error.message}.")
+            }
+            (parameters, false)
+        }
+    }
+}

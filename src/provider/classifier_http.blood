@@ -1,10 +1,80 @@
+/// HTTP status handling for llama.cpp classifier requests, following Pi 1.0's provider retry policy.
 namespace typo.provider.classifier_http
 
-pub fn date_delay(value: str, now: u64) -> Option<f64> needs { typo.Sys } { typo.todo() }
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-pub fn server_delay_at(headers: typo.json.Value, now: u64) -> Option<f64> needs { typo.Sys } { typo.todo() }
+pub fn date_delay(value: str, now: u64) -> Option<f64> needs { typo.Sys } {
+    let parts = typo.text.words(value)
+    if parts.len() != 6 || parts[5] != "GMT" { return .None }
+    let month: u64 = 0
+    for i in 0..12 { if MONTHS[i] == parts[2] { month = i + 1 } }
+    if month == 0 { return .None }
+    let two = if month < 10 { "0$month" } else { "$month" }
+    match typo.session.parse_timestamp("${parts[3]}-$two-${parts[1]}T${parts[4]}Z") {
+        .Some(at) => .Some(std.u64.saturating_sub(at, now).to_f64())
+        .None => .None
+    }
+}
 
-pub fn server_delay(headers: typo.json.Value) -> Option<f64> needs { typo.Sys } { typo.todo() }
+priv fn number(text: str) -> Option<f64> {
+    match try std.num.parse_f64(text) {
+        .Ok(n) => if std.f64.is_finite(n) { .Some(n) } else { .None }
+        .Err(_) => .None
+    }
+}
 
-pub fn post(connection: typo.connection.Connection, url: str, body: typo.json.Value, cancel: typo.provider.Cancellation, retries: u32, max_delay: u64) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn server_delay_at(headers: typo.json.Value, now: u64) -> Option<f64> needs { typo.Sys } {
+    if headers.at("retry-after-ms").as_str() is .Some(text) {
+        if number(text) is .Some(ms) { return .Some(ms) }
+    }
+    let .Some(value) = headers.at("retry-after").as_str() else { return .None }
+    if number(value) is .Some(seconds) { return .Some(seconds * 1000.0) }
+    date_delay(value, now)
+}
 
+pub fn server_delay(headers: typo.json.Value) -> Option<f64> needs { typo.Sys } {
+    server_delay_at(headers, typo.session.millis())
+}
+
+/// What one refused request says about trying again.
+struct Refusal {
+    retry: bool
+    delay: Option<f64>
+    status: u16
+}
+
+priv fn read_reply(mut reader: typo.rt.Reader, head: Option<(u16, str, typo.json.Value)>, mut refusal: Refusal) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some((code, _, headers)) = head else { fail typo.Error.new("Missing HTTP response headers") }
+    let raw = typo.rt.utf8(reader.rest()?)?
+    if code >= 200 && code < 300 { return typo.json.parse(raw)? }
+    refusal.status = code
+    let wish = headers.at("x-should-retry")
+    refusal.retry = if wish.is("true") { true } else if wish.is("false") { false } else {
+        code == 408 || code == 409 || code == 429 || code >= 500
+    }
+    refusal.delay = server_delay(headers)
+    let said = typo.text.trim(raw)
+    let message: str = if said.is_empty() { "llama.cpp returned $code" } else { "$said" }
+    fail typo.Error.new("llama.cpp error ($code): $message")
+}
+
+pub fn post(connection: typo.connection.Connection, url: str, body: typo.json.Value, cancel: typo.provider.Cancellation, retries: u32, max_delay: u64) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let headers = connection.request_headers(body, .None)?
+    let attempt: u32 = 0
+    while true {
+        let refusal = Refusal { retry: false, delay: .None, status: 0 }
+        let sent: Result<Result<typo.json.Value, typo.Error>, typo.Error> = try typo.provider.post_with_headers(connection, url, body, headers.clone(), .None, true, cancel, { move reader, move head => try read_reply(mut reader, head, mut refusal) })
+        let response: Result<typo.json.Value, typo.Error> = match move sent { .Ok(r) => r, .Err(e) => .Err(e) }
+        if response.is_ok() || !refusal.retry || attempt == retries || cancel.aborted() { return response? }
+        if refusal.delay is .Some(ms) && max_delay > 0 && ms > max_delay.to_f64() {
+            let seconds = std.f64.ceil(ms / 1000.0).to_u64()
+            fail typo.Error.new("Server requested ${seconds}s retry delay (max: ${(max_delay + 999) / 1000}s). llama.cpp returned ${refusal.status}")
+        }
+        let random = (try std.sys.Random.bytes(1)).ok() ?? [0u8]
+        let backoff = (500u64 << std.num.min<u32>(attempt, 4).to_u64()).to_f64() * (1.0 - random[0].to_f64() / 1020.0)
+        cancel.begin_retry()
+        if !cancel.wait_for_retry(std.f64.to_u64(std.f64.max(refusal.delay ?? backoff, 0.0))) { fail typo.Error.new("Request aborted") }
+        attempt += 1
+    }
+    typo.unreachable()
+}
