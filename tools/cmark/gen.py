@@ -47,7 +47,7 @@ assert len(tab) == len(masks) == 727
 fold = [l.split() for l in open(base + '/oracle-c1/fold.txt')]
 fold = [f for f in fold if int(f[0], 16) >= 128]
 
-out = open(base + '/c1gen/body.blood').read()
+out = open(base + '/c1gen/body.txt').read()
 out += arr('HTML_TAGS', 'str', [lit(t) for t in tags], 10)
 out += arr('ENTITY_NAMES', 'str', [lit(e[0]) for e in ent], 8)
 out += arr('ENTITY_VALUES', 'str', [lit(unrust(e[1])) for e in ent], 8)
