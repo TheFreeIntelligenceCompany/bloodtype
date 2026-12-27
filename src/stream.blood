@@ -13,6 +13,62 @@ pub struct Tool {
     previewed: u64
 }
 
+priv fn Tool.new(content_index: u64) -> typo.stream.Tool {
+    typo.stream.Tool {
+        stream_index: Option.None,
+        id: "",
+        name: "",
+        arguments: "",
+        content_index,
+        input_property: Option.None,
+        input_started: false,
+        preview: Option.None,
+        previewed: 0,
+    }
+}
+
+priv fn Tool.block(this: typo.stream.Tool, move arguments: typo.json.Value) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", "toolCall")
+    o.put("id", this.id.clone())
+    o.put("name", this.name.clone())
+    o.put("arguments", move arguments)
+    o
+}
+
+priv fn Tool.publish_delta(mut this: typo.stream.Tool, delta: str, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let index = this.content_index
+    events.native_tool_delta(index, delta) {
+        let arguments = this.preview_arguments()
+        this.block(move arguments)
+    }?
+}
+
+priv fn Tool.preview_arguments(mut this: typo.stream.Tool) -> typo.json.Value needs { typo.Sys } {
+    if this.input_property is .Some(_) { return this.parsed_arguments() }
+    if typo.stream_json.preview_due(mut this.previewed, this.arguments.len()) { this.preview = Option.None }
+    if this.preview is .None { this.preview = .Some(typo.stream_json.parse(this.arguments)) }
+    this.preview.clone() ?? typo.json.Value.Null
+}
+
+priv fn Tool.parsed_arguments(this: typo.stream.Tool) -> typo.json.Value needs { typo.Sys } {
+    if this.input_property is .Some(property) {
+        let arguments = typo.json.object()
+        arguments.put(property, this.arguments.clone())
+        return arguments
+    }
+    typo.stream_json.parse(this.arguments)
+}
+
+priv fn Tool.argument_delta(mut this: typo.stream.Tool, input: str) -> str {
+    let .Some(property) = this.input_property.clone() else { return input.clone() }
+    let escaped = typo.json.of(input.clone()).dump()
+    let fragment = escaped[1..escaped.len() - 1].clone()
+    if this.input_started { return fragment }
+    this.input_started = true
+    "{${typo.json.of(move property).dump()}:\"$fragment"
+}
+
 pub struct Stream {
     /// Validated FreePi skill profile from the latest successful native response.
     /// This is intentionally transient and is not serialized with the stream.
@@ -57,31 +113,959 @@ pub struct Stream {
     shield_restorers: Map<str, typo.freepi.shield.StreamRestorer>
 }
 
-pub fn Stream.set_secret_shield(mut this: typo.stream.Stream, move shield: Option<typo.world.CellFreepiShieldSecretShield>) { typo.todo() }
+pub fn Stream.set_secret_shield(mut this: typo.stream.Stream, move shield: Option<typo.world.CellFreepiShieldSecretShield>) {
+    this.secret_shield = move shield
+    this.shield_restorers = Map.new()
+}
+
+pub fn Stream.default() -> typo.stream.Stream needs { typo.Sys } {
+    typo.stream.Stream {
+        freepi_skill_profile: Option.None,
+        pi_messages: typo.pi_messages.Response.default(),
+        scripted: Option.None,
+        responses: typo.responses.Response {
+            diagnostics: [],
+            end_turn: Option.None,
+            grammars: typo.responses.GrammarTools { tools: std.BTreeMap.new() },
+            requested_service_tier: Option.None,
+            custom: std.BTreeMap.new(),
+            slots: std.BTreeMap.new(),
+            unfinished_tools: std.BTreeSet.new(),
+            reasoning_by_id: std.BTreeMap.new(),
+            blocks: [],
+            buffers: [],
+            previewed: std.BTreeMap.new(),
+            cut_off_call: false,
+            final_answer: false,
+            saw_terminal: false,
+            status: Option.None,
+            incomplete_reason: Option.None,
+            id: Option.None,
+            usage: Option.None,
+        },
+        anthropic: typo.anthropic.Response.default(),
+        claude: Option.None,
+        bedrock: typo.bedrock.stream.Response {
+            blocks: [],
+            open: Map.new(),
+            cut_off_call: false,
+            reason: Option.None,
+            saw_stop: false,
+            usage: Option.None,
+            request_id: Option.None,
+            diagnostic: Option.None,
+        },
+        mistral: typo.mistral.Response {
+            blocks: [],
+            open: Option.None,
+            calls: Map.new(),
+            arguments: Map.new(),
+            previewed: Map.new(),
+            id: Option.None,
+            usage: Option.None,
+            reason: "",
+            error_message: Option.None,
+        },
+        google: typo.google.Response.default(),
+        response_id: Option.None,
+        response_model: Option.None,
+        thinking: "",
+        reasoning_details: [],
+        thinking_index: Option.None,
+        thinking_signature: Option.None,
+        text: "",
+        text_index: Option.None,
+        next_index: 0,
+        tools: [],
+        tool_indices: std.BTreeMap.new(),
+        tool_ids: std.BTreeMap.new(),
+        chat_grammar_properties: std.BTreeMap.new(),
+        usage: Option.None,
+        timp_charge: Option.None,
+        timp_failed: false,
+        timp_unknown: 0,
+        cache_seconds: Option.None,
+        sent_at: 0,
+        raw_stop_reason: Option.None,
+        last_finish_error: Option.None,
+        secret_shield: Option.None,
+        shield_restorers: Map.new(),
+    }
+}
+
+const MAX_SHIELD_RESTORERS: u64 = 256
+
+priv fn restore_message(move shield: Option<typo.world.CellFreepiShieldSecretShield>, mut message: typo.json.Value) needs { typo.Sys } {
+    if shield is .Some(cell) {
+        cell.with { mut s => message.edit("content") { mut content => s.restore_value(mut content) } }
+    }
+}
+
+/// The text of a secret shield walk: restores every content string under `value`.
+priv fn walk(mut value: typo.json.Value, path: str, shield: typo.world.CellFreepiShieldSecretShield, mut restorers: Map<str, typo.freepi.shield.StreamRestorer>, streaming: bool, data: bool) needs { typo.Sys } {
+    match std.mem.replace(mut value, typo.json.Value.Null) {
+        .Str(text) => {
+            // Function arguments are JSON *inside* a JSON string. Only
+            // values restored into that string need the second escape.
+            let encoded = path.ends_with(".function.arguments") || path.ends_with(".function_call.arguments")
+            let restored = if streaming && (restorers.len() < MAX_SHIELD_RESTORERS || restorers.contains(path)) {
+                let restorer = restorers.lookup(path) ?? typo.freepi.shield.StreamRestorer.new(shield)
+                let out = restorer.push_fragment(text, encoded)
+                restorers.insert(path.clone(), move restorer)
+                out
+            } else {
+                shield.with { mut s => s.restore_fragment(text, encoded) }
+            }
+            value = typo.json.of(move restored)
+        }
+        .Array(items) => {
+            for position in 0..items.len() {
+                // A delta may contain only a subset of parallel calls.
+                // Use the provider's call index across packets.
+                let index = if path.ends_with(".tool_calls") {
+                    items[position].at("index").as_u64() ?? position
+                } else {
+                    position
+                }
+                walk(mut items[position], "$path[$index]", shield, mut restorers, streaming, data)
+            }
+            value = typo.json.Value.Array(move items)
+        }
+        .Object(fields) => {
+            let skip = match fields.find("type") {
+                .Some(i) => fields.values[i].is("image") || fields.values[i].is("image_url")
+                .None => false
+            }
+            if !skip {
+                for i in 0..fields.keys.len() {
+                    let key = fields.keys[i].clone()
+                    if data || typo.freepi.shield.content_key(key) {
+                        walk(mut fields.values[i], "$path.$key", shield, mut restorers, streaming, data || key == "arguments" || key == "input")
+                    }
+                }
+            }
+            value = typo.json.Value.Object(move fields)
+        }
+        other => value = move other
+    }
+}
+
+pub fn Stream.restore_secret_packet(mut this: typo.stream.Stream, mut packet: typo.json.Value, streaming: bool) needs { typo.Sys } {
+    let .Some(shield) = this.secret_shield else { return }
+    walk(mut packet, "$$", shield, mut this.shield_restorers, streaming, false)
+}
 
 /// Did the answer end with a reason that is an error?
-pub fn Stream.ended_with_error(this: typo.stream.Stream) -> bool { typo.todo() }
+pub fn Stream.ended_with_error(this: typo.stream.Stream) -> bool {
+    this.last_finish_error is .Some(_)
+}
+
+pub fn Stream.delta(mut this: typo.stream.Stream, chunk: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.response_id is .None {
+        if chunk.at("id").as_str() is .Some(id) && !id.is_empty() { this.response_id = .Some(id.clone()) }
+    }
+    if this.response_model is .None {
+        if chunk.at("model").as_str() is .Some(id) && !id.is_empty() && !model.at("id").is(id) {
+            this.response_model = .Some(id.clone())
+        }
+    }
+    let choice = chunk.at("choices").idx(0).value()
+    let usage = if chunk.at("usage").is_null() { choice.at("usage").value() } else { chunk.at("usage").value() }
+    if usage.is_object() {
+        this.usage = .Some(usage.clone())
+        events.set_usage(typo.session_message.normalized_usage(usage, model))
+    }
+    // `timp up` names the charge in a header only if it knows it before the first byte.
+    if model.at("provider").is(typo.timp.ID) && chunk.at("timp").at("actual_charge").as_u64() is .Some(charge) {
+        this.timp_charge = .Some(charge)
+    }
+    if chunk.has_key("freepi_cache") && model.at("provider").as_str() is .Some(provider) && typo.freepi.is_freepi_provider(provider) {
+        this.cache_seconds = .Some(typo.freepi.api.effective_cache_seconds(chunk.at("freepi_cache").value()))
+    }
+    if !model.at("api").is("openai-completions") && !chunk.at("error").is_null() {
+        fail typo.Error.new(chunk.at("error").at("message").as_str() ?? "Provider stream error")
+    }
+    if choice.at("finish_reason").as_str() is .Some(reason) && !reason.is_empty() {
+        this.raw_stop_reason = .Some(reason.clone())
+        if reason != "stop" && reason != "end" && reason != "length" && reason != "function_call" && reason != "tool_calls" {
+            this.last_finish_error = .Some(reason.clone())
+        }
+    }
+    let delta = choice.at("delta").value()
+    if delta.at("content").as_str() is .Some(text) && !text.is_empty() {
+        this.text_delta(text, events)?
+    }
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if delta.at(field).as_str() is .Some(thinking) && !thinking.is_empty() {
+            let signature = typo.chat_reasoning.reasoning_field(model, field)
+            this.thinking_delta(signature, thinking, events)?
+            break
+        }
+    }
+    for part in delta.at("tool_calls").members() {
+        this.tool_delta(part.to_owned(), events)?
+    }
+    for detail in delta.at("reasoning_details").members() {
+        let detail = detail.to_owned()
+        if !typo.chat_reasoning.valid_detail(detail) { continue }
+        let _ = this.start_thinking("", events)?
+        typo.chat_reasoning.append(mut this.reasoning_details, detail)
+    }
+}
+
+priv fn Stream.text_delta(mut this: typo.stream.Stream, text: str, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let index = match this.text_index {
+        .Some(i) => i
+        .None => {
+            let i = this.next_index
+            this.next_index += 1
+            this.text_index = .Some(i)
+            events.update(content_event("text_start", i))?
+            i
+        }
+    }
+    typo.unicode.push_joined(mut this.text, text)
+    let event = content_event("text_delta", index)
+    event.put("delta", text.clone())
+    events.update(move event)?
+}
+
+priv fn content_event(move kind: str, index: u64) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", move kind)
+    o.put("contentIndex", index)
+    o
+}
+
+priv fn Stream.thinking_delta(mut this: typo.stream.Stream, signature: str, thinking: str, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let index = this.start_thinking(signature, events)?
+    typo.unicode.push_joined(mut this.thinking, thinking)
+    let event = content_event("thinking_delta", index)
+    event.put("delta", thinking.clone())
+    events.update(move event)?
+}
+
+priv fn Stream.tool_delta(mut this: typo.stream.Stream, part: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let index = part.at("index").as_u64()
+    let id: Option<str> = .None
+    if part.at("id").as_str() is .Some(found) && !found.is_empty() { id = .Some(found.clone()) }
+    let function = part.at("function").value()
+    let custom = part.at("custom").value()
+    let name = function.at("name").as_str()
+    if name is .None { name = custom.at("name").as_str() }
+    let found: Option<u64> = .None
+    if index is .Some(i) { found = this.tool_indices.get_cloned(i) }
+    if found is .None && id is .Some(i) { found = this.tool_ids.get_cloned(i) }
+    let position = found ?? this.tools.len()
+    let is_new = position == this.tools.len()
+    if is_new {
+        this.tools.push(Tool.new(this.next_index))
+        this.next_index += 1
+    }
+    if index is .Some(i) && this.tools[position].stream_index is .None {
+        this.tool_indices.insert(i, position)
+        this.tools[position].stream_index = .Some(i)
+    }
+    if id is .Some(i) {
+        if this.tools[position].id.is_empty() { this.tools[position].id.push(i) }
+        this.tool_ids.insert(i.clone(), position)
+    }
+    if name is .Some(n) && this.tools[position].name.is_empty() {
+        this.tools[position].name.push(n)
+    }
+    if function.is_null() && custom.is_object() && this.tools[position].input_property is .None {
+        this.tools[position].arguments = ""
+        let property = this.chat_grammar_properties.get_cloned(this.tools[position].name) ?? "input"
+        this.tools[position].input_property = .Some(move property)
+    }
+    if is_new {
+        let event = content_event("toolcall_start", this.tools[position].content_index)
+        event.put("id", this.tools[position].id.clone())
+        event.put("toolName", this.tools[position].name.clone())
+        events.update(move event)?
+    }
+    let args = function.at("arguments").as_str() ?? ""
+    let input = custom.at("input").as_str() ?? ""
+    let delta = ""
+    if !args.is_empty() {
+        typo.unicode.push_joined(mut this.tools[position].arguments, args)
+        delta = args.clone()
+    } else if !input.is_empty() && this.tools[position].input_property is .Some(_) {
+        typo.unicode.push_joined(mut this.tools[position].arguments, input)
+        delta = this.tools[position].argument_delta(input)
+    }
+    this.tools[position].publish_delta(delta, events)?
+}
+
+priv fn Stream.start_thinking(mut this: typo.stream.Stream, field: str, events: typo.events.Events) -> u64 needs { typo.Sys } fails { typo.Error } {
+    if this.thinking_index is .Some(index) { return index }
+    let index = this.next_index
+    this.next_index += 1
+    this.thinking_index = .Some(index)
+    this.thinking_signature = .Some(field.clone())
+    events.update(content_event("thinking_start", index))?
+    index
+}
 
 /// Pi's pi-messages adapter reports transport failures as a fresh error
 /// message. Only a terminal `done`/`error` event keeps streamed blocks.
 /// Whether the arguments of a tool call in this reply break off, so none of its calls may run.
-pub fn Stream.cut_off_call(this: typo.stream.Stream) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Stream.cut_off_call(this: typo.stream.Stream) -> bool needs { typo.Sys } {
+    for tool in this.tools {
+        if tool.input_property is .None && typo.stream_json.cut_off(tool.arguments) { return true }
+    }
+    this.mistral.cut_off_call()
+        || this.responses.cut_off_call
+        || this.anthropic.cut_off_call
+        || this.bedrock.cut_off_call
+        || this.pi_messages.cut_off_call
+}
 
-pub fn Stream.discards_partial_on_failure(this: typo.stream.Stream, model: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Stream.discards_partial_on_failure(this: typo.stream.Stream, model: typo.json.Value) -> bool needs { typo.Sys } {
+    model.at("api").is("pi-messages") && !this.pi_messages.terminal()
+}
 
 /// Build the transcript in the same block order clients saw while streaming.
-pub fn Stream.finish_message(move this: typo.stream.Stream, mut message: typo.json.Value, model: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn Stream.finish_message(move this: typo.stream.Stream, mut message: typo.json.Value, model: typo.json.Value) needs { typo.Sys } {
+    this.responses.complete_arguments()
+    this.mistral.complete_arguments()
+    this.snapshot_message(mut message, model)
+}
 
-pub fn Stream.publish_updates(this: typo.stream.Stream, model: typo.json.Value, events: typo.events.Events, move failure: Option<typo.Error>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn uses_messages_api(model: typo.json.Value) -> bool {
+    model.at("api").is("anthropic-messages") || model.at("api").is(typo.claude_code.PROVIDER)
+}
 
-pub fn uses_openai_sdk(model: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+/// `finish_message` for a reply still streaming: previews of arguments may lag.
+priv fn Stream.snapshot_message(this: typo.stream.Stream, mut message: typo.json.Value, model: typo.json.Value) needs { typo.Sys } {
+    let shield = this.secret_shield
+    if this.scripted is .Some(scripted) {
+        for key in scripted.keys() {
+            message.put(key, scripted.at(key).value())
+        }
+        restore_message(shield, mut message)
+        return
+    }
+    if model.at("api").is("pi-messages") {
+        let response = this.pi_messages.clone()
+        response.apply(mut message)
+        restore_message(shield, mut message)
+        return
+    }
+    if typo.responses.uses_api(model) {
+        let response = this.responses.clone()
+        response.apply(mut message)
+        restore_message(shield, mut message)
+        return
+    }
+    if typo.google.uses_api(model) {
+        let response = this.google.clone()
+        response.apply(mut message)
+        restore_message(shield, mut message)
+        return
+    }
+    if model.at("api").is("bedrock-converse-stream") {
+        this.bedrock.apply(mut message)
+        restore_message(shield, mut message)
+        return
+    }
+    if model.at("api").is("mistral-conversations") {
+        let response = this.mistral.clone()
+        response.apply(mut message)
+        restore_message(shield, mut message)
+        return
+    }
+    if uses_messages_api(model) {
+        let response = this.anthropic.clone()
+        response.apply(mut message, model)
+        restore_message(shield, mut message)
+        return
+    }
+    let blocks: Vec<typo.json.Value> = []
+    for _i in 0..this.next_index { blocks.push(typo.json.Value.Null) }
+    if this.text_index is .Some(i) {
+        let block = typo.json.object()
+        block.put("type", "text")
+        block.put("text", this.text.clone())
+        blocks[i] = move block
+    }
+    if this.thinking_index is .Some(i) {
+        let signature = if this.reasoning_details.is_empty() {
+            this.thinking_signature.clone() ?? ""
+        } else {
+            typo.json.array(this.reasoning_details.clone()).dump()
+        }
+        let block = typo.json.object()
+        block.put("type", "thinking")
+        block.put("thinking", this.thinking.clone())
+        block.put("thinkingSignature", move signature)
+        blocks[i] = move block
+    }
+    for tool in this.tools {
+        blocks[tool.content_index] = tool.block(tool.parsed_arguments())
+    }
+    message.put("content", move blocks)
+    if this.raw_stop_reason is .Some(reason) { message.put("rawStopReason", reason.clone()) }
+    if this.last_finish_error is .Some(reason) { message.put("errorMessage", "Provider finish_reason: $reason") }
+    if this.response_id is .Some(id) { message.put("responseId", id.clone()) }
+    if this.response_model is .Some(id) { message.put("responseModel", id.clone()) }
+    if this.usage is .Some(usage) { message.put("usage", typo.session_message.normalized_usage(usage, model)) }
+    if this.timp_charge is .Some(charge) {
+        // The price list only allows an estimate. This is what the wallet paid.
+        message.edit("usage") { mut usage =>
+            usage.edit("cost") { mut cost => cost.put("total", charge.to_f64() / 1000000.0) }
+            usage.put("timpCharge", charge)
+        }
+    } else if this.timp_failed && message.at("usage").is_object() {
+        message.edit("usage") { mut usage => usage.edit("cost") { mut cost => cost.put("total", 0u64) } }
+    }
+    if this.timp_unknown != 0 && message.at("usage").is_object() {
+        message.edit("usage") { mut usage => usage.put("timpUnknown", this.timp_unknown) }
+    }
+    restore_message(shield, mut message)
+    if this.cache_seconds is .Some(seconds) {
+        message.put("cacheSeconds", seconds)
+        message.put("cacheSentAt", this.sent_at)
+    }
+}
 
-pub fn read_openai_nonstream_response(move input: typo.rt.Reader, model: typo.json.Value, status: u16, headers: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Stream.publish_updates(this: typo.stream.Stream, model: typo.json.Value, events: typo.events.Events, move failure: Option<typo.Error>) needs { typo.Sys } fails { typo.Error } {
+    events.publish_message_updates { mut partial =>
+        if typo.responses.uses_api(model) {
+            let response = this.responses.clone()
+            response.apply_partial(mut partial, model, failure.clone())
+        } else if uses_messages_api(model) {
+            this.anthropic.apply_partial(mut partial, model)
+        } else {
+            this.snapshot_message(mut partial, model)
+            if typo.google.uses_api(model) {
+                partial.put("stopReason", this.google.stop_reason())
+            } else if model.at("api").is("mistral-conversations") {
+                partial.put("stopReason", this.mistral.stop_reason())
+            } else {
+                let stopped: Option<str> = match partial.at("rawStopReason").as_str() {
+                    .Some(reason) => if model.at("api").is("openai-completions")
+                        && (this.last_finish_error is .Some(last) && last == reason) {
+                        .Some("error")
+                    } else {
+                        match reason {
+                            "stop" | "end" | "end_turn" | "stop_sequence" | "pause_turn" | "STOP" => .Some("stop")
+                            "length" | "max_tokens" | "model_length" | "model_context_window_exceeded" | "MAX_TOKENS" => .Some("length")
+                            "tool_calls" | "function_call" | "tool_use" => .Some("toolUse")
+                            _ => .None
+                        }
+                    }
+                    .None => .None
+                }
+                if stopped is .Some(reason) { partial.put("stopReason", reason.clone()) }
+            }
+        }
+    }?
+}
 
-pub fn consume_openai_nonstream_response(move body: Option<typo.json.Value>, mut stream: typo.stream.Stream, model: typo.json.Value, events: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move start: Option<typo.provider.MessageStart>) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+// A trailing "[" or another partial prefix can be ordinary text. Flush it
+// through the same event path before emitting the final content blocks.
+priv fn Stream.flush_secret_tails(mut this: typo.stream.Stream, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.shield_restorers.len() == 0 { return }
+    let restorers = std.mem.replace(mut this.shield_restorers, Map.new())
+    for field in ["content", "reasoning_content", "reasoning", "reasoning_text"] {
+        let .Some(restorer) = restorers.remove("$$.choices[0].delta.$field") else { continue }
+        let tail = restorer.flush()
+        if tail.is_empty() { continue }
+        if field == "content" {
+            this.text_delta(tail, events)?
+        } else {
+            this.thinking_delta(field, tail, events)?
+        }
+    }
+    for (index, slot) in this.tool_indices.entries_cloned() {
+        if restorers.remove("$$.choices[0].delta.tool_calls[$index].function.arguments") is .Some(restorer) {
+            let kept = restorer.clone()
+            let tail = kept.flush()
+            if !tail.is_empty() {
+                this.tools[slot].arguments.push(tail)
+                this.tools[slot].publish_delta(tail, events)?
+            }
+        }
+    }
+}
+
+priv struct End {
+    index: u64
+    event: typo.json.Value
+    close: Option<(typo.stream.Tool, str)>
+}
+
+pub fn Stream.finish(mut this: typo.stream.Stream, events: typo.events.Events, require_reason: bool) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    this.flush_secret_tails(events)?
+    let ends: Vec<End> = []
+    if this.text_index is .Some(i) {
+        let event = content_event("text_end", i)
+        event.put("content", this.text.clone())
+        ends.push(End { index: i, event: move event, close: Option.None })
+    }
+    if this.thinking_index is .Some(i) {
+        let event = content_event("thinking_end", i)
+        event.put("content", this.thinking.clone())
+        ends.push(End { index: i, event: move event, close: Option.None })
+    }
+    let calls = typo.json.array(Vec.new<typo.json.Value>())
+    for tool in this.tools {
+        let i = tool.content_index
+        let parsed = tool.parsed_arguments()
+        let args = parsed.dump()
+        let close: Option<(typo.stream.Tool, str)> = .None
+        if tool.input_property is .Some(_) {
+            let delta = if tool.input_started { "\"}" } else { args.clone() }
+            close = .Some((tool.clone(), move delta))
+        }
+        let event = content_event("toolcall_end", i)
+        event.put("toolCall", tool.block(move parsed))
+        ends.push(End { index: i, event: move event, close: move close })
+        let function = typo.json.object()
+        function.put("name", tool.name.clone())
+        function.put("arguments", move args)
+        let call = typo.json.object()
+        call.put("type", "function")
+        call.put("id", tool.id.clone())
+        call.put("function", move function)
+        let _ = calls.push(move call)
+    }
+    ends.sort_by { a, b => a.index.cmp(b.index) }
+    events.begin_chat_content_sweep()
+    for end in move ends {
+        if end.close is .Some(closing) {
+            let tool = closing.0.clone()
+            tool.publish_delta(closing.1, events)?
+        }
+        events.update(end.event.clone())?
+    }
+    let reply = typo.json.object()
+    reply.put("role", "assistant")
+    reply.put("content", if this.text_index is .None && !calls.is_empty() {
+        typo.json.Value.Null
+    } else {
+        typo.json.of(this.text.clone())
+    })
+    if !this.thinking.is_empty() { reply.put("reasoning", this.thinking.clone()) }
+    if !calls.is_empty() { reply.put("tool_calls", move calls) }
+    let reason = match this.raw_stop_reason {
+        .Some(reason) => {
+            if this.last_finish_error is .Some(last) && last == reason {
+                fail typo.Error.new("Provider finish_reason: $reason")
+            }
+            reason.clone()
+        }
+        .None => {
+            if require_reason { fail typo.Error.new("Stream ended without finish_reason") }
+            if this.tools.is_empty() { "stop" } else { "tool_calls" }
+        }
+    }
+    (move reply, move reason)
+}
+
+/// `BufRead::fill_buf`: waits for bytes when none are held. `false` at end of input.
+priv fn fill_buf(mut input: typo.rt.Reader) -> bool needs { typo.Sys } fails { typo.Error } {
+    if input.at < input.buf.len() { return true }
+    match try input.exact(1) {
+        .Ok(_) => {
+            input.at -= 1
+            true
+        }
+        .Err(e) => if e.kind == "UnexpectedEof" { false } else { fail e.clone() }
+    }
+}
+
+/// A CR terminates a line immediately. Consume an optional LF on the next read
+/// so an open stream can dispatch a CR-delimited event before more bytes arrive.
+priv fn event_line(mut input: typo.rt.Reader, mut line: Vec<u8>, mut after_cr: bool) -> bool needs { typo.Sys } fails { typo.Error } {
+    line.clear()
+    if std.mem.replace(mut after_cr, false) && fill_buf(mut input)? && input.buf[input.at] == '\n' {
+        input.at += 1
+    }
+    while true {
+        if !fill_buf(mut input)? { break }
+        let held = input.buf.len()
+        let at = input.at
+        while at < held {
+            let b = input.buf[at]
+            if b == '\r' || b == '\n' {
+                after_cr = b == '\r'
+                input.at = at + 1
+                return true
+            }
+            line.push(b)
+            at += 1
+        }
+        input.at = held
+    }
+    !line.is_empty()
+}
+
+pub fn uses_openai_sdk(model: typo.json.Value) -> bool needs { typo.Sys } {
+    let api = model.at("api").as_str() ?? ""
+    api == "openai-completions" || api == "openai-responses" || api == "azure-openai-responses"
+}
+
+pub fn read_openai_nonstream_response(move input: typo.rt.Reader, model: typo.json.Value, status: u16, headers: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let content_type = headers.at("content-type").as_str() ?? ""
+    let media_type = content_type.clone()
+    if (try content_type.find(";")).ok() is .Some(at) { media_type = content_type[0..at].clone() }
+    media_type = std.text.ascii_lower_str(media_type.trim())
+    let json_body = media_type.contains("application/json") || media_type.ends_with("+json")
+    let body: Option<typo.json.Value> = .None
+    if status == 204 {
+        body = .Some(typo.json.Value.Null)
+    } else if !(json_body && headers.at("content-length").is("0")) {
+        let bytes = input.rest()?
+        let start: u64 = 0
+        if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { start = 3 }
+        let text = typo.rt.lossy(bytes[start..bytes.len()].to_vec())
+        if json_body {
+            if !text.is_empty() {
+                match try typo.json.parse(text) {
+                    .Ok(value) => body = .Some(value.clone())
+                    .Err(error) => fail typo.Error.new(parse_failure(error.kind, text))
+                }
+            }
+        } else {
+            body = .Some(typo.json.of(move text))
+        }
+    }
+    if typo.responses.uses_api(model) {
+        let value = typo.json.Value.Null
+        if body is .Some(found) { value = found.clone() }
+        if !value.is_array() && !value.is_object() {
+            fail typo.Error.new("rsp is not an Object. (evaluating '\"object\" in rsp')")
+        }
+        // The Responses SDK reads output_text before invoking the response hook.
+        if value.at("object").is("response") && value.at("output").is_null() {
+            let output = if value.has_key("output") { "null" } else { "undefined" }
+            fail typo.Error.new("$output is not an object (evaluating 'rsp.output')")
+        }
+    }
+    body
+}
+
+/// JavaScript's words for JSON that does not parse.
+priv fn parse_failure(kind: str, text: str) -> str {
+    if kind == "UnexpectedEndOfJson" { return "JSON Parse error: Unexpected EOF" }
+    let rest = text.trim()
+    let end: u64 = 0
+    while end < rest.len() && (std.text.is_ascii_upper(rest.byte(end)) || std.text.is_ascii_lower(rest.byte(end)) || rest.byte(end) == '_') {
+        end += 1
+    }
+    let identifier = rest[0..end].clone()
+    if identifier.is_empty() || identifier.starts_with("null") || identifier.starts_with("true") || identifier.starts_with("false") {
+        "JSON Parse error: Unable to parse JSON string"
+    } else {
+        "JSON Parse error: Unexpected identifier \"$identifier\""
+    }
+}
+
+pub fn consume_openai_nonstream_response(move body: Option<typo.json.Value>, mut stream: typo.stream.Stream, model: typo.json.Value, events: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move start: Option<typo.provider.MessageStart>) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    let responses = typo.responses.uses_api(model)
+    let .Some(found) = move body else { fail typo.Error.new("undefined is not an object (evaluating 'openaiStream')") }
+    match move found {
+        .Null => fail typo.Error.new("null is not an object (evaluating 'openaiStream')")
+        .Array(packets) => {
+            if start is .Some(_) { events.buffer_updates() }
+            for packet in move packets {
+                let packet = packet.clone()
+                stream.restore_secret_packet(mut packet, false)
+                if observer is .Some(o) { observe(o, packet, model, events)? }
+                if responses {
+                    if packet.is_null() { fail typo.Error.new("null is not an object (evaluating 'event.type')") }
+                    stream.responses.event(packet, model, events)?
+                } else {
+                    stream.delta(packet, model, events)?
+                }
+            }
+        }
+        .Str(text) => {
+            let count: u64 = 0
+            for _c in text.chars() {
+                count += 1
+                if count > 1 { break }
+            }
+            if count > 1 && start is .Some(s) { s.publish(Option.None, events)? }
+            if observer is .Some(o) {
+                for c in text.chars() {
+                    let character = ""
+                    std.text.push_scalar(mut character, c)
+                    observe(o, typo.json.of(move character), model, events)?
+                }
+            }
+        }
+        _ => {
+            let item = if responses { "event" } else { "chunk" }
+            fail typo.Error.new("undefined is not a function (near '...$item of openaiStream...')")
+        }
+    }
+    if responses {
+        stream.responses.finish(model)?
+    } else {
+        stream.finish(events, true)?
+    }
+}
+
+priv fn observe(observer: typo.extensions.ProviderObserver, data: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let event = typo.json.object()
+    event.put("type", "provider_stream_event")
+    event.put("provider", model.at("provider").value())
+    event.put("api", model.at("api").value())
+    event.put("model", model.at("id").value())
+    event.put("data", data.clone())
+    let _ = observer.dispatch(event, events)?
+}
 
 /// The message of `body["error"]`, led by its numeric code: that tells whether trying again can help.
-pub fn coded_message(body: typo.json.Value, fallback: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn coded_message(body: typo.json.Value, fallback: str) -> str needs { typo.Sys } {
+    let said = body.at("error").at("message").as_str() ?? ""
+    if said.is_empty() { said = fallback.clone() }
+    match body.at("error").at("code").as_u32() {
+        .Some(code) => {
+            let digits = "$code"
+            if said.contains(digits) { said } else { "$code: $said" }
+        }
+        .None => said
+    }
+}
 
-pub fn read(mut stream: typo.stream.Stream, move input: typo.rt.Reader, model: typo.json.Value, events: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move start: Option<typo.provider.MessageStart>, headerless: bool, move sdk_hook: Option<typo.extensions.ModelHooks>) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The message of a JSON error sent with a success status instead of a stream.
+priv fn error_instead_of_stream(text: str) -> Option<str> needs { typo.Sys } {
+    let .Some(body) = (try typo.json.parse(text)).ok() else { return .None }
+    let said = body.at("error").at("message").as_str() ?? ""
+    if said.is_empty() { said = body.at("error").as_str() ?? "" }
+    if said.is_empty() { said = body.at("message").as_str() ?? "" }
+    if said.is_empty() { return .None }
+    // A numeric code tells whether trying again can help.
+    let code = body.at("error").at("code").as_u32()
+    if code is .None { code = body.at("error").at("status").as_u32() }
+    if code is .None { code = body.at("code").as_u32() }
+    if code is .None { code = body.at("status").as_u32() }
+    let said = typo.provider.truncate_error_body(said)
+    if body.at("error").is_null() { return .None }
+    match code {
+        .Some(c) => {
+            let digits = "$c"
+            .Some(if said.contains(digits) { said.clone() } else { "$c: $said" })
+        }
+        .None => .Some(said.clone())
+    }
+}
+
+pub fn read(mut stream: typo.stream.Stream, move input: typo.rt.Reader, model: typo.json.Value, events: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move start: Option<typo.provider.MessageStart>, headerless: bool, move sdk_hook: Option<typo.extensions.ModelHooks>) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    if model.at("api").is("bedrock-converse-stream") {
+        return stream.bedrock.read(move input, model, events, move observer, move start, move sdk_hook)?
+    }
+    let data = ""
+    let saw_data = false
+    let line: Vec<u8> = []
+    let after_cr = false
+    let first = true
+    let anthropic = model.at("api").is("anthropic-messages")
+    let responses = typo.responses.uses_api(model)
+    let google = typo.google.uses_api(model)
+    let sdk_openai = uses_openai_sdk(model)
+    let event_name = ""
+    // What a server says in place of a stream, kept until the first data line.
+    let unframed: Option<str> = .Some("")
+    while true {
+        let eof = !event_line(mut input, mut line, mut after_cr)?
+        // A stray byte costs one replacement character, not the whole reply.
+        let value = typo.rt.lossy(line.clone())
+        if std.mem.replace(mut first, false) && value.starts_with("\u{feff}") {
+            value = value[3..value.len()].clone()
+        }
+        if google && value.trim().starts_with("{") && !saw_data {
+            let document = value.clone()
+            document.push("\n")
+            let rest = input.rest()?
+            let .Some(text) = (try typo.rt.utf8(rest)).ok() else {
+                fail typo.Error.of("InvalidData", "stream did not contain valid UTF-8")
+            }
+            document.push(text)
+            let body = typo.json.parse(document)?
+            if !body.at("error").is_null() { fail typo.Error.new(coded_message(body, "Provider error")) }
+            if headerless && start is .Some(s) { s.publish(Option.None, events)? }
+            if sdk_hook is .Some(hook) && hook.has_stream_event() {
+                run_hook(hook, mut body, model, events)?
+            }
+            let result = try stream.google.event(body, model, events)
+            stream.publish_updates(model, events, Option.None)?
+            if result is .Err(e) { fail e.clone() }
+            let result = try stream.google.finish(model, events)
+            stream.publish_updates(model, events, Option.None)?
+            return match move result { .Ok(done) => done, .Err(e) => fail e.clone() }
+        }
+        if value.is_empty() {
+            let event = std.mem.replace(mut event_name, "")
+            let has_data = std.mem.replace(mut saw_data, false)
+            if anthropic {
+                match event {
+                    "error" => fail typo.Error.new(data.clone())
+                    "completion" | "message" | "message_start" | "message_delta" | "message_stop"
+                    | "content_block_start" | "content_block_delta" | "content_block_stop" => {}
+                    _ => data = ""
+                }
+            }
+            if !data.is_empty() || (sdk_openai && (has_data || !event.is_empty())) {
+                if data.trim() == "[DONE]" {
+                    if model.at("api").is("pi-messages") && !eof {
+                        data = ""
+                        continue
+                    }
+                    break
+                }
+                // Nothing follows an event that broke off, and this error is tried again.
+                if eof && (try typo.json.parse(data)) is .Err(_) {
+                    fail typo.Error.new("The connection closed in the middle of an event: the stream ended without the rest.")
+                }
+                let packet = if anthropic {
+                    typo.stream_json.parse_repaired(data)?
+                } else if sdk_openai {
+                    match try typo.json.parse(data) {
+                        .Ok(parsed) => parsed.clone()
+                        .Err(_) => fail typo.Error.new("Error reading response: malformed server-sent event JSON.")
+                    }
+                } else {
+                    typo.json.parse(data)?
+                }
+                stream.restore_secret_packet(mut packet, true)
+                if sdk_openai && event.starts_with("thread.") {
+                    let wrapped = typo.json.object()
+                    wrapped.put("event", event.clone())
+                    wrapped.put("data", move packet)
+                    packet = move wrapped
+                } else if sdk_openai {
+                    let nested = packet.at("error").value()
+                    if event == "error" || typo.provider.error_value_present(nested) {
+                        let payload = if nested.is_null() { packet.clone() } else { nested.clone() }
+                        let message = typo.provider.sdk_error_payload(payload)
+                        if message.is_empty() { message = "(no status code or body)" }
+                        if model.at("api").is("openai-completions")
+                            && payload.at("metadata").at("raw").as_str() is .Some(raw)
+                            && !raw.is_empty()
+                            && !message.contains(raw) {
+                            message.push("\n")
+                            message.push(raw)
+                        }
+                        fail typo.Error.new(typo.provider.responses_error_message(model, move message))
+                    }
+                }
+                if model.at("api").is("mistral-conversations") && !packet.at("choices").is_array() {
+                    if packet.at("error").is_object() {
+                        fail typo.Error.new(coded_message(packet, "Mistral stream error"))
+                    }
+                    if packet.at("object").is("error") && packet.at("message").as_str() is .Some(said) {
+                        fail typo.Error.new(said.clone())
+                    }
+                    fail typo.Error.new("Invalid Mistral streaming event")
+                }
+                if headerless
+                    && !model.at("api").is("pi-messages")
+                    && packet.at("error").is_null()
+                    && !packet.at("type").is("error")
+                    && !packet.at("type").is("response.failed")
+                    && start is .Some(s) {
+                    s.publish(Option.None, events)?
+                }
+                if sdk_hook is .Some(hook) && hook.has_stream_event() {
+                    run_hook(hook, mut packet, model, events)?
+                }
+                if observer is .Some(o) { observe(o, packet, model, events)? }
+                let result = try dispatch_packet(mut stream, packet, model, events, start)
+                let failure: Option<typo.Error> = .None
+                if result is .Err(e) { failure = .Some(e.clone()) }
+                stream.publish_updates(model, events, move failure)?
+                match move result {
+                    .Ok(done) => if done is .Some(completion) { return completion.clone() }
+                    .Err(e) => fail e.clone()
+                }
+                if model.at("api").is("openai-codex-responses")
+                    && (packet.at("type").is("response.done")
+                        || packet.at("type").is("response.completed")
+                        || packet.at("type").is("response.incomplete")) {
+                    break
+                }
+                data = ""
+            }
+            if eof { break }
+        } else if value.starts_with("data:") {
+            let field = value[5..value.len()].clone()
+            unframed = Option.None
+            if saw_data { data.push("\n") }
+            saw_data = true
+            data.push(if field.starts_with(" ") { field[1..field.len()].clone() } else { field.clone() })
+        } else if (anthropic || sdk_openai) && value.starts_with("event:") {
+            let field = value[6..value.len()].clone()
+            event_name = if field.starts_with(" ") { field[1..field.len()].clone() } else { field.clone() }
+        } else if std.mem.replace(mut unframed, Option.None) is .Some(text) {
+            let kept = text.clone()
+            if kept.len() < 8192 && !value.starts_with(":") {
+                kept.push(value)
+                kept.push("\n")
+            }
+            unframed = .Some(move kept)
+        }
+    }
+    if unframed is .Some(text) && error_instead_of_stream(text) is .Some(said) {
+        fail typo.Error.new(said.clone())
+    }
+    if model.at("api").is("pi-messages") {
+        fail typo.Error.new("${model.at("provider")} stream ended without a terminal event")
+    }
+    if events.cancel.aborted() && (google || model.at("api").is("mistral-conversations")) {
+        // Official Pi surfaces these transports' abort diagnostics as an
+        // error event without first closing the text block.  Keep the partial
+        // text in the stream state so finish_message still preserves it.
+        fail typo.Error.new("The operation was aborted.")
+    }
+    let result = if responses {
+        try stream.responses.finish(model)
+    } else if google {
+        try stream.google.finish(model, events)
+    } else if model.at("api").is("mistral-conversations") {
+        try stream.mistral.finish(model, events)
+    } else if anthropic {
+        try stream.anthropic.finish_stream(model)
+    } else {
+        try stream.finish(events, !(model.at("compat").at("supportsFinishReason").as_bool() is .Some(on) && !on))
+    }
+    let failure: Option<typo.Error> = .None
+    if result is .Err(e) { failure = .Some(e.clone()) }
+    stream.publish_updates(model, events, move failure)?
+    match move result {
+        .Ok(done) => done
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn run_hook(hook: typo.extensions.ModelHooks, mut data: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if (try hook.on_stream_event(mut data, model, events.cancel)) is .Err(error) {
+        fail typo.model_call.hook_error(error.clone())
+    }
+}
+
+/// Hands one event to the decoder of the model's API.
+priv fn dispatch_packet(mut stream: typo.stream.Stream, packet: typo.json.Value, model: typo.json.Value, events: typo.events.Events, start: Option<typo.provider.MessageStart>) -> Option<(typo.json.Value, str)> needs { typo.Sys } fails { typo.Error } {
+    let api = model.at("api").as_str() ?? ""
+    if api == "pi-messages" {
+        if packet.at("type").is("start") && start is .Some(s) { s.publish(Option.None, events)? }
+        return stream.pi_messages.event(packet, events)?
+    }
+    if typo.responses.uses_api(model) {
+        stream.responses.event(packet, model, events)?
+    } else if typo.google.uses_api(model) {
+        stream.google.event(packet, model, events)?
+    } else if api == "mistral-conversations" {
+        stream.mistral.event(packet, model, events)?
+    } else if api == "anthropic-messages" {
+        stream.anthropic.event(packet, model, events)?
+    } else {
+        stream.delta(packet, model, events)?
+    }
+    .None
+}
 

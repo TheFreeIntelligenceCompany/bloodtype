@@ -1,36 +1,624 @@
+/// Convert between provider messages and Pi's provider-independent session transcript.
 namespace typo.session_message
 
-pub fn blocks(content: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn one(move x: typo.json.Value) -> typo.json.Value {
+    let items: Vec<typo.json.Value> = [move x]
+    typo.json.array(move items)
+}
 
-pub fn encode(message: typo.json.Value, connection: typo.connection.Connection, now: u64, move tool_name: Option<str>, move usage: Option<typo.json.Value>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn text_block(move text: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", "text")
+    o.put("text", move text)
+    o
+}
 
-pub fn system_update(message: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+/// `object! {role: role, content: content}`
+priv fn role_content(move role: str, move content: typo.json.Value) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("role", move role)
+    o.put("content", move content)
+    o
+}
 
-pub fn current_system(move messages: Vec<typo.json.Value>) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn blocks(content: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if content.str_view() is .Some(s) { return one(text_block(s.to_owned())) }
+    let result = typo.json.array(Vec.new<typo.json.Value>())
+    for part in content.members() {
+        match part.at("type").as_str() ?? "" {
+            "text" => { let _ = result.push(part.to_owned()) }
+            "image_url" => {
+                let .Some(url) = part.at("image_url").at("url").as_str() else { fail typo.Error.new("Missing image URL") }
+                if !url.starts_with("data:") { fail typo.Error.new("Expected inline image") }
+                let rest: str = url[5..url.len()]
+                let .Some(at) = (try rest.find(";base64,")).ok() else { fail typo.Error.new("Expected inline image") }
+                let image = typo.json.object()
+                image.put("type", "image")
+                image.put("mimeType", rest[0..at].clone())
+                image.put("data", rest[at + 8..rest.len()].clone())
+                let _ = result.push(move image)
+            }
+            _ => fail typo.Error.new("Unknown content block")
+        }
+    }
+    result
+}
 
-pub fn router_message(message: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn encode(message: typo.json.Value, connection: typo.connection.Connection, now: u64, move tool_name: Option<str>, move usage: Option<typo.json.Value>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let content = blocks(message.at("content").value())?
+    match message.at("role").as_str() ?? "" {
+        "user" => {
+            let o = role_content("user", move content)
+            o.put("timestamp", now)
+            o
+        }
+        "assistant" => {
+            if message.at("reasoning").as_str() is .Some(thinking) {
+                let block = typo.json.object()
+                block.put("type", "thinking")
+                block.put("thinking", thinking.clone())
+                let with_reasoning = one(move block)
+                for b in content.members() { let _ = with_reasoning.push(b.to_owned()) }
+                content = move with_reasoning
+            }
+            for call in message.at("tool_calls").members() {
+                let out = typo.json.object()
+                out.put("type", "toolCall")
+                out.put("id", call.at("id").value())
+                out.put("name", call.at("function").at("name").value())
+                let .Some(arguments) = call.at("function").at("arguments").as_str() else { fail typo.Error.new("Missing tool arguments") }
+                out.put("arguments", typo.json.parse(arguments)?)
+                let _ = content.push(move out)
+            }
+            let stop = if message.at("tool_calls").is_empty() { "stop" } else { "toolUse" }
+            let priced = match move usage {
+                .Some(reported) => normalized_usage(reported, connection.descriptor)
+                .None => empty_usage()
+            }
+            let assistant = role_content("assistant", move content)
+            assistant.put("api", connection.descriptor.at("api").value())
+            assistant.put("provider", connection.provider.clone())
+            assistant.put("model", connection.model.clone())
+            assistant.put("stopReason", stop.clone())
+            assistant.put("timestamp", now)
+            assistant.put("usage", move priced)
+            if connection.descriptor.at("api").is("anthropic-messages")
+                && (connection.descriptor.at("compat").at("supportsMidConvoEffort").as_bool() ?? false) {
+                assistant.put("providerThinkingLevel", typo.anthropic.managed_effort(connection))
+            }
+            assistant
+        }
+        "tool" => {
+            let o = typo.json.object()
+            o.put("role", "toolResult")
+            o.put("toolCallId", message.at("tool_call_id").value())
+            o.put("toolName", tool_name ?? "")
+            o.put("content", move content)
+            o.put("isError", (message.at("content").as_str() ?? "").starts_with("Error: "))
+            o.put("timestamp", now)
+            o
+        }
+        _ => fail typo.Error.new("Unknown message role")
+    }
+}
 
-pub fn decode(message: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn system_content(message: typo.json.Value) -> str {
+    if message.at("content").as_str() is .Some(s) { return s }
+    let texts: Vec<str> = []
+    for p in message.at("content").members() {
+        if p.at("type").is("text") && p.at("text").as_str() is .Some(t) { texts.push(t.clone()) }
+    }
+    std.text.join(texts, "\n")
+}
 
-pub fn user_text(message: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+pub fn system_update(message: typo.json.Value) -> str needs { typo.Sys } {
+    let parts: Vec<str> = []
+    let text = system_content(message)
+    if !text.is_empty() { parts.push(move text) }
+    for (name, value) in message.at("sections").entries() {
+        parts.push(match value.str_view() {
+            .Some(t) => "Updated system prompt section \"$name\":\n\n$t"
+            .None => "Removed system prompt section \"$name\"."
+        })
+    }
+    std.text.join(parts, "\n\n")
+}
 
-pub fn fork_messages(entries: Vec<typo.json.Value>) -> Vec<(str, str)> needs { typo.Sys } { typo.todo() }
+pub fn current_system(move messages: Vec<typo.json.Value>) -> Option<typo.json.Value> needs { typo.Sys } {
+    let timestamp: Option<u64> = .None
+    let content: Vec<str> = []
+    let sections = typo.json.object()
+    let tools = typo.json.object()
+    for m in messages {
+        if !m.at("role").is("system") { continue }
+        if timestamp is .None { timestamp = m.at("timestamp").as_u64() }
+        let text = system_content(m)
+        if !text.is_empty() { content.push(move text) }
+        let patches = m.at("sections").value()
+        for k in patches.keys() {
+            if patches.at(k).is_null() {
+                let _ = sections.remove(k)
+            } else {
+                sections.put(k, patches.at(k).value())
+            }
+        }
+        for tool in m.at("toolsRemoved").members() {
+            if tool.at("name").as_str() is .Some(k) { let _ = tools.remove(k) }
+        }
+        for tool in m.at("toolsAdded").members() {
+            if tool.at("name").as_str() is .Some(k) { tools.put(k, tool.to_owned()) }
+        }
+    }
+    if timestamp is .None && content.is_empty() && sections.is_empty() && tools.is_empty() {
+        return .None
+    }
+    let system = role_content("system", typo.json.of(std.text.join(content, "\n\n")))
+    system.put("timestamp", timestamp ?? 0)
+    if !sections.is_empty() { system.put("sections", move sections) }
+    if !tools.is_empty() {
+        let added: Vec<typo.json.Value> = []
+        for (_, v) in tools.entries() { added.push(v.to_owned()) }
+        system.put("toolsAdded", move added)
+    }
+    .Some(move system)
+}
 
-pub fn fork_point(entries: Vec<typo.json.Value>, id: str) -> (Option<str>, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn router_message(message: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let content = match message.at("role").as_str() ?? "" {
+        "user" | "assistant" | "system" | "toolResult" => return .Some(message.clone())
+        "custom" => match message.at("content").as_str() {
+            .Some(text) => one(text_block(text.clone()))
+            .None => message.at("content").value()
+        }
+        "compactionSummary" | "branchSummary" | "bashExecution" => {
+            let decoded = decode(message)?
+            let .Some(d) = decoded else { return .None }
+            d.at("content").value()
+        }
+        _ => return .None
+    }
+    let o = role_content("user", move content)
+    o.put("timestamp", message.at("timestamp").value())
+    .Some(move o)
+}
 
-pub fn last_assistant_text(move messages: Vec<typo.json.Value>) -> Option<str> needs { typo.Sys } { typo.todo() }
+priv fn summary_message(move text: str) -> typo.json.Value {
+    role_content("user", one(text_block(move text)))
+}
 
-pub fn project(move path: Vec<typo.json.Value>) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn decode(message: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    if message.at("role").is("assistant") {
+        let reason = message.at("stopReason").as_str() ?? ""
+        if reason == "aborted" || reason == "error" { return .None }
+    }
+    let parts = typo.json.array(Vec.new<typo.json.Value>())
+    let calls = typo.json.array(Vec.new<typo.json.Value>())
+    let text = ""
+    if message.at("content").as_str() is .Some(s) { text.push(s) }
+    let reasoning = ""
+    for block in message.at("content").members() {
+        match block.at("type").as_str() ?? "" {
+            "thinking" => reasoning.push(block.at("thinking").as_str() ?? "")
+            "text" => {
+                text.push(block.at("text").as_str() ?? "")
+                let _ = parts.push(block.to_owned())
+            }
+            "image" => {
+                let url = typo.json.object()
+                url.put("url", "data:${block.at("mimeType")};base64,${block.at("data")}")
+                let part = typo.json.object()
+                part.put("type", "image_url")
+                part.put("image_url", move url)
+                let _ = parts.push(move part)
+            }
+            "toolCall" => {
+                let function = typo.json.object()
+                function.put("name", block.at("name").value())
+                function.put("arguments", block.at("arguments").dump())
+                let call = typo.json.object()
+                call.put("type", "function")
+                call.put("id", block.at("id").value())
+                call.put("function", move function)
+                let _ = calls.push(move call)
+            }
+            _ => {}
+        }
+    }
+    let role = message.at("role").as_str() ?? ""
+    let out = match role {
+        "user" | "custom" if message.at("content").is_array() => role_content("user", move parts)
+        "user" => role_content("user", typo.json.of(move text))
+        "custom" => summary_message(move text)
+        "branchSummary" | "compactionSummary" => {
+            let summary = message.at("summary").as_str() ?? ""
+            let text = if role == "branchSummary" {
+                "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n$summary</summary>"
+            } else {
+                "The conversation history before this point was compacted into the following summary:\n\n<summary>\n$summary\n</summary>"
+            }
+            summary_message(move text)
+        }
+        "bashExecution" => {
+            if message.at("excludeFromContext").as_bool() ?? false { return .None }
+            let body = "Ran `${message.at("command")}`\n"
+            let output = message.at("output").as_str() ?? ""
+            if output.is_empty() {
+                body.push("(no output)")
+            } else {
+                body.push("```\n$output\n```")
+            }
+            let code = message.at("exitCode").as_i64() ?? 0
+            if message.at("cancelled").as_bool() ?? false {
+                body.push("\n\n(command cancelled)")
+            } else if code != 0 {
+                body.push("\n\nCommand exited with code $code")
+            }
+            if (message.at("truncated").as_bool() ?? false) && message.at("fullOutputPath").as_str() is .Some(path) {
+                body.push("\n\n[Output truncated. Full output: $path]")
+            }
+            summary_message(move body)
+        }
+        "system" => {
+            let lines: Vec<str> = []
+            let content = system_content(message)
+            if !content.is_empty() { lines.push(move content) }
+            for (_, section) in message.at("sections").entries() {
+                if section.str_view() is .Some(s) && !s.is_empty() { lines.push(s.to_owned()) }
+            }
+            role_content("system", typo.json.of(std.text.join(lines, "\n\n")))
+        }
+        "assistant" => {
+            let m = role_content("assistant", typo.json.of(move text))
+            if !message.at("endTurn").is_null() { m.put("endTurn", message.at("endTurn").value()) }
+            let source = typo.json.object()
+            source.put("api", message.at("api").value())
+            source.put("provider", message.at("provider").value())
+            source.put("model", message.at("model").value())
+            source.put("blocks", message.at("content").value())
+            if message.at("providerThinkingLevel").is_string() {
+                source.put("providerThinkingLevel", message.at("providerThinkingLevel").value())
+            }
+            m.put("_sourceBlocks", move source)
+            if !reasoning.is_empty() { m.put("reasoning", move reasoning) }
+            if !calls.is_empty() { m.put("tool_calls", move calls) }
+            m
+        }
+        "toolResult" => {
+            let o = typo.json.object()
+            o.put("role", "tool")
+            o.put("is_error", message.at("isError").value())
+            o.put("tool_call_id", message.at("toolCallId").value())
+            o.put("name", message.at("toolName").value())
+            o.put("content", if message.at("content").is_array() { move parts } else { typo.json.of(move text) })
+            o
+        }
+        _ => return .None
+    }
+    .Some(move out)
+}
 
-pub fn context_entries(move path: Vec<typo.json.Value>) -> Vec<typo.json.Value> needs { typo.Sys } { typo.todo() }
+priv fn text_parts(content: typo.json.Value) -> str {
+    let out = ""
+    for part in content.members() {
+        if part.at("type").is("text") && part.at("text").as_str() is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+pub fn user_text(message: typo.json.Value) -> str needs { typo.Sys } {
+    let content = message.at("content").value()
+    match content.as_str() {
+        .Some(s) => s
+        .None => text_parts(content)
+    }
+}
+
+pub fn fork_messages(entries: Vec<typo.json.Value>) -> Vec<(str, str)> needs { typo.Sys } {
+    let out: Vec<(str, str)> = []
+    for e in entries {
+        if !e.at("type").is("message") || !e.at("message").at("role").is("user") { continue }
+        let text = user_text(e.at("message").value())
+        if e.at("id").as_str() is .Some(id) && !text.is_empty() { out.push((id.clone(), move text)) }
+    }
+    out
+}
+
+pub fn fork_point(entries: Vec<typo.json.Value>, id: str) -> (Option<str>, str) needs { typo.Sys } fails { typo.Error } {
+    for k in 0..entries.len() {
+        let i = entries.len() - 1 - k
+        if !entries[i].at("id").is(id) { continue }
+        if !entries[i].at("type").is("message") || !entries[i].at("message").at("role").is("user") { break }
+        return (entries[i].at("parentId").as_str(), user_text(entries[i].at("message").value()))
+    }
+    fail typo.Error.new("Invalid entry ID for forking")
+}
+
+/// `str::trim_matches(typo::ecmascript_whitespace)`
+priv fn trim_ecmascript(text: str) -> str needs { typo.Sys } {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let seen = false
+    for c in text.chars() {
+        let part = ""
+        std.text.push_scalar(mut part, c)
+        let next = at + part.len()
+        if !typo.ecmascript_whitespace(c) {
+            if !seen {
+                start = at
+                seen = true
+            }
+            end = next
+        }
+        at = next
+    }
+    if seen { text[start..end].clone() } else { "" }
+}
+
+pub fn last_assistant_text(move messages: Vec<typo.json.Value>) -> Option<str> needs { typo.Sys } {
+    for k in 0..messages.len() {
+        let i = messages.len() - 1 - k
+        if !messages[i].at("role").is("assistant") { continue }
+        if messages[i].at("stopReason").is("aborted") && messages[i].at("content").is_empty() { continue }
+        let text = trim_ecmascript(text_parts(messages[i].at("content").value()))
+        return if text.is_empty() { .None } else { .Some(move text) }
+    }
+    .None
+}
+
+pub fn project(move path: Vec<typo.json.Value>) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let out: Vec<typo.json.Value> = []
+    for (_, message) in project_with_sources(move path) { out.push(message.clone()) }
+    out
+}
+
+pub fn context_entries(move path: Vec<typo.json.Value>) -> Vec<typo.json.Value> needs { typo.Sys } {
+    // A checkpoint replaces earlier context while keeping a suffix of its input.
+    for k in 0..path.len() {
+        let index = path.len() - 1 - k
+        if !path[index].at("type").is("compaction") { continue }
+        let wanted = path[index].at("firstKeptEntryId").value()
+        let first = index
+        for i in 0..index {
+            if path[i].at("id").value() == wanted {
+                first = i
+                break
+            }
+        }
+        let kept: Vec<typo.json.Value> = [path[index].clone()]
+        for i in first..index {
+            if !path[i].at("message").at("role").is("system") { kept.push(path[i].clone()) }
+        }
+        for i in index + 1..path.len() { kept.push(path[i].clone()) }
+        return kept
+    }
+    path
+}
+
+priv fn projection_path(entries: Vec<typo.json.Value>, move leaf: Option<typo.json.Value>) -> Vec<typo.json.Value> needs { typo.Sys } {
+    if leaf is .Some(l) && l.is_null() { return [] }
+    let path = typo.session.branch_entries_value(entries, leaf.clone())
+    if path.is_empty() && !entries.is_empty() {
+        let last = entries[entries.len() - 1].clone()
+        let last_id: Option<str> = if last.has_key("id") { .Some(last.at("id").dump()) } else { .None }
+        let rest = typo.session.branch_entries_value(entries, .Some(last.at("parentId").value()))
+        path.push(move last)
+        for entry in rest {
+            if entry.has_key("id") && last_id is .Some(id) && entry.at("id").dump() == id { break }
+            path.push(entry.clone())
+        }
+    }
+    let reversed: Vec<typo.json.Value> = []
+    for k in 0..path.len() { reversed.push(path[path.len() - 1 - k].clone()) }
+    reversed
+}
 
 /// Compact snapshot for the extension session manager. An omitted leaf selects
 /// the final entry. An explicit null selects the empty root.
-pub fn extension_projection(entries: Vec<typo.json.Value>, move leaf: Option<typo.json.Value>, move window: Option<u64>) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn extension_projection(entries: Vec<typo.json.Value>, move leaf: Option<typo.json.Value>, move window: Option<u64>) -> typo.json.Value needs { typo.Sys } {
+    let path = projection_path(entries, move leaf)
+    let thinking = typo.json.of("off".clone())
+    let model = typo.json.Value.Null
+    for entry in path {
+        match entry.at("type").as_str() ?? "" {
+            "thinking_level_change" => thinking = entry.at("thinkingLevel").value()
+            "model_change" => {
+                let o = typo.json.object()
+                o.put("provider", entry.at("provider").value())
+                o.put("modelId", entry.at("modelId").value())
+                model = move o
+            }
+            "message" if entry.at("message").at("role").is("assistant") => {
+                let message = entry.at("message").value()
+                model = typo.json.object()
+                if message.has_key("provider") { model.put("provider", message.at("provider").value()) }
+                if message.has_key("model") { model.put("modelId", message.at("model").value()) }
+            }
+            _ => {}
+        }
+    }
+    let ids: Vec<typo.json.Value> = []
+    for e in context_entries(path.clone()) { ids.push(e.at("id").value()) }
+    let messages = typo.json.object()
+    let projected = project_with_sources(path.clone())
+    let usage: Option<typo.json.Value> = .None
+    if window is .Some(size) && size > 0 {
+        usage = .Some(typo.context.usage_from_projection(path, projected, size))
+    }
+    for (source, message) in projected {
+        if source.at("id").as_str() is .Some(id) {
+            if !messages.has_key(id) { messages.put(id, typo.json.array(Vec.new<typo.json.Value>())) }
+            messages.edit(id) { mut a => let _ = a.push(message.clone()) }
+        }
+    }
+    let out = typo.json.object()
+    out.put("ids", move ids)
+    out.put("messages", move messages)
+    out.put("thinkingLevel", move thinking)
+    out.put("model", move model)
+    out.put("usage", move usage)
+    out
+}
 
-pub fn project_with_sources(move path: Vec<typo.json.Value>) -> Vec<(typo.json.Value, typo.json.Value)> needs { typo.Sys } { typo.todo() }
+pub fn project_with_sources(move path: Vec<typo.json.Value>) -> Vec<(typo.json.Value, typo.json.Value)> needs { typo.Sys } {
+    let path = context_entries(move path)
+    let edits: Map<str, typo.json.Value> = Map.new()
+    for e in path {
+        if e.at("type").is("context_edit") && e.at("targetId").as_str() is .Some(target) {
+            edits.insert(target.clone(), e.at("replacement").value())
+        }
+    }
+    let result: Vec<(typo.json.Value, typo.json.Value)> = []
+    for index in 0..path.len() {
+        let entry = path[index].clone()
+        let replacement: Option<typo.json.Value> = match entry.at("id").as_str() {
+            .Some(id) => edits.lookup(id)
+            .None => .None
+        }
+        if replacement is .Some(v) && v.is_null() { continue }
+        let kind = entry.at("type").as_str() ?? ""
+        let message = typo.json.Value.Null
+        if kind == "message" {
+            message = entry.at("message").value()
+            if message.at("content").is_null() {
+                match message.at("role").as_str() ?? "" {
+                    "system" => message.put("content", "")
+                    "user" | "assistant" | "toolResult" => message.put("content", typo.json.array(Vec.new<typo.json.Value>()))
+                    _ => {}
+                }
+            }
+        } else if kind == "custom_message" {
+            let content = if entry.at("content").is_null() { typo.json.array(Vec.new<typo.json.Value>()) } else { entry.at("content").value() }
+            message = role_content("custom", move content)
+            if entry.has_key("customType") { message.put("customType", entry.at("customType").value()) }
+            if entry.has_key("display") { message.put("display", entry.at("display").value()) }
+            if entry.has_key("details") { message.put("details", entry.at("details").value()) }
+        } else if kind == "compaction" && index == 0 {
+            if entry.at("systemMessage").at("role").is("system") {
+                result.push((entry.clone(), entry.at("systemMessage").value()))
+            }
+            message = typo.json.object()
+            message.put("role", "compactionSummary")
+            message.put("summary", entry.at("summary").value())
+            if entry.has_key("tokensBefore") { message.put("tokensBefore", entry.at("tokensBefore").value()) }
+        } else if kind == "branch_summary" && !(entry.at("summary").as_str() ?? "").is_empty() {
+            message = typo.json.object()
+            message.put("role", "branchSummary")
+            message.put("summary", entry.at("summary").value())
+            if entry.has_key("fromId") { message.put("fromId", entry.at("fromId").value()) }
+        } else {
+            continue
+        }
+        let role = message.at("role").as_str() ?? ""
+        if (kind == "message" || kind == "custom_message")
+            && (role == "user" || role == "assistant" || role == "toolResult" || role == "custom")
+            && replacement is .Some(edit) {
+            let content = edit.at("content").value()
+            if (role == "assistant" || role == "toolResult") && content.is_string() {
+                let block = typo.json.object()
+                block.put("type", "text")
+                block.put("text", move content)
+                message.put("content", one(move block))
+            } else {
+                message.put("content", move content)
+            }
+        }
+        if kind != "message" {
+            let timestamp: Option<u64> = match entry.at("timestamp").as_str() {
+                .Some(t) => typo.session.parse_timestamp(t)
+                .None => .None
+            }
+            message.put("timestamp", move timestamp)
+        }
+        result.push((move entry, move message))
+    }
+    result
+}
 
-pub fn normalized_usage(usage: typo.json.Value, model: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+priv fn empty_usage() -> typo.json.Value {
+    let cost = typo.json.object()
+    cost.put("input", 0u64)
+    cost.put("output", 0u64)
+    cost.put("cacheRead", 0u64)
+    cost.put("cacheWrite", 0u64)
+    cost.put("total", 0u64)
+    let o = typo.json.object()
+    o.put("input", 0u64)
+    o.put("output", 0u64)
+    o.put("cacheRead", 0u64)
+    o.put("cacheWrite", 0u64)
+    o.put("totalTokens", 0u64)
+    o.put("cost", move cost)
+    o
+}
 
-pub fn price_usage(mut usage: typo.json.Value, cost: typo.json.Value) needs { typo.Sys } { typo.todo() }
+priv fn saturating_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+priv fn saturating_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
 
+pub fn normalized_usage(usage: typo.json.Value, model: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let prompt = usage.at("prompt_tokens").as_u64() ?? 0
+    let details = usage.at("prompt_tokens_details").value()
+    let found = details.at("cached_tokens").as_u64()
+    if found is .None { found = usage.at("prompt_cache_hit_tokens").as_u64() }
+    if found is .None { found = usage.at("cached_tokens").as_u64() }
+    let cached = found ?? 0
+    let written = details.at("cache_write_tokens").as_u64() ?? 0
+    let input = saturating_sub(saturating_sub(prompt, cached), written)
+    let output = usage.at("completion_tokens").as_u64() ?? 0
+    let counted = saturating_add(saturating_add(saturating_add(input, output), cached), written)
+    let result = typo.json.object()
+    result.put("input", input)
+    result.put("output", output)
+    result.put("cacheRead", cached)
+    result.put("cacheWrite", written)
+    result.put("reasoning", usage.at("completion_tokens_details").at("reasoning_tokens").as_u64() ?? 0)
+    result.put("totalTokens", counted)
+    price_usage(mut result, model.at("cost").value())
+    // OpenRouter says what it charged. Its prices change, and depend on who served the reply.
+    // With the user's own provider key it only names its fee, so there the price list is closer.
+    if model.at("provider").is("openrouter")
+        && !(usage.at("is_byok").as_bool() ?? false)
+        && usage.at("cost").as_f64() is .Some(charged)
+        && std.f64.is_finite(charged) && charged >= 0.0 {
+        // Keep the parts in proportion, so that they still add up.
+        let listed = result.at("cost").at("total").as_f64() ?? 0.0
+        result.edit("cost") { mut cost =>
+            for key in ["input", "output", "cacheRead", "cacheWrite"] {
+                let part = cost.at(key).as_f64() ?? 0.0
+                cost.put(key, if listed > 0.0 { part * charged / listed } else { 0.0 })
+            }
+            cost.put("total", charged)
+        }
+    }
+    result
+}
+
+pub fn price_usage(mut usage: typo.json.Value, cost: typo.json.Value) needs { typo.Sys } {
+    let prompt = (usage.at("input").as_f64() ?? 0.0) + (usage.at("cacheRead").as_f64() ?? 0.0) + (usage.at("cacheWrite").as_f64() ?? 0.0)
+    let rates = cost.clone()
+    let matched_threshold = -1.0
+    for tier in cost.at("tiers").members() {
+        if tier.at("inputTokensAbove").as_f64() is .Some(threshold)
+            && prompt > threshold
+            && threshold > matched_threshold {
+            matched_threshold = threshold
+            rates = tier.to_owned()
+        }
+    }
+    let result = typo.json.object()
+    let total = 0.0
+    for key in ["input", "output", "cacheRead", "cacheWrite"] {
+        let rate = rates.at(key).as_f64() ?? 0.0
+        let count = usage.at(key).as_f64() ?? 0.0
+        let amount = if key == "cacheWrite" {
+            let long = usage.at("cacheWrite1h").as_f64() ?? 0.0
+            (rate * (count - long) + (rates.at("input").as_f64() ?? 0.0) * 2.0 * long) / 1000000.0
+        } else {
+            (rate / 1000000.0) * count
+        }
+        result.put(key, amount)
+        total = total + amount
+    }
+    result.put("total", total)
+    usage.put("cost", move result)
+}
