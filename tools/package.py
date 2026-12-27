@@ -17,6 +17,8 @@ for name, source in {'README.typo.md': 'README.md', 'LICENSE': 'LICENSE', 'THIRD
 for p in (root / 'vendor').rglob('*'):
     if p.is_file() and re.search('license|copying|notice', p.name, re.I): files[f'licenses/{p.relative_to(root)}'] = p.read_bytes()
 files['licenses/src/edit/JSDIFF-LICENSE'] = (root / 'src/edit/JSDIFF-LICENSE').read_bytes()
+for name in ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt']:  # of the runtime inside the program
+    files[f'licenses/blood/{name}'] = (Path.home() / '.blood/default' / name).read_bytes()
 artifacts, sums = {}, []
 for pair in sys.argv[3:]:
     target, binary = pair.split('=', 1); stem = f'typo-{version}-{target}'
