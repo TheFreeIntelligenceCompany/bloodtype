@@ -1,0 +1,429 @@
+// WebP exactly as `image_codec::load_from_memory(bytes).to_rgba8()` reads it with
+// image 0.24.9 (`codecs/webp/decoder.rs`, `extended.rs`). The `image` package's
+// decoder upsamples and converts lossy frames differently, so this is a port.
+namespace typo.webp_decode
+
+/// Any error, and any input on which the Rust code panics.
+priv struct Bad {}
+
+priv const MAX_BYTES: u64 = 536870912
+
+/// The most pixels a VP8 frame can have, so the most an alpha plane can cover.
+priv const MAX_VP8_PIXELS: u64 = 268402689
+
+/// The RGBA8 pixels of a WebP file, or `None` where Rust returns an error.
+pub fn decode(bytes: [u8]) -> Option<image.Image> {
+    load(bytes) catch { Bad { .. } => .None }
+}
+
+/// The size `io::Reader::into_dimensions` reports. It decodes the first frame.
+pub fn dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    size_of_file(bytes) catch { Bad { .. } => .None }
+}
+
+priv fn size_of_file(bytes: [u8]) -> Option<(u32, u32)> fails { Bad } {
+    let file = read_file(bytes)?
+    .Some((file.w.to_u32(), file.h.to_u32()))
+}
+
+/// One decoded bitstream: VP8 planes with an optional `ALPH` plane, or VP8L pixels.
+priv struct Picture {
+    lossless: bool
+    planes: Planes
+    has_alpha: bool
+    alpha: Vec<u8>
+    filtering: u8
+    argb: Vec<u32>
+}
+
+priv struct Frame {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    blend: bool
+    dispose: bool
+    picture: Picture
+}
+
+/// What `WebPDecoder::new` keeps.
+priv struct File {
+    w: u64
+    h: u64
+    animated: bool
+    /// The canvas is `picture` itself, or for an animation the first frame drawn on it.
+    first: Frame
+    canvas_alpha: bool
+    background: [u8; 4]
+}
+
+priv fn pixel_count(p: Picture) -> u64 {
+    if p.lossless { p.argb.len() } else { p.planes.w * p.planes.h }
+}
+
+priv fn bytes_per_pixel(p: Picture) -> u64 {
+    if p.has_alpha { 4 } else { 3 }
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+@derive(Copy, Eq)
+priv enum Tag {
+    Riff
+    Webp
+    Vp8
+    Vp8L
+    Vp8X
+    Anim
+    Anmf
+    Alph
+    Iccp
+    Exif
+    Xmp
+    Unknown
+}
+
+priv fn has_at(data: [u8], at: u64, tag: str) -> bool {
+    for i in 0..4u64 {
+        if data[at + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+/// The four character code at `at`, or `None` when fewer than four bytes are left.
+priv fn read_tag(data: [u8], mut at: u64, end: u64) -> Option<Tag> {
+    if end - at < 4 {
+        at = end
+        return .None
+    }
+    let p = at
+    at += 4
+    let tag: Tag = if has_at(data, p, "VP8 ") {
+        .Vp8
+    } else if has_at(data, p, "VP8L") {
+        .Vp8L
+    } else if has_at(data, p, "VP8X") {
+        .Vp8X
+    } else if has_at(data, p, "ANIM") {
+        .Anim
+    } else if has_at(data, p, "ANMF") {
+        .Anmf
+    } else if has_at(data, p, "ALPH") {
+        .Alph
+    } else if has_at(data, p, "ICCP") {
+        .Iccp
+    } else if has_at(data, p, "EXIF") {
+        .Exif
+    } else if has_at(data, p, "XMP ") {
+        .Xmp
+    } else if has_at(data, p, "RIFF") {
+        .Riff
+    } else if has_at(data, p, "WEBP") {
+        .Webp
+    } else {
+        .Unknown
+    }
+    .Some(tag)
+}
+
+priv fn le(data: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v |= data[at + i].to_u64() << (8 * i) }
+    v
+}
+
+/// `n` little endian bytes, which must be there.
+priv fn take(data: [u8], mut at: u64, end: u64, n: u64) -> u64 fails { Bad } {
+    if end - at < n { fail Bad {} }
+    let v = le(data, at, n)
+    at += n
+    v
+}
+
+/// `read_len_cursor`: the chunk body, cut short at the end of the input. An odd
+/// length drops the last byte read, padding or not.
+priv fn read_body(data: [u8], mut at: u64, end: u64) -> Span fails { Bad } {
+    let size = take(data, mut at, end, 4)?
+    let want = size + size % 2
+    let have = std.num.min(want, end - at)
+    let start = at
+    at += have
+    let keep = if size % 2 == 1 && have > 0 { have - 1 } else { have }
+    Span { start, end: start + keep }
+}
+
+/// `read_chunk`: the next chunk of a known kind.
+priv fn read_chunk(data: [u8], mut at: u64, end: u64) -> (Tag, Span) fails { Bad } {
+    let .Some(tag) = read_tag(data, mut at, end) else { fail Bad {} }
+    if tag == .Unknown { fail Bad {} }
+    let body = read_body(data, mut at, end)?
+    (tag, body)
+}
+
+priv fn empty_planes() -> Planes {
+    Planes { w: 0, h: 0, y: [], u: [], v: [] }
+}
+
+priv fn empty_picture() -> Picture {
+    Picture { lossless: false, planes: empty_planes(), has_alpha: false, alpha: [], filtering: 0, argb: [] }
+}
+
+priv fn lossy(data: [u8], body: Span) -> Picture fails { Bad } {
+    let planes = decode_vp8(data, body.start, body.end)?
+    Picture { lossless: false, planes, has_alpha: false, alpha: [], filtering: 0, argb: [] }
+}
+
+priv fn lossless(data: [u8], body: Span) -> Picture fails { Bad } {
+    let at = body.start
+    if take(data, mut at, body.end, 1)? != 0x2f { fail Bad {} }
+    let b = Bits { at, end: body.end }
+    let w = bits(data, mut b, 14)? + 1
+    let h = bits(data, mut b, 14)? + 1
+    let _alpha_used = bits(data, mut b, 1)?
+    if bits(data, mut b, 3)? != 0 { fail Bad {} }
+    let argb = decode_argb(data, mut b, w, h)?
+    Picture { lossless: true, planes: Planes { w, h, y: [], u: [], v: [] }, has_alpha: true, alpha: [], filtering: 0, argb }
+}
+
+/// An `ALPH` chunk covering `w` x `h`, then the `VP8 ` chunk that must follow it.
+priv fn alpha_lossy(data: [u8], body: Span, mut at: u64, end: u64, w: u64, h: u64) -> Picture fails { Bad } {
+    let p = body.start
+    let info = take(data, mut p, body.end, 1)?
+    let preprocessing = (info >> 4) & 3
+    let compression = info & 3
+    if info & 0xc0 != 0 || preprocessing > 1 || compression > 1 { fail Bad {} }
+    // Bigger than any VP8 frame cannot match the frame that follows.
+    if w * h > MAX_VP8_PIXELS { fail Bad {} }
+    let alpha: Vec<u8> = []
+    if compression == 1 {
+        if w > 65535 || h > 65535 { fail Bad {} }
+        let b = Bits { at: p, end: body.end }
+        let argb = decode_argb(data, mut b, w, h)?
+        alpha = Vec.filled(w * h, 0u8)
+        for i in 0..std.num.min(w * h, argb.len()) {
+            alpha[i] = ((argb[i] >> 8) & 0xff).to_u8()
+        }
+    } else {
+        alpha = data[p..body.end].to_vec()
+    }
+    let (tag, frame) = read_chunk(data, mut at, end)?
+    if tag != .Vp8 { fail Bad {} }
+    let picture = lossy(data, frame)?
+    if alpha.len() != picture.planes.w * picture.planes.h { fail Bad {} }
+    picture.has_alpha = true
+    picture.alpha = move alpha
+    picture.filtering = ((info >> 2) & 3).to_u8()
+    picture
+}
+
+/// `read_anim_frame` on the body of an `ANMF` chunk.
+priv fn anim_frame(data: [u8], body: Span, canvas_w: u64, canvas_h: u64) -> Frame fails { Bad } {
+    let at = body.start
+    let x = take(data, mut at, body.end, 3)? * 2
+    let y = take(data, mut at, body.end, 3)? * 2
+    let w = take(data, mut at, body.end, 3)? + 1
+    let h = take(data, mut at, body.end, 3)? + 1
+    if x + w > canvas_w || y + h > canvas_h { fail Bad {} }
+    let _duration = take(data, mut at, body.end, 3)?
+    let info = take(data, mut at, body.end, 1)?
+    if info & 0xfc != 0 { fail Bad {} }
+    let (tag, chunk) = read_chunk(data, mut at, body.end)?
+    let picture = if tag == .Vp8 {
+        lossy(data, chunk)?
+    } else if tag == .Vp8L {
+        lossless(data, chunk)?
+    } else if tag == .Alph {
+        alpha_lossy(data, chunk, mut at, body.end, w, h)?
+    } else {
+        fail Bad {}
+    }
+    Frame { x, y, w, h, blend: info & 2 == 0, dispose: info & 1 != 0, picture }
+}
+
+priv fn still(move picture: Picture) -> File fails { Bad } {
+    let w = picture.planes.w
+    let h = picture.planes.h
+    File { w, h, animated: false, first: Frame { x: 0, y: 0, w, h, blend: false, dispose: false, picture }, canvas_alpha: false, background: [0; 4] }
+}
+
+/// `read_extended_header` and `ExtendedImage::read_extended_chunks`.
+priv fn extended(data: [u8], header: Span, mut at: u64) -> File fails { Bad } {
+    let end = data.len()
+    let p = header.start
+    let flags = take(data, mut p, header.end, 1)?
+    let reserved = take(data, mut p, header.end, 3)?
+    if flags & 0xc1 != 0 || reserved != 0 { fail Bad {} }
+    let w = take(data, mut p, header.end, 3)? + 1
+    let h = take(data, mut p, header.end, 3)? + 1
+    if w * h > 0xffffffff { fail Bad {} }
+
+    let background: Option<[u8; 4]> = .None
+    let first: Option<Frame> = .None
+    let picture: Option<Picture> = .None
+    let unknown = false
+    while read_tag(data, mut at, end) is .Some(tag) {
+        let body = read_body(data, mut at, end)?
+        if tag == .Unknown {
+            unknown = true
+            continue
+        }
+        // Unknown chunks are ignored only when no known one follows.
+        if unknown { fail Bad {} }
+        if tag == .Exif || tag == .Xmp || tag == .Iccp { continue }
+        if tag == .Anim {
+            if background.is_none() {
+                let q = body.start
+                let bgra = take(data, mut q, body.end, 4)?
+                let _loop_count = take(data, mut q, body.end, 2)?
+                background = .Some([(bgra >> 16).to_u8(), (bgra >> 8).to_u8(), bgra.to_u8(), (bgra >> 24).to_u8()])
+            }
+        } else if tag == .Anmf {
+            if first.is_none() { first = .Some(anim_frame(data, body, w, h)?) }
+        } else if tag == .Alph {
+            if picture.is_none() { picture = .Some(alpha_lossy(data, body, mut at, end, w, h)?) }
+        } else if tag == .Vp8 {
+            if picture.is_none() { picture = .Some(lossy(data, body)?) }
+        } else if tag == .Vp8L {
+            if picture.is_none() { picture = .Some(lossless(data, body)?) }
+        } else {
+            fail Bad {}
+        }
+    }
+
+    if background is .Some(color) {
+        match move first {
+            .Some(frame) => return File { w, h, animated: true, first: frame, canvas_alpha: flags & 0x10 != 0, background: color },
+            .None => {}
+        }
+    }
+    let .Some(p) = picture else { fail Bad {} }
+    File { w, h, animated: false, first: Frame { x: 0, y: 0, w: p.planes.w, h: p.planes.h, blend: false, dispose: false, picture: p }, canvas_alpha: false, background: [0; 4] }
+}
+
+/// `WebPDecoder::new`.
+priv fn read_file(data: [u8]) -> File fails { Bad } {
+    let end = data.len()
+    if end < 12 || !has_at(data, 0, "RIFF") || !has_at(data, 8, "WEBP") { fail Bad {} }
+    let at: u64 = 12
+    let (tag, body) = read_chunk(data, mut at, end)?
+    if tag == .Vp8 {
+        still(lossy(data, body)?)?
+    } else if tag == .Vp8L {
+        still(lossless(data, body)?)?
+    } else if tag == .Vp8X {
+        extended(data, body, mut at)?
+    } else {
+        fail Bad {}
+    }
+}
+
+priv fn alpha_predictor(out: [u8], x: u64, y: u64, w: u64, filtering: u8) -> u8 {
+    if filtering == 0 || (x == 0 && y == 0) { return 0 }
+    let at = (y * w + x) * 4 + 3
+    if x == 0 { return out[at - w * 4] }
+    if y == 0 { return out[at - 4] }
+    if filtering == 1 { return out[at - 4] }
+    if filtering == 2 { return out[at - w * 4] }
+    let v = out[at - 4].to_i32() + out[at - w * 4].to_i32() - out[at - w * 4 - 4].to_i32()
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+/// The picture's pixels as RGBA; RGB pictures get alpha 255.
+@overflow(wrap)
+priv fn rgba(p: Picture) -> Vec<u8> {
+    let n = pixel_count(p)
+    let out: Vec<u8> = Vec.filled(n * 4, 255u8)
+    if p.lossless {
+        for i in 0..n {
+            let v = p.argb[i]
+            out[i * 4] = (v >> 16).to_u8()
+            out[i * 4 + 1] = (v >> 8).to_u8()
+            out[i * 4 + 2] = v.to_u8()
+            out[i * 4 + 3] = (v >> 24).to_u8()
+        }
+        return out
+    }
+    fill_rgb(p.planes, mut out)
+    if p.has_alpha {
+        let w = p.planes.w
+        for y in 0..p.planes.h {
+            for x in 0..w {
+                let i = y * w + x
+                out[i * 4 + 3] = alpha_predictor(out, x, y, w, p.filtering) + p.alpha[i]
+            }
+        }
+    }
+    out
+}
+
+/// `do_alpha_blending`, in the same double arithmetic.
+priv fn blend(src: [u8], mut dst: [u8]) {
+    let canvas_alpha = dst[3].to_f64()
+    let alpha = src[3].to_f64()
+    let total = alpha + canvas_alpha * (1.0 - alpha / 255.0)
+    let result = total.to_u8()
+    for i in 0..3u64 {
+        dst[i] = if result == 0 {
+            0
+        } else {
+            ((src[i].to_f64() * alpha + dst[i].to_f64() * canvas_alpha * (1.0 - alpha / 255.0)) / total).to_u8()
+        }
+    }
+    dst[3] = result
+}
+
+/// `ExtendedImage::fill_buf` and `draw_subimage`, as RGBA.
+priv fn render(file: File) -> Vec<u8> fails { Bad } {
+    let picture = file.first.picture
+    let bpp = bytes_per_pixel(picture)
+    let canvas = file.w * file.h
+    // The limit is on the decoder's own RGB or RGBA output.
+    if canvas > MAX_BYTES / bpp { fail Bad {} }
+    let n = pixel_count(picture)
+    let fits = !file.animated || (file.w == file.first.w && file.h == file.first.h)
+
+    if fits {
+        if n == canvas { return rgba(picture) }
+        // VP8L pixels are copied as far as they go; VP8 buffers must match.
+        if !picture.lossless { fail Bad {} }
+        let src = rgba(picture)
+        let out: Vec<u8> = Vec.filled(canvas * 4, 0u8)
+        for i in 0..std.num.min(n, canvas) * 4 { out[i] = src[i] }
+        return out
+    }
+
+    // Drawing on a canvas, whose RGBA bytes cannot then be copied into an RGB buffer.
+    let fw = file.first.w
+    let fh = file.first.h
+    if bpp != 4 || fw * fh > n { fail Bad {} }
+    let src = rgba(picture)
+    let color: [u8; 4] = if file.canvas_alpha { [0; 4] } else { file.background }
+    let out: Vec<u8> = Vec.filled(canvas * 4, 0u8)
+    for i in 0..canvas * 4 { out[i] = color[i % 4] }
+    for y in 0..fh {
+        for x in 0..fw {
+            let from = (y * fw + x) * 4
+            let to = ((y + file.first.y) * file.w + x + file.first.x) * 4
+            if file.first.blend {
+                blend(src[from..from + 4], mut out.items.slice_mut(to, to + 4))
+            } else {
+                for i in 0..4u64 { out[to + i] = src[from + i] }
+            }
+            // The canvas is returned after the frame is disposed of.
+            if file.first.dispose {
+                for i in 0..4u64 { out[to + i] = color[i] }
+            }
+        }
+    }
+    out
+}
+
+priv fn load(bytes: [u8]) -> Option<image.Image> fails { Bad } {
+    let file = read_file(bytes)?
+    let pixels = render(file)?
+    .Some(image.Image { w: file.w.to_u32(), h: file.h.to_u32(), pixels })
+}
