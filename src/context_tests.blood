@@ -1,0 +1,276 @@
+namespace typo.context
+
+priv fn j(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            typo.json.Value.Null
+        },
+    }
+}
+
+/// Project large text tool results for a model request without editing the session.
+/// Tool schemas, conversation text and non-text blocks retain their normal token
+/// estimate. For tool text (which may be code, logs or opaque data), budget one
+/// UTF-8 byte per available token instead of assuming four characters per token.
+priv fn fit_tool_results(messages: typo.json.Value, tools: typo.json.Value, model: typo.json.Value) -> Option<(typo.json.Value, u64)> needs { typo.Sys } {
+    let window = model.at("contextWindow").as_u64()?
+    if window == 0 { return Option.None }
+    // (size, message, block); a block of -1 is a string content.
+    let spans: Vec<(u64, u64, i64)> = []
+    let total: u64 = 0
+    let i: u64 = 0
+    for message in messages.members() {
+        if message.at("role").is("tool") {
+            let content = message.at("content")
+            if content.as_str() is .Some(text) {
+                total = total.saturating_add(text.len())
+                spans.push((text.len(), i, -1))
+            } else {
+                let n: i64 = 0
+                for block in content.members() {
+                    if block.at("type").is("text") {
+                        if block.at("text").as_str() is .Some(text) {
+                            total = total.saturating_add(text.len())
+                            spans.push((text.len(), i, n))
+                        }
+                    }
+                    n += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if total == 0 { return Option.None }
+
+    let fixed = tools_tokens(tools)
+    for message in messages.members() {
+        // Allow for chat markers and tool-call IDs. Wire-format assistant calls
+        // live outside content and are absent from message_tokens().
+        fixed += 8
+        if message.at("role").is("tool") {
+            for b in message.at("content").members() {
+                if b.at("type").is("image_url") || b.at("type").is("image") { fixed += 1200 }
+            }
+        } else {
+            fixed += message_tokens(message)
+            fixed += tools_tokens(message.at("tool_calls").value())
+            fixed += div_ceil(chars(message.at("reasoning").as_str() ?? ""), 4)
+        }
+    }
+    let available = window.saturating_sub(fixed).saturating_sub(std.num.min(window / 16, 1024))
+    if available < 2 {
+        // Non-tool input alone exhausts the window. Leave this to compaction.
+        return Option.None
+    }
+    let output = std.num.max(std.num.min(std.num.min(model.at("maxTokens").as_u64() ?? 16384, window / 4), available / 2), 1)
+    let budget = available.saturating_sub(output)
+    if total <= budget { return Option.None }
+
+    // Keep short results intact and share the remaining bytes among larger
+    // blocks. Parallel tools keep all of their call IDs and non-text blocks.
+    spans.sort()
+    let projected = messages.clone()
+    let count = spans.len()
+    for n in 0..count {
+        let (size, m, block) = spans[n]
+        let share = budget / (count - n)
+        if size <= share {
+            budget -= size
+            continue
+        }
+        let used: u64 = 0
+        projected.edit_at(m) { mut message =>
+            message.edit("content") { mut content =>
+                if block < 0 {
+                    let preview = shorten(content.as_str() ?? "", share)
+                    used = preview.len()
+                    content = typo.json.of(preview)
+                } else {
+                    content.edit_at(block.to_u64()) { mut b =>
+                        let preview = shorten(b.at("text").as_str() ?? "", share)
+                        used = preview.len()
+                        b.put("text", preview)
+                    }
+                }
+            }
+        }
+        budget = budget.saturating_sub(used)
+    }
+    .Some((projected, output))
+}
+
+priv fn shorten(text: str, share: u64) -> str {
+    let full = "\n[Tool output shortened for context. Request a smaller range for omitted content.]\n"
+    let notice = if share >= full.len() { full } else if share >= 5 { "[...]" } else { "" }
+    let keep = (share - notice.len()) / 2
+    let head = keep
+    let tail = text.len() - keep
+    while !text.is_char_boundary(head) { head -= 1 }
+    while !text.is_char_boundary(tail) { tail += 1 }
+    "${text[..head]}${notice}${text[tail..]}"
+}
+
+test "tool_context_budget_preserves_call_ids_images_and_short_results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let large = "表".repeat(16000)
+        let messages = j("""
+        [
+            {"role":"user","content":"inspect"},
+            {"role":"tool","tool_call_id":"small","content":"ok"},
+            {"role":"tool","tool_call_id":"one","content":"LARGE"},
+            {"role":"tool","tool_call_id":"two","content":[
+                {"type":"text","text":"LARGE"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+            ]}
+        ]
+        """.replace("LARGE", large))
+        let tools = j("[]")
+        let model = j(r#"{"contextWindow":16384,"maxTokens":2048}"#)
+        let fitted = fit_tool_results(messages, tools, model)
+        assert fitted is .Some(_)
+        if fitted is .Some((preview, output)) {
+            assert preview.idx(0).value() == messages.idx(0).value()
+            assert preview.idx(1).value() == messages.idx(1).value()
+            assert preview.idx(2).at("tool_call_id").is("one")
+            assert preview.idx(3).at("tool_call_id").is("two")
+            assert preview.idx(3).at("content").idx(1).value() == messages.idx(3).at("content").idx(1).value()
+            for text in [preview.idx(2).at("content").as_str() ?? "", preview.idx(3).at("content").idx(0).at("text").as_str() ?? ""] {
+                assert text.starts_with("表") && text.ends_with("表")
+                assert text.contains("shortened for context")
+                assert text.len() < 6500
+            }
+            assert output == 2048
+        }
+        let low_output = j(r#"{"contextWindow":16384,"maxTokens":32}"#)
+        let low = fit_tool_results(messages, tools, low_output)
+        assert low is .Some((_, n)) && n == 32
+        let big_model = j(r#"{"contextWindow":200000,"maxTokens":2048}"#)
+        assert fit_tool_results(messages, tools, big_model).is_none()
+        assert fit_tool_results(messages, tools, typo.json.Value.Null).is_none()
+    } }
+}
+
+priv fn used_tokens(entries: Vec<typo.json.Value>) -> typo.json.Value needs { typo.Sys } { session_usage(entries, 100).at("tokens").value() }
+
+test "context_usage_reestimates_edited_history_and_only_counts_the_selected_branch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let entries: Vec<typo.json.Value> = [
+            j(r#"{"type":"message","id":"s","message":{"role":"system","content":"","sections":{"base":"oversized old section","other":"abcd"}}}"#),
+            j(r#"{"type":"message","id":"s2","parentId":"s","message":{"role":"system","content":"","sections":{"base":"new!","other":null}}}"#),
+            j(r#"{"type":"message","id":"u","parentId":"s2","message":{"role":"user","content":"first prompt"}}"#),
+            j(r#"{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"usage":{"totalTokens":40}}}"#),
+            j(r#"{"type":"message","id":"sibling","parentId":"u","message":{"role":"assistant","usage":{"totalTokens":90}}}"#),
+            j(r#"{"type":"message","id":"more","parentId":"a","message":{"role":"user","content":"five!"}}"#),
+        ]
+        assert used_tokens(entries).as_u64() == Option.Some(42)
+        entries.push(j(r#"{"type":"context_edit","id":"edit","parentId":"more","targetId":"u","replacement":{"content":"x"}}"#))
+        assert used_tokens(entries).as_u64() == Option.Some(5)
+        entries.push(j(r#"{"type":"compaction","id":"c","parentId":"edit","firstKeptEntryId":"a","summary":"sum"}"#))
+        assert used_tokens(entries).is_null()
+        entries.push(j(r#"{"type":"message","id":"err","parentId":"c","message":{"role":"assistant","stopReason":"error","usage":{"totalTokens":9}}}"#))
+        assert used_tokens(entries).is_null()
+        entries.push(j(r#"{"type":"message","id":"ok","parentId":"err","message":{"role":"assistant","stopReason":"stop","usage":{"input":8,"output":2}}}"#))
+        assert session_usage(entries, 100) == j(r#"{"tokens":10,"contextWindow":100,"percent":10}"#)
+    } }
+}
+
+priv fn projected_tokens(entries: Vec<typo.json.Value>) -> u64 needs { typo.Sys } {
+    let leaf: Option<str> = if entries.is_empty() { Option.None } else { entries[entries.len() - 1].at("id").as_str() }
+    let branch = typo.session.branch_entries(entries, leaf)
+    branch.reverse()
+    let projected = typo.session_message.project_with_sources(branch.clone())
+    projected_usage(branch, projected).tokens
+}
+
+// Upstream: packages/ai/test/context-estimate.test.ts.
+test "stale_usage_after_inserted_summary_is_ignored_until_next_response" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let summary = j(r#"{"role":"user","content":"summary"}"#)
+        let kept = j(r#"{"role":"assistant","content":[{"type":"text","text":"kept"}],"usage":{"totalTokens":9500}}"#)
+        let size = typo.context.Estimate.system("system", typo.json.Value.Null)
+        size.observe(summary, 200)
+        size.observe(kept, 100)
+        let long = typo.json.object()
+        long.put("role", "user")
+        long.put("content", "x".repeat(4000))
+        size.observe(long, 300)
+        assert size.tokens == 1005
+        let size = typo.context.Estimate { tokens: 0, latest_timestamp: 0 }
+        size.observe(summary, 200)
+        size.observe(kept, 100)
+        size.observe(j(r#"{"role":"user","content":"new prompt"}"#), 300)
+        size.observe(j(r#"{"role":"assistant","content":[{"type":"text","text":"kept"}],"usage":{"totalTokens":2000}}"#), 400)
+        size.observe(j(r#"{"role":"user","content":"tail"}"#), 500)
+        assert size.tokens == 2001
+    } }
+}
+
+// Upstream: session-context-edit.test.ts projected estimate cases.
+test "projected_usage_respects_latest_context_edit_and_compaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let large = "discarded input ".repeat(2000)
+        let first = j(r#"{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":""}}"#)
+        first.edit("message") { mut m => m.put("content", large.clone()) }
+        let entries: Vec<typo.json.Value> = [
+            first,
+            j(r#"{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","content":"small answer","stopReason":"stop","usage":{"totalTokens":10001}}}"#),
+            j(r#"{"type":"context_edit","id":"e","parentId":"a","targetId":"u","replacement":null}"#),
+        ]
+        assert projected_tokens(entries) == 3
+
+        let entries: Vec<typo.json.Value> = [
+            j(r#"{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"original"}}"#),
+            j(r#"{"type":"context_edit","id":"e","parentId":"u","targetId":"u","replacement":{"content":"edited"}}"#),
+            j(r#"{"type":"message","id":"a","parentId":"e","message":{"role":"assistant","content":"answer","stopReason":"stop","usage":{"input":4000,"output":100,"totalTokens":4100}}}"#),
+            j(r#"{"type":"message","id":"n","parentId":"a","message":{"role":"user","content":"next"}}"#),
+        ]
+        assert projected_tokens(entries) == 4101
+
+        let entries: Vec<typo.json.Value> = [
+            j(r#"{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"small input"}}"#),
+            j(r#"{"type":"context_edit","id":"e","parentId":"u","targetId":"u","replacement":{"content":"edited input"}}"#),
+            j(r#"{"type":"message","id":"a","parentId":"e","message":{"role":"assistant","content":"answer","stopReason":"stop","usage":{"totalTokens":50001}}}"#),
+            j(r#"{"type":"compaction","id":"c","parentId":"a","firstKeptEntryId":"u","summary":"small summary"}"#),
+        ]
+        assert projected_tokens(entries) == 9
+    } }
+}
+
+test "counts_utf16_images_thinking_and_tool_arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let size = typo.context.Estimate.system("😀😀a", typo.json.Value.Null)
+        assert size.tokens == 2
+        size.observe(j(r#"{"role":"user","content":[{"type":"image"},{"type":"text","text":"a"}]}"#), 1)
+        assert size.tokens == 1203
+        size.observe(j(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"abc"},{"type":"toolCall","name":"test","arguments":{}}]}"#), 2)
+        assert size.tokens == 1206
+    } }
+}
+
+test "skips_stale_aborted_and_errored_usage_after_a_summary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let size = typo.context.Estimate { tokens: 0, latest_timestamp: 0 }
+        size.observe(j(r#"{"role":"user","content":"summary"}"#), 10)
+        let message = j(r#"{"role":"assistant","content":"answer","usage":{"totalTokens":999}}"#)
+        size.observe(message, 9)
+        for reason in ["aborted", "error"] {
+            message.put("stopReason", reason.clone())
+            size.observe(message, 12)
+        }
+        assert size.tokens == 8
+        message.put("stopReason", "stop")
+        message.put("usage", j(r#"{"input":10,"cacheRead":5,"cacheWrite":3,"output":2}"#))
+        size.observe(message, 13)
+        size.observe(j(r#"{"role":"user","content":"😀😀"}"#), 14)
+        assert size.tokens == 21
+        let cases: Vec<(u64, u64)> = [(0, 100), (4110, 1), (4120, 3), (5000, 100)]
+        for (window, expected) in cases {
+            let model = typo.json.object()
+            model.put("contextWindow", window)
+            model.put("maxTokens", 100u64)
+            assert size.output_limit(model) == expected
+        }
+    } }
+}
