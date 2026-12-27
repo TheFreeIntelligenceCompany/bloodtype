@@ -1,0 +1,413 @@
+namespace typo.mcp.registry
+
+priv fn parsed(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(_) => {
+            assert false
+            typo.json.Value.Null
+        }
+    }
+}
+
+priv fn registered(entry: typo.json.Value) -> typo.mcp.list.Server needs { typo.Sys } fails { typo.Error } {
+    typo.mcp.list.Server.registered(entry)?
+}
+
+priv fn names_of(definitions: typo.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for d in definitions.members() {
+        if d.at("function").at("name").as_str() is .Some(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn model_tool(name: str) -> bool { name == "extension_model_tool" }
+priv fn no_tool(name: str) -> bool { false }
+
+test "enabling_codemode_only_preserves_discovery_and_model_only_tools" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let registry = Registry.default()
+        registry.extension_servers = Option.Some(ExtensionServers {
+            configured: Set.new(),
+            current: Map.new(),
+            auto_script: true,
+            script_disabled_by_config: false,
+            auto_search: true,
+            only_mode: true,
+        })
+        let server = registered(parsed("{\"name\":\"fixture\",\"config\":{\"command\":\"fixture\",\"exposure\":\"codemode\",\"toolExposure\":{\"lookup\":\"deferred\"}}}"))?
+        let definitions = parsed("[{\"function\":{\"name\":\"read\"}},{\"function\":{\"name\":\"extension_model_tool\"}}]")
+        for _ in 0..2u64 {
+            registry.activate_discovery([server.clone()], mut definitions, model_tool)
+        }
+        assert registry.scripts_only
+        assert names_of(definitions) == ["extension_model_tool", "codemode", "tool_search"]
+        registry.dispose()
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+priv fn search_error(registry: Registry, args: str) -> str needs { typo.Sys } {
+    match try registry.search(parsed(args)) {
+        .Ok(_) => ""
+        .Err(error) => error.message.clone()
+    }
+}
+
+test "search_requires_query_and_positive_integer_limit" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let registry = Registry.default()
+        assert search_error(registry, "{\"query\":\"   \"}") == "query must not be empty"
+        assert search_error(registry, "{\"query\":\"file\",\"limit\":0}") == "limit must be a positive integer"
+        assert search_error(registry, "{\"query\":\"file\",\"limit\":1.5}") == "limit must be a positive integer"
+        let result = registry.search(parsed("{\"query\":\"file\"}"))?
+        assert result.at("content").idx(0).at("text").is("No matching tools found.")
+        assert result.at("details").at("loaded").value() == typo.json.Value.Array([])
+        registry.dispose()
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+priv fn lifecycle_state(name: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let base = typo.rt.var("TMPDIR") ?? "/tmp"
+    let state = std.path.join(base, "typo-mcp-lifecycle-$name-${typo.rt.Posix.getpid()}")
+    let _ = try std.sys.Fs.remove_tree(state)
+    make_dir(state)?
+    state
+}
+
+priv fn make_dir(path: str) needs { typo.Sys } fails { typo.Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+}
+
+priv fn write_file(path: str, text: str) needs { typo.Sys } {
+    assert (try std.sys.write_text(path, text)) is .Ok(_)
+}
+
+priv fn read_file(path: str) -> str needs { typo.Sys } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => typo.rt.lossy(bytes)
+        .Err(_) => ""
+    }
+}
+
+priv fn fixture_config(state: str, exposure: str, extra_env: Vec<(str, str)>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let env = typo.json.object()
+    env.put("MCP_STATE", state.clone())
+    for (key, value) in extra_env { env.put(key, value.clone()) }
+    let args: Vec<str> = [typo.rt.canonicalize("tests/fixtures/mcp_lifecycle.py")?]
+    let config = typo.json.object()
+    config.put("command", "python3")
+    config.put("args", move args)
+    config.put("env", move env)
+    config.put("timeout", 5u64)
+    if !exposure.is_empty() { config.put("exposure", exposure.clone()) }
+    config
+}
+
+priv fn named_server(name: str, move config: typo.json.Value) -> typo.mcp.list.Server needs { typo.Sys } fails { typo.Error } {
+    let entry = typo.json.object()
+    entry.put("name", name.clone())
+    entry.put("config", move config)
+    registered(entry)?
+}
+
+priv fn lifecycle_registry(state: str, extra_env: Vec<(str, str)>) -> (Registry, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let server = named_server("life", fixture_config(state, "direct", extra_env)?)?
+    let registry = test_registry(state)
+    registry.status_entries.push(ServerStatus {
+        order: 0,
+        exposure: "direct",
+        disabled: false,
+        failure: Option.None,
+        oauth_url: oauth_url(server.config),
+        server: server.clone(),
+    })
+    let (client, caps, tools) = typo.mcp.client.Client.connect("life", server.config, Option.None, state)?
+    let entries = registry.entries(server, client.instructions, tools)?
+    let definitions = typo.json.Value.Array([])
+    registry.insert(move entries, mut definitions)
+    let resources = caps.has_key("resources")
+    registry.insert_connection(Connection { config_order: 0, server: move server, client: move client, resources })
+    registry.register_resources(mut definitions)
+    (move registry, move definitions)
+}
+
+priv fn handshake_count(state: str) -> u64 needs { typo.Sys } {
+    typo.text.lines(read_file(std.path.join(state, "inits"))).len()
+}
+
+priv fn background_server(state: str, name: str, exposure: str, gate: str, extra_env: Vec<(str, str)>) -> typo.mcp.list.Server needs { typo.Sys } fails { typo.Error } {
+    let env: Vec<(str, str)> = [("MCP_GATE", gate.clone())]
+    env.append_cloned(extra_env)
+    named_server(name, fixture_config(state, exposure, env)?)?
+}
+
+priv fn release(gate: str) needs { typo.Sys } { write_file(gate, "release") }
+
+priv fn test_registry(cwd: str) -> Registry needs { typo.Sys } {
+    let registry = Registry.default()
+    registry.cwd = cwd.clone()
+    registry.codemode = true
+    registry
+}
+
+priv fn pending_named(registry: Registry, name: str) -> bool {
+    registry.pending.any({ p => p.server.name == name })
+}
+
+priv fn remove_state(state: str) needs { typo.Sys } { let _ = try std.sys.Fs.remove_tree(state) }
+
+test "background_codemode_waits_only_for_the_server_its_script_names" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let state = lifecycle_state("background-script")?
+        let docs_state = std.path.join(state, "docs")
+        let other_state = std.path.join(state, "other")
+        make_dir(docs_state)?
+        make_dir(other_state)?
+        let docs_gate = std.path.join(state, "docs-gate")
+        let other_gate = std.path.join(state, "other-gate")
+        write_file(docs_gate, "hold")
+        write_file(other_gate, "hold")
+        let docs = background_server(docs_state, "docs", "codemode", docs_gate, [])?
+        let other = background_server(other_state, "other", "codemode", other_gate, [])?
+        let registry = test_registry(state)
+        let definitions = typo.json.Value.Array([])
+        let errors: Vec<str> = []
+        registry.connect_servers([(0u64, move docs), (1u64, move other)], mut definitions, mut errors, true)
+        let cancel = typo.provider.Cancellation.new()
+        let began = typo.rt.Instant.now()
+        assert registry.refresh(definitions, cancel, Option.None, no_tool).is_none()
+        assert began.elapsed().ns < typo.rt.secs(2).ns
+        assert pending_named(registry, "other")
+        release(docs_gate)
+        let _ = registry.wait_for_script(definitions, "await tools.mcp__docs__probe({label:'docs'})", cancel)
+        assert registry.tools.contains("mcp__docs__probe")
+        assert !registry.tools.contains("mcp__other__probe")
+        assert pending_named(registry, "other")
+        let pid_file = std.path.join(other_state, "pid")
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(2))
+        while typo.text.trim(read_file(pid_file)).is_empty() && typo.rt.Instant.now().ns < deadline.ns {
+            typo.rt.sleep(typo.rt.millis(10))
+        }
+        let pid = std.num.parse_i64(typo.text.trim(read_file(pid_file))) catch {
+            std.Malformed { .. } => 0i64
+            std.Overflow { .. } => 0i64
+        }
+        assert pid > 0
+        registry.dispose()
+        let gone_by = typo.rt.Instant.now().plus(typo.rt.secs(2))
+        while typo.rt.kill(pid.to_i32(), 0) && typo.rt.Instant.now().ns < gone_by.ns {
+            typo.rt.sleep(typo.rt.millis(10))
+        }
+        // Shutdown must cancel a held handshake and close its child.
+        assert !typo.rt.kill(pid.to_i32(), 0)
+        remove_state(state)
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+test "background_connection_failure_is_recorded_without_blocking_others" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let state = lifecycle_state("background-failure")?
+        let failed_state = std.path.join(state, "failed")
+        let ready_state = std.path.join(state, "ready")
+        make_dir(failed_state)?
+        make_dir(ready_state)?
+        let failed_gate = std.path.join(state, "failed-gate")
+        let ready_gate = std.path.join(state, "ready-gate")
+        write_file(failed_gate, "release")
+        write_file(ready_gate, "hold")
+        let failed = background_server(failed_state, "failed", "codemode", failed_gate, [("MCP_FAIL_INIT", "1")])?
+        let ready = background_server(ready_state, "ready", "codemode", ready_gate, [])?
+        let registry = test_registry(state)
+        let definitions = typo.json.Value.Array([])
+        let errors: Vec<str> = []
+        registry.connect_servers([(0u64, move failed), (1u64, move ready)], mut definitions, mut errors, true)
+        let cancel = typo.provider.Cancellation.new()
+        let _ = registry.refresh(definitions, cancel, Option.None, no_tool)
+        let _ = registry.wait_for_script(definitions, "mcp__failed", cancel)
+        let failed_status = registry.status_of("failed")
+        assert failed_status.is_some()
+        if failed_status is .Some(at) { assert registry.status_entries[at].failure.is_some() }
+        assert pending_named(registry, "ready")
+        release(ready_gate)
+        let _ = registry.wait_for_script(definitions, "await tools.mcp__ready__probe({label:'ready'})", cancel)
+        assert registry.tools.contains("mcp__ready__probe")
+        registry.dispose()
+        remove_state(state)
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+test "startup_waits_for_direct_but_not_codemode_servers" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let state = lifecycle_state("background-mixed")?
+        let direct_state = std.path.join(state, "direct")
+        let script_state = std.path.join(state, "script")
+        make_dir(direct_state)?
+        make_dir(script_state)?
+        let direct_gate = std.path.join(state, "direct-gate")
+        let script_gate = std.path.join(state, "script-gate")
+        write_file(direct_gate, "hold")
+        write_file(script_gate, "hold")
+        let direct = background_server(direct_state, "direct", "direct", direct_gate, [])?
+        let script = background_server(script_state, "script", "codemode", script_gate, [])?
+        let registry = test_registry(state)
+        let definitions = typo.json.Value.Array([])
+        let errors: Vec<str> = []
+        registry.connect_servers([(0u64, move direct), (1u64, move script)], mut definitions, mut errors, true)
+        release(direct_gate)
+        let cancel = typo.provider.Cancellation.new()
+        // Direct server tools are declared after the startup wait.
+        let next = registry.refresh(definitions, cancel, Option.None, no_tool)
+        assert next.is_some()
+        let names = names_of(next ?? typo.json.Value.Null)
+        assert names.contains("mcp__direct__probe")
+        assert !names.any({ name => name.starts_with("mcp__script") })
+        assert pending_named(registry, "script")
+        assert !registry.tools.contains("mcp__script__probe")
+        release(script_gate)
+        let _ = registry.wait_for_script(definitions, "await tools.mcp__script__probe({label:'script'})", cancel)
+        assert registry.tools.contains("mcp__script__probe")
+        registry.dispose()
+        remove_state(state)
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+priv fn call_text(mut registry: Registry, name: str, args: str, cancel: typo.provider.Cancellation, pointer: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let result = registry.call(name, parsed(args), cancel) { move update => {} }?
+    if pointer == "resource" {
+        return result.at("structuredContent").at("contents").idx(0).at("text").as_str() ?? ""
+    }
+    result.at("content").idx(0).at("text").as_str() ?? ""
+}
+
+test "stdio_call_after_peer_exit_reconnects_with_a_fresh_handshake" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let state = lifecycle_state("sync-reconnect")?
+        let (registry, _definitions) = lifecycle_registry(state, [("MCP_EXIT_AFTER", "first")])?
+        let cancel = typo.provider.Cancellation.new()
+        assert call_text(mut registry, "mcp__life__probe", "{\"label\":\"first\"}", cancel, "content")? == "first"
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(5))
+        while !registry.connections[0].client.peer_exited() {
+            assert typo.rt.Instant.now().ns < deadline.ns
+            typo.rt.sleep(typo.rt.millis(5))
+        }
+        assert call_text(mut registry, "mcp__life__probe", "{\"label\":\"second\"}", cancel, "content")? == "second"
+        assert call_text(mut registry, "mcp__life__probe", "{\"label\":\"third\"}", cancel, "content")? == "third"
+        assert handshake_count(state) == 2
+        assert call_text(mut registry, "read_mcp_resource", "{\"server\":\"life\",\"uri\":\"docs://a\"}", cancel, "resource")? == "doc body"
+        registry.dispose()
+        let shutdown = std.path.join(state, "shutdown")
+        let closed_by = typo.rt.Instant.now().plus(typo.rt.secs(2))
+        while !(std.sys.Fs.exists(shutdown) ?? false) && typo.rt.Instant.now().ns < closed_by.ns {
+            typo.rt.sleep(typo.rt.millis(10))
+        }
+        // Dropping the registry must close the stdio peer.
+        assert std.sys.Fs.exists(shutdown) ?? false
+        remove_state(state)
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+priv fn probe(mut registry: Registry, mut batch: ServerBatch, index: u64, label: str) needs { typo.Sys } fails { typo.Error } {
+    let args = typo.json.object()
+    args.put("label", label.clone())
+    registry.enqueue_tool_call(mut batch, index, "mcp__life__probe", move args, Option.None)?
+}
+
+priv fn first_text(result: Result<typo.json.Value, typo.Error>) -> str {
+    match result {
+        .Ok(value) => value.at("content").idx(0).at("text").as_str() ?? ""
+        .Err(_) => ""
+    }
+}
+
+test "stdio_batch_after_peer_exit_reconnects_for_the_next_batch" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let state = lifecycle_state("batch-reconnect")?
+        let (registry, _definitions) = lifecycle_registry(state, [("MCP_EXIT_AFTER", "first")])?
+        let cancel = typo.provider.Cancellation.new()
+        let batch = new_batch()
+        probe(mut registry, mut batch, 0, "first")?
+        probe(mut registry, mut batch, 1, "second")?
+        let completed: Vec<(u64, Result<typo.json.Value, typo.Error>)> = []
+        while completed.len() < 2 {
+            let .Some(event) = registry.next_server_batch_event(mut batch, cancel, typo.rt.millis(5)) else { break }
+            if event is .Completed(index, result) { completed.push((index, result.clone())) }
+        }
+        completed.sort_by { a, b => a.0.cmp(b.0) }
+        assert completed.len() == 2
+        assert first_text(completed[0].1) == "first"
+        let closed = match completed[1].1 {
+            .Ok(_) => false
+            .Err(e) => e.message.contains("closed")
+        }
+        assert closed
+        let again = new_batch()
+        probe(mut registry, mut again, 0, "third")?
+        let third = ""
+        let done = false
+        while !done {
+            let .Some(event) = registry.next_server_batch_event(mut again, cancel, typo.rt.millis(5)) else { break }
+            if event is .Completed(_, result) {
+                third = first_text(result)
+                done = true
+            }
+        }
+        assert third == "third"
+        assert handshake_count(state) == 2
+        registry.dispose()
+        remove_state(state)
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+test "stdio_discovery_failure_makes_one_handshake_attempt" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        let state = lifecycle_state("discovery")?
+        let config = fixture_config(state, "", [("MCP_FAIL_INIT", "1")])?
+        // A peer that exits during initialize must fail discovery.
+        assert (try typo.mcp.client.Client.connect("life", config, Option.None, state)) is .Err(_)
+        assert handshake_count(state) == 1
+        remove_state(state)
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }
+
+test "transient_http_error_text_matches_pi_retry_bounds" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    try {
+        for (text, expected) in [
+            ("MCP HTTP request failed with status 408", true),
+            ("MCP HTTP request failed with status 429: slow down", true),
+            ("MCP HTTP request failed with status 500", true),
+            ("MCP HTTP request failed with status 503: unavailable", true),
+            ("MCP HTTP request failed with status 501", false),
+            ("MCP HTTP request failed with status 403: forbidden", false),
+            ("MCP HTTP request failed with status 404: gone", false),
+            ("MCP session expired", false),
+            ("MCP connection closed", false),
+        ] {
+            assert is_transient_http_error(text) == expected
+        }
+        let radius = registered(parsed("{\"name\":\"radius\",\"config\":{\"url\":\"https://example.invalid/mcp\",\"auth\":{\"provider\":\"radius\"}}}"))?
+        assert sign_in_message(radius) == "MCP server \"radius\" requires sign-in. Run /login radius to sign in."
+        let docs = registered(parsed("{\"name\":\"docs\",\"config\":{\"url\":\"https://example.invalid/mcp\"}}"))?
+        assert sign_in_message(docs) == "MCP server \"docs\" requires sign-in. Run /mcp to sign in."
+    } catch {
+        typo.Error { .. } => assert false
+    }
+} } }

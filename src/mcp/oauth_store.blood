@@ -1,4 +1,12 @@
+/// MCP OAuth state names and legacy migration follow Pi 1.0's credential store.
 namespace typo.mcp.oauth_store
+
+priv const FILE: str = "mcp-auth.json"
+
+priv fn has_state(value: typo.json.Value) -> bool {
+    if value.is_null() || value.as_bool() == Option.Some(false) || value.is("") { return false }
+    !(value.as_f64() == Option.Some(0.0))
+}
 
 pub struct Store {
     name: str
@@ -7,24 +15,220 @@ pub struct Store {
     legacy: str
 }
 
-pub fn Store.new(name: str, url: std.url.Url) -> typo.mcp.oauth_store.Store needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Store.new(name: str, url: std.url.Url) -> typo.mcp.oauth_store.Store needs { typo.Sys } fails { typo.Error } {
+    let href = url.href()
+    Store {
+        name: name.clone(),
+        dir: typo.resources.agent_dir()?,
+        key: "mcp__${name.replace("-", "_")}|$href",
+        legacy: href.clone(),
+    }
+}
 
 /// Resolve command and environment references only when OAuth settings are requested.
-pub fn Store.resolve_settings(this: typo.mcp.oauth_store.Store, settings: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Store.resolve_settings(this: typo.mcp.oauth_store.Store, settings: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let resolved = settings.clone()
+    if settings.at("clientSecret").as_str() is .Some(spec) {
+        let secret = typo.connection.resolve_described(spec, typo.json.Value.Null, false, "MCP server \"${this.name}\" oauth.clientSecret")?
+        resolved.put("clientSecret", move secret)
+    }
+    resolved
+}
 
-pub fn Store.token_fingerprint(this: typo.mcp.oauth_store.Store) -> Option<[u8; 32]> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Store.states(this: Store) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let path = std.path.join(this.dir, FILE)
+    let text = match try std.sys.Fs.read(path) {
+        .Ok(bytes) => typo.rt.utf8(bytes)?
+        .Err(e) => {
+            let error = typo.rt.io_error(e)
+            if error.kind != "NotFound" { fail error }
+            return typo.json.object()
+        }
+    }
+    if typo.text.trim(text).is_empty() { return typo.json.object() }
+    let start: u64 = 0
+    while text[start..text.len()].starts_with("\u{feff}") { start += 3 }
+    let doc = match try typo.json.parse(text[start..text.len()]) {
+        .Ok(doc) => doc.clone()
+        .Err(e) => fail typo.Error.new("$path: ${e.message}")
+    }
+    if doc.is_object() { doc } else { typo.json.object() }
+}
 
-pub fn Store.load(this: typo.mcp.oauth_store.Store) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Store.token_fingerprint(this: typo.mcp.oauth_store.Store) -> Option<[u8; 32]> needs { typo.Sys } fails { typo.Error } {
+    let doc = this.states()?
+    let key = if doc.at(this.key).is_null() { this.legacy.clone() } else { this.key.clone() }
+    let tokens = doc.at(key).at("tokens").value()
+    if tokens.is_null() { return Option.None }
+    Option.Some(std.crypto.sha256(std.bytes.of_str(tokens.dump())))
+}
 
-pub fn Store.token(this: typo.mcp.oauth_store.Store) -> Option<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Store.load(this: typo.mcp.oauth_store.Store) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let doc = this.states()?
+    if !has_state(doc.at(this.key).value()) && has_state(doc.at(this.legacy).value()) {
+        doc = typo.resources.update_json_if(this.dir, FILE, { => this.states()? }) { mut doc =>
+            if has_state(doc.at(this.key).value()) || !has_state(doc.at(this.legacy).value()) {
+                false
+            } else {
+                let state = doc.remove(this.legacy)
+                doc.put(this.key, move state)
+                true
+            }
+        }?
+    }
+    doc.remove(this.key)
+}
 
-pub fn Store.request_token(this: typo.mcp.oauth_store.Store, settings: typo.json.Value) -> Option<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Store.token(this: typo.mcp.oauth_store.Store) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    access_token(this.load()?)
+}
 
-pub fn Store.refresh(this: typo.mcp.oauth_store.Store, move stale: Option<str>, settings: typo.json.Value, move hint: Option<std.url.Url>) -> Option<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn access_token(state: typo.json.Value) -> Option<str> {
+    let .Some(v) = state.at("tokens").at("access_token").as_str() else { return Option.None }
+    if v.is_empty() { Option.None } else { Option.Some(v.clone()) }
+}
 
-pub fn Store.save_login(this: typo.mcp.oauth_store.Store, original: typo.json.Value, move next: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn epoch_seconds() -> f64 needs { std.sys.Clock } { typo.rt.SystemTime.now().unix().as_secs_f64() }
 
-pub fn Store.remove(this: typo.mcp.oauth_store.Store) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Store.request_token(this: typo.mcp.oauth_store.Store, settings: typo.json.Value) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let state = this.load()?
+    let token = access_token(state)
+    if state.at("tokensExpireAt").as_f64() is .Some(expires) {
+        if state.at("tokens").at("refresh_token").is_string() && expires <= epoch_seconds() * 1000.0 + 30000.0 {
+            // If proactive renewal fails, the resource server can still accept the old token.
+            if (try this.refresh(token.clone(), settings, Option.None)) is .Ok(renewed) {
+                if renewed is .Some(new) { return Option.Some(new.clone()) }
+            }
+            return this.token()?
+        }
+    }
+    token
+}
 
-pub fn validate_settings(cfg: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Store.refresh(this: typo.mcp.oauth_store.Store, move stale: Option<str>, settings: typo.json.Value, move hint: Option<std.url.Url>) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let current = this.token()?
+    if current != stale { return current }
+    let initial = this.states()?
+    if initial.at(this.key).at("tokens").at("refresh_token").as_str().is_none() { return Option.None }
+    // Serialize exchanges for this account. A rotated grant can only be used once.
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(this.key)))
+    let lock = typo.fsutil.lock(std.path.join(this.dir, "mcp-refresh-${hash[0..16]}.lock"), true)?
+    defer close_lock(lock)
+    let doc = this.states()?
+    let state = doc.at(this.key).value()
+    let held = state.at("tokens").at("access_token").as_str()
+    if stale != held { return held }
+    let resolved = this.resolve_settings(settings)?
+    let .Some(exchange) = typo.mcp.oauth_refresh.exchange(this.legacy, state, resolved, move hint)? else { return Option.None }
+    let saved = typo.resources.update_json_if(this.dir, FILE, { => this.states()? }) { mut doc =>
+        // A concurrent sign-in or logout wins over this response.
+        if doc.at(this.key).value() != state {
+            false
+        } else {
+            let entry = doc.at(this.key).value()
+            let _ = entry.remove("tokensExpireAt")
+            match exchange {
+                .InvalidGrant => { let _ = entry.remove("tokens") }
+                .InvalidClient => {
+                    for name in ["tokens", "clientInformation", "discovery", "codeVerifier", "oauthState"] {
+                        let _ = entry.remove(name)
+                    }
+                }
+                .Renewed { tokens, discovery } => {
+                    if tokens.at("expires_in").as_f64() is .Some(seconds) {
+                        let now = epoch_seconds()
+                        entry.put("tokensExpireAt", std.f64.floor((now + seconds) * 1000.0))
+                    }
+                    if discovery is .Some(found) { entry.put("discovery", found.clone()) }
+                    entry.put("tokens", tokens.clone())
+                }
+            }
+            doc.put(this.key, move entry)
+            true
+        }
+    }?
+    saved.at(this.key).at("tokens").at("access_token").as_str()
+}
 
+priv fn close_lock(lock: Option<typo.rt.File>) needs { typo.Sys } {
+    if lock is .Some(file) { file.close() }
+}
+
+pub fn Store.save_login(this: typo.mcp.oauth_store.Store, original: typo.json.Value, move next: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if next.at("tokens").at("expires_in").as_f64() is .Some(seconds) {
+        let now = epoch_seconds()
+        next.put("tokensExpireAt", std.f64.floor((now + seconds) * 1000.0))
+    }
+    let _ = typo.resources.update_json_if(this.dir, FILE, { => this.states()? }) { mut doc =>
+        if doc.at(this.key).value() != original {
+            fail typo.Error.new("OAuth credentials changed during sign-in. Run login again.")
+        }
+        doc.put(this.key, next.clone())
+        true
+    }?
+}
+
+pub fn Store.remove(this: typo.mcp.oauth_store.Store) -> bool needs { typo.Sys } fails { typo.Error } {
+    let states = this.states()?
+    if !states.has_key(this.key) && !states.has_key(this.legacy) { return false }
+    let found = false
+    let _ = typo.resources.update_json_if(this.dir, FILE, { => this.states()? }) { mut doc =>
+        let key = if doc.has_key(this.key) { this.key.clone() } else { this.legacy.clone() }
+        found = doc.has_key(key)
+        if found { let _ = doc.remove(key) }
+        found
+    }?
+    found
+}
+
+pub fn validate_settings(cfg: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if !cfg.is_object() { fail typo.Error.new("oauth must be an object") }
+    for key in ["clientId", "clientSecret", "scope"] {
+        if cfg.has_key(key) && !cfg.at(key).is_string() { fail typo.Error.new("oauth.$key must be a string") }
+    }
+    if cfg.has_key("clientName") {
+        let blank = match cfg.at("clientName").as_str() {
+            .Some(s) => typo.text.trim(s).is_empty()
+            .None => true
+        }
+        if blank { fail typo.Error.new("oauth.clientName must be a non-empty string") }
+    }
+    let port: Option<u16> = match cfg.at("callbackPort").as_u16() {
+        .Some(p) => if p > 0 { Option.Some(p) } else { Option.None }
+        .None => Option.None
+    }
+    if cfg.has_key("callbackPort") && port.is_none() { fail typo.Error.new("oauth.callbackPort must be a port number") }
+    if cfg.has_key("callbackUrl") {
+        let url_port = callback_port(cfg.at("callbackUrl").as_str())?
+        if url_port is .Some(a) {
+            if port is .Some(b) {
+                if a != b { fail typo.Error.new("oauth.callbackUrl and oauth.callbackPort name different ports") }
+            }
+        }
+    }
+    if cfg.has_key("authServerMetadataUrl") {
+        let secure = match cfg.at("authServerMetadataUrl").as_str() {
+            .Some(s) => match try typo.mcp.http.server_url(s) {
+                .Ok(u) => typo.mcp.http.secure_endpoint(u)
+                .Err(_) => false
+            }
+            .None => false
+        }
+        if !secure { fail typo.Error.new("oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]") }
+    }
+}
+
+/// The port the callback address names, as the `url` crate reports it: none for the default one.
+priv fn callback_port(value: Option<str>) -> Option<u16> fails { typo.Error } {
+    let refused = typo.Error.new("oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment")
+    let .Some(s) = value else { fail refused }
+    let uri = match try std.url.parse(s) {
+        .Ok(u) => u.clone()
+        .Err(_) => { fail refused }
+    }
+    if !(uri.scheme == "http" && typo.mcp.http.is_loopback(uri) && uri.query.is_none() && uri.fragment.is_none()) { fail refused }
+    match uri.port {
+        .Some(p) => if p == 80 { Option.None } else { Option.Some(p) }
+        .None => Option.None
+    }
+}
