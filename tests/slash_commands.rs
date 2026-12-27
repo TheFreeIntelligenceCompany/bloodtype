@@ -255,10 +255,10 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         wait_for("Welcome to Typo · Theme".encode())
         buf.clear()
-        os.write(m, b"4")  # Paper
+        os.write(m, b"5")  # Paper (Blood is the first theme here)
         wait_for(b"\x1b[48;2;248;246;241m")
         buf.clear()
-        os.write(m, b"5")  # System
+        os.write(m, b"6")  # System
         wait_for(b"\x1b[0m\x1b[H\x1b[J")
         buf.clear()
         os.write(m, b"\x1b[100;5:1u")  # Kitty Ctrl+D dismisses onboarding

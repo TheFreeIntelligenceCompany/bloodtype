@@ -84,13 +84,17 @@ fn reconciliation_evidence_symbols_exist() {
     let part = |c: char| c.is_ascii_alphanumeric() || "_-./:".contains(c);
     let mut missing = BTreeSet::new();
     for reference in doc.split(|c| !part(c)) {
-        let Some((file, name)) = reference.split_once(".rs::") else {
+        // The app's own evidence is Blood source; the integration tests stay Rust.
+        let Some((file, extension, name)) = [".blood::", ".rs::"].iter().find_map(|mark| {
+            let (file, name) = reference.split_once(mark)?;
+            Some((file, mark.trim_end_matches(':'), name))
+        }) else {
             continue;
         };
         if !file.starts_with("src/") && !file.starts_with("tests/") {
             continue;
         }
-        let file = format!("{file}.rs");
+        let file = format!("{file}{extension}");
         let name = name.trim_end_matches([':', '.']);
         let name = name.rsplit("::").next().unwrap_or(name);
         let name = name.split(['/', '-', '.']).next().unwrap_or(name);
