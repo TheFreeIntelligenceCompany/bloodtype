@@ -1,15 +1,1176 @@
 namespace typo.interactive.coordinator
 
+const THINKING_CHOICES: [str; 8] = ["(inherit)", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
 @derive(Copy, Eq) pub enum UnsavedAction {
     Save
     Discard
     KeepEditing
 }
 
-pub fn run(mut agent: typo.agent.Agent, fullscreen: bool, raw_arg: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn prompt_unsaved(profile_name: str) -> typo.interactive.coordinator.UnsavedAction needs { typo.Sys } fails { typo.Error } {
+    let clean = typo.interactive.strip_ansi_and_controls(profile_name, false)
+    let choice = typo.session_picker.select_dialog("Unsaved changes in $clean", ["Save", "Discard", "Keep editing"])?
+    if choice == Option.Some("Save") { return .Save }
+    if choice == Option.Some("Discard") { return .Discard }
+    .KeepEditing
+}
+
+pub fn run(mut agent: typo.agent.Agent, fullscreen: bool, raw_arg: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    agent.reload_coordinators()
+    let trimmed = typo.text.trim(raw_arg)
+    let (head, rest) = split_word(trimmed)
+    let low = std.text.ascii_lower_str(head)
+
+    if (low == "off" || low == "default" || low == "none" || low == "clear") && rest.is_empty() {
+        let _ = agent.set_active_coordinator(Option.None, .Some(sink.clone()))?
+        typo.interactive.emit_notice(fullscreen, typo.canvas.muted("Coordinator mode: off (restored previous model & tools)"))
+        return
+    }
+
+    if low == "check" || low == "audit" {
+        let store = agent.prompt_resources.coordinators.clone()
+        let target_name = if !rest.is_empty() {
+            rest.clone()
+        } else if agent.active_coordinator is .Some(active) {
+            active.name.clone()
+        } else {
+            store.default_profile.clone()
+        }
+        let Some(found) = store.find(target_name) else { fail typo.Error.new("Coordinator profile `$target_name` not found.") }
+        let profile: typo.coordinator.CoordinatorProfile = found.clone()
+        typo.interactive.emit_notice(
+            fullscreen,
+            typo.canvas.muted("Auditing coordinator profile `${profile.name}` with default model..."),
+        )
+        let report = typo.coordinator.audit.audit_profile(agent, store, profile)?
+        if show_audit_screen(report, profile.name)? {
+            let applied = report.apply_rewrites(mut profile)
+            if applied > 0 {
+                typo.coordinator.CoordinatorStore.save_profile_user(profile, false)?
+                agent.reload_coordinators()
+                if is_active(agent, profile.name) {
+                    let _ = try agent.set_active_coordinator_profile(.Some(profile.clone()), .Some(sink.clone()))
+                }
+                typo.interactive.emit_notice(
+                    fullscreen,
+                    typo.canvas.success("Applied $applied suggested rewrite(s) and saved `${profile.name}`."),
+                )
+            }
+        }
+        return
+    }
+
+    if low == "new" {
+        let store = agent.prompt_resources.coordinators.clone()
+        let Some(new_profile) = create_new_profile(agent, store, rest)? else { return }
+        typo.coordinator.CoordinatorStore.save_profile_user(new_profile, false)?
+        agent.reload_coordinators()
+        open_manager(mut agent, fullscreen, .Some(new_profile.name.clone()), sink)?
+        return
+    }
+
+    if !trimmed.is_empty() && low != "edit" && low != "ui" {
+        let activated = agent.set_active_coordinator(.Some(trimmed.clone()), .Some(sink.clone()))?
+        if activated is .Some(p) { typo.interactive.emit_notice(fullscreen, activation_notice(p)) }
+        return
+    }
+
+    let initial_focus: Option<str> = if !rest.is_empty() {
+        .Some(rest.clone())
+    } else if agent.active_coordinator is .Some(c) {
+        .Some(c.name.clone())
+    } else {
+        .None
+    }
+    open_manager(mut agent, fullscreen, initial_focus, sink)?
+}
+
+/// The first word and what follows it, both trimmed.
+priv fn split_word(text: str) -> (str, str) {
+    let at: u64 = 0
+    for c in text.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if std.text.is_whitespace(c) {
+            return (typo.text.trim(text[0..at].clone()), typo.text.trim(text[next..text.len()].clone()))
+        }
+        at = next
+    }
+    (typo.text.trim(text), "")
+}
+
+priv fn is_active(agent: typo.agent.Agent, name: str) -> bool {
+    agent.active_coordinator is .Some(a) && std.text.eq_ignore_ascii_case(a.name, name)
+}
+
+priv fn activation_notice(p: typo.coordinator.CoordinatorProfile) -> str needs { typo.Sys } {
+    let model = p.coordinator.model_ref() ?? "current model"
+    let agents: Vec<str> = [a.name.clone() for a in p.agents]
+    let specialists = if agents.is_empty() { "none" } else { std.text.join(agents, ", ") }
+    typo.canvas.success("Coordinator mode: ${p.name} [$model] — specialists: $specialists")
+}
+
+priv fn chip_for(idx: u64, label: str, active: u64, inner_w: u64) -> str needs { typo.Sys } {
+    let clean = typo.interactive.strip_ansi_and_controls(label, false)
+    if idx == active {
+        "[ ${typo.session_picker.clipped_ellipsis(clean, std.u64.saturating_sub(inner_w, 8))} ]"
+    } else {
+        " $clean "
+    }
+}
+
+/// Render a horizontally scrolling `/model`-style tab bar using `bold_accent`
+/// for the active chip and `‹ ›` overflow markers so the active tab never
+/// disappears on narrow terminals.
+priv fn render_tab_bar(labels: Vec<str>, active: u64, inner_w: u64) -> str needs { typo.Sys } {
+    // Find earliest start index where `active` still fits inside `inner_w`.
+    let start = active
+    for candidate in 0..=active {
+        let used: u64 = if candidate > 0 { 2 } else { 0 }
+        let fits = false
+        for idx in candidate..labels.len() {
+            let cw = typo.width.visible_width(chip_for(idx, labels[idx], active, inner_w))
+            let reserve: u64 = if idx + 1 < labels.len() { 2 } else { 0 }
+            if used + cw + reserve > inner_w { break }
+            used += cw + (if used + cw < inner_w { 1 } else { 0 })
+            if idx == active {
+                fits = true
+                break
+            }
+        }
+        if fits {
+            start = candidate
+            break
+        }
+    }
+
+    let bar = ""
+    let used: u64 = 0
+    if start > 0 {
+        bar.push(typo.canvas.dim("‹ "))
+        used += 2
+    }
+    let truncated_right = false
+    for idx in start..labels.len() {
+        let chip = chip_for(idx, labels[idx], active, inner_w)
+        let cw = typo.width.visible_width(chip)
+        let reserve: u64 = if idx + 1 < labels.len() { 2 } else { 0 }
+        if used > 0 && used + cw + reserve > inner_w {
+            truncated_right = true
+            break
+        }
+        if idx == active {
+            bar.push(typo.canvas.bold_accent(chip))
+        } else {
+            bar.push(typo.canvas.muted(chip))
+        }
+        used += cw
+        if used + 1 < inner_w && idx + 1 < labels.len() {
+            bar.push(" ")
+            used += 1
+        }
+    }
+    if truncated_right { bar.push(typo.canvas.dim(" ›")) }
+    bar
+}
+
+priv fn scroll_window(cursor: u64, total: u64, visible: u64) -> u64 {
+    if total <= visible {
+        0
+    } else {
+        std.num.min(std.u64.saturating_sub(cursor, visible / 2), std.u64.saturating_sub(total, visible))
+    }
+}
+
+/// Guard helper for any action that would leave or replace a dirty profile.
+priv fn check_unsaved(mut dirty: bool, mut store: typo.coordinator.CoordinatorStore, mut agent: typo.agent.Agent, mut idx: u64) -> bool needs { typo.Sys } fails { typo.Error } {
+    if !dirty || idx >= store.profiles.len() { return true }
+    let current_name = store.profiles[idx].name.clone()
+    match prompt_unsaved(current_name)? {
+        .Save => {
+            typo.coordinator.CoordinatorStore.save_profile_user(store.profiles[idx], false)?
+            agent.reload_coordinators()
+            dirty = false
+            true
+        }
+        .Discard => {
+            store = agent.prompt_resources.coordinators.clone()
+            idx = profile_index(store, current_name) ?? 0
+            dirty = false
+            true
+        }
+        .KeepEditing => false
+    }
+}
+
+priv fn profile_index(store: typo.coordinator.CoordinatorStore, name: str) -> Option<u64> {
+    for i in 0..store.profiles.len() {
+        if std.text.eq_ignore_ascii_case(store.profiles[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn open_manager(mut agent: typo.agent.Agent, fullscreen: bool, move initial_profile: Option<str>, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let store = agent.prompt_resources.coordinators.clone()
+    if store.profiles.is_empty() {
+        let fallback: Option<(str, str)> = if agent.connection is .Some(c) { .Some((c.provider.clone(), c.model.clone())) } else { .None }
+        store.profiles.push(typo.coordinator.CoordinatorProfile.starter_default(move fallback))
+    }
+
+    let active_tab: u64 = if initial_profile is .Some(name) { profile_index(store, name) ?? 0 } else { 0 }
+    let cursor: u64 = 0 // 0 = Coordinator, 1..=N = specialists, N+1 = "+ Add specialist"
+    let dirty = false
+    let status_msg: Option<(bool, str)> = .None
+
+    while true {
+        let tab_count = store.profiles.len() + 1 // last tab = "+ New profile"
+        active_tab = std.num.min(active_tab, std.u64.saturating_sub(tab_count, 1))
+        let is_new_tab = active_tab == store.profiles.len()
+        let row_count: u64 = if is_new_tab { 1 } else { 1 + store.profiles[active_tab].agents.len() + 1 }
+        cursor = std.num.min(cursor, std.u64.saturating_sub(row_count, 1))
+
+        let (key, list_page) = draw_manager(agent, store, active_tab, cursor, dirty, status_msg)?
+
+        status_msg = .None
+        let ch: u32 = if key is .Text(c) { c } else { 0 }
+
+        if key is .Cancel || key is .Eof || key is .Interrupt || ch == 'q' {
+            if !is_new_tab && !check_unsaved(mut dirty, mut store, mut agent, mut active_tab)? { continue }
+            return
+        } else if key is .Resize {
+            continue
+        } else if key is .Up && !is_new_tab {
+            cursor = (cursor + row_count - 1) % row_count
+        } else if key is .Down && !is_new_tab {
+            cursor = (cursor + 1) % row_count
+        } else if key is .PageUp && !is_new_tab {
+            cursor = std.u64.saturating_sub(cursor, list_page)
+        } else if key is .PageDown && !is_new_tab {
+            cursor = std.num.min(cursor + list_page, std.u64.saturating_sub(row_count, 1))
+        } else if key is .Home && !is_new_tab {
+            cursor = 0
+        } else if key is .End && !is_new_tab {
+            cursor = std.u64.saturating_sub(row_count, 1)
+        } else if key is .Left {
+            if !is_new_tab && !check_unsaved(mut dirty, mut store, mut agent, mut active_tab)? { continue }
+            active_tab = (active_tab + tab_count - 1) % tab_count
+            cursor = 0
+        } else if key is .Right || key is .Scope {
+            if !is_new_tab && !check_unsaved(mut dirty, mut store, mut agent, mut active_tab)? { continue }
+            active_tab = (active_tab + 1) % tab_count
+            cursor = 0
+        } else if key is .Enter && is_new_tab {
+            new_profile_tab(mut agent, mut store, mut active_tab, mut cursor, mut dirty, mut status_msg)?
+        } else if (key is .Enter || ch == 'e') && !is_new_tab {
+            let add_row = store.profiles[active_tab].agents.len() + 1
+            if cursor == 0 {
+                match try edit_coordinator_node(agent, mut store.profiles[active_tab]) {
+                    .Ok(true) => dirty = true
+                    .Ok(false) => {}
+                    .Err(err) => status_msg = .Some((true, "Edit error: ${err.message}"))
+                }
+            } else if cursor == add_row {
+                match try add_specialist_wizard(agent, store.profiles[active_tab]) {
+                    .Ok(.Some(new_spec)) => {
+                        let sname = new_spec.name.clone()
+                        store.profiles[active_tab].agents.push(new_spec.clone())
+                        dirty = true
+                        status_msg = .Some((false, "Added specialist `$sname`."))
+                    }
+                    .Ok(.None) => {}
+                    .Err(err) => status_msg = .Some((true, "Could not add agent: ${err.message}"))
+                }
+            } else {
+                let spec_idx = cursor - 1
+                let store_snapshot = store.clone()
+                let all_profiles: Vec<str> = [p.name.clone() for p in store_snapshot.profiles]
+                match try edit_specialist_agent(agent, store_snapshot, mut store.profiles[active_tab], spec_idx, all_profiles) {
+                    .Ok(true) => dirty = true
+                    .Ok(false) => {}
+                    .Err(err) => status_msg = .Some((true, "Edit error: ${err.message}"))
+                }
+            }
+        } else if ch == 'a' && !is_new_tab {
+            match try add_specialist_wizard(agent, store.profiles[active_tab]) {
+                .Ok(.Some(new_spec)) => {
+                    let sname = new_spec.name.clone()
+                    store.profiles[active_tab].agents.push(new_spec.clone())
+                    cursor = store.profiles[active_tab].agents.len()
+                    dirty = true
+                    status_msg = .Some((false, "Added specialist `$sname`."))
+                }
+                .Ok(.None) => {}
+                .Err(err) => status_msg = .Some((true, "Could not add agent: ${err.message}"))
+            }
+        } else if ch == 'x' && !is_new_tab {
+            let prof_len = store.profiles[active_tab].agents.len()
+            if cursor >= 1 && cursor <= prof_len {
+                let spec_name = store.profiles[active_tab].agents[cursor - 1].name.clone()
+                if typo.session_picker.confirm("Remove specialist `$spec_name`?")? {
+                    let _ = try store.profiles[active_tab].agents.remove(cursor - 1)
+                    dirty = true
+                    status_msg = .Some((false, "Removed specialist `$spec_name`."))
+                }
+            } else if cursor == 0 && store.profiles.len() > 1 {
+                let pname = store.profiles[active_tab].name.clone()
+                if typo.session_picker.confirm("Remove coordinator profile `$pname`?")? {
+                    if typo.coordinator.CoordinatorStore.delete_profile_user(pname)? {
+                        let _ = try store.profiles.remove(active_tab)
+                        agent.reload_coordinators()
+                        dirty = false
+                        status_msg = .Some((false, "Removed profile `$pname`."))
+                    } else {
+                        status_msg = .Some((true, "`$pname` is defined in .pi/coordinators.json; edit that file to remove it."))
+                    }
+                }
+            }
+        } else if ch == 'n' {
+            if !is_new_tab && !check_unsaved(mut dirty, mut store, mut agent, mut active_tab)? { continue }
+            new_profile_tab(mut agent, mut store, mut active_tab, mut cursor, mut dirty, mut status_msg)?
+        } else if ch == 'd' && !is_new_tab {
+            if !check_unsaved(mut dirty, mut store, mut agent, mut active_tab)? { continue }
+            let source = store.profiles[active_tab].clone()
+            let suggestion = "${source.name}-copy"
+            let entered = typo.interactive.provider_setup.prompt_field_with_initial(
+                "Duplicate coordinator profile",
+                "Clone `${source.name}` into a new saved profile",
+                "e.g. backend, frontend, release",
+                suggestion,
+                false,
+                false,
+            ) { v => check_profile_name(store, v)? }?
+            if entered is .Some(new_name) {
+                let cloned = source.clone()
+                cloned.name = new_name.clone()
+                cloned.r#scope = "user"
+                typo.coordinator.CoordinatorStore.save_profile_user(cloned, false)?
+                store.profiles.push(cloned.clone())
+                active_tab = store.profiles.len() - 1
+                dirty = false
+                agent.reload_coordinators()
+                status_msg = .Some((false, "Duplicated as `$new_name`."))
+            }
+        } else if ch == 'c' && !is_new_tab {
+            let prof = store.profiles[active_tab].clone()
+            match try typo.coordinator.audit.audit_profile(agent, store, prof) {
+                .Ok(report) => {
+                    if show_audit_screen(report, prof.name)? {
+                        let applied = report.apply_rewrites(mut store.profiles[active_tab])
+                        if applied > 0 {
+                            dirty = true
+                            status_msg = .Some((false, "Applied $applied rewrite(s). Press s to save."))
+                        }
+                    }
+                }
+                .Err(err) => status_msg = .Some((true, "Audit failed: ${err.message} (run /model to check provider)"))
+            }
+        } else if (ch == 's' || key is .Sort) && !is_new_tab {
+            store.profiles[active_tab].r#scope = "user"
+            let prof = store.profiles[active_tab].clone()
+            typo.coordinator.CoordinatorStore.save_profile_user(prof, false)?
+            agent.reload_coordinators()
+            dirty = false
+            if is_active(agent, prof.name) {
+                let _ = try agent.set_active_coordinator_profile(.Some(prof.clone()), .Some(sink.clone()))
+            }
+            status_msg = .Some((false, "Saved profile `${prof.name}`."))
+        } else if (ch == ' ' || ch == 'u') && !is_new_tab {
+            let prof = store.profiles[active_tab].clone()
+            if dirty {
+                typo.coordinator.CoordinatorStore.save_profile_user(prof, false)?
+                agent.reload_coordinators()
+            }
+            let activated = agent.set_active_coordinator_profile(.Some(prof.clone()), .Some(sink.clone()))?
+            if activated is .Some(p) { typo.interactive.emit_notice(fullscreen, activation_notice(p)) }
+            return
+        } else if ch == 'o' {
+            if !is_new_tab && !check_unsaved(mut dirty, mut store, mut agent, mut active_tab)? { continue }
+            let _ = agent.set_active_coordinator(Option.None, .Some(sink.clone()))?
+            typo.interactive.emit_notice(fullscreen, typo.canvas.muted("Coordinator mode: off (restored previous model & tools)"))
+            return
+        }
+    }
+}
+
+priv fn draw_manager(agent: typo.agent.Agent, store: typo.coordinator.CoordinatorStore, active_tab: u64, cursor: u64, dirty: bool, status_msg: Option<(bool, str)>) -> (typo.terminal.Key, u64) needs { typo.Sys } fails { typo.Error } {
+    let is_new_tab = active_tab == store.profiles.len()
+    let row_count: u64 = if is_new_tab { 1 } else { 1 + store.profiles[active_tab].agents.len() + 1 }
+    let term = typo.terminal.Terminal.open(.ConfigSelector)?
+    defer term.dispose()
+    let layout = typo.modal.Layout.of(term)
+    let inner_w = layout.width
+
+    let active_name: Option<str> = if agent.active_coordinator is .Some(c) { .Some(c.name.clone()) } else { .None }
+
+    let title = if active_name is .Some(name) {
+        "Coordinator · active: ${typo.interactive.strip_ansi_and_controls(name, false)}"
+    } else {
+        "Coordinator"
+    }
+
+    let list_h = std.num.max(std.u64.saturating_sub(layout.rows, 6), 3)
+    let start = scroll_window(cursor, row_count, list_h)
+
+    let screen = typo.modal.Modal.new(title)
+    screen.counter = if is_new_tab { "" } else { typo.session_picker.position(cursor, row_count, list_h) }
+    screen.min_rows = std.num.min(layout.rows, 16)
+    screen.hint = if is_new_tab {
+        "←→ profile   Enter create   Esc close"
+    } else {
+        fit_hint(["Enter edit", "Space use", "a add", "c check", "s save", "Esc close"], inner_w)
+    }
+
+    // Top profile tab bar (matches `/model` provider tabs).
+    let tab_labels: Vec<str> = []
+    for p in store.profiles {
+        let clean = typo.interactive.strip_ansi_and_controls(p.name, false)
+        let is_on = active_name is .Some(a) && std.text.eq_ignore_ascii_case(a, p.name)
+        tab_labels.push(if is_on { "✓ $clean" } else { clean })
+    }
+    tab_labels.push("+ New profile")
+    screen.rows.push(render_tab_bar(tab_labels, active_tab, inner_w))
+    screen.rows.push("")
+
+    if is_new_tab {
+        screen.rows.push(typo.canvas.muted("Create a saved coordinator profile in ~/.typo/agent/coordinators.json."))
+        screen.rows.push("")
+        screen.rows.push(typo.modal.choice("+ Create new coordinator profile", true, inner_w))
+    } else {
+        let prof = store.profiles[active_tab].clone()
+        // Compute aligned name column width (capped so model always has room).
+        let widest: Option<u64> = .None
+        for a in prof.agents {
+            let w = typo.width.visible_width(typo.interactive.strip_ansi_and_controls(a.name, false))
+            widest = .Some(std.num.max(widest ?? 0, w))
+        }
+        let name_w = std.num.min(std.num.max(widest ?? 11, 11), 18) + 2
+
+        // Build all list rows, then slice by scroll window `[start..start + list_h]`.
+        let list_rows: Vec<str> = []
+
+        // Row 0: Coordinator
+        {
+            let model = typo.interactive.strip_ansi_and_controls(prof.coordinator.model_ref() ?? "current model", false)
+            let think = if prof.coordinator.thinking is .Some(th) {
+                " · ${typo.interactive.strip_ansi_and_controls(th, false)}"
+            } else {
+                ""
+            }
+            let label = "${typo.session_picker.column("Coordinator", name_w)}$model$think"
+            list_rows.push(typo.modal.choice(label, cursor == 0, inner_w))
+        }
+
+        // Rows 1..=N: Specialist agents
+        for i in 0..prof.agents.len() {
+            let spec = prof.agents[i].clone()
+            let row_idx = i + 1
+            let name_clean = typo.interactive.strip_ansi_and_controls(spec.name, false)
+            let right = if spec.delegate_coordinator is .Some(sub) {
+                "sub-coordinator → ${typo.interactive.strip_ansi_and_controls(sub, false)}"
+            } else {
+                let m = typo.interactive.strip_ansi_and_controls(spec.model_ref() ?? "inherit", false)
+                let tag = if spec.read_only { " · read-only" } else { "" }
+                "$m$tag"
+            }
+            let shown = typo.session_picker.clipped_ellipsis(name_clean, std.u64.saturating_sub(name_w, 2))
+            let label = "${typo.session_picker.column(shown, name_w)}$right"
+            list_rows.push(typo.modal.choice(label, cursor == row_idx, inner_w))
+        }
+
+        // Last row: + Add specialist
+        let add_row = prof.agents.len() + 1
+        list_rows.push(typo.modal.choice("+ Add specialist agent", cursor == add_row, inner_w))
+
+        push_window(mut screen.rows, list_rows, start, list_h)
+
+        // Reserved detail + status area at the bottom of the box (always visible at 60x18).
+        screen.rows.push("")
+        let detail = if cursor == 0 {
+            let tools = std.text.join(prof.coordinator.effective_tools(), ", ")
+            "Tools: $tools (d duplicate · x remove · o off)"
+        } else if cursor <= prof.agents.len() {
+            let when = typo.interactive.strip_ansi_and_controls(prof.agents[cursor - 1].when_to_use, false)
+            if when.is_empty() { "When to use: (not set — press Enter to edit)" } else { "When to use: $when" }
+        } else {
+            "Add a custom specialist (tester, doc-writer, security-auditor)"
+        }
+        screen.rows.push(typo.canvas.muted(typo.session_picker.clipped_ellipsis(detail, inner_w)))
+
+        if status_msg is .Some((is_err, msg)) {
+            screen.rows.push(status_row(is_err, msg, inner_w))
+        } else if dirty {
+            screen.rows.push(typo.canvas.warning(typo.session_picker.clipped_ellipsis("Unsaved changes — press s to save", inner_w)))
+        }
+    }
+
+    screen.draw(mut term)?
+    (term.key()?, list_h)
+}
+
+priv fn push_window(mut rows: Vec<str>, all: Vec<str>, start: u64, count: u64) {
+    for i in start..std.num.min(all.len(), std.u64.saturating_add(start, count)) { rows.push(all[i].clone()) }
+}
+
+priv fn status_row(is_err: bool, msg: str, inner_w: u64) -> str needs { typo.Sys } {
+    let clean = typo.interactive.strip_ansi_and_controls(msg, false)
+    let cut = typo.session_picker.clipped_ellipsis(clean, inner_w)
+    if is_err { typo.canvas.error(cut) } else { typo.canvas.success(cut) }
+}
+
+/// `n`, or Enter on the "+ New profile" tab.
+priv fn new_profile_tab(mut agent: typo.agent.Agent, mut store: typo.coordinator.CoordinatorStore, mut active_tab: u64, mut cursor: u64, mut dirty: bool, mut status_msg: Option<(bool, str)>) needs { typo.Sys } fails { typo.Error } {
+    match try create_new_profile(agent, store, "") {
+        .Ok(.Some(new_prof)) => {
+            let pname = new_prof.name.clone()
+            typo.coordinator.CoordinatorStore.save_profile_user(new_prof, false)?
+            store.profiles.push(new_prof.clone())
+            active_tab = store.profiles.len() - 1
+            cursor = 0
+            dirty = false
+            agent.reload_coordinators()
+            status_msg = .Some((false, "Created profile `$pname`."))
+        }
+        .Ok(.None) => {}
+        .Err(err) => status_msg = .Some((true, "Could not create profile: ${err.message}"))
+    }
+}
+
+priv fn has_space(v: str) -> bool {
+    for c in v.chars() {
+        if std.text.is_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn check_profile_name(store: typo.coordinator.CoordinatorStore, v: str) needs { typo.Sys } fails { typo.Error } {
+    if has_space(v) { fail typo.Error.new("Profile name cannot contain spaces.") }
+    if store.find(v) is .Some(_) { fail typo.Error.new("Profile `$v` already exists.") }
+}
+
+priv fn check_agent_name(profile: typo.coordinator.CoordinatorProfile, v: str) needs { typo.Sys } fails { typo.Error } {
+    if has_space(v) { fail typo.Error.new("Agent name cannot contain spaces.") }
+    if profile.find_agent(v) is .Some(_) { fail typo.Error.new("Agent `$v` already exists in this profile.") }
+}
+
+priv fn check_specialist_rename(existing_names: Vec<str>, v: str) fails { typo.Error } {
+    if has_space(v) { fail typo.Error.new("Agent name cannot contain spaces.") }
+    if existing_names.contains(std.text.ascii_lower_str(v)) { fail typo.Error.new("Specialist `$v` already exists.") }
+}
+
+/// A field that takes any text.
+priv fn text_field(title: str, subtitle: str, placeholder: str, initial: str, allow_blank: bool) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    typo.interactive.provider_setup.prompt_field_with_initial(title, subtitle, placeholder, initial, false, allow_blank) { v => accept(v)? }?
+}
+
+priv fn accept(_v: str) fails { typo.Error } {}
+
+priv fn create_new_profile(agent: typo.agent.Agent, store: typo.coordinator.CoordinatorStore, initial_name: str) -> Option<typo.coordinator.CoordinatorProfile> needs { typo.Sys } fails { typo.Error } {
+    let entered = typo.interactive.provider_setup.prompt_field_with_initial(
+        "New coordinator profile",
+        "Short profile name (saved in ~/.typo/agent/coordinators.json)",
+        "e.g. backend, docs, release",
+        initial_name,
+        false,
+        false,
+    ) { v => check_profile_name(store, v)? }?
+    let Some(name) = entered else { return .None }
+    let desc = text_field(
+        "Profile description",
+        "Optional short description of when you use this coordinator profile",
+        "e.g. Full-stack feature delivery with tester",
+        "",
+        true,
+    )? ?? ""
+
+    let fallback: Option<(str, str)> = if agent.connection is .Some(c) { .Some((c.provider.clone(), c.model.clone())) } else { .None }
+    let profile = typo.coordinator.CoordinatorProfile.starter_default(move fallback)
+    profile.name = name.clone()
+    if !desc.is_empty() { profile.description = desc.clone() }
+    profile.r#scope = "user"
+    .Some(move profile)
+}
+
+priv fn add_specialist_wizard(agent: typo.agent.Agent, profile: typo.coordinator.CoordinatorProfile) -> Option<typo.coordinator.SpecialistAgent> needs { typo.Sys } fails { typo.Error } {
+    let entered = typo.interactive.provider_setup.prompt_field_with_initial(
+        "Add specialist agent",
+        "Short unique agent name (e.g. tester, doc-writer, security-auditor)",
+        "tester",
+        "",
+        false,
+        false,
+    ) { v => check_agent_name(profile, v)? }?
+    let Some(name) = entered else { return .None }
+
+    // Esc cancels cleanly instead of silently falling through.
+    let Some((p, m)) = pick_model_for_agent(agent, Option.None, Option.None)? else { return .None }
+    let provider: str = p.clone()
+    let model: str = m.clone()
+
+    let Some(when_to_use) = text_field(
+        "When to use `$name`",
+        "Describe the trigger, phase, or task type for delegating to this agent",
+        "e.g. Use after implementation to write and run unit/integration tests.",
+        "",
+        false,
+    )?
+    else {
+        return .None
+    }
+
+    // Esc cancels cleanly instead of granting write access.
+    let Some(mode_choice) = typo.session_picker.select_dialog(
+        "Tool mode for `$name`",
+        ["Read-only (read, grep, find, ls)", "Coding (read, edit, write, bash, grep, find, ls)"],
+    )?
+    else {
+        return .None
+    }
+    let read_only = mode_choice.starts_with("Read-only")
+
+    let tools: Vec<str> = if read_only {
+        [s.clone() for s in typo.coordinator.DEFAULT_READ_ONLY_TOOLS]
+    } else {
+        [s.clone() for s in typo.coordinator.DEFAULT_CODING_TOOLS]
+    }
+
+    let spec = typo.coordinator.SpecialistAgent {
+        name: name.clone(),
+        when_to_use: when_to_use.clone(),
+        provider: .Some(provider),
+        model: .Some(model),
+        thinking: .Some("medium"),
+        read_only,
+        tools,
+        instructions: "",
+        delegate_coordinator: .None,
+    }
+
+    if typo.session_picker.confirm("Use default model to polish this `when to use` description?")? {
+        let temp_profile = profile.clone()
+        temp_profile.agents.push(spec.clone())
+        if (try typo.coordinator.audit.improve_description(agent, temp_profile, name)) is .Ok(suggestion) {
+            if typo.session_picker.confirm("Apply improved description?\n  ${suggestion.improved}\n  (${suggestion.rationale})")? {
+                spec.when_to_use = suggestion.improved.clone()
+            }
+        }
+    }
+
+    .Some(move spec)
+}
 
 @derive(Copy, Eq) pub enum EditorTab {
     General
     Advanced
 }
 
+priv fn other_tab(tab: typo.interactive.coordinator.EditorTab) -> typo.interactive.coordinator.EditorTab {
+    if tab == EditorTab.General { .Advanced } else { .General }
+}
+
+priv fn editor_tab_bar(tab: typo.interactive.coordinator.EditorTab, inner_w: u64) -> str needs { typo.Sys } {
+    render_tab_bar(["General", "Advanced (Tools)"], if tab == EditorTab.General { 0 } else { 1 }, inner_w)
+}
+
+/// The movement keys of both editors.
+priv fn move_cursor(key: typo.terminal.Key, cursor: u64, row_count: u64, page: u64) -> u64 {
+    match key {
+        .Up => (cursor + row_count - 1) % row_count
+        .Down => (cursor + 1) % row_count
+        .PageUp => std.u64.saturating_sub(cursor, page)
+        .PageDown => std.num.min(cursor + page, std.u64.saturating_sub(row_count, 1))
+        .Home => 0
+        .End => std.u64.saturating_sub(row_count, 1)
+        _ => cursor
+    }
+}
+
+/// Tabbed floating modal editor for the top-level Coordinator node.
+priv fn edit_coordinator_node(agent: typo.agent.Agent, mut profile: typo.coordinator.CoordinatorProfile) -> bool needs { typo.Sys } fails { typo.Error } {
+    let tab: typo.interactive.coordinator.EditorTab = .General
+    let cursor: u64 = 0
+    let changed = false
+    let tool_count: u64 = 8
+
+    while true {
+        let row_count: u64 = if tab == EditorTab.General { 4 } else { tool_count + 1 }
+        cursor = std.num.min(cursor, std.u64.saturating_sub(row_count, 1))
+
+        let (key, list_page) = draw_coordinator_node(profile, tab, cursor, row_count)?
+
+        if key is .Cancel || key is .Eof || key is .Interrupt { return changed }
+        if key is .Resize { continue }
+        if key is .Scope || key is .Left || key is .Right {
+            tab = other_tab(tab)
+            cursor = 0
+        } else if key is .Enter || key == typo.terminal.Key.Text(' ') {
+            if tab == EditorTab.General {
+                if cursor == 0 {
+                    if pick_model_for_agent(agent, profile.coordinator.provider.clone(), profile.coordinator.model.clone())? is .Some((p, m)) {
+                        profile.coordinator.provider = .Some(p.clone())
+                        profile.coordinator.model = .Some(m.clone())
+                        changed = true
+                    }
+                } else if cursor == 1 {
+                    if pick_thinking(profile.coordinator.thinking.clone())? is .Some(level) {
+                        profile.coordinator.thinking = level.clone()
+                        changed = true
+                    }
+                } else if cursor == 2 {
+                    if text_field("Profile summary", "Short description shown in /coordinator", "", profile.description, true)? is .Some(val) {
+                        profile.description = val.clone()
+                        changed = true
+                    }
+                } else if cursor == 3 {
+                    if text_field(
+                        "Coordinator instructions",
+                        "Top-level orchestration guidance injected into <coordinator_profile>",
+                        "",
+                        profile.coordinator.instructions,
+                        true,
+                    )? is .Some(val)
+                    {
+                        profile.coordinator.instructions = val.clone()
+                        changed = true
+                    }
+                }
+            } else if cursor < tool_count {
+                let tool = typo.coordinator.CONFIGURABLE_TOOLS[cursor]
+                if profile.coordinator.tools.is_empty() {
+                    profile.coordinator.tools = profile.coordinator.effective_tools()
+                }
+                toggle_tool(mut profile.coordinator.tools, tool)
+                changed = true
+            } else {
+                profile.coordinator.tools = [s.clone() for s in typo.coordinator.DEFAULT_COORDINATOR_TOOLS]
+                changed = true
+            }
+        } else {
+            cursor = move_cursor(key, cursor, row_count, list_page)
+        }
+    }
+    changed
+}
+
+priv fn or_none(value: str) -> str needs { typo.Sys } {
+    if value.is_empty() { "(none)" } else { typo.interactive.strip_ansi_and_controls(value, false) }
+}
+
+priv fn field_rows(items: Vec<(str, str)>, cursor: u64, inner_w: u64) -> Vec<str> needs { typo.Sys } {
+    let rows: Vec<str> = []
+    for i in 0..items.len() {
+        let (label, val) = items[i].clone()
+        let text = "${typo.session_picker.column(label, 14)}$val"
+        rows.push(typo.modal.choice(text, cursor == i, inner_w))
+    }
+    rows
+}
+
+priv fn draw_coordinator_node(profile: typo.coordinator.CoordinatorProfile, tab: typo.interactive.coordinator.EditorTab, cursor: u64, row_count: u64) -> (typo.terminal.Key, u64) needs { typo.Sys } fails { typo.Error } {
+    let term = typo.terminal.Terminal.open(.ConfigSelector)?
+    defer term.dispose()
+    let layout = typo.modal.Layout.of(term)
+    let inner_w = layout.width
+    let list_h = std.num.max(std.u64.saturating_sub(layout.rows, 4), 3)
+    let start = scroll_window(cursor, row_count, list_h)
+
+    let screen = typo.modal.Modal.new("Coordinator · ${typo.interactive.strip_ansi_and_controls(profile.name, false)}")
+    screen.counter = typo.session_picker.position(cursor, row_count, list_h)
+    screen.min_rows = std.num.min(layout.rows, 15)
+    screen.hint = fit_hint(["↑↓ move", "←→ tab", "Enter edit", "Esc back"], inner_w)
+
+    screen.rows.push(editor_tab_bar(tab, inner_w))
+    screen.rows.push("")
+
+    let rows_buf: Vec<str> = []
+    if tab == EditorTab.General {
+        let model = typo.interactive.strip_ansi_and_controls(profile.coordinator.model_ref() ?? "(current model)", false)
+        let think = typo.interactive.strip_ansi_and_controls(profile.coordinator.thinking.clone() ?? "(inherit)", false)
+        let desc = or_none(profile.description)
+        let instr = or_none(profile.coordinator.instructions)
+        rows_buf = field_rows([("Model", model), ("Thinking", think), ("Summary", desc), ("Instructions", instr)], cursor, inner_w)
+    } else {
+        screen.rows.push(typo.canvas.muted(typo.session_picker.clipped_ellipsis(
+            "Built-in tools (subagent, messaging, todo stay enabled):",
+            inner_w,
+        )))
+        let eff = profile.coordinator.effective_tools()
+        let i: u64 = 0
+        for tool in typo.coordinator.CONFIGURABLE_TOOLS {
+            let checked = if eff.contains(tool.clone()) { "[x]" } else { "[ ]" }
+            rows_buf.push(typo.modal.choice("$checked $tool", cursor == i, inner_w))
+            i += 1
+        }
+        rows_buf.push(typo.modal.choice("Reset to default read/search tools (read, grep, find, ls)", cursor == i, inner_w))
+    }
+
+    push_window(mut screen.rows, rows_buf, start, list_h)
+
+    screen.draw(mut term)?
+    (term.key()?, list_h)
+}
+
+priv fn mutating(tool: str) -> bool {
+    for t in typo.coordinator.MUTATING_TOOLS {
+        if t == tool { return true }
+    }
+    false
+}
+
+/// Tabbed floating modal editor for a specialist agent.
+priv fn edit_specialist_agent(agent: typo.agent.Agent, store: typo.coordinator.CoordinatorStore, mut profile: typo.coordinator.CoordinatorProfile, spec_idx: u64, all_profile_names: Vec<str>) -> bool needs { typo.Sys } fails { typo.Error } {
+    let tab: typo.interactive.coordinator.EditorTab = .General
+    let cursor: u64 = 0
+    let changed = false
+    let status_msg: Option<(bool, str)> = .None
+    let tool_count: u64 = 8
+
+    while true {
+        let row_count: u64 = if tab == EditorTab.General { 6 } else { 2 + tool_count }
+        cursor = std.num.min(cursor, std.u64.saturating_sub(row_count, 1))
+
+        let (key, list_page) = draw_specialist(profile.agents[spec_idx], tab, cursor, row_count, status_msg)?
+
+        status_msg = .None
+
+        if key is .Cancel || key is .Eof || key is .Interrupt { return changed }
+        if key is .Resize { continue }
+        if key is .Scope || key is .Left || key is .Right {
+            tab = other_tab(tab)
+            cursor = 0
+        } else if key is .Enter || key == typo.terminal.Key.Text(' ') {
+            if tab == EditorTab.General {
+                if cursor == 0 {
+                    let cur = profile.agents[spec_idx].name.clone()
+                    let existing_names: Vec<str> = []
+                    for i in 0..profile.agents.len() {
+                        if i != spec_idx { existing_names.push(std.text.ascii_lower_str(profile.agents[i].name)) }
+                    }
+                    let entered = typo.interactive.provider_setup.prompt_field_with_initial(
+                        "Specialist name",
+                        "Short unique identifier used by `subagent(agent: \"...\")`",
+                        "tester",
+                        cur,
+                        false,
+                        false,
+                    ) { v => check_specialist_rename(existing_names, v)? }?
+                    if entered is .Some(val) {
+                        profile.agents[spec_idx].name = val.clone()
+                        changed = true
+                    }
+                } else if cursor == 1 {
+                    let cp = profile.agents[spec_idx].provider.clone()
+                    let cm = profile.agents[spec_idx].model.clone()
+                    if pick_model_for_agent(agent, move cp, move cm)? is .Some((p, m)) {
+                        profile.agents[spec_idx].provider = .Some(p.clone())
+                        profile.agents[spec_idx].model = .Some(m.clone())
+                        changed = true
+                    }
+                } else if cursor == 2 {
+                    let cur = profile.agents[spec_idx].thinking.clone()
+                    if pick_thinking(move cur)? is .Some(level) {
+                        profile.agents[spec_idx].thinking = level.clone()
+                        changed = true
+                    }
+                } else if cursor == 3 {
+                    let cur = profile.agents[spec_idx].when_to_use.clone()
+                    if text_field(
+                        "When to use `${profile.agents[spec_idx].name}`",
+                        "Tell the Coordinator clearly when to delegate to this specialist",
+                        "",
+                        cur,
+                        false,
+                    )? is .Some(val)
+                    {
+                        profile.agents[spec_idx].when_to_use = val.clone()
+                        changed = true
+                    }
+                } else if cursor == 4 {
+                    let spec_name = profile.agents[spec_idx].name.clone()
+                    match try typo.coordinator.audit.improve_description(agent, profile, spec_name) {
+                        .Ok(s) => {
+                            let msg = "Apply improved description (${s.model_used})?\n\n  ${s.improved}\n\nRationale: ${s.rationale}"
+                            if typo.session_picker.confirm(msg)? {
+                                profile.agents[spec_idx].when_to_use = s.improved.clone()
+                                changed = true
+                                status_msg = .Some((false, "Updated `when to use` description."))
+                            }
+                        }
+                        .Err(err) => status_msg = .Some((true, "AI polish failed: ${err.message} (check /model)"))
+                    }
+                } else if cursor == 5 {
+                    let cur = profile.agents[spec_idx].instructions.clone()
+                    if text_field(
+                        "Instructions for `${profile.agents[spec_idx].name}`",
+                        "Role-specific system instructions prepended to delegated tasks",
+                        "",
+                        cur,
+                        true,
+                    )? is .Some(val)
+                    {
+                        profile.agents[spec_idx].instructions = val.clone()
+                        changed = true
+                    }
+                }
+            } else if cursor == 0 {
+                profile.agents[spec_idx].read_only = !profile.agents[spec_idx].read_only
+                if profile.agents[spec_idx].read_only {
+                    if profile.agents[spec_idx].tools.is_empty() {
+                        profile.agents[spec_idx].tools = [s.clone() for s in typo.coordinator.DEFAULT_READ_ONLY_TOOLS]
+                    } else {
+                        profile.agents[spec_idx].tools.retain() { t => !mutating(t) }
+                    }
+                }
+                changed = true
+            } else if cursor == 1 {
+                let options: Vec<str> = ["Off (normal leaf specialist)"]
+                let names: Vec<Option<str>> = [Option.None]
+                for pname in all_profile_names {
+                    if !store.would_create_cycle(profile.name, pname) {
+                        options.push("Delegate to coordinator `$pname`")
+                        names.push(.Some(pname.clone()))
+                    }
+                }
+                if typo.session_picker.select_dialog("Nested sub-coordinator (advanced)", options)? is .Some(choice) {
+                    for pos in 0..options.len() {
+                        if options[pos] == choice {
+                            profile.agents[spec_idx].delegate_coordinator = names[pos].clone()
+                            changed = true
+                            break
+                        }
+                    }
+                }
+            } else if cursor >= 2 && cursor < 2 + tool_count {
+                let tool = typo.coordinator.CONFIGURABLE_TOOLS[cursor - 2]
+                if profile.agents[spec_idx].read_only && mutating(tool) {
+                    status_msg = .Some((true, "Disable read-only mode first to enable `$tool`."))
+                } else {
+                    if profile.agents[spec_idx].tools.is_empty() {
+                        profile.agents[spec_idx].tools = profile.agents[spec_idx].effective_tools()
+                    }
+                    toggle_tool(mut profile.agents[spec_idx].tools, tool)
+                    changed = true
+                }
+            }
+        } else {
+            cursor = move_cursor(key, cursor, row_count, list_page)
+        }
+    }
+    changed
+}
+
+priv fn draw_specialist(spec: typo.coordinator.SpecialistAgent, tab: typo.interactive.coordinator.EditorTab, cursor: u64, row_count: u64, status_msg: Option<(bool, str)>) -> (typo.terminal.Key, u64) needs { typo.Sys } fails { typo.Error } {
+    let term = typo.terminal.Terminal.open(.ConfigSelector)?
+    defer term.dispose()
+    let layout = typo.modal.Layout.of(term)
+    let inner_w = layout.width
+    let list_h = std.num.max(std.u64.saturating_sub(layout.rows, 4), 3)
+    let start = scroll_window(cursor, row_count, list_h)
+
+    let screen = typo.modal.Modal.new("Specialist · ${typo.interactive.strip_ansi_and_controls(spec.name, false)}")
+    screen.counter = typo.session_picker.position(cursor, row_count, list_h)
+    screen.min_rows = std.num.min(layout.rows, 16)
+    screen.hint = fit_hint(["↑↓ move", "←→ tab", "Enter edit", "Esc back"], inner_w)
+
+    screen.rows.push(editor_tab_bar(tab, inner_w))
+    screen.rows.push("")
+
+    let rows_buf: Vec<str> = []
+    if tab == EditorTab.General {
+        let model = typo.interactive.strip_ansi_and_controls(spec.model_ref() ?? "(inherit coordinator model)", false)
+        let think = typo.interactive.strip_ansi_and_controls(spec.thinking.clone() ?? "(inherit)", false)
+        let when = if spec.when_to_use.is_empty() {
+            "(empty — add a routing trigger)"
+        } else {
+            typo.interactive.strip_ansi_and_controls(spec.when_to_use, false)
+        }
+        let instr = or_none(spec.instructions)
+        let items: Vec<(str, str)> = [
+            ("Name", typo.interactive.strip_ansi_and_controls(spec.name, false)),
+            ("Model", model),
+            ("Thinking", think),
+            ("When to use", when),
+            ("AI polish", "Improve `when to use` with default model"),
+            ("Instructions", instr),
+        ]
+        rows_buf = field_rows(items, cursor, inner_w)
+    } else {
+        let ro_check = if spec.read_only { "[x]" } else { "[ ]" }
+        let sub_label = typo.interactive.strip_ansi_and_controls(spec.delegate_coordinator.clone() ?? "Off (leaf specialist)", false)
+        rows_buf.push(typo.modal.choice("$ro_check Read-only mode (disallows edit/write/bash)", cursor == 0, inner_w))
+        rows_buf.push(typo.modal.choice("Sub-coordinator: $sub_label", cursor == 1, inner_w))
+        let eff = spec.effective_tools()
+        let row: u64 = 2
+        for tool in typo.coordinator.CONFIGURABLE_TOOLS {
+            let checked = if eff.contains(tool.clone()) { "[x]" } else { "[ ]" }
+            let note = if spec.read_only && mutating(tool) { " (blocked while read-only)" } else { "" }
+            rows_buf.push(typo.modal.choice("$checked $tool$note", cursor == row, inner_w))
+            row += 1
+        }
+    }
+
+    push_window(mut screen.rows, rows_buf, start, list_h)
+
+    if status_msg is .Some((is_err, msg)) { screen.rows.push(status_row(is_err, msg, inner_w)) }
+
+    screen.draw(mut term)?
+    (term.key()?, list_h)
+}
+
+priv fn show_audit_screen(report: typo.coordinator.audit.AuditReport, profile_name: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    let scroll: u64 = 0
+    while true {
+        let (key, max_scroll, page) = draw_audit(report, profile_name, mut scroll)?
+
+        let ch: u32 = if key is .Text(c) { c } else { 0 }
+        if key is .Resize { continue }
+        if key is .Up {
+            scroll = std.u64.saturating_sub(scroll, 1)
+        } else if key is .Down {
+            scroll = std.num.min(scroll + 1, max_scroll)
+        } else if key is .PageUp {
+            scroll = std.u64.saturating_sub(scroll, page)
+        } else if key is .PageDown {
+            scroll = std.num.min(scroll + page, max_scroll)
+        } else if key is .Home {
+            scroll = 0
+        } else if key is .End {
+            scroll = max_scroll
+        } else if (ch == 'a' || key is .Enter) && !report.rewrites.is_empty() {
+            return true
+        } else if key is .Enter || key is .Cancel || key is .Eof || key is .Interrupt || ch == 'q' {
+            return false
+        }
+    }
+    false
+}
+
+priv fn draw_audit(report: typo.coordinator.audit.AuditReport, profile_name: str, mut scroll: u64) -> (typo.terminal.Key, u64, u64) needs { typo.Sys } fails { typo.Error } {
+    let term = typo.terminal.Terminal.open(.ConfigSelector)?
+    defer term.dispose()
+    let layout = typo.modal.Layout.of(term)
+    let inner_w = layout.width
+
+    let all_rows: Vec<str> = []
+    let summary = typo.interactive.strip_ansi_and_controls("Checked by ${report.model_used} — ${report.summary}", false)
+    for line in typo.wrap.wrap_text_with_ansi(summary, inner_w) { all_rows.push(typo.canvas.muted(line)) }
+    all_rows.push("")
+
+    if report.issues.is_empty() {
+        all_rows.push(typo.canvas.success("✓ No conflicts or clarity issues detected."))
+    } else {
+        for issue in report.issues {
+            let who = if issue.agents.is_empty() { "" } else { "[${std.text.join(issue.agents, ", ")}] " }
+            let text = typo.interactive.strip_ansi_and_controls("${issue.severity.label()} $who${issue.message}", false)
+            for line in typo.wrap.wrap_text_with_ansi(text, inner_w) {
+                all_rows.push(match issue.severity {
+                    .Error => typo.canvas.error(line)
+                    .Warning => typo.canvas.warning(line)
+                    .Info => typo.canvas.muted(line)
+                })
+            }
+            if issue.suggestion is .Some(sug) {
+                let clean = typo.interactive.strip_ansi_and_controls("  → $sug", false)
+                for line in typo.wrap.wrap_text_with_ansi(clean, inner_w) { all_rows.push(typo.canvas.dim(line)) }
+            }
+        }
+    }
+
+    if !report.rewrites.is_empty() {
+        all_rows.push("")
+        all_rows.push(typo.canvas.bold_accent("Proposed rewrites (${report.rewrites.len()}):"))
+        for rw in report.rewrites {
+            let text = typo.interactive.strip_ansi_and_controls("  • ${rw.agent}.${rw.field.label()} → ${rw.value}", false)
+            for line in typo.wrap.wrap_text_with_ansi(text, inner_w) { all_rows.push(typo.canvas.accent(line)) }
+        }
+    }
+
+    let visible = std.num.max(layout.rows, 3)
+    let max_s = std.u64.saturating_sub(all_rows.len(), visible)
+    scroll = std.num.min(scroll, max_s)
+
+    let screen = typo.modal.Modal.new("Coordinator audit · ${typo.interactive.strip_ansi_and_controls(profile_name, false)}")
+    screen.counter = typo.session_picker.position(scroll, all_rows.len(), visible)
+    screen.min_rows = std.num.min(layout.rows, 16)
+    screen.hint = if report.rewrites.is_empty() {
+        fit_hint(["↑↓ scroll", "Esc close"], inner_w)
+    } else {
+        fit_hint(["↑↓ scroll", "Enter apply", "Esc close"], inner_w)
+    }
+    push_window(mut screen.rows, all_rows, scroll, visible)
+    screen.draw(mut term)?
+    (term.key()?, max_s, std.num.max(std.u64.saturating_sub(visible, 1), 1))
+}
+
+/// Join footer hint items with 3 spaces, dropping middle items when narrow so
+/// the last item (`Esc close` / `Esc back`) always fits and follows `modal.rs` rules.
+priv fn fit_hint(items: Vec<str>, width: u64) -> str needs { typo.Sys } {
+    if items.is_empty() { return "" }
+    let full = std.text.join(items, "   ")
+    if typo.width.visible_width(full) <= width { return full }
+    let last = items[items.len() - 1].clone()
+    let kept: Vec<str> = []
+    for i in 0..items.len() - 1 {
+        let trial = kept.clone()
+        trial.push(items[i].clone())
+        trial.push(last.clone())
+        if typo.width.visible_width(std.text.join(trial, "   ")) <= width { kept.push(items[i].clone()) }
+    }
+    kept.push(last.clone())
+    std.text.join(kept, "   ")
+}
+
+priv fn toggle_tool(mut tools: Vec<str>, name: str) {
+    for pos in 0..tools.len() {
+        if tools[pos] == name {
+            let _ = try tools.remove(pos)
+            return
+        }
+    }
+    tools.push(name.clone())
+}
+
+priv fn pick_thinking(move current: Option<str>) -> Option<Option<str>> needs { typo.Sys } fails { typo.Error } {
+    let labels: Vec<str> = [s.clone() for s in THINKING_CHOICES]
+    let cur_idx: u64 = 0
+    if current is .Some(c) {
+        for i in 0..labels.len() {
+            if std.text.eq_ignore_ascii_case(labels[i], c) {
+                cur_idx = i
+                break
+            }
+        }
+    }
+    let Some((idx, _)) = typo.session_picker.select_thinking(labels, .Some(cur_idx))? else { return .None }
+    if idx == 0 {
+        .Some(Option.None)
+    } else if idx < labels.len() {
+        .Some(Option.Some(labels[idx].clone()))
+    } else {
+        .None
+    }
+}
+
+/// Reuse the exact tabbed provider + fuzzy model picker from `/model`.
+priv fn pick_model_for_agent(agent: typo.agent.Agent, move current_provider: Option<str>, move current_model: Option<str>) -> Option<(str, str)> needs { typo.Sys } fails { typo.Error } {
+    let models = typo.catalog.available(agent.prompt_resources.providers)?
+    if models.is_empty() {
+        fail typo.Error.new("No models available. Run /setup or /provider to add a provider.")
+    }
+    let picker_items = typo.interactive.build_model_picker_items(agent, models)?
+    let current: Option<u64> = .None
+    if current_provider is .Some(p) && current_model is .Some(m) {
+        for i in 0..models.len() {
+            if models[i].at("provider").as_str() is .Some(ep) && std.text.eq_ignore_ascii_case(ep, p) && models[i].at("id").as_str() is .Some(em) && std.text.eq_ignore_ascii_case(em, m) {
+                current = .Some(i)
+                break
+            }
+        }
+    }
+    if typo.session_picker.select_model(picker_items, "", move current)? is .Some(.Selected { index, .. }) {
+        let p = models[index].at("provider").as_str() ?? ""
+        let m = models[index].at("id").as_str() ?? ""
+        if p.is_empty() || m.is_empty() { return .None }
+        return .Some((p, m))
+    }
+    .None
+}
