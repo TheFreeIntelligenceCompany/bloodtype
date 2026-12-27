@@ -1,13 +1,87 @@
+/// Image pixel decoding, 24-bit truecolor Unicode half-block (`▀`) terminal
+/// rendering, and side-by-side contact-sheet grid compositing.
 namespace typo.image_render
+
+priv const MAX_DECODE_DIM: u32 = 4096
 
 /// Decode PNG, JPEG, WebP, GIF, or BMP bytes into an EXIF-oriented RGBA image.
 /// Returns `None` if decoding fails or the image exceeds 4096×4096.
-pub fn decode_rgba(bytes: Vec<u8>) -> Option<typo.rt.Opaque> needs { typo.Sys } { typo.todo() }
+pub fn decode_rgba(bytes: Vec<u8>) -> Option<image.Image> needs { typo.Sys } {
+    // ponytail: 96 MiB, the allocation limit of the original, is above 4096 x 4096 RGBA, so the size check covers it.
+    let caps = image.Caps { max_pixels: MAX_DECODE_DIM.to_u64() * MAX_DECODE_DIM.to_u64(), max_chunks: 1_000_000_000 }
+    match move (try image.decode(bytes, caps)) {
+        .Ok(picture) => {
+            if picture.w == 0 || picture.h == 0 || picture.w > MAX_DECODE_DIM || picture.h > MAX_DECODE_DIM { return .None }
+            .Some(typo.image.orient(move picture, typo.image.exif_orientation(bytes) ?? 1))
+        }
+        .Err(_) => .None
+    }
+}
+
+/// The mean colour, over `bg`, of the source pixels behind one target pixel.
+priv fn sample(img: image.Image, px: u64, py: u64, target_w: u64, target_h: u64, bg: [u8; 3]) -> [u8; 3] {
+    let img_w = img.w.to_u64()
+    let img_h = img.h.to_u64()
+    let x0 = (px * img_w) / target_w
+    let x1 = std.num.min(std.num.max(((px + 1) * img_w) / target_w, x0 + 1), img_w)
+    let y0 = (py * img_h) / target_h
+    let y1 = std.num.min(std.num.max(((py + 1) * img_h) / target_h, y0 + 1), img_h)
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    let n: u64 = 0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pixel = typo.image.rgba_get(img, x.to_u32(), y.to_u32())
+            let a = pixel[3].to_f64() / 255.0
+            let inv = 1.0 - a
+            r += pixel[0].to_f64() * a + bg[0].to_f64() * inv
+            g += pixel[1].to_f64() * a + bg[1].to_f64() * inv
+            b += pixel[2].to_f64() * a + bg[2].to_f64() * inv
+            n += 1
+        }
+    }
+    if n == 0 { return bg }
+    let nf = n.to_f64()
+    // `to_u8` of a float saturates, which is the `clamp(0.0, 255.0) as u8` of the original.
+    [std.f64.round(r / nf).to_u8(), std.f64.round(g / nf).to_u8(), std.f64.round(b / nf).to_u8()]
+}
 
 /// Downsample an RGBA image and render it as 24-bit ANSI truecolor half-block
 /// (`▀`) lines. Each terminal row encodes 2 vertical pixel rows (top pixel as
 /// foreground, bottom pixel as background), alpha-composited over `bg_rgb`.
-pub fn render_half_block(img: typo.rt.Opaque, max_cols: u64, max_rows: u64, move bg_rgb: [u8; 3]) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn render_half_block(img: image.Image, max_cols: u64, max_rows: u64, move bg_rgb: [u8; 3]) -> Vec<str> {
+    let img_w = img.w.to_u64()
+    let img_h = img.h.to_u64()
+    let lines: Vec<str> = []
+    if img_w == 0 || img_h == 0 { return lines }
+
+    let cols_limit = std.num.max(max_cols, 1)
+    let rows_limit = std.num.max(max_rows, 1)
+    let aspect = img_w.to_f64() / std.num.max(img_h, 1).to_f64()
+
+    let target_w = cols_limit
+    let target_h = std.num.max(std.f64.round(target_w.to_f64() / aspect).to_u64(), 2)
+    if target_h > rows_limit * 2 {
+        target_h = rows_limit * 2
+        target_w = std.num.clamp(std.f64.round(target_h.to_f64() * aspect).to_u64(), 1, cols_limit)
+    }
+    if target_h % 2 != 0 { target_h += 1 }
+
+    let py: u64 = 0
+    while py < target_h {
+        let line = ""
+        for px in 0..target_w {
+            let top = sample(img, px, py, target_w, target_h, bg_rgb)
+            let bottom = sample(img, px, py + 1, target_w, target_h, bg_rgb)
+            line.push("\x1b[38;2;${top[0]};${top[1]};${top[2]};48;2;${bottom[0]};${bottom[1]};${bottom[2]}m▀")
+        }
+        line.push("\x1b[0m")
+        lines.push(move line)
+        py += 2
+    }
+    lines
+}
 
 /// Layout options for [`compose_image_grid`].
 @derive(Copy, Show) pub struct GridOptions {
@@ -19,16 +93,83 @@ pub fn render_half_block(img: typo.rt.Opaque, max_cols: u64, max_rows: u64, move
     border: [u8; 4]
 }
 
-pub fn GridOptions.default() -> typo.image_render.GridOptions { typo.todo() }
+pub fn GridOptions.default() -> typo.image_render.GridOptions {
+    GridOptions {
+        columns: .None,
+        cell_width: 240,
+        cell_height: 180,
+        gap: 8,
+        bg: [24, 24, 27, 255],
+        border: [63, 63, 70, 255],
+    }
+}
 
 /// A composited side-by-side contact-sheet image for the terminal.
 pub struct ComposedGrid {
-    image: typo.rt.Opaque
+    image: image.Image
     columns: u64
     rows: u64
 }
 
+priv fn over(channel: u8, under: u8, a: f64, inv: f64) -> u8 {
+    std.f64.round(channel.to_f64() * a + under.to_f64() * inv).to_u8()
+}
+
 /// Composite 1..N RGBA images into a single side-by-side contact-sheet PNG with
 /// aspect-preserving contain scaling and subtle dark framing between panels.
-pub fn compose_image_grid(items: Vec<typo.rt.Opaque>, move opts: typo.image_render.GridOptions) -> Option<typo.image_render.ComposedGrid> needs { typo.Sys } { typo.todo() }
+pub fn compose_image_grid(items: Vec<image.Image>, move opts: typo.image_render.GridOptions) -> Option<typo.image_render.ComposedGrid> {
+    if items.is_empty() { return .None }
+    let columns = std.num.clamp(opts.columns ?? std.num.min(items.len(), 4), 1, items.len())
+    let rows = (items.len() + columns - 1) / columns
+    let cell_w = std.num.max(opts.cell_width, 32)
+    let cell_h = std.num.max(opts.cell_height, 32)
+    let gap = opts.gap
+    let bg = opts.bg
+    let border = opts.border
 
+    let out_w = columns.to_u32() * cell_w + (columns.to_u32() + 1) * gap
+    let out_h = rows.to_u32() * cell_h + (rows.to_u32() + 1) * gap
+    let out = typo.image.rgba_filled(out_w, out_h, bg)
+
+    for idx in 0..items.len() {
+        let col = (idx % columns).to_u32()
+        let row = (idx / columns).to_u32()
+        let ox = gap + col * (cell_w + gap)
+        let oy = gap + row * (cell_h + gap)
+
+        // 1px panel border
+        for x in ox..ox + cell_w {
+            typo.image.rgba_put(mut out, x, oy, border)
+            typo.image.rgba_put(mut out, x, oy + cell_h - 1, border)
+        }
+        for y in oy..oy + cell_h {
+            typo.image.rgba_put(mut out, ox, y, border)
+            typo.image.rgba_put(mut out, ox + cell_w - 1, y, border)
+        }
+
+        // Cells are at least 32 pixels, so none of these subtractions can go below zero.
+        let inner_w = cell_w - 2
+        let inner_h = cell_h - 2
+        let src_w = std.num.max(items[idx].w, 1)
+        let src_h = std.num.max(items[idx].h, 1)
+        let scale = std.num.min(inner_w.to_f64() / src_w.to_f64(), inner_h.to_f64() / src_h.to_f64())
+        let draw_w = std.num.clamp(std.f64.round(src_w.to_f64() * scale).to_u32(), 1, inner_w)
+        let draw_h = std.num.clamp(std.f64.round(src_h.to_f64() * scale).to_u32(), 1, inner_h)
+        let dx0 = ox + 1 + (inner_w - draw_w) / 2
+        let dy0 = oy + 1 + (inner_h - draw_h) / 2
+
+        for y in 0..draw_h {
+            let sy = std.num.min((y.to_u64() * src_h.to_u64()) / draw_h.to_u64(), (src_h - 1).to_u64()).to_u32()
+            for x in 0..draw_w {
+                let sx = std.num.min((x.to_u64() * src_w.to_u64()) / draw_w.to_u64(), (src_w - 1).to_u64()).to_u32()
+                let pixel = typo.image.rgba_get(items[idx], sx, sy)
+                let a = pixel[3].to_f64() / 255.0
+                let inv = 1.0 - a
+                let blended: [u8; 4] = [over(pixel[0], bg[0], a, inv), over(pixel[1], bg[1], a, inv), over(pixel[2], bg[2], a, inv), 255]
+                typo.image.rgba_put(mut out, dx0 + x, dy0 + y, blended)
+            }
+        }
+    }
+
+    .Some(ComposedGrid { image: move out, columns, rows })
+}
