@@ -1,15 +1,144 @@
+//! Pi 1.0.0 `wrapTextWithAnsi` (`packages/tui/src/utils.ts`).
+//!
+//! Word wrapping by terminal cells that keeps SGR attributes and OSC 8
+//! hyperlinks alive across the inserted line breaks. This is the wrap layer of
+//! the transcript renderer: [`typo.display_rows.display_rows`] wraps with it
+//! and then appends the per-row terminal reset that Pi's TUI adds when it draws
+//! a line (see `packages/tui/README.md`).
+//!
+//! Pi measures with `visibleWidth`, splits text into space/word/CJK tokens,
+//! carries the active `AnsiCodeTracker` state to the next row and only closes
+//! the attributes that would otherwise bleed into padding (underline) or the
+//! next row (OSC 8). Each row is trimmed of trailing whitespace, but codes
+//! already in the input are never dropped.
 namespace typo.wrap
 
+/// `slice::binary_search_by` over inclusive `(lo, hi)` `u32` ranges.
+priv fn in_u32_ranges(rs: [(u32, u32)], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = rs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let (l, h) = rs[mid]
+        if c < l { hi = mid }
+        else if c > h { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+/// Scalars whose Script_Extensions intersect {Han, Hiragana, Katakana, Hangul, Bopomofo}
+/// (icu_properties_data 2.2.0 ScriptWithExtensions, decoded to inclusive ranges).
+priv const CJK_BREAK_RANGES: [(u32, u32); 66] = [
+    (183u32, 183u32), (711u32, 711u32), (713u32, 715u32), (729u32, 729u32), (746u32, 747u32), (773u32, 773u32),
+    (803u32, 803u32), (4352u32, 4607u32), (11904u32, 11929u32), (11931u32, 12019u32), (12032u32, 12245u32), (12272u32, 12287u32),
+    (12289u32, 12291u32), (12293u32, 12305u32), (12307u32, 12319u32), (12321u32, 12341u32), (12343u32, 12351u32), (12353u32, 12438u32),
+    (12441u32, 12543u32), (12549u32, 12591u32), (12593u32, 12686u32), (12688u32, 12773u32), (12783u32, 12830u32), (12832u32, 12871u32),
+    (12896u32, 12926u32), (12928u32, 12976u32), (12992u32, 13003u32), (13008u32, 13168u32), (13179u32, 13183u32), (13280u32, 13310u32),
+    (13312u32, 19903u32), (19968u32, 40959u32), (42752u32, 42759u32), (43360u32, 43388u32), (44032u32, 55203u32), (55216u32, 55238u32),
+    (55243u32, 55291u32), (63744u32, 64109u32), (64112u32, 64217u32), (65093u32, 65094u32), (65377u32, 65470u32), (65474u32, 65479u32),
+    (65482u32, 65487u32), (65490u32, 65495u32), (65498u32, 65500u32), (94178u32, 94179u32), (94192u32, 94198u32), (110576u32, 110579u32),
+    (110581u32, 110587u32), (110589u32, 110590u32), (110592u32, 110882u32), (110898u32, 110898u32), (110928u32, 110930u32), (110933u32, 110933u32),
+    (110948u32, 110951u32), (119648u32, 119665u32), (127488u32, 127488u32), (127568u32, 127569u32), (131072u32, 173791u32), (173824u32, 178205u32),
+    (178208u32, 183981u32), (183984u32, 191456u32), (191472u32, 192093u32), (194560u32, 195101u32), (196608u32, 201546u32), (201552u32, 210041u32),
+]
+
 /// Pi `cjkBreakRegex`: Han, Hiragana, Katakana, Hangul and Bopomofo broken per grapheme.
-pub fn is_cjk_break(segment: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn is_cjk_break(segment: str) -> bool needs { typo.Sys } {
+    if std.text.is_ascii(segment) { return false }
+    for ch in segment.chars() {
+        let c: u32 = ch
+        if in_u32_ranges(CJK_BREAK_RANGES, c) { return true }
+    }
+    false
+}
+
+/// Pi `isPrintableAscii`: every UTF-16 unit in `0x20..=0x7e`.
+priv fn is_printable_ascii(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b > 0x7e { return false }
+        i += 1
+    }
+    true
+}
 
 /// Pi `ansiCodeLength`: length of the CSI/OSC/APC sequence at `pos`, or 0.
-pub fn ansi_code_length(text: str, pos: u64) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn ansi_code_length(text: str, pos: u64) -> u64 needs { typo.Sys } {
+    if pos >= text.len() || text.byte(pos) != 0x1b { return 0 }
+    if pos + 1 < text.len() && text.byte(pos + 1) == '[' {
+        // CSI styling/cursor codes end in m/G/K/H/J.
+        let i = pos + 2
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte == 'm' || byte == 'G' || byte == 'K' || byte == 'H' || byte == 'J' {
+                return i - pos + 1
+            }
+            i += 1
+        }
+        return 0
+    }
+    if pos + 1 < text.len() && (text.byte(pos + 1) == ']' || text.byte(pos + 1) == '_') {
+        // OSC and APC end in BEL or ST (ESC \).
+        let i = pos + 2
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte == 0x07 { return i - pos + 1 }
+            if byte == 0x1b && i + 1 < text.len() && text.byte(i + 1) == '\\' {
+                return i - pos + 2
+            }
+            i += 1
+        }
+        return 0
+    }
+    0
+}
 
 @derive(Eq, Show) pub struct Hyperlink {
     params: str
     url: str
     bel: bool
+}
+
+priv fn Hyperlink.open(this: typo.wrap.Hyperlink) -> str {
+    let out = "\x1b]8;"
+    out.push(this.params)
+    out.push(";")
+    out.push(this.url)
+    out.push(if this.bel { "\x07" } else { "\x1b\\" })
+    out
+}
+
+priv fn Hyperlink.close(this: typo.wrap.Hyperlink) -> str {
+    if this.bel { "\x1b]8;;\x07" } else { "\x1b]8;;\x1b\\" }
+}
+
+/// Pi `parseOsc8Hyperlink`: `None` when `code` is not an OSC 8 sequence,
+/// `Some(None)` for the close sequence, `Some(Some(link))` for an open.
+priv fn parse_hyperlink(code: str) -> Option<Option<typo.wrap.Hyperlink>> {
+    let rest = match (try code.strip_prefix("\x1b]8;")).ok() {
+        .Some(r) => r
+        .None => return .None,
+    }
+    let bel = rest.ends_with("\x07")
+    let body = if bel {
+        match (try rest.strip_suffix("\x07")).ok() { .Some(b) => b, .None => return .None }
+    } else {
+        match (try rest.strip_suffix("\x1b\\")).ok() {
+            .Some(b) => b
+            .None => {
+                let keep = if rest.len() >= 2 { rest.len() - 2 } else { 0 }
+                rest[0..keep].clone()
+            }
+        }
+    }
+    let pair = match (try std.text.split_once(body, ";")).ok() {
+        .Some(p) => p
+        .None => return .None,
+    }
+    if pair.after.is_empty() { return .Some(.None) }
+    .Some(.Some(typo.wrap.Hyperlink { params: pair.before.clone(), url: pair.after.clone(), bel }))
 }
 
 /// Pi `AnsiCodeTracker`: per-attribute SGR state plus the open OSC 8 hyperlink.
@@ -27,12 +156,392 @@ pub struct Tracker {
     link: Option<typo.wrap.Hyperlink>
 }
 
+/// `Tracker::default()`.
+priv fn tracker() -> typo.wrap.Tracker {
+    typo.wrap.Tracker {
+        bold: false, dim: false, italic: false, underline: false, blink: false,
+        inverse: false, hidden: false, strikethrough: false,
+        fg: .None, bg: .None, link: .None,
+    }
+}
+
+priv fn Tracker.reset(mut this: typo.wrap.Tracker) {
+    this.bold = false
+    this.dim = false
+    this.italic = false
+    this.underline = false
+    this.blink = false
+    this.inverse = false
+    this.hidden = false
+    this.strikethrough = false
+    this.fg = .None
+    this.bg = .None
+}
+
+/// `parts[i].parse::<u16>().ok()`
+priv fn parse_u16(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    match (try std.text.parse_u64(s)).ok() {
+        .Some(v) => if v <= 0xffff { .Some(v) } else { .None }
+        .None => .None,
+    }
+}
+
+/// Pi `AnsiCodeTracker.process`.
+priv fn Tracker.process(mut this: typo.wrap.Tracker, code: str) needs { typo.Sys } {
+    if parse_hyperlink(code) is .Some(link) {
+        this.link = link
+        return
+    }
+    if !code.ends_with("m") { return }
+    let params = match (try code.strip_prefix("\x1b[")).ok() {
+        .Some(rest) => match (try rest.strip_suffix("m")).ok() {
+            .Some(p) => p
+            .None => return,
+        }
+        .None => return,
+    }
+    // Pi matches `\x1b\[([\d;]*)m`; anything else leaves the state alone.
+    let i: u64 = 0
+    while i < params.len() {
+        let byte = params.byte(i)
+        if !std.text.is_ascii_digit(byte) && byte != ';' { return }
+        i += 1
+    }
+    if params.is_empty() || params == "0" {
+        this.reset()
+        return
+    }
+    let parts = std.text.split(params, ";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let code = parse_u16(parts[i])
+        // 256-color and RGB codes consume their remaining parameters.
+        if code == .Some(38) || code == .Some(48) {
+            if i + 2 < parts.len() && parts[i + 1] == "5" {
+                let color = "${parts[i]};${parts[i + 1]};${parts[i + 2]}"
+                if code == .Some(38) { this.fg = .Some(color) } else { this.bg = .Some(color) }
+                i += 3
+                continue
+            } else if i + 4 < parts.len() && parts[i + 1] == "2" {
+                let color = "${parts[i]};${parts[i + 1]};${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}"
+                if code == .Some(38) { this.fg = .Some(color) } else { this.bg = .Some(color) }
+                i += 5
+                continue
+            }
+        }
+        match code {
+            .Some(0) => this.reset()
+            .Some(1) => { this.bold = true }
+            .Some(2) => { this.dim = true }
+            .Some(3) => { this.italic = true }
+            .Some(4) => { this.underline = true }
+            .Some(5) => { this.blink = true }
+            .Some(7) => { this.inverse = true }
+            .Some(8) => { this.hidden = true }
+            .Some(9) => { this.strikethrough = true }
+            .Some(21) => { this.bold = false }
+            .Some(22) => {
+                this.bold = false
+                this.dim = false
+            }
+            .Some(23) => { this.italic = false }
+            .Some(24) => { this.underline = false }
+            .Some(25) => { this.blink = false }
+            .Some(27) => { this.inverse = false }
+            .Some(28) => { this.hidden = false }
+            .Some(29) => { this.strikethrough = false }
+            .Some(39) => { this.fg = .None }
+            .Some(49) => { this.bg = .None }
+            .Some(c) if (c >= 30 && c <= 37) || (c >= 90 && c <= 97) => {
+                this.fg = .Some(std.text.show(c))
+            }
+            .Some(c) if (c >= 40 && c <= 47) || (c >= 100 && c <= 107) => {
+                this.bg = .Some(std.text.show(c))
+            }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+/// Pi `getActiveCodes`: one combined SGR sequence, then the OSC 8 open.
+priv fn Tracker.active_codes(this: typo.wrap.Tracker) -> str {
+    let codes: Vec<str> = []
+    for (active, code) in [
+        (this.bold, "1"), (this.dim, "2"), (this.italic, "3"), (this.underline, "4"),
+        (this.blink, "5"), (this.inverse, "7"), (this.hidden, "8"), (this.strikethrough, "9"),
+    ] {
+        if active { codes.push(code.clone()) }
+    }
+    if this.fg is .Some(fg) { codes.push(fg.clone()) }
+    if this.bg is .Some(bg) { codes.push(bg.clone()) }
+    let active = if codes.is_empty() {
+        ""
+    } else {
+        "\x1b[${std.text.join(codes, ";")}m"
+    }
+    if this.link is .Some(link) { active.push(link.open()) }
+    active
+}
+
+/// Pi `getLineEndReset`: close underline and OSC 8, keep the background.
+priv fn Tracker.line_end_reset(this: typo.wrap.Tracker) -> str {
+    let reset = ""
+    if this.underline { reset.push("\x1b[24m") }
+    if this.link is .Some(link) { reset.push(link.close()) }
+    reset
+}
+
+/// True when an SGR attribute is still active (links have their own close).
+priv fn Tracker.has_sgr(this: typo.wrap.Tracker) -> bool {
+    this.bold || this.dim || this.italic || this.underline || this.blink || this.inverse
+        || this.hidden || this.strikethrough || this.fg.is_some() || this.bg.is_some()
+}
+
+/// Pi `updateTrackerFromText`.
+priv fn update_tracker_from_text(text: str, mut tracker: typo.wrap.Tracker) needs { typo.Sys } {
+    let i: u64 = 0
+    while (try std.text.find_from(text, "\x1b", i)).ok() is .Some(found) {
+        i = found
+        let length = ansi_code_length(text, i)
+        if length > 0 {
+            tracker.process(text[i..i + length])
+            i += length
+        } else {
+            i += 1
+        }
+    }
+}
+
 /// Wrap a wrapped row for drawing: close an open link and reset SGR state.
+///
 /// Pi's TUI appends a full SGR reset and an OSC 8 reset to every rendered line
 /// (`packages/tui/README.md`); [`wrap_text_with_ansi`] deliberately keeps styles
 /// open so callers can pad with a background.
-pub fn terminal_row(mut row: str) needs { typo.Sys } { typo.todo() }
+pub fn terminal_row(mut row: str) needs { typo.Sys } {
+    let tracker = tracker()
+    update_tracker_from_text(row, mut tracker)
+    if tracker.link is .Some(link) { row.push(link.close()) }
+    if tracker.has_sgr() { row.push("\x1b[0m") }
+}
+
+/// `token.trim_matches(typo::ecmascript_whitespace).is_empty()`: every char is
+/// ECMAScript whitespace (and the token is non-empty or trivially all-ws).
+priv fn all_ecma_ws(s: str) -> bool needs { typo.Sys } {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if !typo.ecmascript_whitespace(c) { return false }
+    }
+    true
+}
+
+/// `line.trim_end_matches(typo::ecmascript_whitespace).to_owned()`.
+priv fn trim_end_ecma(s: str) -> str needs { typo.Sys } {
+    let end = s.len()
+    while end > 0 {
+        let at = std.text.char_start_before(s, end)
+        let c: u32 = std.text.decode_char(s, at).c
+        if !typo.ecmascript_whitespace(c) { break }
+        end = at
+    }
+    s[0..end].clone()
+}
+
+/// Pi `splitIntoTokensWithAnsi`: space runs, word runs and single CJK graphemes,
+/// with escape sequences attached to the next visible character.
+priv fn split_tokens(text: str) -> Vec<str> needs { typo.Sys } {
+    // enum Kind { Space, Word } as u8 tag
+    let tokens: Vec<str> = []
+    let current: str = ""
+    let pending: str = ""
+    let kind: Option<u8> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let length = ansi_code_length(text, i)
+        if length > 0 {
+            pending.push(text[i..i + length])
+            i += length
+            continue
+        }
+        // Visible run up to the next valid escape sequence.
+        let end = text.len()
+        let probe = (try std.text.find_from(text, "\x1b", i)).ok()
+        while probe is .Some(at) {
+            if ansi_code_length(text, at) > 0 { end = at; break }
+            probe = (try std.text.find_from(text, "\x1b", at + 1)).ok()
+        }
+        let ascii = is_printable_ascii(text[i..end])
+        // Segments of chunk: single bytes when ascii, graphemes otherwise.
+        let at = i
+        while at < end {
+            let next = if ascii { at + 1 } else { std.text.next_grapheme(text, at) }
+            let space = at + 1 == next && text.byte(at) == ' '
+            if !ascii && !space {
+                let segment: str = text[at..next].clone()
+                if is_cjk_break(segment) {
+                    if !current.is_empty() { tokens.push(current); current = "" }
+                    let token = pending
+                    pending = ""
+                    token.push(segment)
+                    tokens.push(token)
+                    at = next
+                    continue
+                }
+            }
+            let segment_kind = if space { 0u8 } else { 1u8 }
+            if !current.is_empty() && kind != .Some(segment_kind) {
+                tokens.push(current)
+                current = ""
+            }
+            if !pending.is_empty() {
+                current.push(pending)
+                pending.clear()
+            }
+            kind = .Some(segment_kind)
+            current.push(text[at..next])
+            at = next
+        }
+        i = end
+    }
+    if !pending.is_empty() {
+        if !current.is_empty() {
+            current.push(pending)
+        } else if tokens.len() > 0 {
+            tokens[tokens.len() - 1].push(pending)
+        } else {
+            current = pending
+        }
+    }
+    if !current.is_empty() { tokens.push(current) }
+    tokens
+}
+
+/// Pi `breakLongWord`: split an over-wide token by graphemes, keeping codes.
+priv fn break_long_word(word: str, width: u64, mut tracker: typo.wrap.Tracker) -> Vec<str> needs { typo.Sys } {
+    // (is_ansi, text) segments
+    let segments: Vec<(bool, str)> = []
+    let i: u64 = 0
+    while i < word.len() {
+        let length = ansi_code_length(word, i)
+        if length > 0 {
+            segments.push((true, word[i..i + length].clone()))
+            i += length
+            continue
+        }
+        let end = i
+        while end < word.len() && ansi_code_length(word, end) == 0 { end += 1 }
+        let at = i
+        while at < end {
+            let next = std.text.next_grapheme(word, at)
+            segments.push((false, word[at..next].clone()))
+            at = next
+        }
+        i = end
+    }
+    let lines: Vec<str> = []
+    let current_line = tracker.active_codes()
+    let current_width: u64 = 0
+    for (is_code, segment) in move segments {
+        if is_code {
+            current_line.push(segment)
+            tracker.process(segment)
+        } else {
+            if segment.is_empty() { continue }
+            let cells = typo.width.visible_width(segment)
+            if current_width + cells > width {
+                current_line.push(tracker.line_end_reset())
+                lines.push(current_line)
+                current_line = tracker.active_codes()
+                current_width = 0
+            }
+            current_line.push(segment)
+            current_width += cells
+        }
+    }
+    if !current_line.is_empty() { lines.push(current_line) }
+    if lines.is_empty() { [""] } else { lines }
+}
+
+/// Pi `wrapSingleLine`.
+priv fn wrap_single_line(line: str, width: u64) -> Vec<str> needs { typo.Sys } {
+    if line.is_empty() { return [""] }
+    if typo.width.visible_width(line) <= width { return [line.clone()] }
+    let wrapped: Vec<str> = []
+    let tracker = tracker()
+    let tokens = split_tokens(line)
+    let current_line: str = ""
+    let current_visible_length: u64 = 0
+    for token in move tokens {
+        let token_width = typo.width.visible_width(token)
+        let is_whitespace = all_ecma_ws(token)
+        // Token itself is too long - break it character by character.
+        if token_width > width && !is_whitespace {
+            if !current_line.is_empty() {
+                current_line.push(tracker.line_end_reset())
+                wrapped.push(current_line)
+                current_line = ""
+            }
+            let broken = break_long_word(token, width, mut tracker)
+            let last = (try broken.pop()).ok() ?? ""
+            wrapped.append_move(move broken)
+            current_visible_length = typo.width.visible_width(last)
+            current_line = last
+            continue
+        }
+        if current_visible_length + token_width > width && current_visible_length > 0 {
+            let line_to_wrap = trim_end_ecma(current_line)
+            line_to_wrap.push(tracker.line_end_reset())
+            wrapped.push(line_to_wrap)
+            if is_whitespace {
+                // Don't start a new line with whitespace.
+                current_line = tracker.active_codes()
+                current_visible_length = 0
+            } else {
+                let next = tracker.active_codes()
+                next.push(token)
+                current_line = next
+                current_visible_length = token_width
+            }
+        } else {
+            current_line.push(token)
+            current_visible_length += token_width
+        }
+        update_tracker_from_text(token, mut tracker)
+    }
+    if !current_line.is_empty() { wrapped.push(current_line) }
+    if wrapped.is_empty() { return [""] }
+    // Trailing whitespace can make a row wider than the requested width.
+    let out: Vec<str> = []
+    for line in move wrapped { out.push(trim_end_ecma(line)) }
+    out
+}
 
 /// Pi `wrapTextWithAnsi`: wrap text to `width` cells, keeping active styles.
-pub fn wrap_text_with_ansi(text: str, width: u64) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn wrap_text_with_ansi(text: str, width: u64) -> Vec<str> needs { typo.Sys } {
+    if text.is_empty() { return [""] }
+    let result: Vec<str> = []
+    let tracker = tracker()
+    for input_line in move input_lines(text) {
+        let prefix = if result.is_empty() { "" } else { tracker.active_codes() }
+        let line = prefix
+        line.push(input_line)
+        result.append_move(move wrap_single_line(line, width))
+        // Styles carry over literal newlines.
+        update_tracker_from_text(input_line, mut tracker)
+    }
+    if result.is_empty() { [""] } else { result }
+}
 
+/// Pi `text.split(/\r\n|\r|\n/)`: CRLF is one separator.
+priv fn input_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    while start <= text.len() {
+        let end = std.text.find_byte_from(text, start, { b => b == 13u8 || b == 10u8 }) ?? text.len()
+        lines.push(text[start..end].clone())
+        if end == text.len() { return lines }
+        start = end + (if text.matches_at(end, "\r\n") { 2 } else { 1 })
+    }
+    lines
+}
