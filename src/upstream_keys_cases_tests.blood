@@ -1,0 +1,275 @@
+/// Case matrix for the pinned upstream `packages/tui/test/keys.test.ts` suite.
+///
+/// Driven by `tests/reference/upstream-suites/keys-suite.py`, which runs the unmodified upstream test
+/// file as the oracle, exports every case vector and expected value, and then runs this test once per
+/// environment context (plain, Windows Terminal, Windows Terminal over SSH).
+///
+/// The suite asserts on pure helpers of `packages/tui/src/keys.ts`. The port has no helper with those
+/// names, so each (input bytes, Pi key name) pair is evaluated through the production binding pipeline
+/// instead: a generated `keybindings.json` binds the Pi key name to a unique action and
+/// `Bindings.resolve(bytes, Key.Ignore)` reports whether a user binding for that name would fire.
+///
+/// Kitty release events need both checks: `matchesKey` reports a name for them, but the production
+/// editor drops releases before bindings run. The matrix uses `Key.Ignore` to reproduce the helper
+/// answer, and `release_guard` separately proves that `resolve(.., Key.Release)` never fires a binding.
+///
+/// The test returns at once unless both environment variables are set.
+namespace typo.upstream_keys_cases
+
+priv fn env(name: str) -> Option<str> needs { typo.Sys } {
+    if typo.rt.var(name) is .Some(value) && !value.is_empty() { return .Some(value.clone()) }
+    .None
+}
+
+priv fn session_env() -> (bool, bool) needs { typo.Sys } {
+    let wt = env("WT_SESSION") is .Some(_)
+    let ssh = false
+    for name in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+        if env(name) is .Some(_) { ssh = true }
+    }
+    (wt, ssh)
+}
+
+priv fn write_config(agent: str, values: typo.json.Value) needs { typo.Sys } fails { std.sys.IoError } {
+    let path = std.path.join(agent, "keybindings.json")
+    std.sys.Fs.make_dir_all(agent)?
+    std.sys.write_text(path, values.dump())?
+}
+
+priv struct Batch {
+    group: Vec<str>,
+    used: Set<Vec<u8>>,
+}
+
+/// Groups names whose encodings are pairwise disjoint, so a generated binding
+/// file can bind each name to a distinct action without one shadowing another.
+priv fn batches(names: Vec<str>, encodings: Map<str, Vec<Vec<u8>>>, limit: u64) -> Vec<Vec<str>> {
+    let found: Vec<Batch> = []
+    for name in names {
+        let codes = encodings.lookup(name) ?? Vec.new<Vec<u8>>()
+        let at: Option<u64> = .None
+        for i in 0..found.len() {
+            if found[i].group.len() >= limit { continue }
+            let disjoint = true
+            for code in codes {
+                if found[i].used.contains(code) { disjoint = false }
+            }
+            if disjoint {
+                at = .Some(i)
+                break
+            }
+        }
+        match at {
+            .Some(i) => {
+                for code in codes { let _ = found[i].used.insert(code.clone()) }
+                found[i].group.push(name.clone())
+            }
+            .None => {
+                let used: Set<Vec<u8>> = Set.new()
+                for code in codes { let _ = used.insert(code.clone()) }
+                found.push(Batch { group: [name.clone()], used })
+            }
+        }
+    }
+    let out: Vec<Vec<str>> = []
+    for batch in found { out.push(batch.group.clone()) }
+    out
+}
+
+/// Each byte as `\x1b`.
+priv fn hex_escapes(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        let high = (byte / 16).to_u64()
+        let low = (byte % 16).to_u64()
+        out.push("\\x${digits[high..high + 1]}${digits[low..low + 1]}")
+    }
+    out
+}
+
+priv fn strings(value: typo.json.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in value.members() {
+        let text = item.as_str()
+        assert text is .Some(_)
+        if text is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn upstream_keys() needs { typo.Sys } fails { typo.Error, std.sys.IoError, std.Malformed } {
+    let cases = env("PI_UPSTREAM_KEYS_CASES")
+    let results = env("PI_UPSTREAM_KEYS_RESULTS")
+    let .Some(cases_path) = cases else {
+        std.sys.Stdio.eprintln("PI_UPSTREAM_KEYS_CASES / PI_UPSTREAM_KEYS_RESULTS unset: nothing to do")
+        return
+    }
+    let .Some(results_path) = results else {
+        std.sys.Stdio.eprintln("PI_UPSTREAM_KEYS_CASES / PI_UPSTREAM_KEYS_RESULTS unset: nothing to do")
+        return
+    }
+    let fixture = typo.json.parse(std.sys.Fs.read_text(cases_path)?)?
+    let names = strings(fixture.at("names"))
+    let inputs = strings(fixture.at("matrix").at("inputs"))
+    let agent = typo.resources.agent_dir()?
+    let encodings: Map<str, Vec<Vec<u8>>> = Map.new()
+    for name in names {
+        let codes: Vec<Vec<u8>> = []
+        for code in typo.keybindings.encodings_for(name) {
+            if !codes.contains(code) { codes.push(code.clone()) }
+        }
+        codes.sort()
+        encodings.insert(name.clone(), move codes)
+    }
+
+    // Enumerate the mode's actions with an empty config; their keys must be
+    // pairwise distinct so a resolved action identifies exactly one name.
+    write_config(agent, typo.json.object())?
+    let probe = typo.keybindings.Bindings.load(.InlineEditor)
+    let actions: Vec<str> = []
+    let action_keys: Vec<typo.terminal.Key> = []
+    for (name, key) in probe.actions {
+        actions.push(name.clone())
+        action_keys.push(key.clone())
+    }
+    for index in 0..action_keys.len() {
+        for other in index + 1..action_keys.len() {
+            // no two actions share a key
+            assert action_keys[index] != action_keys[other]
+        }
+    }
+    // Names the port cannot represent at all are never bound and never fire.
+    let unsupported: Vec<str> = []
+    for name in names {
+        if (encodings.lookup(name) ?? Vec.new<Vec<u8>>()).is_empty() { unsupported.push(name.clone()) }
+    }
+    // Feed unencodable names to the real resolver as well: a negative
+    // reference result must also be observed on the configured native action.
+    let groups = batches(names, encodings, actions.len())
+
+    // Pi's matchesKey reports a name for Kitty release events, but its TUI
+    // drops releases before the focused component unless it opts in. The port
+    // mirrors that in `Bindings.resolve`: a `Key.Release` fallback must never
+    // be replaced by a configured binding. Record that production guard for
+    // every release input in the exported trace.
+    let release_inputs: Vec<str> = []
+    for input in inputs {
+        if typo.terminal.decode_escape_sequence(std.bytes.of_str(input), .InlineEditor) == typo.terminal.Key.Release {
+            release_inputs.push(input.clone())
+        }
+    }
+    // Bind the name Pi reports for the release input, so the guard is checked
+    // against a real configured binding rather than an empty config.  The
+    // `binding_fires_for_ignore` flag proves the generated binding is armed;
+    // `suppressed` then proves the production `Key.Release` fallback wins.
+    let release_found: Option<str> = .None
+    for case in fixture.at("cases").members() {
+        for call in case.at("calls").members() {
+            if release_found is .Some(_) { break }
+            let .Some(input) = call.at("args").idx(0).as_str() else { continue }
+            let .Some(name) = call.at("args").idx(1).as_str() else { continue }
+            if call.at("fn").is("matchesKey") && release_inputs.contains(input) { release_found = .Some(name.clone()) }
+        }
+    }
+    let release_name = release_found ?? "ctrl+c"
+    let release_guard = typo.json.array(Vec.new<typo.json.Value>())
+    if !actions.is_empty() {
+        let config = typo.json.object()
+        config.put(actions[0], release_name.clone())
+        write_config(agent, config)?
+        let bindings = typo.keybindings.Bindings.load(.InlineEditor)
+        let target = action_keys[0].clone()
+        for input in release_inputs {
+            let ignore = bindings.resolve(std.bytes.of_str(input), .Ignore)
+            let resolved = bindings.resolve(std.bytes.of_str(input), .Release)
+            let suppressed = resolved == typo.terminal.Key.Release
+            let row = typo.json.object()
+            row.put("input", input.clone())
+            row.put("name", release_name.clone())
+            row.put("binding_fires_for_ignore", ignore == target)
+            row.put("resolved", if suppressed { "Release" } else { "other" })
+            row.put("suppressed", suppressed)
+            assert release_guard.push(move row)
+        }
+    }
+    write_config(agent, typo.json.object())?
+
+    let fires: Map<str, Vec<str>> = Map.new()
+    let fires_active: Map<str, Vec<str>> = Map.new()
+    let self_check = typo.json.array(Vec.new<typo.json.Value>())
+    let _ = typo.keyboard_protocol.set_kitty_protocol_active(false)
+    for group in groups {
+        let config = typo.json.object()
+        for i in 0..std.num.min<u64>(group.len(), actions.len()) { config.put(actions[i], group[i].clone()) }
+        write_config(agent, config)?
+        let bindings = typo.keybindings.Bindings.load(.InlineEditor)
+        for offset in 0..group.len() {
+            let name = group[offset].clone()
+            let target = action_keys[offset].clone()
+            let _ = typo.keyboard_protocol.set_kitty_protocol_active(false)
+            for encoding in encodings.lookup(name) ?? Vec.new<Vec<u8>>() {
+                if bindings.resolve(encoding.clone(), .Ignore) != target {
+                    let row = typo.json.object()
+                    row.put("name", name.clone())
+                    row.put("encoding", hex_escapes(encoding))
+                    assert self_check.push(move row)
+                }
+            }
+            for input in inputs {
+                if bindings.resolve(std.bytes.of_str(input), .Ignore) == target {
+                    let list = fires.lookup(input) ?? Vec.new<str>()
+                    list.push(name.clone())
+                    fires.insert(input.clone(), move list)
+                }
+            }
+            let _ = typo.keyboard_protocol.set_kitty_protocol_active(true)
+            for input in inputs {
+                if bindings.resolve(std.bytes.of_str(input), .Ignore) == target {
+                    let list = fires_active.lookup(input) ?? Vec.new<str>()
+                    list.push(name.clone())
+                    fires_active.insert(input.clone(), move list)
+                }
+            }
+        }
+    }
+    let _ = typo.keyboard_protocol.set_kitty_protocol_active(false)
+    write_config(agent, typo.json.object())?
+
+    let fires_json = typo.json.object()
+    let fires_active_json = typo.json.object()
+    for input in inputs {
+        fires_json.put(input, typo.json.array(fires.lookup(input) ?? Vec.new<str>()))
+        fires_active_json.put(input, typo.json.array(fires_active.lookup(input) ?? Vec.new<str>()))
+    }
+    let (wt, ssh) = session_env()
+    let batches_json = typo.json.array(Vec.new<typo.json.Value>())
+    for group in groups { assert batches_json.push(typo.json.array(group.clone())) }
+    let unsupported_json = typo.json.array(unsupported.clone())
+    // Exact native `decodePrintableKey` returns for the exported matrix.
+    // Upstream keeps this helper internal, so it is compiled into this test
+    // binary rather than exposed as product API.
+    let decode_printable_json = typo.json.object()
+    for input in inputs {
+        decode_printable_json.put(input, typo.json.of(typo.terminal.decode_printable_key(std.bytes.of_str(input))))
+    }
+    let report = typo.json.object()
+    report.put("env", env("PI_UPSTREAM_KEYS_ENV") ?? "base")
+    report.put("wt_session", wt)
+    report.put("ssh", ssh)
+    report.put("batches", move batches_json)
+    report.put("fires", move fires_json)
+    report.put("fires_kitty_active", move fires_active_json)
+    report.put("decode_printable", move decode_printable_json)
+    report.put("unsupported", move unsupported_json)
+    report.put("self_check", move self_check)
+    report.put("release_guard", move release_guard)
+    std.sys.write_text(results_path, report.dump())?
+    std.sys.Stdio.eprintln("upstream keys matrix: ${inputs.len()} inputs x ${names.len()} names (${unsupported.len()} unrepresentable) in ${groups.len()} batches -> $results_path")
+}
+
+test "upstream_keys_cases" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        upstream_keys()?
+    } }
+}

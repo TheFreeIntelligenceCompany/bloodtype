@@ -1,0 +1,172 @@
+/// Test-only, data-driven runner for the pinned Pi 1.0.0 `stdin-buffer` suite.
+///
+/// `tests/reference/upstream-suites/stdin-buffer-suite.py` records the TypeScript test's operations and
+/// emitted events, converts them to the JSON consumed here, and compares the result with
+/// `typo.stdin_buffer` plus the production key decoder. No terminal or process is started.
+namespace typo.stdin_buffer_cases
+
+priv fn decode_base64(value: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(std.bytes.of_str(value), std.enc.Base64.Standard)?
+}
+
+priv fn push_events(mut steps: typo.json.Value, events: Vec<typo.stdin_buffer.Event>) {
+    for event in events {
+        let step = typo.json.object()
+        step.put("op", "event")
+        match event {
+            .Data(data) => {
+                step.put("kind", "data")
+                step.put("data", data.clone())
+            }
+            .Paste(data) => {
+                step.put("kind", "paste")
+                step.put("data", data.clone())
+            }
+        }
+        assert steps.push(move step)
+    }
+}
+
+priv fn push_flush(mut steps: typo.json.Value, sequences: Vec<str>) {
+    let step = typo.json.object()
+    step.put("op", "flush")
+    step.put("result", typo.json.array(sequences.clone()))
+    assert steps.push(move step)
+}
+
+/// Fire every timer due by `at`, in deadline order, exactly once. Keeping all
+/// buffers alive matters because a test can create a second buffer while a
+/// timer on the first is still pending.
+priv fn advance_all(mut buffers: Vec<typo.stdin_buffer.StdinBuffer>, at: u64, mut steps: typo.json.Value) needs { typo.Sys } {
+    loop {
+        let chosen: Option<u64> = .None
+        let earliest = std.u64.MAX
+        for index in 0..buffers.len() {
+            if buffers[index].deadline() is .Some(deadline) {
+                if deadline <= at && deadline < earliest {
+                    earliest = deadline
+                    chosen = .Some(index)
+                }
+            }
+        }
+        let .Some(index) = chosen else { break }
+        let (flushed, events) = buffers[index].advance_with_flush(at)
+        if flushed is .Some(sequences) { push_flush(mut steps, sequences) }
+        push_events(mut steps, events)
+    }
+}
+
+priv fn options(op: typo.json.Value) -> typo.stdin_buffer.Options {
+    typo.stdin_buffer.Options {
+        timeout: op.at("options").at("timeout").as_u64(),
+        escape_timeout: op.at("options").at("escapeTimeout").as_u64(),
+    }
+}
+
+priv fn matches_key(data: Vec<u8>, key: str) -> bool needs { typo.Sys } {
+    let decoded = typo.terminal.decode_escape_sequence(data, .InlineEditor)
+    // Pi's `matchesKey(sequence, "escape")` for the lone-ESC case.
+    if key == "escape" { return decoded == typo.terminal.Key.Cancel }
+    // In the editor, Pi maps ESC+CR to the follow-up/newline action.
+    assert key == "alt+enter"
+    decoded == typo.terminal.Key.Edit(typo.terminal.EditKey.FollowUp)
+}
+
+priv fn upstream_suite() needs { typo.Sys } fails { typo.Error, std.sys.IoError, std.Malformed } {
+    let .Some(inputs_path) = typo.rt.var("PI_UPSTREAM_INPUTS") else { return }
+    let inputs = typo.json.parse(std.sys.Fs.read_text(inputs_path)?)?
+    let cases = typo.json.array(Vec.new<typo.json.Value>())
+
+    for case in inputs.at("cases").members() {
+        let buffers: Vec<typo.stdin_buffer.StdinBuffer> = []
+        let current: Option<u64> = .None
+        let steps = typo.json.array(Vec.new<typo.json.Value>())
+
+        for op in case.at("ops").members() {
+            let at = op.at("at").as_u64() ?? 0
+            advance_all(mut buffers, at, mut steps)
+            let name = op.at("op").as_str()
+            assert name is .Some(_)
+            let kind = name ?? ""
+            let step = typo.json.object()
+            if kind == "construct" {
+                buffers.push(typo.stdin_buffer.StdinBuffer.new(options(op)))
+                current = .Some(buffers.len() - 1)
+                step.put("op", "construct")
+                step.put("options", op.at("options").value())
+                assert steps.push(move step)
+            } else if kind == "process" {
+                assert current is .Some(_)
+                let index = current ?? 0
+                let arg = typo.json.Value.Null
+                let events: Vec<typo.stdin_buffer.Event> = []
+                if op.at("data_b64").as_str() is .Some(b64) {
+                    arg = typo.json.object()
+                    arg.put("buffer", b64.clone())
+                    events = buffers[index].process_bytes(decode_base64(b64)?, at)
+                } else {
+                    assert op.at("text").is_string()
+                    let text = op.at("text").as_str() ?? ""
+                    arg = typo.json.of(text.clone())
+                    events = buffers[index].process_str(text, at)
+                }
+                step.put("op", "process")
+                let args: Vec<typo.json.Value> = [move arg]
+                step.put("args", typo.json.array(move args))
+                assert steps.push(move step)
+                push_events(mut steps, events)
+            } else if kind == "getBuffer" {
+                assert current is .Some(_)
+                step.put("op", "getBuffer")
+                step.put("result", buffers[current ?? 0].get_buffer())
+                assert steps.push(move step)
+            } else if kind == "flush" {
+                assert current is .Some(_)
+                let result = buffers[current ?? 0].flush()
+                push_flush(mut steps, result)
+            } else if kind == "clear" {
+                assert current is .Some(_)
+                buffers[current ?? 0].clear()
+                step.put("op", "clear")
+                assert steps.push(move step)
+            } else if kind == "destroy" {
+                assert current is .Some(_)
+                buffers[current ?? 0].destroy()
+                step.put("op", "destroy")
+                assert steps.push(move step)
+            } else if kind == "matchesKey" {
+                let data = decode_base64(op.at("data_b64").as_str() ?? "")?
+                let key = op.at("key").as_str()
+                assert key is .Some(_)
+                step.put("op", "matchesKey")
+                step.put("args", op.at("args").value())
+                step.put("result", matches_key(data, key ?? ""))
+                assert steps.push(move step)
+            } else {
+                // unsupported stdin-buffer operation
+                assert kind == "wait"
+            }
+        }
+
+        let end = case.at("end").as_u64()
+        assert end is .Some(_)
+        advance_all(mut buffers, end ?? 0, mut steps)
+        let row = typo.json.object()
+        row.put("index", case.at("index").value())
+        row.put("title", case.at("title").value())
+        row.put("steps", move steps)
+        assert cases.push(move row)
+    }
+
+    let outputs_path = typo.rt.var("PI_UPSTREAM_OUTPUTS")
+    assert outputs_path is .Some(_)
+    let out = typo.json.object()
+    out.put("cases", move cases)
+    std.sys.write_text(outputs_path ?? "", out.dump())?
+}
+
+test "upstream_suite_adapter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        upstream_suite()?
+    } }
+}

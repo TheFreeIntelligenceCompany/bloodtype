@@ -1,0 +1,368 @@
+/// Test-only bridge for replaying Pi's upstream `package-manager.test.ts` against typo.
+namespace typo.upstream_test_adapter
+
+/// `package_resources::KINDS`.
+priv const KINDS: [str; 4] = ["extensions", "skills", "prompts", "themes"]
+
+priv fn path(value: typo.json.Ref) -> str fails { typo.Error } {
+    let .Some(text) = value.as_str() else { fail typo.Error.new("missing path") }
+    text.clone()
+}
+
+/// The string under `key`, or the error `missing`.
+priv fn required(call: typo.json.Value, key: str, missing: str) -> str fails { typo.Error } {
+    let .Some(text) = call.at(key).as_str() else { fail typo.Error.new(missing.clone()) }
+    text.clone()
+}
+
+priv fn strings(value: typo.json.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in value.members() {
+        if x.as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn resources(call: typo.json.Value) -> typo.resources.Resources fails { typo.Error } {
+    let cwd = path(call.at("cwd"))?
+    let agent = path(call.at("agent"))?
+    typo.resources.Resources.upstream_new(move cwd, move agent, strings(call.at("extensionSources")), call.at("userSettings").value(), call.at("projectSettings").value())
+}
+
+priv fn rank(metadata: typo.json.Value) -> u8 {
+    if metadata.at("source").is("builtin") { return 5 }
+    if metadata.at("origin").is("package") { return 4 }
+    let base: u8 = if metadata.at("scope").is("project") { 0 } else { 2 }
+    base + if metadata.at("source").is("local") { 0u8 } else { 1u8 }
+}
+
+priv struct Entry {
+    path: str,
+    metadata: typo.json.Value,
+    enabled: bool,
+}
+
+priv fn push_resource(mut entries: Vec<Entry>, mut seen: Set<str>, path: str, move metadata: typo.json.Value, enabled: bool) {
+    if seen.insert(path.clone()) {
+        entries.push(Entry { path: path.clone(), metadata, enabled })
+    }
+}
+
+priv fn package_metadata(entry: typo.package_resources.PackageResource) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("source", entry.source.clone())
+    out.put("scope", entry.r#scope.clone())
+    out.put("origin", "package")
+    out.put("baseDir", entry.base.clone())
+    out.put("packageRoot", entry.base.clone())
+    out
+}
+
+/// `fs::metadata`'s kind; follows links.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(found) { return .Some(found.kind) }
+    .None
+}
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) == .Some(std.sys.FileKind.File) }
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_of(path) == .Some(std.sys.FileKind.Dir) }
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i].clone()
+        if !part.is_empty() { return part }
+    }
+    ""
+}
+
+/// `path.extension() == Some(ext)`: a leading dot does not start an extension.
+priv fn has_extension(path: str, ext: str) -> bool {
+    let name = file_name(path)
+    name.len() > ext.len() + 1 && name.ends_with(".$ext")
+}
+
+/// The entries of `dir`, joined to it and sorted; none when it cannot be read.
+priv fn read_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for entry in entries { out.push(std.path.join(dir, entry.name)) }
+    }
+    out.sort()
+    out
+}
+
+priv fn extension_candidates(path: str, auto: bool) -> Vec<str> needs { typo.Sys } {
+    if is_file(path) { return [path.clone()] }
+    if !is_dir(path) { return [] }
+    let candidates = if auto { Vec.new<str>() } else { typo.extensions.package(path) }
+    if candidates.is_empty() {
+        for entry in read_dir(path) {
+            let name = file_name(entry)
+            if name.starts_with(".") || name == "node_modules" { continue }
+            if is_dir(entry) {
+                for found in typo.extensions.package(entry) { candidates.push(found.clone()) }
+            } else if has_extension(entry, "js") || has_extension(entry, "ts") {
+                candidates.push(entry.clone())
+            }
+        }
+    }
+    candidates
+}
+
+priv fn candidates(root: typo.resource_paths.Root, kind: str) -> Vec<str> needs { typo.Sys } {
+    let files: Vec<str> = []
+    if kind == "extensions" {
+        files = extension_candidates(root.path, root.source == "auto")
+    } else if kind == "skills" {
+        if is_dir(root.path) {
+            files = typo.skills.discovered_paths(root.path, root.agents)
+        } else if is_file(root.path) {
+            files = [root.path.clone()]
+        }
+    } else if kind == "prompts" {
+        if is_file(root.path) {
+            files = [root.path.clone()]
+        } else if is_dir(root.path) {
+            files = typo.templates.upstream_collect_directory(root.path, root.scope_is_discovered() && root.source == "local", root.scope_is_discovered())
+        }
+    } else if kind == "themes" {
+        if is_file(root.path) {
+            files = [root.path.clone()]
+        } else if is_dir(root.path) {
+            if root.scope_is_discovered() && root.source != "auto" {
+                files = typo.package_resources.resource_files(root.path, "themes")
+            } else {
+                for path in read_dir(root.path) {
+                    if is_file(path) && has_extension(path, "json") && !file_name(path).starts_with(".") { files.push(path.clone()) }
+                }
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    for path in files {
+        let keep = if kind == "skills" || kind == "prompts" {
+            has_extension(path, "md")
+        } else if kind == "themes" {
+            has_extension(path, "json")
+        } else {
+            true
+        }
+        if keep { kept.push(path.clone()) }
+    }
+    kept
+}
+
+priv fn resolved(kind: str, resources: typo.resources.Resources, move sources: Option<(Vec<str>, str)>) -> typo.json.Value needs { typo.Sys } {
+    let entries: Vec<Entry> = []
+    let seen: Set<str> = Set.new()
+    if sources is .Some((listed, r#scope)) {
+        for entry in typo.package_resources.upstream_sources(resources, kind, listed, r#scope) {
+            push_resource(mut entries, mut seen, entry.path, package_metadata(entry), entry.enabled)
+        }
+    } else {
+        for entry in typo.package_resources.list(resources, kind) {
+            push_resource(mut entries, mut seen, entry.path, package_metadata(entry), entry.enabled)
+        }
+        for root in typo.resource_paths.top_level_roots(resources, kind, false) {
+            for path in candidates(root, kind) {
+                let metadata = root.info(path)
+                let enabled = root.enabled(path)
+                push_resource(mut entries, mut seen, path, move metadata, enabled)
+            }
+        }
+    }
+    let canonical: Set<str> = Set.new()
+    let array: Vec<typo.json.Value> = []
+    // A stable sort by rank.
+    for wanted in 0u8..=5u8 {
+        for entry in entries {
+            if rank(entry.metadata) != wanted { continue }
+            if !canonical.insert(typo.rt.canonicalize(entry.path) ?? entry.path.clone()) { continue }
+            let item = typo.json.object()
+            item.put("path", entry.path.clone())
+            item.put("enabled", entry.enabled)
+            item.put("metadata", entry.metadata.clone())
+            array.push(move item)
+        }
+    }
+    typo.json.array(move array)
+}
+
+priv fn builtin_metadata(r#scope: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("source", "builtin")
+    out.put("scope", r#scope.clone())
+    out.put("origin", "top-level")
+    out
+}
+
+priv fn resolve(call: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let resources = resources(call)?
+    let result = typo.json.object()
+    for kind in KINDS { result.put(kind, resolved(kind, resources, .None)) }
+    let builtins: Vec<typo.json.Value> = []
+    for name in strings(call.at("builtinExtensions")) {
+        let key = "builtin:$name"
+        let project = typo.resource_paths.exact_override(resources.project_settings.at("extensions").value(), key)
+        let enabled = typo.resource_paths.builtin_enabled(resources, key)
+        let item = typo.json.object()
+        item.put("path", key)
+        item.put("enabled", enabled)
+        item.put("metadata", builtin_metadata(if project is .Some(_) { "project" } else { "user" }))
+        builtins.push(move item)
+    }
+    if !builtins.is_empty() {
+        let extensions: Vec<typo.json.Value> = []
+        for x in result.at("extensions").members() { extensions.push(x.to_owned()) }
+        for x in move builtins { extensions.push(x) }
+        result.put("extensions", typo.json.array(move extensions))
+    }
+    result
+}
+
+priv fn resolve_sources(call: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let resources = resources(call)?
+    let sources = strings(call.at("sources"))
+    let r#scope = if call.at("options").at("temporary").as_bool() == .Some(true) {
+        "temporary"
+    } else if call.at("options").at("local").as_bool() == .Some(true) {
+        "project"
+    } else {
+        "user"
+    }
+    let result = typo.json.object()
+    for kind in KINDS {
+        if kind == "extensions" {
+            let entries = typo.package_resources.upstream_sources(resources, kind, sources, r#scope)
+            let array: Vec<typo.json.Value> = []
+            for source in sources {
+                if !source.starts_with("builtin:") { continue }
+                let item = typo.json.object()
+                item.put("path", source.clone())
+                item.put("enabled", true)
+                item.put("metadata", builtin_metadata(r#scope))
+                array.push(move item)
+            }
+            for entry in entries {
+                if entry.source.starts_with("builtin:") { continue }
+                let item = typo.json.object()
+                item.put("path", entry.path.clone())
+                item.put("enabled", entry.enabled)
+                item.put("metadata", package_metadata(entry))
+                array.push(move item)
+            }
+            result.put(kind, typo.json.array(move array))
+        } else {
+            result.put(kind, resolved(kind, resources, .Some((sources.clone(), r#scope.clone()))))
+        }
+    }
+    result
+}
+
+priv fn write_settings(dir: str, settings: typo.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "settings.json"), settings.dump())?
+}
+
+priv fn dispatch(call: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error, std.sys.IoError, std.Malformed } {
+    let cwd = call.at("cwd").as_str()
+    let agent = call.at("agent").as_str()
+    let op = call.at("op").as_str() ?? ""
+    let user = call.at("scope").as_str() ?? "user"
+    if op == "resolve" { return resolve(call)? }
+    if op == "resolveExtensionSources" { return resolve_sources(call)? }
+    if op == "parseSource" { return typo.packages.source.upstream_parse(required(call, "source", "missing source")?)? }
+    if op == "packageIdentity" {
+        let source = required(call, "source", "missing source")?
+        return typo.json.of(typo.packages.source.upstream_identity(required(call, "agent", "missing agent")?, required(call, "cwd", "missing cwd")?, user, source)?)
+    }
+    if op == "npmRoot" {
+        return typo.json.of(typo.packages.source.upstream_npm_root(required(call, "agent", "missing agent")?, required(call, "cwd", "missing cwd")?, user, call.at("temporary").as_bool() ?? false)?)
+    }
+    if op == "npmPath" {
+        return typo.json.of(typo.packages.source.upstream_npm_path(required(call, "agent", "missing agent")?, required(call, "cwd", "missing cwd")?, user, required(call, "name", "missing name")?, call.at("temporary").as_bool() ?? false)?)
+    }
+    if op == "gitPath" {
+        return typo.json.of(typo.packages.source.upstream_git_path(required(call, "agent", "missing agent")?, required(call, "cwd", "missing cwd")?, user, required(call, "host", "missing host")?, required(call, "path", "missing path")?, call.at("ref").as_str())?)
+    }
+    if op == "editSourceSettings" {
+        if cwd is .None { fail typo.Error.new("missing cwd") }
+        if agent is .None { fail typo.Error.new("missing agent") }
+        let cwd = required(call, "cwd", "missing cwd")?
+        let agent = required(call, "agent", "missing agent")?
+        let base = if user == "project" { std.path.join(cwd, ".pi") } else { agent.clone() }
+        write_settings(agent, call.at("userSettings").value())?
+        write_settings(std.path.join(cwd, ".pi"), call.at("projectSettings").value())?
+        let changed = typo.packages.upstream_edit_source_settings(agent, cwd, user, required(call, "source", "missing source")?, call.at("remove").as_bool() ?? false)?
+        let settings = typo.resources.config(base, "settings.json")?
+        let out = typo.json.object()
+        out.put("changed", changed)
+        out.put("settings", move settings)
+        return out
+    }
+    if op == "packageManagerName" { return typo.json.of(typo.packages.transport.upstream_package_manager(call.at("npmCommand").value())?) }
+    if op == "gitDependencyArgs" { return typo.json.array(typo.packages.transport.upstream_git_dependency_args(call.at("npmCommand").value())?) }
+    if op == "listDirectory" { return typo.json.array(read_dir(path(call.at("path"))?)) }
+    if op == "exists" { return typo.json.of(kind_of(path(call.at("path"))?) is .Some(_)) }
+    if op == "readText" { return typo.json.of(std.sys.Fs.read_text(path(call.at("path"))?)?) }
+    fail typo.Error.new("unknown adapter operation: $op")
+}
+
+priv fn failed(move message: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("error", move message)
+    out
+}
+
+priv fn answer(input: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let output: Vec<typo.json.Value> = []
+    for call in input.members() {
+        let item = typo.json.object()
+        try {
+            item.put("ok", dispatch(call)?)
+        } catch {
+            typo.Error { message, .. } => item.put("error", message.clone())
+            std.sys.IoError { kind, path } => item.put("error", typo.rt.io_error(std.sys.IoError { kind, path: path.clone() }).message.clone())
+            std.Malformed { .. } => item.put("error", "stream did not contain valid UTF-8")
+        }
+        output.push(move item)
+    }
+    typo.json.array(move output)
+}
+
+priv fn suite_adapter() needs { typo.Sys } fails { typo.Error, std.sys.IoError, std.Malformed } {
+    let .Some(input_path) = typo.rt.var("PI_UPSTREAM_PM_INPUT") else { return }
+    let input = typo.json.parse(std.sys.Fs.read_text(input_path)?)?
+    let output_path = typo.rt.var("PI_UPSTREAM_PM_OUTPUT")
+    assert output_path is .Some(_)
+    std.sys.write_text(output_path ?? "", answer(input).dump())?
+}
+
+test "upstream_package_suite_adapter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        suite_adapter()?
+    } }
+}
+
+/// One JSON request per input line, one answer per output line.
+/// Rust only `#[ignore]`s this server; here `PI_UPSTREAM_PM_SERVER` starts it.
+priv fn suite_server() needs { typo.Sys } fails { typo.Error } {
+    if typo.rt.var("PI_UPSTREAM_PM_SERVER") is .None { return }
+    let stdin = typo.rt.File { fd: 0 }.reader()
+    loop {
+        let .Ok(next) = try stdin.line() else { break }
+        let .Some(line) = next else { break }
+        if typo.text.trim(line).is_empty() { continue }
+        let value = match try typo.json.parse(line) {
+            .Ok(value) => answer(value)
+            .Err(error) => failed(error.message.clone())
+        }
+        if (try std.sys.Stdio.write_out(std.bytes.of_str("${value.dump()}\n"))).is_err() { break }
+    }
+}
+
+test "upstream_package_suite_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        suite_server()?
+    } }
+}

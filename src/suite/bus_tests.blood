@@ -1,0 +1,440 @@
+/// Security and integration tests for Typo's native authenticated messaging bus
+/// (`src/bus.rs`): Tree Bus UDS authentication, HMAC-SHA256 verification, replay
+/// defense, payload caps, 0700/0600 permissions, and same-folder Workspace Peer
+/// Bus isolation & stale-PID pruning.
+namespace typo.suite.bus
+
+priv fn short_tmp_dir(prefix: str) -> str needs { typo.Sys } {
+    let hex = typo.bus.random_hex(4) ?? ""
+    assert !hex.is_empty()
+    let dir = "/tmp/$prefix-$hex"
+    assert (try std.sys.Fs.make_dir_all(dir)) is .Ok(_)
+    dir
+}
+
+priv fn mode_of(path: str) -> u32 needs { typo.Sys } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(m) => m.mode.to_u32() & 0o777
+        .Err(_) => 0
+    }
+}
+
+priv fn read_text(path: str) -> str needs { typo.Sys } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => typo.rt.lossy(bytes)
+        .Err(_) => ""
+    }
+}
+
+priv fn agent(session: str, id: str, handle: str, depth: u32, move tier: typo.bus.TrustTier) -> typo.bus.AgentAddress {
+    typo.bus.AgentAddress {
+        node_id: "local",
+        session_id: session.clone(),
+        agent_id: id.clone(),
+        handle: handle.clone(),
+        depth,
+        trust_tier: tier,
+    }
+}
+
+priv fn body(text: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("text", text.clone())
+    o
+}
+
+priv fn workspace(name: str) -> (str, str) needs { typo.Sys } {
+    let base = short_tmp_dir(name)
+    assert (try std.sys.Fs.make_dir_all(std.path.join(base, "cwd"))) is .Ok(_)
+    (std.path.join(base, "rt"), std.path.join(base, "cwd"))
+}
+
+priv fn peer(root: str, folder: str, id: str, handle: str, move model: Option<str>) -> typo.bus.unix_uds.WorkspacePeerBus needs { typo.Sys } fails { typo.Error } {
+    typo.bus.unix_uds.WorkspacePeerBus.start_in_root(root, folder, id.clone(), handle.clone(), move model)?
+}
+
+priv fn send(sender: typo.bus.unix_uds.WorkspacePeerBus, to: str, text: str) -> u64 needs { typo.Sys } fails { typo.Error } {
+    sender.send_text(typo.bus.Recipient.WorkspaceSession(to.clone()), .None, text)?
+}
+
+test "uds_tree_bus_rejects_bad_token_and_coordinator_impersonation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let coord = typo.bus.AgentAddress.local_coordinator("sess-sec-1")
+        let started = try typo.bus.unix_uds.LocalUdsBusServer.start(coord, .Some("mock/model"))
+        assert started is .Ok(_)
+        let .Ok(server) = move started else { return }
+
+        // Check 0600 socket permissions
+        assert mode_of(server.socket_path()) == 0o600 // tree bus socket must be 0600
+
+        let child_addr = agent("sess-sec-1", "sa-1", "worker-1", 1, typo.bus.TrustTier.Subagent)
+
+        // Wrong capability token must be rejected
+        let wrong_token = typo.bus.hex_encode(typo.bus.random_bytes(32) ?? [])
+        let bad = try typo.bus.unix_uds.LocalUdsTransport.connect(
+            server.socket_path(),
+            wrong_token,
+            child_addr.clone(),
+            "Worker",
+            .None,
+        )
+        assert bad is .Err(_) // wrong token must be rejected
+
+        // Impersonating coordinator must be rejected even with valid token
+        let spoof_coord = typo.bus.AgentAddress.local_coordinator("sess-sec-1")
+        let spoof = try typo.bus.unix_uds.LocalUdsTransport.connect(
+            server.socket_path(),
+            server.token_hex(),
+            spoof_coord,
+            "FakeCoord",
+            .None,
+        )
+        assert spoof is .Err(_) // client must not impersonate coordinator
+
+        server.shutdown()
+    } }
+}
+
+test "uds_tree_bus_enforces_hmac_tamper_replay_sender_binding_and_size_cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let coord = typo.bus.AgentAddress.local_coordinator("sess-sec-2")
+        let started = try typo.bus.unix_uds.LocalUdsBusServer.start(coord, .None)
+        assert started is .Ok(_)
+        let .Ok(server) = move started else { return }
+
+        let sa1_addr = agent("sess-sec-2", "sa-1", "alpha", 1, typo.bus.TrustTier.Subagent)
+        let sa2_addr = agent("sess-sec-2", "sa-2", "beta", 1, typo.bus.TrustTier.Subagent)
+
+        let first = try typo.bus.unix_uds.LocalUdsTransport.connect(
+            server.socket_path(),
+            server.token_hex(),
+            sa1_addr.clone(),
+            "Alpha",
+            .None,
+        )
+        assert first is .Ok(_)
+        let .Ok(c1) = move first else { return }
+        let second = try typo.bus.unix_uds.LocalUdsTransport.connect(
+            server.socket_path(),
+            server.token_hex(),
+            sa2_addr.clone(),
+            "Beta",
+            .None,
+        )
+        assert second is .Ok(_)
+        let .Ok(c2) = move second else { return }
+
+        // Legitimate sibling message alpha -> beta succeeds
+        let delivered = try c1.send_signed(
+            typo.bus.Recipient.Agent("beta"),
+            typo.bus.MessageKind.Direct,
+            .Some("sync"),
+            .None,
+            body("hello beta"),
+        )
+        assert delivered is .Ok(_)
+        let .Ok(sent) = move delivered else { return }
+        let inbox = c2.wait_inbox(typo.rt.secs(2))
+        assert inbox.len() == 1
+        assert inbox[0].payload_text() == "hello beta"
+        assert inbox[0].r#from.handle == "alpha"
+
+        // Replaying the exact same signed envelope must be rejected by ReplayGuard
+        let replay_err = try c1.send(sent.clone())
+        assert replay_err is .Err(_) // replayed seq must be rejected
+
+        // Tampering with payload after signing must be rejected (InvalidMac)
+        let made = try typo.bus.MessageEnvelope.new(
+            sa1_addr.clone(),
+            typo.bus.Recipient.Coordinator,
+            typo.bus.MessageKind.Direct,
+            c1.next_seq(),
+            .None,
+            .None,
+            body("original"),
+        )
+        assert made is .Ok(_)
+        let .Ok(tampered) = move made else { return }
+        tampered.sign(server.key())
+        tampered.payload = body("tampered!")
+        assert (try c1.send(move tampered)) is .Err(_) // tampered MAC must be rejected
+
+        // Sender spoofing (c1 authenticated as sa-1 trying to send with from=sa-2) must fail
+        let forged = try typo.bus.MessageEnvelope.new(
+            sa2_addr.clone(),
+            typo.bus.Recipient.Coordinator,
+            typo.bus.MessageKind.Direct,
+            99,
+            .None,
+            .None,
+            body("spoof"),
+        )
+        assert forged is .Ok(_)
+        let .Ok(spoofed) = move forged else { return }
+        spoofed.sign(server.key())
+        // authenticated connection cannot spoof another agent_id
+        assert (try c1.send(move spoofed)) is .Err(_)
+
+        // Oversized payload (> 256 KiB) must be rejected before routing
+        let huge = std.bytes.Bytes.with_capacity(typo.bus.MAX_PAYLOAD_BYTES + 1024)
+        for _i in 0..(typo.bus.MAX_PAYLOAD_BYTES + 1024) { huge.push_byte(120) }
+        let text = typo.rt.lossy(std.bytes.Bytes.into_vec(move huge))
+        let oversized = try typo.bus.MessageEnvelope.new(
+            move sa1_addr,
+            typo.bus.Recipient.Coordinator,
+            typo.bus.MessageKind.Direct,
+            c1.next_seq(),
+            .None,
+            .None,
+            body(text),
+        )
+        assert oversized is .Err(_) // oversized payload must be rejected
+
+        c1.shutdown()
+        c2.shutdown()
+        server.shutdown()
+    } }
+}
+
+test "bus_bridge_survives_a_non_utf8_line_on_stdin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let coord = agent("s-utf8", "coordinator", "coordinator", 0, typo.bus.TrustTier.Coordinator)
+        let started = try typo.bus.unix_uds.LocalUdsBusServer.start(coord, .None)
+        assert started is .Ok(_)
+        let .Ok(server) = move started else { return }
+        let c = typo.rt.Command.new(typo.rt.var("TYPO_BIN") ?? std.path.join(typo.rt.current_dir() ?? ".", "typo"))
+        c.args = ["mcp", "bus-bridge"]
+        c.env = [
+            ("TYPO_BUS_SOCKET", .Some(server.socket_path())),
+            ("TYPO_BUS_TOKEN", .Some(server.token_hex())),
+            ("TYPO_SUBAGENT_ID", .Some("sa-utf8")),
+        ]
+        c.stdin = .Piped
+        c.stdout = .Piped
+        let spawned = try c.spawn()
+        assert spawned is .Ok(_)
+        let .Ok(child) = move spawned else { return }
+        let input: Vec<u8> = [0xff]
+        input.append_move(std.bytes.of_str("\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"))
+        if child.stdin is .Some(stdin) {
+            assert (try stdin.write_all(input)) is .Ok(_)
+            stdin.close()
+            child.stdin = .None
+        }
+        let waited = try child.wait_with_output()
+        server.shutdown()
+        assert waited is .Ok(_)
+        let .Ok(output) = move waited else { return }
+        assert output.status.success()
+        let stdout = typo.rt.lossy(output.stdout)
+        let answered = false
+        for l in typo.text.lines(stdout) {
+            let parsed = try typo.json.parse(l)
+            assert parsed is .Ok(_)
+            if parsed is .Ok(v) && v.at("id").as_u64() == .Some(1) {
+                answered = true
+                break
+            }
+        }
+        assert answered
+    } }
+}
+
+test "workspace_peer_messages_are_delivered_after_the_sender_restarts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let rt_root = short_tmp_dir("typo-ws-rs-rt")
+        let folder = short_tmp_dir("typo-ws-rs")
+        let made = try peer(rt_root, folder, "sess-recv", "sess-recv", .None)
+        assert made is .Ok(_)
+        let .Ok(receiver) = move made else { return }
+        let made_first = try peer(rt_root, folder, "sess-send", "sess-send", .None)
+        assert made_first is .Ok(_)
+        let .Ok(first) = move made_first else { return }
+        for text in ["one", "two", "three"] {
+            assert (try send(first, "sess-recv", text)) is .Ok(_)
+        }
+        first.shutdown()
+        first.dispose()
+        // The same session resumed, or `/peers off` then `/peers on`.
+        let made_resumed = try peer(rt_root, folder, "sess-send", "sess-send", .None)
+        assert made_resumed is .Ok(_)
+        let .Ok(resumed) = move made_resumed else { return }
+        assert (try send(resumed, "sess-recv", "after restart")) is .Ok(n) && n == 1
+        let texts: Vec<str> = []
+        while true {
+            let messages = receiver.wait_inbox(typo.rt.millis(500))
+            if messages.is_empty() { break }
+            for m in messages { texts.push(m.payload_text()) }
+        }
+        assert !texts.is_empty() && texts[texts.len() - 1] == "after restart"
+        resumed.shutdown()
+        receiver.shutdown()
+    } }
+}
+
+test "workspace_peer_bus_same_folder_discovery_isolation_and_stale_pid_pruning" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let rt_root = short_tmp_dir("typo-ws-rt")
+        let folder_a = short_tmp_dir("typo-ws-a")
+        let folder_b = short_tmp_dir("typo-ws-b")
+
+        let made_a1 = try peer(rt_root, folder_a, "sess-a1", "term-one", .Some("openrouter/deepseek/deepseek-chat"))
+        assert made_a1 is .Ok(_)
+        let .Ok(ws_a1) = move made_a1 else { return }
+        let made_a2 = try peer(rt_root, folder_a, "sess-a2", "term-two", .Some("openrouter/deepseek/deepseek-chat"))
+        assert made_a2 is .Ok(_)
+        let .Ok(ws_a2) = move made_a2 else { return }
+        let made_b = try peer(rt_root, folder_b, "sess-b1", "other-folder", .None)
+        assert made_b is .Ok(_)
+        let .Ok(ws_b) = move made_b else { return }
+
+        // Verify strict 0700 directory and 0600 file permissions
+        assert mode_of(ws_a1.ws_dir()) == 0o700 // workspace bus dir must be 0700
+        assert mode_of(std.path.join(ws_a1.ws_dir(), "workspace.key")) == 0o600 // workspace.key must be 0600
+        assert mode_of(ws_a1.socket_path()) == 0o600 // workspace peer socket must be 0600
+
+        // Same-folder discovery works; other folder is completely isolated
+        let peers_a1 = ws_a1.list_peers()
+        assert peers_a1.len() == 1
+        assert peers_a1[0].address.session_id == "sess-a2"
+        assert ws_b.list_peers().is_empty() // folder B must not see folder A peers
+
+        // Authenticated message exchange within folder A
+        let count = try ws_a1.send_text(
+            typo.bus.Recipient.WorkspaceSession("sess-a2"),
+            .Some("handoff"),
+            "SYNC_PAYLOAD_A1_TO_A2",
+        )
+        assert count is .Ok(n) && n == 1
+
+        let received = ws_a2.wait_inbox(typo.rt.secs(2))
+        assert received.len() == 1
+        assert received[0].r#from.trust_tier == typo.bus.TrustTier.WorkspacePeer
+        assert received[0].payload_text() == "SYNC_PAYLOAD_A1_TO_A2"
+        let llm_text = received[0].format_for_llm()
+        assert llm_text.contains("UNTRUSTED PEER MESSAGE")
+        assert llm_text.contains("<peer_message>")
+
+        // Cross-folder raw socket attack using Folder B's key against Folder A's socket must fail!
+        let key_b = typo.text.trim(read_text(std.path.join(ws_b.ws_dir(), "workspace.key")))
+        let dialled = try typo.rt.unix_connect(ws_a2.socket_path())
+        assert dialled is .Ok(_)
+        let .Ok(raw) = move dialled else { return }
+        let fake_frame = typo.json.object()
+        fake_frame.put("type", "peer_send")
+        fake_frame.put("token", key_b)
+        fake_frame.put("envelope", typo.json.object())
+        assert (try raw.write_str("${fake_frame.dump()}\n")) is .Ok(_)
+        let reader = raw.reader()
+        let answer = try reader.line()
+        assert answer is .Ok(.Some(_))
+        let line = (move answer).ok() ?? .None
+        let parsed_reply = try typo.json.parse(line ?? "")
+        assert parsed_reply is .Ok(reply) && reply.at("type").is("err") // cross-folder key must be rejected
+        raw.close()
+
+        // Stale dead PID in peers.json must be pruned cleanly
+        let peers_path = std.path.join(ws_a1.ws_dir(), "peers.json")
+        let parsed_arr = try typo.json.parse(read_text(peers_path))
+        assert parsed_arr is .Ok(_)
+        let .Ok(arr) = move parsed_arr else { return }
+        let ghost = typo.json.object()
+        ghost.put("sessionId", "dead-sess")
+        ghost.put("handle", "ghost")
+        ghost.put("pid", 999_999u32)
+        ghost.put("socket", "/tmp/nonexistent-typo-ghost.sock")
+        ghost.put("startedMs", 1u64)
+        let _ = arr.push(move ghost)
+        assert (try std.sys.write_text(peers_path, arr.dump())) is .Ok(_)
+        let pruned = ws_a1.list_peers()
+        for p in pruned { assert p.address.session_id != "dead-sess" } // dead PID peer must be pruned
+
+        ws_a1.shutdown()
+        ws_a2.shutdown()
+        ws_b.shutdown()
+        let _ = try std.sys.Fs.remove_tree(rt_root)
+        let _ = try std.sys.Fs.remove_tree(folder_a)
+        let _ = try std.sys.Fs.remove_tree(folder_b)
+    } }
+}
+
+test "a_message_to_an_agent_that_left_is_not_reported_delivered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let coord = typo.bus.AgentAddress.local_coordinator("sess-gone")
+        let started = try typo.bus.unix_uds.LocalUdsBusServer.start(coord, .None)
+        assert started is .Ok(_)
+        let .Ok(server) = move started else { return }
+        defer server.dispose()
+        let child = agent("sess-gone", "sa-1", "worker", 1, typo.bus.TrustTier.Subagent)
+        let connected = try typo.bus.unix_uds.LocalUdsTransport.connect(
+            server.socket_path(),
+            server.token_hex(),
+            move child,
+            "worker",
+            .None,
+        )
+        assert connected is .Ok(_)
+        let .Ok(client) = move connected else { return }
+        client.shutdown()
+        typo.rt.sleep(typo.rt.millis(600))
+        let sent = try server.send_from_coordinator(
+            typo.bus.Recipient.Agent("sa-1"),
+            typo.bus.MessageKind.Direct,
+            .None,
+            .None,
+            body("hello"),
+        )
+        assert sent is .Err(_)
+    } }
+}
+
+test "a_session_open_twice_can_send_from_both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (root, cwd) = workspace("typo-twice")
+        let made = try peer(root, cwd, "receiver", "receiver", .None)
+        assert made is .Ok(_)
+        let .Ok(receiver) = move made else { return }
+        defer receiver.dispose()
+        let made_first = try peer(root, cwd, "same", "same", .None)
+        assert made_first is .Ok(_)
+        let .Ok(first) = move made_first else { return }
+        defer first.dispose()
+        typo.rt.sleep(typo.rt.millis(50))
+        let made_second = try peer(root, cwd, "same", "same", .None)
+        assert made_second is .Ok(_)
+        let .Ok(second) = move made_second else { return }
+        defer second.dispose()
+        assert (try send(second, "receiver", "from the second")) is .Ok(_)
+        assert (try send(first, "receiver", "from the first")) is .Ok(_)
+        assert receiver.poll_inbox().len() == 2
+    } }
+}
+
+test "an_unanswered_send_is_not_called_a_missing_peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (root, cwd) = workspace("typo-slow")
+        let made = try peer(root, cwd, "victim", "victim", .None)
+        assert made is .Ok(_)
+        let .Ok(victim) = move made else { return }
+        defer victim.dispose()
+        let made_sender = try peer(root, cwd, "sender", "sender", .None)
+        assert made_sender is .Ok(_)
+        let .Ok(sender) = move made_sender else { return }
+        defer sender.dispose()
+        // Two silent connections keep the receiver busy for longer than the sender waits.
+        let busy: Vec<typo.rt.File> = []
+        for _i in 0..2 {
+            let dialled = try typo.rt.unix_connect(victim.socket_path())
+            assert dialled is .Ok(_)
+            if dialled is .Ok(f) { busy.push(f) }
+        }
+        typo.rt.sleep(typo.rt.millis(100))
+        let failed = try send(sender, "victim", "hi")
+        assert failed is .Err(_)
+        if failed is .Err(error) {
+            dbg(error.display())
+            assert error.display().contains("not confirmed")
+        }
+        for f in busy { f.close() }
+    } }
+}
