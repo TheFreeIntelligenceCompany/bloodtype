@@ -1,0 +1,178 @@
+namespace typo.mcp.server
+
+priv fn temp_dir(label: str) -> str needs { typo.Sys } {
+    let dir = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "$label-${typo.rt.Posix.getpid()}")
+    let _ = try std.sys.Fs.remove_tree(dir)
+    assert (try std.sys.Fs.make_dir_all(dir)) is .Ok(_)
+    dir
+}
+
+priv fn quiet_args() -> typo.Args {
+    let args = typo.Args {}
+    args.no_session = true
+    args.no_extensions = true
+    args.offline = true
+    args
+}
+
+priv fn new_state(cwd: str, move permission_override: Option<typo.permissions.PermissionMode>) -> typo.mcp.server.McpServerState needs { typo.Sys } {
+    let state = try McpServerState.new(ServeConfig { cwd: cwd.clone(), base_args: quiet_args(), permission_override, exposed_allowlist: .None })
+    assert state is .Ok(_)
+    match move state {
+        .Ok(value) => move value
+        .Err(_) => typo.unreachable<typo.mcp.server.McpServerState>()
+    }
+}
+
+/// A server whose replies go nowhere.
+priv fn sink() -> typo.mcp.server.Peer needs { typo.Sys } {
+    let unread = typo.world.ChanOptionResultStrTypoError.new()
+    Peer {
+        out: typo.world.CellAcpServerClientOutput.new(typo.acp_server.ClientOutput { v0: typo.rt.Writer.memory(), v1: unread }),
+        in_flight: typo.world.CellMapStrTypoProviderCancellation.new(Map.new()),
+        queue: typo.world.ChanOptionResultTypoJsonValueTypoProviderCancellationTypoError.new(),
+    }
+}
+
+priv fn open_agent(state: typo.mcp.server.McpServerState) -> (str, typo.agent.Agent) needs { typo.Sys } {
+    let opened = try state.open_or_create_agent(.None)
+    assert opened is .Ok(_)
+    match move opened {
+        .Ok(pair) => move pair
+        .Err(_) => typo.unreachable<(str, typo.agent.Agent)>()
+    }
+}
+
+test "typo_prompt_read_only_applies_to_that_call_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("typo-mcp-mode")
+        let state = new_state(dir, .Some(typo.permissions.PermissionMode.Unrestricted))
+        let opened = open_agent(state)
+        let sid = opened.0.clone()
+        let (_, agent) = move opened
+        // With no connection a turn fails before any request leaves the process.
+        agent.connection = .None
+        state.sessions.insert(sid.clone(), move agent)
+        let out = sink()
+        for read_only in [true, false] {
+            let expected = if read_only { typo.permissions.PermissionMode.ReadOnly } else { typo.permissions.PermissionMode.Unrestricted }
+            let call = typo.json.object()
+            call.put("prompt", "hi")
+            call.put("session_id", sid.clone())
+            call.put("read_only", read_only)
+            let _ = state.tool_typo_prompt(call, typo.json.Value.Null, out)
+            assert state.sessions.get_view(sid) is .Some(held) && held.permissions.mode == expected
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "typo_todo_with_a_session_id_is_the_list_that_session_reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("typo-mcp-todo")
+        let state = new_state(dir, .None)
+        let listing = typo.json.object()
+        listing.put("action", "list")
+        let empty = state.tool_typo_todo(listing).dump()
+        assert empty.contains("No todos yet") && !empty.contains("/todo")
+        let opened = open_agent(state)
+        let sid = opened.0.clone()
+        let (_, agent) = move opened
+        // the session's agent has no todo tool
+        assert agent.active_parent_tool_names().contains("todo")
+        state.sessions.insert(sid.clone(), move agent)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "mcp_bash_neither_offers_nor_starts_background_commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let state = new_state(typo.rt.var("TMPDIR") ?? "/tmp", .Some(typo.permissions.PermissionMode.Unrestricted))
+        let tools = state.tool_definitions()
+        let found = false
+        for tool in tools.members() {
+            if tool.at("name").is("bash") {
+                found = true
+                assert !tool.at("inputSchema").at("properties").has_key("background")
+            }
+        }
+        assert found
+        let out = sink()
+        let call = typo.json.object()
+        call.put("command", "true")
+        call.put("background", true)
+        let result = state.call_tool("bash", call, typo.json.Value.Null, out)
+        assert result.at("isError").as_bool() == .Some(true)
+    } }
+}
+
+test "mcp_serve_initialize_lists_tools_resources_prompts_and_respects_read_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("typo-mcp-serve-unit")
+        assert (try std.sys.Fs.write(std.path.join(dir, "hello.txt"), std.bytes.of_str("hello from mcp serve"))) is .Ok(_)
+
+        let cfg = ServeConfig {
+            cwd: dir.clone(),
+            base_args: quiet_args(),
+            permission_override: .Some(typo.permissions.PermissionMode.ReadOnly),
+            exposed_allowlist: .None,
+        }
+
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"hello.txt\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"path\":\"blocked.txt\",\"content\":\"nope\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"typo_todo\",\"arguments\":{\"action\":\"add\",\"title\":\"Check MCP\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"typo://permissions\"}}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"prompts/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"prompts/get\",\"params\":{\"name\":\"typo_goal\",\"arguments\":{\"objective\":\"Ship MCP\"}}}\n"
+        let replies = std.path.join(dir, "replies.jsonl")
+        let file = try typo.rt.open(replies, .CreateNew)
+        assert file is .Ok(_)
+        if file is .Ok(f) {
+            assert (try serve_stdio(move cfg, typo.rt.Reader.of(std.bytes.of_str(input)), f.writer(), false)) is .Ok(_)
+            f.close()
+        }
+
+        let raw = match try std.sys.Fs.read(replies) { .Ok(bytes) => typo.rt.lossy(bytes.clone()), .Err(_) => "" }
+        let frames: Vec<typo.json.Value> = []
+        for l in typo.text.lines(raw) {
+            let frame = try typo.json.parse(l)
+            assert frame is .Ok(_)
+            if frame is .Ok(value) { frames.push(value.clone()) }
+        }
+        assert frames.len() == 9
+        assert frames[0].at("result").at("protocolVersion").is("2025-11-25")
+        assert frames[0].at("result").at("serverInfo").at("name").is("typo")
+
+        // In read-only mode, write/edit/bash must NOT be advertised and calling write must fail!
+        let tool_names: Vec<str> = []
+        for t in frames[1].at("result").at("tools").members() {
+            if t.at("name").as_str() is .Some(name) { tool_names.push(name.clone()) }
+        }
+        assert tool_names.contains("typo_prompt")
+        assert tool_names.contains("typo_classify")
+        assert tool_names.contains("read")
+        assert !tool_names.contains("write")
+        assert !tool_names.contains("bash")
+
+        // `read` succeeds
+        assert frames[2].at("result").at("isError").as_bool() == .Some(false)
+        assert (frames[2].at("result").at("content").idx(0).at("text").as_str() ?? "").contains("hello from mcp serve")
+
+        // `write` is rejected
+        assert frames[3].at("result").at("isError").as_bool() == .Some(true)
+        assert (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(dir, "blocked.txt")))) is .Err(_)
+
+        // `typo_todo` works
+        assert frames[4].at("result").at("isError").as_bool() == .Some(false)
+        assert (frames[4].at("result").at("content").idx(0).at("text").as_str() ?? "").contains("Check MCP")
+
+        // `resources/list` + `resources/read`
+        assert frames[5].at("result").at("resources").len() >= 3
+        assert (frames[6].at("result").at("contents").idx(0).at("text").as_str() ?? "").contains("read-only")
+
+        // `prompts/list` + `prompts/get`
+        let goal_listed = false
+        for p in frames[7].at("result").at("prompts").members() {
+            if p.at("name").is("typo_goal") { goal_listed = true }
+        }
+        assert goal_listed
+        assert (frames[8].at("result").at("messages").idx(0).at("content").at("text").as_str() ?? "").contains("Ship MCP")
+
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}

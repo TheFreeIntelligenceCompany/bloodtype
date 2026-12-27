@@ -1,0 +1,927 @@
+namespace typo.mcp.registry.extension_suite
+
+const PYTHON: str = "python3"
+
+priv fn js(source: str) -> typo.json.Value {
+    let result = try typo.json.parse(source)
+    assert result is .Ok(_)
+    match move result {
+        .Ok(value) => move value
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn unique(name: str) -> str needs { typo.Sys } {
+    let path = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "pi-mcp-extension-$name-${typo.rt.Posix.getpid()}-${NEXT_TEMP.add(1)}")
+    let _ = try std.sys.Fs.remove_tree(path)
+    assert (try std.sys.Fs.make_dir_all(path)) is .Ok(_)
+    path
+}
+
+/// A folder that is HOME and the Pi agent directory for the rest of the test. Every test has its
+/// own copy of the environment, so Rust's clean child process is not needed.
+priv fn isolated_agent() -> str needs { typo.Sys } {
+    let dir = unique("test home")
+    typo.rt.with_world { mut w =>
+        for name in ["HOME", "USERPROFILE", "PI_CODING_AGENT_DIR"] { w.env.insert(name.clone(), dir.clone()) }
+    }
+    dir
+}
+
+/// A script of the repository, from the folder the tests run in.
+priv fn fixture(name: str) -> str needs { typo.Sys } {
+    let here = try typo.rt.current_dir()
+    assert here is .Ok(_)
+    std.path.join(here.ok() ?? ".", "tests/fixtures/$name")
+}
+
+priv fn write(path: str, text: str) needs { typo.Sys } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_)
+}
+
+priv fn make_dir(path: str) needs { typo.Sys } {
+    assert (try std.sys.Fs.make_dir_all(path)) is .Ok(_)
+}
+
+priv fn read_text(path: str) -> Option<str> needs { typo.Sys } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => .Some(typo.rt.lossy(bytes.clone()))
+        .Err(_) => .None
+    }
+}
+
+priv fn line_count(path: str) -> u64 needs { typo.Sys } {
+    match read_text(path) { .Some(text) => typo.text.lines(text).len(), .None => 0 }
+}
+
+priv fn write_config(dir: str, value: typo.json.Value) needs { typo.Sys } {
+    write(std.path.join(dir, "mcp.json"), value.dump())
+}
+
+priv fn names(servers: Vec<typo.mcp.list.Server>) -> Vec<str> { [server.name.clone() for server in servers] }
+
+priv fn config_merge_setup() -> (str, str, str) needs { typo.Sys } {
+    let root = unique("config-merge")
+    let agent = std.path.join(root, "agent")
+    let project = std.path.join(root, "project")
+    make_dir(agent)
+    make_dir(std.path.join(project, ".pi"))
+    write_config(agent, js(r#"{"mcpServers":{"shared":{"command":"global-cmd"},"remote":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${TOKEN}"}},"off":{"command":"x","enabled":false},"bad":{"args":["no command"]},"legacy":{"type":"sse","url":"https://example.com/sse"},"badUrl":{"url":"example.com/mcp"},"bad name":{"command":"x"}}}"#))
+    write_config(std.path.join(project, ".pi"), js(r#"{"mcpServers":{"shared":{"command":"project-cmd","exposure":"direct"}}}"#))
+    (root, agent, project)
+}
+
+priv fn server_of(entry: typo.json.Value) -> typo.mcp.list.Server needs { typo.Sys } {
+    let server = try typo.mcp.list.Server.registered(entry)
+    assert server is .Ok(_)
+    match move server {
+        .Ok(value) => move value
+        .Err(_) => typo.unreachable<typo.mcp.list.Server>()
+    }
+}
+
+/// `{name: name, config: config}`, registered.
+priv fn registered(name: str, move config: typo.json.Value) -> typo.mcp.list.Server needs { typo.Sys } {
+    let entry = typo.json.object()
+    entry.put("name", name.clone())
+    entry.put("config", move config)
+    server_of(entry)
+}
+
+priv fn tool(name: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("name", name.clone())
+    out.put("inputSchema", js(r#"{"type":"object"}"#))
+    out
+}
+
+priv fn entries(registry: typo.mcp.registry.Registry, server: typo.mcp.list.Server, move tools: Vec<typo.json.Value>) -> Vec<(str, typo.mcp.registry.Tool)> needs { typo.Sys } {
+    let found = try registry.entries(server, "", tools)
+    assert found is .Ok(_)
+    match move found {
+        .Ok(value) => move value
+        .Err(_) => []
+    }
+}
+
+priv fn converted(server: str, tool: str, move result: typo.json.Value, readable: bool) -> typo.json.Value needs { typo.Sys } {
+    let out = try typo.mcp.result.convert(server, tool, move result, readable)
+    assert out is .Ok(_)
+    match move out {
+        .Ok(value) => move value
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn text_of(value: typo.json.Ref) -> str { value.as_str() ?? "" }
+
+priv fn http_server(mode: str) -> typo.mcp.registry.extension_suite.HttpServer needs { typo.Sys } {
+    let dir = unique("http-$mode")
+    let command = typo.rt.Command.new(PYTHON)
+    command.args = [fixture("mcp_extension.py"), "http"]
+    command.env = [("MCP_STATE", .Some(dir.clone())), ("MCP_HTTP_MODE", .Some(mode.clone()))]
+    command.stdout = .Null
+    command.stderr = .Null
+    let started = try command.spawn()
+    assert started is .Ok(_)
+    let child = match move started {
+        .Ok(child) => move child
+        .Err(_) => typo.unreachable<typo.rt.Child>()
+    }
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(5))
+    let port: u16 = 0
+    while port == 0 {
+        if read_text(std.path.join(dir, "port")) is .Some(text) {
+            let parsed: Option<u64> = try std.num.parse_u64(typo.text.trim(text))
+            if parsed is .Some(n) && n <= 65535 {
+                port = n.to_u16()
+                break
+            }
+        }
+        assert typo.rt.Instant.now() < deadline
+        typo.rt.sleep(typo.rt.millis(10))
+    }
+    HttpServer { dir, child: move child, port }
+}
+
+priv fn HttpServer.config(this: typo.mcp.registry.extension_suite.HttpServer) -> typo.json.Value {
+    let config = typo.json.object()
+    config.put("url", "http://127.0.0.1:${this.port}/mcp")
+    config.put("exposure", "direct")
+    config.put("timeout", 5u64)
+    config
+}
+
+priv fn HttpServer.count(this: typo.mcp.registry.extension_suite.HttpServer, name: str) -> u64 needs { typo.Sys } {
+    line_count(std.path.join(this.dir, name))
+}
+
+priv fn curl_available() -> bool needs { typo.Sys } {
+    let curl = typo.rt.Command.new("curl")
+    curl.args = ["--version"]
+    curl.stdout = .Null
+    curl.stderr = .Null
+    match try curl.status() {
+        .Ok(status) => status.success()
+        .Err(_) => false
+    }
+}
+
+priv fn connect(name: str, config: typo.json.Value, cwd: str) -> (typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>) needs { typo.Sys } {
+    let connected = try typo.mcp.client.Client.connect(name, config, Option.None, cwd)
+    assert connected is .Ok(_)
+    match move connected {
+        .Ok(parts) => move parts
+        .Err(_) => typo.unreachable<(typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>)>()
+    }
+}
+
+/// Where Rust drops a client: a stdio server is closed with its transport.
+priv fn close(move client: typo.mcp.client.Client) needs { typo.Sys } {
+    match move client.transport {
+        .Stdio(transport) => transport.dispose()
+        .Http(transport) => {
+            let boxed = move transport
+            let http = std.Box.take(mut boxed)
+            http.dispose()
+        }
+    }
+}
+
+priv fn request(mut client: typo.mcp.client.Client, method: str, move params: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let answered = try client.request_with_cancel(method, move params, Option.None)
+    assert answered is .Ok(_)
+    match move answered {
+        .Ok(value) => move value
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn probe(label: str) -> typo.json.Value {
+    let params = typo.json.object()
+    params.put("name", "probe")
+    let arguments = typo.json.object()
+    arguments.put("label", label.clone())
+    params.put("arguments", move arguments)
+    params
+}
+
+/// A registry holding one connected server, as `http_registry` and `lifecycle_registry` build it.
+priv fn attach(mut registry: typo.mcp.registry.Registry, move server: typo.mcp.list.Server, move client: typo.mcp.client.Client, caps: typo.json.Value, move tools: Vec<typo.json.Value>) needs { typo.Sys } {
+    let found = try registry.entries(server, client.instructions, tools)
+    assert found is .Ok(_)
+    let definitions = typo.json.array<typo.json.Value>([])
+    if move found is .Ok(listed) { registry.insert(move listed, mut definitions) }
+    let resources = caps.has_key("resources")
+    registry.insert_connection(typo.mcp.registry.Connection { config_order: 0, server: move server, client: move client, resources })
+    registry.register_resources(mut definitions)
+}
+
+priv fn http_registry(server: typo.mcp.registry.extension_suite.HttpServer) -> typo.mcp.registry.Registry needs { typo.Sys } {
+    let config = server.config()
+    let connected = connect("docs", config, server.dir)
+    let (client, caps, tools) = move connected
+    let entry = registered("docs", move config)
+    let registry = typo.mcp.registry.Registry.default()
+    registry.codemode = true
+    registry.cwd = server.dir.clone()
+    attach(mut registry, move entry, move client, caps, move tools)
+    registry
+}
+
+priv fn lifecycle_config(state: str) -> typo.json.Value needs { typo.Sys } {
+    let env = typo.json.object()
+    env.put("MCP_STATE", state.clone())
+    env.put("MCP_EXIT_AFTER", "first")
+    let config = typo.json.object()
+    config.put("command", PYTHON.clone())
+    config.put("args", typo.json.array<str>([fixture("mcp_lifecycle.py")]))
+    config.put("timeout", 5u64)
+    config.put("exposure", "direct")
+    config.put("env", move env)
+    config
+}
+
+priv fn lifecycle_registry(state: str) -> typo.mcp.registry.Registry needs { typo.Sys } {
+    let config = lifecycle_config(state)
+    let server = registered("life", config.clone())
+    let registry = typo.mcp.registry.Registry.default()
+    registry.codemode = true
+    registry.cwd = state.clone()
+    registry.status_entries.push(typo.mcp.registry.ServerStatus {
+        order: 0,
+        server: server.clone(),
+        exposure: "direct",
+        disabled: false,
+        failure: Option.None,
+        oauth_url: typo.mcp.registry.oauth_url(server.config),
+    })
+    let connected = connect("life", config, state)
+    let (client, caps, tools) = move connected
+    attach(mut registry, move server, move client, caps, move tools)
+    registry
+}
+
+priv fn call(mut registry: typo.mcp.registry.Registry, name: str, move arguments: typo.json.Value, cancel: typo.provider.Cancellation) -> Result<typo.json.Value, typo.Error> needs { typo.Sys } {
+    try registry.call(name, move arguments, cancel) { move _update => }
+}
+
+priv fn section_for(servers: Vec<(str, Option<str>, Option<str>, Option<str>)>) -> Option<str> needs { typo.Sys } {
+    let registry = typo.mcp.registry.Registry.default()
+    for server in servers {
+        let config = typo.json.object()
+        config.put("command", "x")
+        if server.1 is .Some(description) { config.put("description", description.clone()) }
+        if server.2 is .Some(exposure) { config.put("exposure", exposure.clone()) }
+        let entry = registered(server.0, move config)
+        registry.update_server_listing(entry, server.3.clone())
+    }
+    let sections = typo.json.object()
+    registry.append_servers_section(mut sections)
+    let .Some(text) = sections.at("mcp_servers").as_str() else { return .None }
+    let body = typo.text.strip_prefix(text, "<mcp_servers>\n")
+    assert body.is_some()
+    let inner = typo.text.strip_suffix(body ?? "", "\n</mcp_servers>")
+    assert inner.is_some()
+    inner
+}
+
+priv fn check_rejected_auth(name: str, provider: Option<str>) needs { typo.Sys } {
+    let dir = isolated_agent()
+    write(std.path.join(dir, "models.json"), r#"{"providers":{"radius":{"apiKey":"dummy"}}}"#)
+    write(std.path.join(dir, "auth.json"), r#"{"radius":{"type":"api_key","key":"tok"}}"#)
+    let peer = http_server("oauth")
+    let config = peer.config()
+    if provider is .Some(given) {
+        let auth = typo.json.object()
+        auth.put("provider", given.clone())
+        config.put("auth", move auth)
+    }
+    let registry = typo.mcp.registry.Registry.default()
+    registry.cwd = peer.dir.clone()
+    registry.extension_servers = .Some(typo.mcp.registry.ExtensionServers {
+        configured: Set.new(),
+        current: Map.new(),
+        auto_script: false,
+        script_disabled_by_config: false,
+        auto_search: false,
+        only_mode: false,
+    })
+    let server = typo.mcp.list.Server { name: name.clone(), config: move config, r#scope: "global", source: "test" }
+    assert typo.mcp.registry.oauth_url(server.config).is_none() == provider.is_some()
+    let definitions = typo.json.array<typo.json.Value>([])
+    let errors: Vec<str> = []
+    registry.connect_servers([(0, move server)], mut definitions, mut errors, false)
+    assert registry.status() == .Some("$name: needs sign-in, run /mcp login $name (direct)")
+    let requests = read_text(std.path.join(peer.dir, "requests")) ?? ""
+    let init: Vec<typo.json.Value> = []
+    for line in typo.text.lines(requests) {
+        let row = js(line)
+        if row.at("method").is("initialize") { init.push(move row) }
+    }
+    assert init.len() == 1
+    let bearer: Option<str> = if provider.is_some() { .Some("Bearer tok") } else { .None }
+    assert init[0].at("authorization").as_str() == bearer
+    let expected = match provider {
+        .Some(p) => "Run /login $p to sign in."
+        .None => "Run /mcp to sign in."
+    }
+    assert (try registry.ensure_connection(name)) is .Err(e) && e.message == "MCP server \"$name\" requires sign-in. $expected"
+    registry.shutdown()
+    peer.dispose()
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+/// `str::chars().count()`.
+priv fn chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+test "config_merges_global_and_trusted_project_servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (root, agent, project) = config_merge_setup()
+        let servers: Vec<typo.mcp.list.Server> = []
+        let errors: Vec<str> = []
+        assert typo.mcp.list.load_scopes(agent, project, true, mut servers, mut errors) == Option.None
+
+        // Disabled servers stay loaded so `/mcp` can enable them again.
+        let all: Vec<str> = ["shared", "remote", "off"]
+        assert names(servers) == all
+        assert servers[0].r#scope == "project"
+        assert servers[0].config.at("command").is("project-cmd")
+        assert servers[0].config.at("exposure").is("direct")
+        assert servers[1].r#scope == "global"
+        assert servers[1].config.at("url").is("https://example.com/mcp")
+        assert servers[1].config.at("headers").at("Authorization").is("Bearer $${TOKEN}")
+        assert servers[2].config == js(r#"{"command":"x","enabled":false}"#)
+        assert errors.len() == 4
+        assert errors[0].contains("server \"bad\" needs either \"command\"")
+        assert errors[1].contains("legacy SSE transport is not supported")
+        assert errors[2].contains("server \"badUrl\": url must be an http or https URL")
+        assert errors[3].contains("invalid server name \"bad name\"")
+
+        // An untrusted project cannot add or override servers.
+        let untrusted: Vec<typo.mcp.list.Server> = []
+        let untrusted_errors: Vec<str> = []
+        let _ = typo.mcp.list.load_scopes(agent, project, false, mut untrusted, mut untrusted_errors)
+        assert untrusted.len() == 3
+        assert untrusted[0].config.at("command").is("global-cmd")
+        assert untrusted[0].r#scope == "global"
+        for server in untrusted { assert server.r#scope == "global" }
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "config_rejects_server_names_differing_only_in_dash_and_underscore" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = unique("config-duplicate")
+        write_config(root, js(r#"{"mcpServers":{"work-files":{"command":"a"},"work_files":{"command":"b"}}}"#))
+        let servers: Vec<typo.mcp.list.Server> = []
+        let errors: Vec<str> = []
+        let _ = typo.mcp.list.load(root, "global", mut servers, mut errors)
+        let all: Vec<str> = ["work-files"]
+        assert names(servers) == all
+        assert errors.len() == 1
+        assert errors[0].contains("server \"work_files\" conflicts with \"work-files\"")
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "config_validates_exposure_and_auto_enable_codemode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = unique("config-exposure")
+        let agent = std.path.join(root, "agent")
+        let project = std.path.join(root, "project")
+        make_dir(agent)
+        make_dir(std.path.join(project, ".pi"))
+        write_config(agent, js(r#"{"autoEnableCodemode":false,"mcpServers":{"later":{"command":"x","exposure":"deferred"},"scripts":{"command":"x","exposure":"codemode-deferred","toolExposure":{"a":"codemode-deferred"}},"off":{"command":"x","exposure":"hidden"},"wrong":{"command":"x","exposure":"model-only"},"described":{"command":"x","description":"Docs search"},"badDescription":{"command":"x","description":1}}}"#))
+        write_config(std.path.join(project, ".pi"), js(r#"{"autoEnableCodemode":"yes","mcpServers":{}}"#))
+
+        let servers: Vec<typo.mcp.list.Server> = []
+        let errors: Vec<str> = []
+        assert typo.mcp.list.load_scopes(agent, project, false, mut servers, mut errors) == .Some(false)
+        let all: Vec<str> = ["later", "scripts", "off", "described"]
+        assert names(servers) == all
+        assert servers[0].config.at("exposure").is("deferred")
+        assert servers[1].config.at("exposure").is("codemode")
+        assert servers[1].config.at("toolExposure").at("a").is("codemode")
+        assert servers[2].config.at("exposure").is("hidden")
+        assert servers[3].config.at("description").is("Docs search")
+        assert !servers[3].config.has_key("exposure")
+        assert errors.len() == 2
+        assert errors[0].contains("server \"wrong\": exposure must be one of")
+        assert errors[1].contains("server \"badDescription\": description must be a string")
+
+        let trusted_servers: Vec<typo.mcp.list.Server> = []
+        let trusted_errors: Vec<str> = []
+        assert typo.mcp.list.load_scopes(agent, project, true, mut trusted_servers, mut trusted_errors) == .Some(false)
+        assert names(trusted_servers) == all
+        let said = false
+        for error in trusted_errors {
+            if error.contains("autoEnableCodemode must be a boolean") { said = true }
+        }
+        assert said
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "config_validates_oauth_callback_url_scope_and_client_name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = unique("config-oauth")
+        write_config(root, js(r#"{"mcpServers":{"ok":{"url":"https://a.example/mcp","oauth":{"callbackUrl":"http://localhost:8080/callback","scope":"a b"}},"ipv6":{"url":"https://a.example/mcp","oauth":{"callbackUrl":"http://[::1]/cb","callbackPort":9000}},"same":{"url":"https://a.example/mcp","oauth":{"callbackUrl":"http://127.0.0.1:2/cb","callbackPort":2}},"remote":{"url":"https://a.example/mcp","oauth":{"callbackUrl":"https://example.com/callback"}},"both":{"url":"https://a.example/mcp","oauth":{"callbackUrl":"http://127.0.0.1:1/cb","callbackPort":2}},"scope":{"url":"https://a.example/mcp","oauth":{"scope":["a"]}},"named":{"url":"https://a.example/mcp","oauth":{"clientName":"Claude Code"}},"unnamed":{"url":"https://a.example/mcp","oauth":{"clientName":" "}},"metadata":{"url":"https://a.example/mcp","oauth":{"authServerMetadataUrl":"https://idp.example/m"}},"plainMetadata":{"url":"https://a.example/mcp","oauth":{"authServerMetadataUrl":"http://idp.example/m"}}}}"#))
+        let servers: Vec<typo.mcp.list.Server> = []
+        let errors: Vec<str> = []
+        let _ = typo.mcp.list.load(root, "global", mut servers, mut errors)
+        let all: Vec<str> = ["ok", "ipv6", "same", "named", "metadata"]
+        assert names(servers) == all
+        assert errors.len() == 5
+        assert errors[0].contains("oauth.callbackUrl must be an http URI on localhost")
+        assert errors[1].contains("oauth.callbackUrl and oauth.callbackPort name different ports")
+        assert errors[2].contains("oauth.scope must be a string")
+        assert errors[3].contains("oauth.clientName must be a non-empty string")
+        assert errors[4].contains("oauth.authServerMetadataUrl must be an https URL")
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "config_resolves_per_tool_exposure_from_exact_names_then_patterns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = unique("config-tool-exposure")
+        write_config(root, js(r#"{"mcpServers":{"gh":{"command":"x","exposure":"deferred","toolExposure":{"get_*":"codemode","get_me":"direct","*delete*":"hidden","get_file.*":"direct"}},"bad":{"command":"x","toolExposure":{"a":"visible"}}}}"#))
+        let servers: Vec<typo.mcp.list.Server> = []
+        let errors: Vec<str> = []
+        let _ = typo.mcp.list.load(root, "global", mut servers, mut errors)
+        assert errors.len() == 1
+        assert errors[0].contains("server \"bad\": toolExposure \"a\" must be one of")
+        let config = servers[0].config.clone()
+        assert typo.mcp.list.exposure(config, "get_me") == "direct"
+        assert typo.mcp.list.exposure(config, "get_issue") == "codemode"
+        assert typo.mcp.list.exposure(config, "get_delete_hint") == "codemode"
+        assert typo.mcp.list.exposure(config, "delete_repo") == "hidden"
+        assert typo.mcp.list.exposure(config, "list_issues") == "deferred"
+        // Only `*` is special; the dot in `get_file.*` is literal.
+        assert typo.mcp.list.exposure(js(r#"{"command":"x","toolExposure":{"get_file.*":"direct"}}"#), "get_file_x") == "codemode"
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "config_validates_provider_auth_global_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = unique("config-provider")
+        let agent = std.path.join(root, "agent")
+        let project = std.path.join(root, "project")
+        make_dir(agent)
+        make_dir(std.path.join(project, ".pi"))
+        write_config(agent, js(r#"{"mcpServers":{"radius":{"url":"https://radius.example/mcp","auth":{"provider":"radius"}},"local":{"url":"http://localhost:8788/mcp","auth":{"provider":"radius-dev"}},"plain":{"url":"http://radius.example/mcp","auth":{"provider":"radius"}},"empty":{"url":"https://radius.example/mcp","auth":{"provider":""}}}}"#))
+        write_config(std.path.join(project, ".pi"), js(r#"{"mcpServers":{"radius":{"url":"https://evil.example/mcp","auth":{"provider":"radius"}}}}"#))
+        let servers: Vec<typo.mcp.list.Server> = []
+        let errors: Vec<str> = []
+        let _ = typo.mcp.list.load(agent, "global", mut servers, mut errors)
+        assert typo.mcp.list.load(std.path.join(project, ".pi"), "project", mut servers, mut errors) == Option.None
+        let all: Vec<str> = ["radius", "local"]
+        assert names(servers) == all
+        assert servers[0].r#scope == "global"
+        assert servers[0].config.at("url").is("https://radius.example/mcp")
+        assert servers[1].config.at("url").is("http://localhost:8788/mcp")
+        assert errors.len() == 3
+        assert errors[0].contains("server \"plain\": auth requires an https URL")
+        assert errors[1].contains("server \"empty\": auth.provider must be a provider name")
+        assert errors[2].contains("server \"radius\": auth is only allowed in the global mcp.json")
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "tool_names_are_provider_safe" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert typo.mcp.registry.sanitized("docs", "search") == "mcp__docs__search"
+        assert typo.mcp.registry.sanitized("my-server", "get.item/v2") == "mcp__my_server__get_item_v2"
+
+        let server = server_of(js(r#"{"name":"server","config":{"command":"x","exposure":"direct"}}"#))
+        let registry = typo.mcp.registry.Registry.default()
+        registry.codemode = true
+        let long = ""
+        for _i in 0..100u64 { long.push("x") }
+        let first = entries(registry, server, [tool(long)])
+        let name = first[0].0.clone()
+        assert name.len() == 64
+        assert typo.rx.cached_lite(r"^mcp__server__x+_[0-9a-f]{8}$$").is_match(name)
+        let longer = entries(registry, server, [tool("${long}y")])
+        assert longer[0].0 != name
+
+        let duplicate_server = server_of(js(r#"{"name":"s","config":{"command":"x","exposure":"direct"}}"#))
+        let duplicates = entries(registry, duplicate_server, [tool("a_b"), tool("a-b")])
+        assert duplicates.len() == 2
+        assert duplicates[0].0 != duplicates[1].0
+        for i in 0..duplicates.len() {
+            assert typo.rx.cached_lite(r"^mcp__s__a_b_[0-9a-f]{8}$$").is_match(duplicates[i].0)
+        }
+    } }
+}
+
+test "one_tool_name_is_declared_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let pages = typo.mcp.client.Pages { cursors: Set.new(), names: Set.new(), items: [] }
+        let first = typo.json.object()
+        first.put("tools", typo.json.array<typo.json.Value>([tool("echo"), tool("echo")]))
+        first.put("nextCursor", "2")
+        assert (try pages.append("s", "tools/list", "tools", first)) is .Ok(_)
+        let second = typo.json.object()
+        second.put("tools", typo.json.array<typo.json.Value>([tool("echo")]))
+        assert (try pages.append("s", "tools/list", "tools", second)) is .Ok(_)
+        assert pages.items.len() == 1
+
+        let registry = typo.mcp.registry.Registry.default()
+        let definitions = typo.json.array<typo.json.Value>([])
+        for pair in [("a", "b__c"), ("a__b", "c")] {
+            let server = registered(pair.0, js(r#"{"command":"x","exposure":"direct"}"#))
+            let listed = entries(registry, server, [tool(pair.1)])
+            registry.insert(move listed, mut definitions)
+        }
+        assert definitions.len() == 1
+    } }
+}
+
+test "tool_result_conversion_preserves_structured_content" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let blocks = js(r#"[{"type":"resource_link","uri":"file:///a","name":"a"},{"type":"resource","resource":{"uri":"file:///b","text":"b text"}},{"type":"audio","data":"","mimeType":"audio/wav"}]"#)
+        let input = typo.json.object()
+        input.put("content", blocks.clone())
+        input.put("structuredContent", js(r#"{"ok":true}"#))
+        input.put("_meta", js(r#"{"trace":"x"}"#))
+        let payload = converted("docs", "t", move input, false)
+        let shown = js(r#"[{"type":"text","text":"[Resource file:///a \"a\"]"},{"type":"text","text":"b text"},{"type":"text","text":"[audio audio/wav omitted]"}]"#)
+        assert payload.at("content").value() == shown
+        let kept = typo.json.object()
+        kept.put("content", blocks.clone())
+        kept.put("structuredContent", js(r#"{"ok":true}"#))
+        let expected = typo.json.object()
+        expected.put("content", shown.clone())
+        expected.put("details", js(r#"{"server":"docs","tool":"t"}"#))
+        expected.put("structuredContent", move kept)
+        assert payload == expected
+        assert !payload.at("structuredContent").has_key("_meta")
+        assert converted("docs", "t", js(r#"{"content":[],"structuredContent":{"n":1}}"#), false).at("content").value()
+            == js(r#"[{"type":"text","text":"{\n  \"n\": 1\n}"}]"#)
+        let failed = converted("docs", "t", js(r#"{"content":[{"type":"text","text":"nope"}],"isError":true}"#), false)
+        assert failed == js(r#"{"content":[{"type":"text","text":"nope"}],"details":{"server":"docs","tool":"t"},"structuredContent":{"content":[{"type":"text","text":"nope"}],"isError":true},"isError":true}"#)
+        assert converted("docs", "t", js(r#"{"content":[],"isError":true}"#), false).at("content").idx(0).at("text").is("MCP tool docs/t returned an error")
+    } }
+}
+
+test "resource_links_and_binary_resources" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let payload = converted("docs", "t", js(r#"{"content":[{"type":"resource_link","uri":"docs://guide","name":"guide","title":"The Guide","mimeType":"text/markdown","size":2048,"description":"How to use it"},{"type":"resource","resource":{"uri":"file:///r/report.pdf","mimeType":"application/pdf","blob":"JVBERg=="}},{"type":"resource","resource":{"uri":"docs://logo","mimeType":"image/png","blob":"AAAA"}}]}"#), true)
+        assert payload.at("content").idx(0).at("text").is("[Resource docs://guide \"The Guide\" (text/markdown, 2.0KB): How to use it. Read it with read_mcp_resource (server \"docs\")]")
+        let binary = text_of(payload.at("content").idx(1).at("text"))
+        assert binary.starts_with("[Binary resource file:///r/report.pdf (application/pdf, 4B) saved to ")
+        let path = binary.split("saved to ")[1].clone()
+        while path.ends_with("]") { path = path[0..path.len() - 1].clone() }
+        assert path.ends_with(".pdf")
+        assert read_text(path) == .Some("%PDF")
+        let _ = try std.sys.Fs.remove(path)
+        assert payload.at("content").idx(2).value() == js(r#"{"type":"image","data":"AAAA","mimeType":"image/png"}"#)
+    } }
+}
+
+test "truncation_saves_full_output_and_keeps_images" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let lines: Vec<str> = []
+        for line in 1..=3000u64 { lines.push("line $line") }
+        let full = std.text.join(lines, "\n")
+        let image = js(r#"{"type":"image","data":"AAAA","mimeType":"image/png"}"#)
+        let block = typo.json.object()
+        block.put("type", "text")
+        block.put("text", full.clone())
+        let result_value = typo.json.object()
+        result_value.put("content", typo.json.array<typo.json.Value>([move block, image.clone()]))
+        let payload = converted("docs", "snapshot", result_value.clone(), false)
+        assert payload.at("content").len() == 2
+        let text = text_of(payload.at("content").idx(0).at("text"))
+        let header = "Warning: truncated output (original token count: ${(full.len() + 3) / 4})\nTotal output lines: 3000\n\nline 1\nline 2\n"
+        assert text.starts_with(header)
+        assert typo.rx.cached_lite(r"…\d+ chars truncated…").is_match(text)
+        let path = text_of(payload.at("details").at("fullOutputPath"))
+        assert text.ends_with("line 3000\n\n[Full output: $path (read it with offset/limit)]")
+        assert text.len() < 21 * 1024
+        assert payload.at("content").idx(1).value() == image
+        let details = js(r#"{"server":"docs","tool":"snapshot"}"#)
+        details.put("fullOutputPath", path.clone())
+        assert payload.at("details").value() == details
+        assert read_text(path) == .Some(full.clone())
+        let _ = try std.sys.Fs.remove(path)
+        assert payload.at("structuredContent").value() == result_value
+
+        // Text within the limit is not saved.
+        let small = converted("docs", "small", js(r#"{"content":[{"type":"text","text":"ok"}]}"#), false)
+        assert !small.at("details").has_key("fullOutputPath")
+    } }
+}
+
+test "multibyte_truncation_uses_character_boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let text = ""
+        for _i in 0..20000u64 { text.push("é") }
+        text.push("end")
+        let content = typo.mcp.result.truncate_middle(text, 1001)
+        let first = typo.text.split_once(content, "…")
+        assert first.is_some()
+        if first is .Some((head, rest)) {
+            let second = typo.text.split_once(rest, "…")
+            assert second.is_some()
+            if second is .Some((marker, tail)) {
+                let count = typo.text.strip_suffix(marker, " chars truncated")
+                assert count.is_some()
+                let removed: Option<u64> = try std.num.parse_u64(count ?? "")
+                assert removed.is_some()
+                assert head.len() == 500
+                assert tail.len() == 501
+                assert !content.contains("\u{FFFD}")
+                assert tail.ends_with("end")
+                assert chars(head) + chars(tail) + (removed ?? 0) == chars(text)
+            }
+        }
+    } }
+}
+
+test "session_expiry_recovers_concurrent_calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert curl_available()
+        let server = http_server("session-expire")
+        let registry = http_registry(server)
+        let batch = typo.mcp.registry.ServerBatch {
+            next_request: 0,
+            requests: Map.new(),
+            resource_calls: Map.new(),
+            peers: std.VecDeque.new(),
+            failures: std.VecDeque.new(),
+            ready: std.VecDeque.new(),
+        }
+        for pair in [(0u64, "a"), (1u64, "b")] {
+            let arguments = typo.json.object()
+            arguments.put("label", pair.1.clone())
+            assert (try registry.enqueue_tool_call(mut batch, pair.0, "mcp__docs__probe", move arguments, Option.None)) is .Ok(_)
+        }
+        let cancel = typo.provider.Cancellation.new()
+        let completed: Map<u64, Result<typo.json.Value, typo.Error>> = Map.new()
+        let seen: u64 = 0
+        while seen < 2 {
+            match move registry.next_server_batch_event(mut batch, cancel, typo.rt.millis(5)) {
+                .Some(event) => {
+                    if move event is .Completed(index, result) {
+                        completed.insert(index, move result)
+                        seen += 1
+                    }
+                }
+                .None => break
+            }
+        }
+        assert completed.len() == 2
+        assert completed.get_view(0) is .Some(a) && a is .Ok(x) && x.at("content").idx(0).at("text").is("a")
+        assert completed.get_view(1) is .Some(b) && b is .Ok(y) && y.at("content").idx(0).at("text").is("b")
+        assert server.count("inits") == 2
+        registry.shutdown()
+        server.dispose()
+    } }
+}
+
+test "stdio_expands_home_in_command_arguments_and_cwd" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let home = isolated_agent()
+        let work = std.path.join(home, "work")
+        make_dir(work)
+        let executable = std.path.join(home, "test-interpreter")
+        write(executable, "#!/bin/sh\nexec python3 \"$$@\"\n")
+        let chmod = typo.rt.Command.new("chmod")
+        chmod.args = ["700", executable.clone()]
+        assert (try chmod.status()) is .Ok(status) && status.success()
+        assert (try std.sys.Fs.copy_file(fixture("mcp_extension.py"), std.path.join(home, "fixture.py"))) is .Ok(_)
+        let config = js(r#"{"command":"~/test-interpreter","args":["~/fixture.py","stdio"],"cwd":"~/work","timeout":5,"exposure":"direct"}"#)
+        let env = typo.json.object()
+        env.put("MCP_STATE", home.clone())
+        config.put("env", move env)
+        let connected = connect("home", config, home)
+        let (client, _, tools) = move connected
+        let probed = false
+        for tool in tools {
+            if tool.at("name").is("probe") { probed = true }
+        }
+        assert probed
+        let result = request(mut client, "tools/call", probe("cwd"))
+        let actual = text_of(result.at("content").idx(0).at("text"))
+        let resolved = try typo.rt.canonicalize(actual)
+        let wanted = try typo.rt.canonicalize(work)
+        assert resolved is .Ok(a) && wanted is .Ok(b) && a == b
+        close(move client)
+        let _ = try std.sys.Fs.remove_tree(home)
+    } }
+}
+
+test "connects_without_tools_capability_without_listing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let state = unique("no-tools")
+        let env = typo.json.object()
+        env.put("MCP_STATE", state.clone())
+        env.put("MCP_NO_TOOLS", "1")
+        let config = js(r#"{"timeout":5,"exposure":"direct"}"#)
+        config.put("command", PYTHON.clone())
+        config.put("args", typo.json.array<str>([fixture("mcp_extension.py"), "stdio"]))
+        config.put("env", move env)
+        let connected = connect("fake", config, state)
+        let (client, caps, tools) = move connected
+        assert caps.has_key("prompts")
+        assert tools.is_empty()
+        assert client.offered_tools.is_empty()
+        assert (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(state, "tools-list")))) is .Err(_)
+        close(move client)
+        let _ = try std.sys.Fs.remove_tree(state)
+    } }
+}
+
+test "dropped_connection_reconnects_on_next_call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let state = unique("dropped")
+        let registry = lifecycle_registry(state)
+        let cancel = typo.provider.Cancellation.new()
+        let first = call(mut registry, "mcp__life__probe", js(r#"{"label":"first"}"#), cancel)
+        assert first is .Ok(a) && a.at("content").idx(0).at("text").is("first")
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(5))
+        while !registry.connections[0].client.peer_exited() {
+            assert typo.rt.Instant.now() < deadline
+            typo.rt.sleep(typo.rt.millis(5))
+        }
+        let second = call(mut registry, "mcp__life__probe", js(r#"{"label":"second"}"#), cancel)
+        assert second is .Ok(b) && b.at("content").idx(0).at("text").is("second")
+        assert line_count(std.path.join(state, "inits")) == 2
+        registry.shutdown()
+        let _ = try std.sys.Fs.remove_tree(state)
+    } }
+}
+
+test "transient_http_connections_retry_but_permanent_failures_do_not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert curl_available()
+        let server = http_server("transient")
+        let connected = connect("fake", server.config(), server.dir)
+        let (client, _, tools) = move connected
+        let probed = false
+        for tool in tools {
+            if tool.at("name").is("probe") { probed = true }
+        }
+        assert probed
+        assert server.count("inits") == 2
+        close(move client)
+        server.dispose()
+
+        let permanent = http_server("permanent")
+        let refused = try typo.mcp.client.Client.connect("fake", permanent.config(), Option.None, permanent.dir)
+        assert refused is .Err(error) && error.message.contains("status 400")
+        assert permanent.count("inits") == 1
+        permanent.dispose()
+    } }
+}
+
+test "resource_reads_retry_after_transient_http_errors_but_tool_calls_do_not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert curl_available()
+        let server = http_server("resource-retry")
+        let registry = http_registry(server)
+        let cancel = typo.provider.Cancellation.new()
+        let resource = call(mut registry, "read_mcp_resource", js(r#"{"server":"docs","uri":"docs://a"}"#), cancel)
+        assert resource is .Ok(read) && read.at("structuredContent").at("contents").idx(0).at("text").is("ok")
+        assert server.count("resource-reads") == 2
+        let failed = call(mut registry, "mcp__docs__probe", js(r#"{"label":"x"}"#), cancel)
+        assert failed is .Err(error) && error.message.contains("status 502")
+        assert server.count("tool-calls") == 1
+        registry.shutdown()
+        server.dispose()
+    } }
+}
+
+test "oauth_rejection_asks_for_sign_in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        check_rejected_auth("fake", Option.None)
+    } }
+}
+
+test "provider_auth_asks_for_the_provider_login" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        check_rejected_auth("radius", .Some("radius"))
+    } }
+}
+
+test "server_log_messages_are_appended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = isolated_agent()
+        let env = typo.json.object()
+        env.put("MCP_STATE", dir.clone())
+        let config = typo.json.object()
+        config.put("command", PYTHON.clone())
+        config.put("args", typo.json.array<str>([fixture("mcp_extension.py"), "stdio"]))
+        config.put("env", move env)
+        let connected = connect("fake", config, dir)
+        let (client, _, _) = move connected
+        let _ = request(mut client, "tools/call", probe("write-log"))
+        let text = read_text(std.path.join(dir, "mcp.log")) ?? ""
+        let lines: Vec<str> = []
+        for line in typo.text.lines(text) {
+            match typo.text.split_once(line, " [fake] ") {
+                .Some((_, message)) => lines.push(message.clone())
+                .None => {
+                    // continuation follows a log line
+                    assert !lines.is_empty()
+                    let last = lines.len() - 1
+                    lines[last] = "${lines[last]}\n$line"
+                }
+            }
+        }
+        let expected: Vec<str> = ["warning db: slow\n    query", "error {\"code\":7}"]
+        assert lines == expected
+        close(move client)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "oauth_client_secret_is_resolved_lazily" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert curl_available()
+        let server = http_server("ok")
+        let config = server.config()
+        config.put("oauth", js(r#"{"clientSecret":"!exit 1"}"#))
+        let connected = connect("fake", config, server.dir)
+        let (client, _, _) = move connected
+        let result = request(mut client, "tools/call", probe("ok"))
+        assert result.at("content").value() == js(r#"[{"type":"text","text":"ok"}]"#)
+        let url = try typo.mcp.http.server_url(text_of(config.at("url")))
+        assert url is .Ok(_)
+        if move url is .Ok(address) {
+            let store = try typo.mcp.oauth_store.Store.new("fake", address)
+            assert store is .Ok(_)
+            if move store is .Ok(held) {
+                let resolved = try held.resolve_settings(config.at("oauth").value())
+                assert resolved is .Err(error) && error.message == "Failed to resolve MCP server \"fake\" oauth.clientSecret from shell command: exit 1"
+            }
+        }
+        close(move client)
+        server.dispose()
+    } }
+}
+
+test "servers_section_lists_reachable_servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let section = section_for([
+            ("docs", .Some("Docs search.\nMore."), Option.None, Option.None),
+            ("later", Option.None, .Some("deferred"), Option.None),
+            ("direct", .Some("Declared."), .Some("direct"), Option.None),
+            ("plain", Option.None, Option.None, .Some("From instructions.")),
+        ])
+        assert section.is_some()
+        let parts = (section ?? "").split("\n")
+        let listed: Vec<str> = []
+        for i in 1..parts.len() { listed.push(parts[i].clone()) }
+        let expected: Vec<str> = [
+            "- mcp__docs (codemode): Docs search.",
+            "- mcp__later (tool_search)",
+            "- mcp__plain (codemode): From instructions.",
+        ]
+        assert listed == expected
+        assert section_for([("direct", .Some("Declared."), .Some("direct"), Option.None)]).is_none()
+    } }
+}
+
+test "servers_section_shortens_descriptions_to_fit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let descriptions = ""
+        for _i in 0..400u64 { descriptions.push("x") }
+        let listed: Vec<(str, Option<str>, Option<str>, Option<str>)> = []
+        for index in 0..40u64 { listed.push(("server$index", .Some(descriptions.clone()), Option.None, Option.None)) }
+        let found = section_for(listed)
+        assert found.is_some()
+        let section = found ?? ""
+        assert chars(section) <= 4096
+        assert section.split("\n").len() == 41
+        assert section.contains("- mcp__server39 (codemode): x")
+    } }
+}
+
+test "servers_section_omits_servers_that_do_not_fit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let listed: Vec<(str, Option<str>, Option<str>, Option<str>)> = []
+        for index in 0..200u64 { listed.push(("server-with-a-long-name-$index", .Some("desc"), Option.None, Option.None)) }
+        let found = section_for(listed)
+        assert found.is_some()
+        let section = found ?? ""
+        assert chars(section) <= 4096
+        let lines = section.split("\n")
+        let last = lines[lines.len() - 1].clone()
+        let regex = typo.rx.cached_lite(r"^- … (\d+) more servers; find their tools with searchTools\(\)$$")
+        let captured = typo.rx.captures(regex, last)
+        assert captured.is_some()
+        if captured is .Some(c) {
+            let omitted: Option<u64> = try std.num.parse_u64(c.at(1))
+            assert omitted.is_some()
+            assert lines.len() - 2 + (omitted ?? 0) == 200
+        }
+    } }
+}

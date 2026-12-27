@@ -1,5 +1,7 @@
 namespace typo.mcp.stdio
 
+const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024
+
 pub struct StdioTransport {
     child: typo.rt.Child
     /// Lines for the thread that writes to the server's stdin; `None` once closed.
@@ -9,16 +11,271 @@ pub struct StdioTransport {
     closed: bool
 }
 
-pub fn StdioTransport.start(config: typo.json.Value, workspace: str) -> typo.mcp.stdio.StdioTransport needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The threads of one server.
+pub enum Job {
+    /// Keeps the end of what the server writes to stderr.
+    Stderr(typo.rt.File, typo.world.ChanVecU8)
+    /// Frames what the server writes to stdout.
+    Stdout(typo.rt.File, typo.world.ChanResultTypoRtInstantStrTypoError)
+    /// Writes to the server's stdin.
+    Stdin(typo.rt.File, typo.world.ChanStr)
+}
 
-pub fn StdioTransport.has_exited(mut this: typo.mcp.stdio.StdioTransport) -> bool needs { typo.Sys } { typo.todo() }
+pub fn run_job(move job: typo.mcp.stdio.Job) needs { typo.Sys } {
+    match move job {
+        .Stderr(pipe, tail) => keep_stderr(pipe, tail)
+        .Stdout(pipe, messages) => read_messages(pipe, messages)
+        .Stdin(pipe, lines) => write_lines(pipe, lines)
+    }
+}
 
-pub fn StdioTransport.setup_error(mut this: typo.mcp.stdio.StdioTransport, move error: typo.Error) -> typo.Error needs { typo.Sys } { typo.todo() }
+priv fn keep_stderr(pipe: typo.rt.File, send: typo.world.ChanVecU8) needs { typo.Sys } {
+    let max: u64 = 64 * 1024
+    let tail: Vec<u8> = []
+    loop {
+        let .Ok(chunk) = try pipe.read(8192) else { break }
+        if chunk.is_empty() { break }
+        tail.append_move(move chunk)
+        if tail.len() > max { tail = tail[tail.len() - max..].to_vec() }
+        continue()
+    }
+    pipe.close()
+    let _ = send.send(move tail)
+    send.close()
+}
+
+priv fn read_messages(pipe: typo.rt.File, send: typo.world.ChanResultTypoRtInstantStrTypoError) needs { typo.Sys } {
+    let reader = pipe.reader()
+    loop {
+        match try read_frame(mut reader, MAX_MESSAGE_BYTES) {
+            .Ok(.Some(line)) => {
+                if !send.send(.Ok((typo.rt.Instant.now(), line.clone()))) { break }
+            }
+            .Ok(.None) => break
+            .Err(e) => {
+                let _ = send.send(.Err(e.clone()))
+                break
+            }
+        }
+        continue()
+    }
+    pipe.close()
+    send.close()
+}
+
+priv fn write_lines(pipe: typo.rt.File, lines: typo.world.ChanStr) needs { typo.Sys } {
+    while lines.recv() is .Some(line) {
+        if (try pipe.write_str(line)) is .Err(_) { break }
+    }
+    lines.close()
+    pipe.close()
+}
+
+priv fn expand_home(value: str) -> str needs { typo.Sys } {
+    let rest: Option<str> = if value.starts_with("~/") {
+        .Some(value[2..value.len()].clone())
+    } else if value == "~" { .Some("") } else { .None }
+    if rest is .Some(path) && typo.path_input.home_dir() is .Some(home) {
+        return if path.is_empty() { home.clone() } else { std.path.join(home, path) }
+    }
+    value.clone()
+}
+
+/// The next line that is not blank, taking at most `limit` bytes and its newline.
+priv fn read_frame(mut reader: typo.rt.Reader, limit: u64) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let buffer: Vec<u8> = []
+    loop {
+        buffer.clear()
+        let ended = false
+        while !ended && buffer.len() <= limit {
+            if reader.at >= reader.buf.len() {
+                // Reading one byte fills the reader's buffer; it is then given back.
+                match try reader.exact(1) {
+                    .Ok(_) => reader.at -= 1
+                    .Err(e) => {
+                        if e.kind != "UnexpectedEof" { fail e.clone() }
+                        break
+                    }
+                }
+            }
+            let end = std.num.min<u64>(reader.buf.len(), reader.at + (limit + 1 - buffer.len()))
+            let i = reader.at
+            while i < end && reader.buf[i] != '\n' { i += 1 }
+            if i < end {
+                i += 1
+                ended = true
+            }
+            buffer.append_move(reader.buf[reader.at..i].to_vec())
+            reader.at = i
+        }
+        if buffer.is_empty() { return .None }
+        if !ended {
+            let message = if buffer.len() > limit {
+                "MCP stdio message exceeds $limit bytes"
+            } else {
+                "MCP stdio server closed with an incomplete JSON-RPC message"
+            }
+            fail typo.Error.of("InvalidData", message)
+        }
+        let _ = try buffer.pop()
+        let line = typo.rt.lossy(buffer.clone())
+        if !typo.text.trim(line).is_empty() { return .Some(line) }
+        continue()
+    }
+}
+
+/// Where the last `n` characters of `text` start.
+priv fn last_chars(text: str, n: u64) -> u64 {
+    let at = text.len()
+    let left = n
+    while at > 0 && left > 0 {
+        at -= 1
+        if text.byte(at) / 64 != 2 { left -= 1 }
+    }
+    at
+}
+
+/// `Path::is_dir`: links are followed, and any error is false.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat.kind == std.sys.FileKind.Dir
+        .Err(_) => false
+    }
+}
+
+pub fn StdioTransport.start(config: typo.json.Value, workspace: str) -> typo.mcp.stdio.StdioTransport needs { typo.Sys } fails { typo.Error } {
+    let .Some(program) = config.at("command").as_str() else { fail typo.Error.new("Missing stdio command") }
+    let cmd = typo.process_env.command(expand_home(program))
+    cmd.group = true
+    for arg in config.at("args").members() {
+        let .Some(text) = arg.as_str() else { fail typo.Error.new("Invalid stdio argument") }
+        cmd.args.push(expand_home(text))
+    }
+    let dir = match config.at("cwd").as_str() {
+        .Some(cwd) => std.path.join(workspace, expand_home(cwd))
+        .None => workspace.clone()
+    }
+    cmd.cwd = .Some(dir.clone())
+    // Typo's bus token and subagent key are not for MCP servers; `env` below still wins.
+    typo.shell.scrub_internal_env(mut cmd)
+    for (key, v) in config.at("env").entries() {
+        let .Some(spec) = v.as_str() else { fail typo.Error.new("Invalid stdio environment") }
+        cmd.env.push((key.clone(), .Some(typo.connection.resolve_value(spec, typo.json.Value.Null, false)?)))
+    }
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+    let child = match try cmd.spawn() {
+        .Ok(child) => move child
+        .Err(error) => {
+            // A missing folder reports the same error kind as a missing program.
+            if error.kind == "NotFound" && !is_dir(dir) {
+                fail typo.Error.new("could not start: the folder $dir does not exist.")
+            }
+            if error.kind == "NotFound" {
+                fail typo.Error.new("could not start: \"$program\" not found. Install it or give its full path.")
+            }
+            fail error.clone()
+        }
+    }
+    let stderr = child.stderr ?? typo.rt.File { fd: -1 }
+    let stdout = child.stdout ?? typo.rt.File { fd: -1 }
+    let stdin = child.stdin ?? typo.rt.File { fd: -1 }
+    // Each pipe belongs to its thread from here on.
+    child.stderr = .None
+    child.stdout = .None
+    child.stdin = .None
+    let stderr_tail = typo.world.ChanVecU8.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.McpStdio(Job.Stderr(stderr, stderr_tail)))
+    let messages = typo.world.ChanResultTypoRtInstantStrTypoError.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.McpStdio(Job.Stdout(stdout, messages)))
+    // A server that stops reading fills the pipe. Writing on a thread of its own keeps the
+    // caller's time limit and cancel in force, and closing kills the server, which frees it.
+    let input = typo.world.ChanStr.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.McpStdio(Job.Stdin(stdin, input)))
+    StdioTransport { child: move child, input: .Some(input), messages, stderr: stderr_tail, closed: false }
+}
+
+pub fn StdioTransport.has_exited(mut this: typo.mcp.stdio.StdioTransport) -> bool needs { typo.Sys } {
+    (try this.child.try_wait()) is .Ok(.Some(_))
+}
+
+/// The end of what the server wrote to stderr, waiting a moment for it.
+priv fn stderr_text(tail: typo.world.ChanVecU8) -> str needs { typo.Sys } {
+    typo.rt.lossy(match tail.recv_timeout(100_000_000) { .Ok(bytes) => move bytes, .Err(_) => [] })
+}
+
+pub fn StdioTransport.setup_error(mut this: typo.mcp.stdio.StdioTransport, move error: typo.Error) -> typo.Error needs { typo.Sys } {
+    this.close()
+    let log = typo.text.trim(stderr_text(this.stderr))
+    let start = last_chars(log, 2000)
+    if log.is_empty() { error } else { typo.Error.new("${error.message}\n${log[start..log.len()]}") }
+}
 
 /// What a call says when the server stops under it, with the last thing it wrote to stderr.
-pub fn StdioTransport.closed_error(this: typo.mcp.stdio.StdioTransport, server: str) -> typo.Error needs { typo.Sys } { typo.todo() }
+pub fn StdioTransport.closed_error(this: typo.mcp.stdio.StdioTransport, server: str) -> typo.Error needs { typo.Sys } {
+    let log = typo.text.trim(stderr_text(this.stderr))
+    let said = "MCP connection closed: server \"$server\" stopped"
+    let lines = typo.text.lines(log)
+    if !lines.is_empty() {
+        let line = lines[lines.len() - 1].clone()
+        let start = last_chars(line, 500)
+        said.push(": ${line[start..line.len()]}")
+    }
+    typo.Error.new(move said)
+}
 
-pub fn StdioTransport.send(mut this: typo.mcp.stdio.StdioTransport, move msg: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn StdioTransport.send(mut this: typo.mcp.stdio.StdioTransport, move msg: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let line = "${msg.dump()}\n"
+    let sent = match this.input { .Some(input) => input.send(move line), .None => false }
+    if !sent { fail typo.Error.new("MCP server closed stdin") }
+}
 
-pub fn StdioTransport.dispose(mut this: typo.mcp.stdio.StdioTransport) { typo.todo() }
+priv fn wait_for_exit(mut child: typo.rt.Child, grace: typo.rt.Duration) -> bool needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(grace)
+    loop {
+        match try child.try_wait() {
+            .Ok(.Some(_)) => break true
+            .Ok(.None) => {
+                if typo.rt.Instant.now() >= deadline { break false }
+                typo.rt.sleep(typo.rt.millis(5))
+                continue()
+            }
+            .Err(_) => break false
+        }
+    }
+}
 
+priv fn StdioTransport.close(mut this: typo.mcp.stdio.StdioTransport) needs { typo.Sys } {
+    if this.closed { return }
+    this.closed = true
+    // The writer closes stdin once it has written what it was given.
+    if std.mem.replace(mut this.input, Option.None) is .Some(input) { input.close() }
+    let exited = wait_for_exit(mut this.child, typo.rt.millis(500))
+    let group = this.child.pid
+    let _ = typo.rt.kill_group(group, std.os.SIGTERM)
+    // A helper may ignore SIGTERM after the server is gone, so the whole group is waited
+    // for and then killed. An empty group costs no time.
+    let grace = typo.rt.millis(if exited { 500 } else { 2000 })
+    let deadline = typo.rt.Instant.now().plus(grace)
+    loop {
+        let _ = try this.child.try_wait()
+        if !typo.rt.kill_group(group, 0) { break }
+        if typo.rt.Instant.now() >= deadline {
+            let _ = typo.rt.kill_group(group, std.sys.SIGKILL)
+            break
+        }
+        typo.rt.sleep(typo.rt.millis(5))
+        continue()
+    }
+    if !exited {
+        this.child.kill()
+        let _ = try this.child.wait()
+    }
+}
+
+pub fn StdioTransport.dispose(mut this: typo.mcp.stdio.StdioTransport) needs { typo.Sys } {
+    this.close()
+    // Rust drops the receiver with the transport, which ends the reading thread.
+    this.messages.close()
+}
