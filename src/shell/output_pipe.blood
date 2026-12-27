@@ -1,5 +1,16 @@
 namespace typo.shell.output_pipe
 
+priv const POLL_INTERVAL: u64 = 10_000_000
+priv const EXIT_IDLE_GRACE: typo.rt.Duration = typo.rt.Duration { ns: 100_000_000 }
+priv const F_GETFL: i32 = 3
+priv const F_SETFL: i32 = 4
+
+priv fn idle_after_exit(exit: typo.rt.Instant, move last_read: Option<typo.rt.Instant>, now: typo.rt.Instant) -> bool {
+    let read = last_read ?? exit
+    let from = if read.ns > exit.ns { read } else { exit }
+    now.since(from).ns >= EXIT_IDLE_GRACE.ns
+}
+
 pub struct Exit {
     at: typo.world.CellOptionTypoRtInstant
     stopped: typo.rt.Flag
@@ -9,13 +20,31 @@ pub struct OutputDrain {
     v0: typo.shell.output_pipe.Exit
 }
 
-pub fn OutputDrain.reader(this: typo.shell.output_pipe.OutputDrain, move pipe: typo.rt.File) -> typo.shell.output_pipe.DrainingPipe fails { typo.Error } { typo.todo() }
+/// `OutputDrain::default()`.
+pub fn OutputDrain.new() -> typo.shell.output_pipe.OutputDrain needs { typo.rt.Rt } {
+    let at: Option<typo.rt.Instant> = .None
+    OutputDrain { v0: Exit { at: typo.world.CellOptionTypoRtInstant.new(move at), stopped: typo.rt.Flag.new(false) } }
+}
 
-pub fn OutputDrain.exited(this: typo.shell.output_pipe.OutputDrain) needs { typo.Sys } { typo.todo() }
+pub fn OutputDrain.reader(this: typo.shell.output_pipe.OutputDrain, move pipe: typo.rt.File) -> typo.shell.output_pipe.DrainingPipe needs { typo.Sys } fails { typo.Error } {
+    try {
+        let flags = std.os.Libc.fcntl(pipe.fd, F_GETFL, 0)?
+        let _ = std.os.Libc.fcntl(pipe.fd, F_SETFL, flags | std.os.O_NONBLOCK)?
+    } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    DrainingPipe { pipe, exit: Exit { at: this.v0.at, stopped: this.v0.stopped }, last_read: .None }
+}
 
-pub fn OutputDrain.stop(this: typo.shell.output_pipe.OutputDrain) needs { typo.Sys } { typo.todo() }
+pub fn OutputDrain.exited(this: typo.shell.output_pipe.OutputDrain) needs { typo.Sys } {
+    let now = typo.rt.Instant.now()
+    this.v0.at.with { mut at => if at.is_none() { at = .Some(now) } }
+}
 
-pub fn OutputDrain.dispose(mut this: typo.shell.output_pipe.OutputDrain) { typo.todo() }
+pub fn OutputDrain.stop(this: typo.shell.output_pipe.OutputDrain) needs { typo.Sys } {
+    this.exited()
+    this.v0.stopped.store(true)
+}
+
+pub fn OutputDrain.dispose(mut this: typo.shell.output_pipe.OutputDrain) needs { typo.Sys } { this.stop() }
 
 pub struct DrainingPipe {
     pipe: typo.rt.File
@@ -23,5 +52,37 @@ pub struct DrainingPipe {
     last_read: Option<typo.rt.Instant>
 }
 
-pub fn DrainingPipe.read(mut this: typo.shell.output_pipe.DrainingPipe, mut buffer: Vec<u8>) -> u64 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// One attempt that never waits: `None` when the pipe has nothing yet, `Some(0)` at the end.
+pub fn DrainingPipe.try_read(mut this: typo.shell.output_pipe.DrainingPipe, mut buffer: Vec<u8>) -> Option<u64> needs { typo.Sys } fails { typo.Error } {
+    if buffer.is_empty() { return .Some(0) }
+    let exited: Option<typo.rt.Instant> = this.exit.at.with { mut at => at }
+    // Bound cancellation even if an inherited writer survives process-tree cleanup.
+    if this.exit.stopped.load() && exited is .Some(at) && at.elapsed().ns >= EXIT_IDLE_GRACE.ns { return .Some(0) }
+    while true {
+        match try std.os.Libc.read(this.pipe.fd, mut buffer) {
+            .Ok(n) => {
+                if n > 0 { this.last_read = .Some(typo.rt.Instant.now()) }
+                return .Some(n.to_u64())
+            }
+            .Err(e) => if e.code != std.os.EINTR {
+                if e.code != std.os.EAGAIN { fail typo.Error.os(e.code) }
+                if exited is .Some(at) && idle_after_exit(at, this.last_read, typo.rt.Instant.now()) { return .Some(0) }
+                return .None
+            }
+        }
+    }
+    .None
+}
 
+/// Waits for input, or for the poll interval (or `ns`, when shorter).
+pub fn DrainingPipe.wait(this: typo.shell.output_pipe.DrainingPipe, ns: u64) needs { typo.Sys } {
+    let _ = this.pipe.wait_readable(std.num.min<u64>(ns, POLL_INTERVAL))
+}
+
+pub fn DrainingPipe.read(mut this: typo.shell.output_pipe.DrainingPipe, mut buffer: Vec<u8>) -> u64 needs { typo.Sys } fails { typo.Error } {
+    while true {
+        if this.try_read(mut buffer)? is .Some(n) { return n }
+        this.wait(POLL_INTERVAL)
+    }
+    0
+}
