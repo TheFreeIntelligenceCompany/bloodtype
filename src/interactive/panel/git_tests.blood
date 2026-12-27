@@ -1,0 +1,286 @@
+namespace typo.interactive.panel.git
+
+priv fn temp(name: str) -> str needs { typo.Sys } {
+    let base: str = typo.rt.var("TMPDIR") ?? "/tmp"
+    std.path.join(base, "$name-${typo.rt.Posix.getpid()}")
+}
+
+priv fn mkdirs(path: str) needs { typo.Sys } {
+    assert (try std.sys.Fs.make_dir_all(path)) is .Ok(_)
+}
+
+priv fn scratch(name: str) -> str needs { typo.Sys } {
+    let dir = temp("typo-panel-$name")
+    let _ = try std.sys.Fs.remove_tree(dir)
+    mkdirs(dir)
+    dir
+}
+
+priv fn put(path: str, text: str) needs { typo.Sys } {
+    assert (try std.sys.write_text(path, text)) is .Ok(_)
+}
+
+priv fn remove_tree(path: str) needs { typo.Sys } {
+    assert (try std.sys.Fs.remove_tree(path)) is .Ok(_)
+}
+
+priv fn run_git(dir: str, args: Vec<str>) -> typo.rt.Output needs { typo.Sys } fails { typo.Error } {
+    let cmd = typo.rt.Command.new("git")
+    cmd.cwd = .Some(dir.clone())
+    cmd.args.append_cloned(args)
+    cmd.output()?
+}
+
+priv fn git(dir: str, args: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    assert run_git(dir, args)?.status.success()
+}
+
+priv fn git_in(dir: str, args: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    let all: Vec<str> = ["-c", "protocol.file.allow=always", "-c", "user.name=A", "-c", "user.email=a@example.com"]
+    all.append_cloned(args)
+    git(dir, all)?
+}
+
+priv fn staged_count(dir: str) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let n: u64 = 0
+    for f in read_status(dir)?.files {
+        if f.staged() { n += 1 }
+    }
+    n
+}
+
+priv fn text_of(dir: str, id: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let out: Vec<str> = []
+    for l in read_detail(dir, id)? { out.push(l.1.clone()) }
+    std.text.join(out, "\n")
+}
+
+priv fn refusal(dir: str, message: str, staged_only: bool) -> str needs { typo.Sys } {
+    match try commit(dir, message, staged_only) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn executable_hook(dir: str, script: str) -> str needs { typo.Sys } {
+    let hook = std.path.join(dir, ".git/hooks/pre-commit")
+    mkdirs(std.path.join(dir, ".git/hooks"))
+    put(hook, script)
+    provide { std.mem.Arena } {
+        let c = try std.ffi.CStr.from_str(hook)
+        assert c is .Ok(_)
+        if move c is .Ok(path) { assert (try typo.rt.Posix.chmod(path, 493)) is .Ok(_) }
+    }
+    hook
+}
+
+/// A repository with one submodule, `sub`, holding `f.txt`.
+priv fn with_submodule(name: str) -> (str, str) needs { typo.Sys } fails { typo.Error } {
+    let root = scratch(name)
+    let lib = std.path.join(root, "lib")
+    let top = std.path.join(root, "top")
+    for dir in [lib.clone(), top.clone()] {
+        mkdirs(dir)
+        git_in(dir, ["init", "-q", "-b", "main"])?
+        git_in(dir, ["config", "user.name", "A"])?
+        git_in(dir, ["config", "user.email", "a@example.com"])?
+    }
+    put(std.path.join(lib, "f.txt"), "one\n")
+    git_in(lib, ["add", "."])?
+    git_in(lib, ["commit", "-qm", "lib"])?
+    git_in(top, ["submodule", "add", "-q", lib.clone(), "sub"])?
+    git_in(top, ["commit", "-qm", "top"])?
+    (root, top)
+}
+
+priv fn real_repository() needs { typo.Sys } fails { typo.Error } {
+    let dir = temp("typo-panel-git")
+    let _ = try std.sys.Fs.remove_tree(dir)
+    mkdirs(dir)
+    assert (try read_status(dir)) is .Err(e) && explain(e.message) == NO_REPOSITORY
+    git(dir, ["init", "-q", "-b", "main"])?
+    git(dir, ["config", "user.email", "a@example.com"])?
+    git(dir, ["config", "user.name", "A"])?
+    git(dir, ["config", "core.autocrlf", "false"])?
+    put(std.path.join(dir, "one.txt"), "one\n")
+    put(std.path.join(dir, "-odd [no].txt"), "odd\n")
+    // No commit yet: staging, unstaging and committing all work.
+    stage_file(dir, "-odd [no].txt", true)?
+    // a pattern in a name matches only that file
+    assert staged_count(dir)? == 1
+    stage_file(dir, "-odd [no].txt", false)?
+    assert staged_count(dir)? == 0
+    stage_file(dir, "one.txt", true)?
+    let _ = commit(dir, "# first\n\nbody", true)?
+    let s = read_status(dir)?
+    // only the staged file was committed
+    assert s.files.len() == 1 && s.commits[0].1 == "# first"
+    put(std.path.join(dir, "one.txt"), "two\n")
+    let s = read_status(dir)?
+    let lines: Option<(u32, u32)> = .None
+    let found = false
+    for f in s.files {
+        if f.path == "one.txt" {
+            lines = f.lines
+            found = true
+            break
+        }
+    }
+    assert found && lines == Option.Some((1u32, 1u32))
+    assert text_of(dir, "file:one.txt")?.contains("-one\n+two")
+    assert text_of(dir, "file:-odd [no].txt")?.contains("+odd")
+    assert text_of(dir, "commit:${s.commits[0].0}")?.contains("one.txt")
+    // A hook that refuses leaves nothing staged that was not staged before.
+    let hook = executable_hook(dir, "#!/bin/sh\necho too long >&2\nexit 1\n")
+    assert refusal(dir, "no", false).contains("too long")
+    assert staged_count(dir)? == 0
+    assert (try std.sys.Fs.remove(hook)) is .Ok(_)
+    // Nothing staged: everything goes in.
+    let _ = commit(dir, "all", false)?
+    assert read_status(dir)?.files.is_empty()
+    assert (try commit(dir, "nothing", false)) is .Err(_)
+    // Unstaging a rename unstages both halves.
+    git(dir, ["mv", "one.txt", "moved.txt"])?
+    assert read_status(dir)?.files[0].old == Option.Some("one.txt")
+    stage_file(dir, "moved.txt", false)?
+    assert staged_count(dir)? == 0
+    assert (try std.sys.Fs.rename(std.path.join(dir, "moved.txt"), std.path.join(dir, "one.txt"))) is .Ok(_)
+    assert read_status(dir)?.files.is_empty()
+    // An unresolved conflict is never committed.
+    git(dir, ["checkout", "-q", "-b", "side"])?
+    put(std.path.join(dir, "one.txt"), "side\n")
+    let _ = commit(dir, "side", false)?
+    git(dir, ["checkout", "-q", "main"])?
+    put(std.path.join(dir, "one.txt"), "main\n")
+    let _ = commit(dir, "main", false)?
+    let merge = run_git(dir, ["merge", "-q", "side"])?
+    assert !merge.status.success()
+    assert refusal(dir, "merge", false).contains("conflicts")
+    assert read_status(dir)?.files[0].conflict()
+    put(std.path.join(dir, "one.txt"), "both\n")
+    stage_file(dir, "one.txt", true)?
+    let _ = commit(dir, "merge", true)?
+    remove_tree(dir)
+}
+
+priv fn hook_patterns() needs { typo.Sys } fails { typo.Error } {
+    let dir = scratch("hook-glob")
+    git(dir, ["init", "-q"])?
+    git(dir, ["config", "user.email", "a@example.com"])?
+    git(dir, ["config", "user.name", "A"])?
+    let _ = executable_hook(dir, "#!/bin/sh\nif git diff --cached --name-only -- '*.js' | grep -q .; then echo no js >&2; exit 1; fi\n")
+    put(std.path.join(dir, "a.js"), "x\n")
+    git(dir, ["add", "a.js"])?
+    let refused = refusal(dir, "m", true)
+    remove_tree(dir)
+    assert refused.contains("no js")
+}
+
+priv fn submodule_filter() needs { typo.Sys } fails { typo.Error } {
+    let (root, top) = with_submodule("submodule-filter")?
+    let marker = std.path.join(root, "ran")
+    let modules = std.path.join(top, ".git/modules/sub")
+    git_in(std.path.join(top, "sub"), ["config", "filter.evil.clean", "touch '$marker'; cat"])?
+    mkdirs(std.path.join(modules, "info"))
+    put(std.path.join(modules, "info/attributes"), "* filter=evil\n")
+    // Same content with a new time, so git has to read the file again.
+    let earlier = std.sys.Clock.wall().ns - 3600 * 1_000_000_000
+    assert (try std.sys.Fs.set_times(std.path.join(top, "sub/f.txt"), .Omit, .At { value: std.time.Timestamp { ns: earlier } })) is .Ok(_)
+    let _ = read_status(top)?
+    let _ = read_detail(top, "file:sub")?
+    // a submodule's filter ran
+    assert (try std.sys.Fs.exists(marker)) is .Ok(false)
+    remove_tree(root)
+}
+
+priv fn hidden_submodule() needs { typo.Sys } fails { typo.Error } {
+    let (root, top) = with_submodule("submodule-ignore")?
+    git_in(top, ["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"])?
+    git_in(top, ["commit", "-qam", "ignore"])?
+    put(std.path.join(top, "sub/f.txt"), "two\n")
+    git_in(std.path.join(top, "sub"), ["commit", "-qam", "bump"])?
+    git_in(top, ["add", "-f", "sub"])?
+    put(std.path.join(top, "secret.env"), "KEY=1\n")
+    let _ = commit(top, "bump sub", true)?
+    let seen: Vec<(str, u32)> = []
+    for f in read_status(top)?.files { seen.push((f.path.clone(), f.index)) }
+    assert seen.len() == 1 && seen[0].0 == "secret.env" && seen[0].1 == '?'
+    remove_tree(root)
+}
+
+priv fn stale_dialog() needs { typo.Sys } fails { typo.Error } {
+    let dir = scratch("stale-dialog")
+    git_in(dir, ["init", "-q", "-b", "main"])?
+    git_in(dir, ["config", "user.name", "A"])?
+    git_in(dir, ["config", "user.email", "a@example.com"])?
+    put(std.path.join(dir, "one.txt"), "one\n")
+    put(std.path.join(dir, "secret.env"), "KEY=1\n")
+    stage_file(dir, "one.txt", true)?
+    // Something else unstages it while the dialog says "Commit 1 file".
+    stage_file(dir, "one.txt", false)?
+    assert (try commit(dir, "one", true)) is .Err(_)
+    assert read_status(dir)?.commits.is_empty()
+    // And the other way round: "Commit all" must not silently commit a part.
+    stage_file(dir, "one.txt", true)?
+    assert (try commit(dir, "all", false)) is .Err(_)
+    remove_tree(dir)
+}
+
+test "status_text_becomes_files_and_a_plain_branch_line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let s = parse_status("## main...origin/main [ahead 1, behind 2]\u{0}M  a.rs\u{0} M b c.rs\u{0}R  new.rs\u{0}old.rs\u{0}?? dir/\u{0}UU x\u{0}")
+        assert s.branch == "main · 1 to push · 2 to pull"
+        let seen: Vec<(str, bool, bool)> = []
+        for f in s.files { seen.push((f.path.clone(), f.staged(), f.unstaged())) }
+        assert seen == [("a.rs", true, false), ("b c.rs", false, true), ("new.rs", true, false), ("dir/", false, true), ("x", false, true)]
+        assert s.files[4].conflict()
+        assert parse_status("## No commits yet on main\u{0}").branch == "main · no commits yet"
+        assert parse_status("## HEAD (no branch)\u{0}").branch == "not on a branch"
+        assert parse_status("## solo\u{0}").branch == "solo"
+    } }
+}
+
+test "a_patch_loses_its_headers_and_keeps_removed_dashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let patch = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- old\n+++ new"
+        let bare: Vec<str> = []
+        for l in diff_lines(patch, false) { bare.push(l.1.clone()) }
+        assert bare == ["@@ -1 +1 @@", "--- old", "+++ new"]
+        assert diff_lines(patch, true)[1].1 == "x"
+    } }
+}
+
+test "a_real_repository_is_read_staged_and_committed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = try real_repository()
+        assert result is .Ok(_)
+    } }
+}
+
+test "a_commit_hook_keeps_its_own_path_patterns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = try hook_patterns()
+        assert result is .Ok(_)
+    } }
+}
+
+test "looking_never_runs_a_filter_configured_in_a_submodule" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = try submodule_filter()
+        assert result is .Ok(_)
+    } }
+}
+
+test "a_staged_submodule_hidden_from_diff_is_still_the_only_thing_committed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = try hidden_submodule()
+        assert result is .Ok(_)
+    } }
+}
+
+test "a_commit_of_staged_files_never_turns_into_adding_everything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = try stale_dialog()
+        assert result is .Ok(_)
+    } }
+}

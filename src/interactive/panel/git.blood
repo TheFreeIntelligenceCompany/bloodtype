@@ -10,12 +10,16 @@ namespace typo.interactive.panel.git
     lines: Option<(u32, u32)>
 }
 
-pub fn File.conflict(this: typo.interactive.panel.git.File) -> bool { typo.todo() }
+pub fn File.conflict(this: typo.interactive.panel.git.File) -> bool {
+    this.index == 'U' || this.tree == 'U' || (this.index == 'A' && this.tree == 'A') || (this.index == 'D' && this.tree == 'D')
+}
 
-pub fn File.staged(this: typo.interactive.panel.git.File) -> bool { typo.todo() }
+pub fn File.staged(this: typo.interactive.panel.git.File) -> bool {
+    !this.conflict() && this.index != ' ' && this.index != '?'
+}
 
 /// Something is not staged yet.
-pub fn File.unstaged(this: typo.interactive.panel.git.File) -> bool { typo.todo() }
+pub fn File.unstaged(this: typo.interactive.panel.git.File) -> bool { this.conflict() || this.tree != ' ' }
 
 @derive(Eq, Show) pub struct Status {
     branch: str
@@ -53,18 +57,450 @@ pub struct Git {
     state: typo.world.CellInteractivePanelGitState
 }
 
+/// Never let git look inside a submodule: it would use the submodule's own config, whose
+/// filters the read-only runner does not know to blank. A moved submodule still shows.
+priv const SHALLOW: str = "--ignore-submodules=dirty"
+priv const MAX_FILES: u64 = 1000
+priv const MAX_DIFF: u64 = 128 * 1024
+priv const FRESH_NS: u64 = 2_000_000_000
+/// Commit hooks may run a test suite.
+priv const COMMIT_TIMEOUT_SECS: u64 = 900
+
+priv const WORKER: typo.world.CellOptionStrInteractivePanelGitGit = typo.world.INTERACTIVE_PANEL_GIT_WORKER
+
 /// The worker for this folder. It outlives the panel, so a commit whose hooks are
 /// still running reports its result when the panel is opened again.
-pub fn Git.of(cwd: str) -> typo.interactive.panel.git.Git needs { typo.Sys } { typo.todo() }
+pub fn Git.of(cwd: str) -> typo.interactive.panel.git.Git needs { typo.Sys } {
+    WORKER.with { mut worker =>
+        let found: Option<typo.interactive.panel.git.Git> = .None
+        let old: Option<typo.world.ChanInteractivePanelGitJob> = .None
+        if worker is .Some((folder, git)) {
+            if folder == cwd {
+                found = .Some(Git { jobs: git.jobs, state: git.state })
+            } else {
+                old = .Some(git.jobs)
+            }
+        }
+        // It ends when another folder takes its place and the sender is dropped.
+        if old is .Some(jobs) { jobs.close() }
+        match move found {
+            .Some(git) => git
+            .None => {
+                let git = start(cwd)
+                worker = .Some((cwd.clone(), Git { jobs: git.jobs, state: git.state }))
+                git
+            }
+        }
+    }
+}
 
-pub fn Git.state(this: typo.interactive.panel.git.Git) -> typo.interactive.panel.git.State needs { typo.Sys } { typo.todo() }
+priv fn start(cwd: str) -> typo.interactive.panel.git.Git needs { typo.Sys } {
+    let jobs = typo.world.ChanInteractivePanelGitJob.new()
+    let state = typo.world.CellInteractivePanelGitState.new(State {
+        status: Option.None,
+        read_at: Option.None,
+        detail: Option.None,
+        working: Option.None,
+        draft: "",
+        refused: Option.None,
+        pending: 0,
+        notice: Option.None,
+    })
+    let _ = typo.rt.spawn(typo.jobs.Job.PanelGit(cwd.clone(), jobs, state))
+    Git { jobs, state }
+}
 
-pub fn Git.ask(this: typo.interactive.panel.git.Git, move job: typo.interactive.panel.git.Job) needs { typo.Sys } { typo.todo() }
+/// The worker thread.
+pub fn work(cwd: str, jobs: typo.world.ChanInteractivePanelGitJob, state: typo.world.CellInteractivePanelGitState) needs { typo.Sys } {
+    loop {
+        let .Some(job) = jobs.recv() else { break }
+        run(move job, cwd, state)
+        state.with { mut s => s.pending -= 1 }
+    }
+}
+
+pub fn Git.state(this: typo.interactive.panel.git.Git) -> typo.interactive.panel.git.State needs { typo.Sys } { this.state.get() }
+
+pub fn Git.ask(this: typo.interactive.panel.git.Git, move job: typo.interactive.panel.git.Job) needs { typo.Sys } {
+    this.state.with { mut s => s.pending += 1 }
+    if !this.jobs.send(move job) {
+        this.state.with { mut s => s.pending -= 1 }
+    }
+}
+
+priv fn old(at: typo.rt.Instant) -> bool needs { typo.Sys } { at.elapsed().ns > FRESH_NS }
 
 /// Read again what is on screen, if it is old and nothing is running.
-pub fn Git.refresh(this: typo.interactive.panel.git.Git, move selected: Option<str>) needs { typo.Sys } { typo.todo() }
+pub fn Git.refresh(this: typo.interactive.panel.git.Git, move selected: Option<str>) needs { typo.Sys } {
+    let (status, detail) = this.state.with { mut state =>
+        let status = false
+        let detail: Option<str> = .None
+        if state.pending == 0 {
+            status = match state.read_at {
+                .Some(at) => old(at)
+                .None => true
+            }
+            if selected is .Some(id) {
+                let wanted = true
+                if state.detail is .Some((shown, _, at)) { wanted = shown != id || old(at) }
+                if wanted { detail = .Some(id.clone()) }
+            }
+        }
+        (status, detail)
+    }
+    if detail is .Some(id) { this.ask(Job.Detail(id.clone())) }
+    if status { this.ask(Job.Status) }
+}
 
-pub fn Git.detail(this: typo.interactive.panel.git.Git, id: str) -> Vec<(typo.interactive.panel.r#view.Tone, str)> needs { typo.Sys } { typo.todo() }
+pub fn Git.detail(this: typo.interactive.panel.git.Git, id: str) -> Vec<(typo.interactive.panel.r#view.Tone, str)> needs { typo.Sys } {
+    let found: Option<Vec<(typo.interactive.panel.r#view.Tone, str)>> = this.state.with { mut state =>
+        let found: Option<Vec<(typo.interactive.panel.r#view.Tone, str)>> = .None
+        if state.detail is .Some((shown, lines, _)) {
+            if shown == id { found = .Some(lines.clone()) }
+        }
+        found
+    }
+    match move found {
+        .Some(lines) => lines
+        .None => [typo.interactive.panel.r#view.dim("Reading…")]
+    }
+}
+
+priv fn run(move job: typo.interactive.panel.git.Job, cwd: str, state: typo.world.CellInteractivePanelGitState) needs { typo.Sys } {
+    match move job {
+        .Status => {
+            let status: Result<typo.interactive.panel.git.Status, typo.Error> = match try read_status(cwd) {
+                .Ok(s) => .Ok(s.clone())
+                .Err(e) => .Err(typo.Error.new(explain(e.message)))
+            }
+            let now = typo.rt.Instant.now()
+            state.with { mut s =>
+                s.status = .Some(status.clone())
+                s.read_at = .Some(now)
+            }
+        }
+        .Detail(id) => {
+            let lines: Vec<(typo.interactive.panel.r#view.Tone, str)> = match try read_detail(cwd, id) {
+                .Ok(found) => found.clone()
+                .Err(e) => [(typo.interactive.panel.r#view.Tone.Bad, explain(e.message))]
+            }
+            let now = typo.rt.Instant.now()
+            state.with { mut s => s.detail = .Some((id.clone(), lines.clone(), now)) }
+        }
+        .Stage(path, stage) => {
+            let result = try stage_file(cwd, path, stage)
+            state.with { mut s =>
+                s.read_at = .None
+                s.notice = match result {
+                    .Ok(_) => Option.None
+                    .Err(e) => Option.Some((typo.interactive.panel.r#view.Tone.Bad, e.message.clone()))
+                }
+            }
+        }
+        .Commit(message, staged_only) => {
+            let result = try commit(cwd, message, staged_only)
+            state.with { mut s =>
+                s.working = .None
+                s.read_at = .None
+                match result {
+                    .Ok(id) => {
+                        s.draft = ""
+                        s.notice = .Some((typo.interactive.panel.r#view.Tone.Good, "Committed $id."))
+                    }
+                    .Err(e) => {
+                        s.refused = .Some("Not committed: ${e.message}")
+                        s.notice = .Some((typo.interactive.panel.r#view.Tone.Bad, "Not committed. C shows why and keeps your message."))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn stage_file(cwd: str, path: str, stage: bool) needs { typo.Sys } fails { typo.Error } {
+    if stage {
+        let _ = change(cwd, ["add", "--"], [path.clone()], "", typo.rt.secs(COMMIT_TIMEOUT_SECS))?
+        return ()
+    }
+    // A renamed file is two changes; leaving one staged would commit a deletion.
+    let paths: Vec<str> = [path.clone()]
+    for f in read_status(cwd)?.files {
+        if f.path == path {
+            if f.old is .Some(old) { paths.push(old.clone()) }
+            break
+        }
+    }
+    let _ = change(cwd, ["reset", "-q", "--"], paths, "", typo.rt.secs(COMMIT_TIMEOUT_SECS))?
+}
+
+priv fn explain(error: str) -> str {
+    if error.contains("not a git repository") {
+        NO_REPOSITORY
+    } else if error.contains("could not start") {
+        "Git is not installed."
+    } else {
+        typo.text.trim(error)
+    }
+}
 
 pub const NO_REPOSITORY: str = "This folder is not a git repository."
 
+priv fn read_status(cwd: str) -> typo.interactive.panel.git.Status needs { typo.Sys } fails { typo.Error } {
+    let (git, _) = typo.subagent.git_inspect.Git.at_root(cwd)?
+    let text = git.run(["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=normal", SHALLOW], 4 << 20)?
+    let status = parse_status(text)
+    // Before the first commit there is no HEAD to compare with or list.
+    if (try git.run(["diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", SHALLOW], 1 << 20)) is .Ok(counts) {
+        add_counts(mut status.files, counts)
+    }
+    if (try git.run(["log", "--max-count=8", "--format=%h%x1f%s%x1f%cr", "--no-show-signature"], 64 * 1024)) is .Ok(log) {
+        let commits: Vec<(str, str, str)> = []
+        for l in typo.text.lines(log) {
+            if typo.text.split_once(l, "\u{1f}") is .Some((id, rest)) {
+                if typo.text.split_once(rest, "\u{1f}") is .Some((subject, age)) {
+                    commits.push((id.clone(), subject.clone(), age.clone()))
+                }
+            }
+        }
+        status.commits = commits
+    }
+    status
+}
+
+priv fn parse_status(text: str) -> typo.interactive.panel.git.Status {
+    let status = Status { branch: "", files: [], more: 0, commits: [] }
+    let fields = text.split("\u{0}")
+    // `split_terminator`: nothing follows the last NUL.
+    let count = fields.len()
+    if count > 0 && fields[count - 1].is_empty() { count -= 1 }
+    let at: u64 = 0
+    while at < count {
+        let field = fields[at].clone()
+        at += 1
+        if typo.text.strip_prefix(field, "## ") is .Some(branch) {
+            status.branch = branch_text(branch)
+            continue
+        }
+        let chars: Vec<std.text.Char> = []
+        for c in field.chars() {
+            chars.push(c)
+            if chars.len() == 2 { break }
+        }
+        if chars.len() < 2 { continue }
+        let index = chars[0]
+        let tree = chars[1]
+        if field.len() < 3 || !field.is_char_boundary(3) { continue }
+        let path = field[3..field.len()].clone()
+        let old: Option<str> = .None
+        if index == 'R' || index == 'C' || tree == 'R' || tree == 'C' {
+            if at < count {
+                if index == 'R' { old = .Some(fields[at].clone()) }
+                at += 1
+            }
+        }
+        if status.files.len() == MAX_FILES {
+            status.more += 1
+        } else {
+            status.files.push(File { path, old, index, tree, lines: Option.None })
+        }
+    }
+    status
+}
+
+/// `main...origin/main [ahead 1, behind 2]` as `main · 1 to push · 2 to pull`.
+priv fn branch_text(raw: str) -> str {
+    if typo.text.strip_prefix(raw, "No commits yet on ") is .Some(name) {
+        return "${name.split("...")[0]} · no commits yet"
+    }
+    if raw.starts_with("HEAD (no branch)") { return "not on a branch" }
+    let text = raw.split("...")[0].split(" [")[0].clone()
+    for (word, label) in [("ahead ", "to push"), ("behind ", "to pull")] {
+        if typo.text.split_once(raw, " [") is .Some((_, r)) {
+            if typo.text.split_once(r, word.clone()) is .Some((_, rest)) {
+                let zero: u8 = '0'
+                let nine: u8 = '9'
+                let end: u64 = 0
+                while end < rest.len() && rest.byte(end) >= zero && rest.byte(end) <= nine { end += 1 }
+                text.push(" · ${rest[0..end]} $label")
+            }
+        }
+    }
+    text
+}
+
+priv fn parse_u32(text: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = parsed else { return .None }
+    if n > 4294967295 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn add_counts(mut files: Vec<typo.interactive.panel.git.File>, counts: str) {
+    let found: Map<str, (u32, u32)> = Map.new()
+    for row in counts.split("\u{0}") {
+        let .Some((add, rest)) = typo.text.split_once(row, "\t") else { continue }
+        let .Some((del, path)) = typo.text.split_once(rest, "\t") else { continue }
+        let .Some(add) = parse_u32(add) else { continue }
+        let .Some(del) = parse_u32(del) else { continue }
+        found.insert(path.clone(), (add, del))
+    }
+    for i in 0..files.len() {
+        files[i].lines = (try found.get(files[i].path)).ok()
+    }
+}
+
+priv fn read_detail(cwd: str, id: str) -> Vec<(typo.interactive.panel.r#view.Tone, str)> needs { typo.Sys } fails { typo.Error } {
+    let (git, root) = typo.subagent.git_inspect.Git.at_root(cwd)?
+    let text = ""
+    if typo.text.strip_prefix(id, "commit:") is .Some(commit) {
+        let commit = git.commit(commit)?
+        text = git.run(
+            ["show", "--stat", "--patch", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", SHALLOW,
+                "--format=%an, %ad%n%n%B", "--date=format:%Y-%m-%d %H:%M", commit.clone(), "--"],
+            MAX_DIFF + 1,
+        )?
+    } else if typo.text.strip_prefix(id, "untracked:") is .Some(path) {
+        return new_file(std.path.join(root, path))?
+    } else {
+        let path: str = typo.text.strip_prefix(id, "file:") ?? id.clone()
+        let head = (try git.run(["rev-parse", "--verify", "--quiet", "HEAD"], 256)) is .Ok(_)
+        let known = !git.run(["ls-files", "-z", "--", path.clone()], 4096)?.is_empty()
+        if !known && head { known = !git.run(["ls-tree", "-z", "HEAD", "--", path.clone()], 4096)?.is_empty() }
+        if !known { return new_file(std.path.join(root, path))? }
+        let against = if head { "HEAD" } else { "--cached" }
+        text = git.run(["diff", against, "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", SHALLOW, "--", path.clone()], MAX_DIFF + 1)?
+    }
+    let cut = text.len() > MAX_DIFF
+    let lines = diff_lines(text, id.starts_with("commit:"))
+    if cut { lines.push((typo.interactive.panel.r#view.Tone.Warn, "This change is too large to show here in full.")) }
+    if lines.is_empty() { lines.push(typo.interactive.panel.r#view.dim("No difference in content.")) }
+    lines
+}
+
+/// A patch without its machine-readable file headers. `names` keeps the file names.
+priv fn diff_lines(text: str, names: bool) -> Vec<(typo.interactive.panel.r#view.Tone, str)> needs { typo.Sys } {
+    let out: Vec<(typo.interactive.panel.r#view.Tone, str)> = []
+    let header = false
+    for line in typo.text.lines(text) {
+        if typo.text.strip_prefix(line, "diff --git ") is .Some(files) {
+            header = true
+            if names {
+                out.push(typo.interactive.panel.r#view.plain(""))
+                let name: str = match typo.text.rsplit_once(files, " b/") {
+                    .Some(parts) => parts.1.clone()
+                    .None => files.clone()
+                }
+                out.push((typo.interactive.panel.r#view.Tone.Head, name))
+            }
+            continue
+        }
+        header = header && !line.starts_with("@@")
+        if header {
+            let machine = false
+            for p in ["index ", "--- ", "+++ ", "new file mode", "deleted file mode"] {
+                if line.starts_with(p) { machine = true }
+            }
+            if machine { continue }
+        }
+        let tone: typo.interactive.panel.r#view.Tone = if line.starts_with("+") {
+            .Good
+        } else if line.starts_with("-") {
+            .Bad
+        } else if line.starts_with("@") {
+            .Dim
+        } else {
+            .Plain
+        }
+        out.push((tone, line.clone()))
+    }
+    out
+}
+
+/// Git has no diff for a file it does not track yet, so show the file.
+priv fn new_file(path: str) -> Vec<(typo.interactive.panel.r#view.Tone, str)> needs { typo.Sys } fails { typo.Error } {
+    let meta = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { kind, path: at } => fail typo.rt.io_error(std.sys.IoError { kind, path: at }) }
+    if meta.kind == .Dir {
+        let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { kind, path: at } => fail typo.rt.io_error(std.sys.IoError { kind, path: at }) }
+        let names: Vec<str> = []
+        for i in 0..std.num.min(entries.len(), 200) { names.push(entries[i].name.clone()) }
+        names.sort()
+        let lines: Vec<(typo.interactive.panel.r#view.Tone, str)> = [typo.interactive.panel.r#view.plain("New folder:")]
+        for n in names { lines.push((typo.interactive.panel.r#view.Tone.Good, "  $n")) }
+        return lines
+    }
+    if meta.kind != .File { return [typo.interactive.panel.r#view.plain("New link or special file.")] }
+    let file = typo.rt.File.open(path)?
+    defer file.close()
+    let bytes: Vec<u8> = []
+    while bytes.len() < MAX_DIFF {
+        let chunk = file.read(MAX_DIFF - bytes.len())?
+        if chunk.is_empty() { break }
+        bytes.append_cloned(chunk)
+    }
+    if bytes.contains(0u8) { return [typo.interactive.panel.r#view.plain("New binary file, ${meta.len} bytes.")] }
+    let lines: Vec<(typo.interactive.panel.r#view.Tone, str)> = [typo.interactive.panel.r#view.dim("New file")]
+    for l in typo.text.lines(typo.rt.lossy(bytes)) { lines.push((typo.interactive.panel.r#view.Tone.Good, "+$l")) }
+    if meta.len > MAX_DIFF { lines.push((typo.interactive.panel.r#view.Tone.Warn, "This file is too large to show here in full.")) }
+    lines
+}
+
+/// A command that changes the repository, with the user's own hooks and filters.
+priv fn change(cwd: str, args: Vec<str>, paths: Vec<str>, stdin: str, timeout: typo.rt.Duration) -> str needs { typo.Sys } fails { typo.Error } {
+    let (_, root) = typo.subagent.git_inspect.Git.open(cwd)?
+    let cmd = typo.process_env.command("git")
+    cmd.cwd = .Some(root.clone())
+    cmd.args.append_cloned(args)
+    cmd.args.append_cloned(paths)
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        cmd.env.push((key.clone(), Option.None))
+    }
+    // A path is a name, never a pattern, and nothing may ask on the terminal. Only where there
+    // are paths: hooks inherit this, and a commit hook's own `*.js` must stay a pattern.
+    if !paths.is_empty() { cmd.env.push(("GIT_LITERAL_PATHSPECS", Option.Some("1"))) }
+    cmd.env.push(("GIT_TERMINAL_PROMPT", Option.Some("0")))
+    cmd.env.push(("GIT_EDITOR", Option.Some("true")))
+    cmd.group = true
+    let out = match try typo.proc.capture(move cmd, stdin, timeout, 64 * 1024) {
+        .Ok(out) => out
+        .Err(e) => fail typo.Error.new("git ${e.message}")
+    }
+    if out.code != Option.Some(0i32) {
+        let said: str = if typo.text.trim(out.stderr).is_empty() { out.stdout.clone() } else { out.stderr.clone() }
+        let kept: Vec<str> = []
+        for line in typo.text.lines(said) {
+            let l = typo.text.trim(line)
+            if !l.is_empty() && !l.starts_with("hint:") { kept.push(l) }
+            if kept.len() == 3 { break }
+        }
+        let said = std.text.join(kept, " · ")
+        fail typo.Error.new(if said.is_empty() { "git stopped without saying why" } else { said })
+    }
+    out.stdout.clone()
+}
+
+priv const NO_IDENTITY: str = "git needs your name and email. Run both in the chat:\n!git config --global user.name \"Your Name\"\n!git config --global user.email you@example.com"
+
+/// Commit what is staged, or everything when nothing is. `staged_only` is what the dialog
+/// showed; the index may have changed since, and then nothing is committed.
+priv fn commit(cwd: str, message: str, staged_only: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    // Adding everything would mark a conflict as resolved, markers and all.
+    let conflicts = change(cwd, ["diff", "--name-only", "--diff-filter=U"], [], "", typo.rt.secs(30))?
+    if !typo.text.trim(conflicts).is_empty() { fail typo.Error.new("Resolve the conflicts first, then mark each file resolved") }
+    // Fails when something is staged. Settings that hide a submodule from `diff` must not
+    // make a staged one look like nothing.
+    let all = (try change(cwd, ["diff", "--cached", "--quiet", "--ignore-submodules=none"], [], "", typo.rt.secs(60))) is .Ok(_)
+    if all == staged_only { fail typo.Error.new("The staged files changed. Check the list and commit again") }
+    if all {
+        let _ = change(cwd, ["add", "--all"], [], "", typo.rt.secs(COMMIT_TIMEOUT_SECS))?
+    }
+    if (try change(cwd, ["commit", "--quiet", "--file=-"], [], message, typo.rt.secs(COMMIT_TIMEOUT_SECS))) is .Err(e) {
+        if all {
+            // Nothing was staged before, so leave nothing staged.
+            // With a path, git keeps an unfinished merge.
+            let _ = try change(cwd, ["reset", "-q", "--"], ["."], "", typo.rt.secs(COMMIT_TIMEOUT_SECS))
+        }
+        if e.message.contains("tell me who you are") { fail typo.Error.new(NO_IDENTITY.clone()) }
+        fail e.clone()
+    }
+    typo.text.trim(change(cwd, ["rev-parse", "--short", "HEAD"], [], "", typo.rt.secs(30))?)
+}
