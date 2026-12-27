@@ -1,0 +1,663 @@
+namespace typo.crates.socket
+
+// Expected values come from tungstenite 0.29.0, http 1.x and rustls 0.23.46 run on the same input.
+
+/// A test server. argv: mode, then `plain`, `tls` or `proxy` (TLS inside TLS after a CONNECT).
+priv const SERVER: str = r#"
+import base64, hashlib, socket, ssl, sys, time
+
+mode, wrap = sys.argv[1], sys.argv[2]
+ROOT = 'tests/fixtures/websocket/'
+
+def pem(kind, name):
+    body = base64.encodebytes(open(ROOT + name, 'rb').read()).decode()
+    return '-----BEGIN %s-----\n%s-----END %s-----\n' % (kind, body, kind)
+
+def context():
+    import tempfile
+    f = tempfile.NamedTemporaryFile('w', delete=False)
+    f.write(pem('CERTIFICATE', 'server.der') + pem('PRIVATE KEY', 'test-key.der'))
+    f.close()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f.name)
+    import os
+    os.unlink(f.name)
+    return ctx
+
+class Raw:
+    def __init__(self, s): self.s = s
+    def recv(self): return self.s.recv(65536)
+    def send(self, b): self.s.sendall(b)
+
+class Tls:
+    def __init__(self, below, ctx):
+        self.below = below
+        self.inp, self.out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.obj = ctx.wrap_bio(self.inp, self.out, server_side=True)
+        self.run(self.obj.do_handshake)
+    def push(self):
+        b = self.out.read()
+        if b: self.below.send(b)
+    def run(self, f):
+        while True:
+            try:
+                r = f()
+                self.push()
+                return r
+            except ssl.SSLWantReadError:
+                self.push()
+                b = self.below.recv()
+                if not b: raise EOFError()
+                self.inp.write(b)
+            except ssl.SSLError:
+                self.push()
+                raise
+    def recv(self): return self.run(lambda: self.obj.read(65536))
+    def send(self, b): self.run(lambda: self.obj.write(b))
+
+buf = b''
+def need(io, n):
+    global buf
+    while len(buf) < n:
+        b = io.recv()
+        if not b: raise EOFError()
+        buf += b
+
+def head(io):
+    global buf
+    while b'\r\n\r\n' not in buf:
+        need(io, len(buf) + 1)
+    h, buf = buf.split(b'\r\n\r\n', 1)
+    return h.decode()
+
+def read_frame(io):
+    global buf
+    need(io, 2)
+    first, n = buf[0], buf[1] & 127
+    assert buf[1] & 128
+    at = 2
+    if n == 126:
+        need(io, 4); n = int.from_bytes(buf[2:4], 'big'); at = 4
+    elif n == 127:
+        need(io, 10); n = int.from_bytes(buf[2:10], 'big'); at = 10
+    need(io, at + 4 + n)
+    mask = buf[at:at+4]; at += 4
+    body = bytes(x ^ mask[i & 3] for i, x in enumerate(buf[at:at+n]))
+    buf = buf[at+n:]
+    return first, body
+
+def frame(first, body):
+    n = len(body)
+    if n < 126: h = bytes([first, n])
+    elif n < 65536: h = bytes([first, 126]) + n.to_bytes(2, 'big')
+    else: h = bytes([first, 127]) + n.to_bytes(8, 'big')
+    return h + body
+
+def show(f): print('%02x %d %s' % (f[0], len(f[1]), f[1][:32].hex()))
+
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen(1)
+print(listener.getsockname()[1], flush=True)
+listener.settimeout(20)
+conn, _ = listener.accept()
+conn.settimeout(20)
+try:
+    io = Raw(conn)
+    if wrap == 'tls':
+        io = Tls(io, context())
+    elif wrap == 'proxy':
+        io = Tls(io, context())
+        print(repr(head(io)))
+        io.send(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+        buf = b''
+        io = Tls(io, context())
+    if mode == 'stall':
+        time.sleep(1.5)
+        sys.exit()
+    lines = head(io).split('\r\n')
+    print(lines[0])
+    print(lines[1])
+    key = [l for l in lines if l.startswith('Sec-WebSocket-Key: ')][0].split(': ')[1]
+    accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+    if mode == 'refuse':
+        io.send(b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n')
+        sys.exit()
+    if mode == 'wrong-key':
+        accept = 'nope'
+    reply = ('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n' % accept).encode()
+    # The first frame travels with the response, so it is read from what follows the headers.
+    io.send(reply + frame(0x89, b'hi'))
+    if mode == 'wrong-key':
+        sys.exit()
+    show(read_frame(io))
+    if mode == 'silent':
+        time.sleep(1.5)
+        sys.exit()
+    if mode == 'cut':
+        sys.exit()
+    show(read_frame(io))
+    io.send(frame(0x01, b'Hel') + frame(0x89, b'mid') + frame(0x80, b'lo'))
+    show(read_frame(io))
+    big = bytes(range(256)) * 1200
+    io.send(frame(0x02, big[:200000]) + frame(0x00, big[200000:200001]) + frame(0x80, big[200001:]))
+    f = read_frame(io)
+    print('%02x %d %s' % (f[0], len(f[1]), f[1] == big))
+    io.send(frame(0x88, b'\x03\xf3going away'))
+    show(read_frame(io))
+except (EOFError, ssl.SSLError, OSError) as e:
+    print('server:', type(e).__name__)
+"#
+
+priv struct Server {
+    child: typo.rt.Child
+    out: typo.rt.Reader
+    port: u16
+}
+
+priv fn serve(mode: str, wrap: str) -> typo.crates.socket.Server needs { typo.Sys } fails { typo.Error } {
+    let python = if std.sys.Fs.exists("/opt/homebrew/bin/python3") ?? false { "/opt/homebrew/bin/python3" } else { "python3" }
+    let command = typo.rt.Command.new(python)
+    command.args = ["-c", SERVER.clone(), mode.clone(), wrap.clone()]
+    command.stdout = .Piped
+    let child = command.spawn()?
+    let pipe = child.stdout ?? typo.rt.File { fd: -1 }
+    let out = pipe.reader()
+    let line = out.line()? ?? ""
+    let number: Option<u64> = try std.num.parse_u64(line.trim())
+    let port = match number {
+        .Some(n) => n.to_u16()
+        .None => fail typo.Error.new("no port: $line")
+    }
+    Server { child, out, port }
+}
+
+/// Everything the server printed after its port, once it has ended.
+priv fn finish(mut server: typo.crates.socket.Server) -> str needs { typo.Sys } {
+    let said = typo.rt.lossy(server.out.rest() ?? [])
+    let _ = try server.child.wait()
+    said
+}
+
+priv fn roots() -> typo.crates.socket.Trust needs { typo.Sys } {
+    let der = std.sys.Fs.read("tests/fixtures/websocket/root.der") ?? []
+    let pem = "-----BEGIN CERTIFICATE-----\n${std.enc.base64_str(der, .Standard)}\n-----END CERTIFICATE-----\n"
+    typo.crates.socket.Trust.Pem(std.bytes.of_str(pem))
+}
+
+priv fn after(ms: u64) -> Option<typo.rt.Instant> needs { typo.Sys } { .Some(typo.rt.Instant.now().plus(typo.rt.millis(ms))) }
+
+priv fn dialled(port: u16) -> typo.crates.socket.Conn needs { typo.Sys } fails { typo.Error } {
+    typo.crates.socket.Conn.connect("127.0.0.1", port, after(15_000), typo.crates.socket.Cancel.Never, false)?
+}
+
+priv fn opened(move conn: typo.crates.socket.Conn, url: str) -> typo.crates.socket.WebSocket needs { typo.Sys } fails { typo.crates.socket.WsError } {
+    let request = try typo.crates.socket.Request.new(url)
+    match move request {
+        .Err(e) => {
+            conn.dispose()
+            fail e
+        }
+        .Ok(r) => typo.crates.socket.WebSocket.client(move conn, r, typo.crates.socket.Config {})?
+    }
+}
+
+priv fn line(r: Result<typo.crates.socket.Message, typo.crates.socket.WsError>) -> str {
+    match r {
+        .Err(e) => "ERR ${e.display()}"
+        .Ok(.Text(t)) => "Text ${std.enc.hex_str(std.bytes.of_str(t))}"
+        .Ok(.Binary(b)) => "Binary ${std.enc.hex_str(b)}"
+        .Ok(.Ping(b)) => "Ping ${std.enc.hex_str(b)}"
+        .Ok(.Pong(b)) => "Pong ${std.enc.hex_str(b)}"
+        .Ok(.Close(.None)) => "Close none"
+        .Ok(.Close(.Some(f))) => "Close ${f.code} ${std.enc.hex_str(std.bytes.of_str(f.reason))}"
+    }
+}
+
+/// One full conversation: handshake, ping, fragments around a ping, a large fragmented message and
+/// a close with a reason.
+priv fn converse(mut ws: typo.crates.socket.WebSocket) needs { typo.Sys } {
+    ws.conn.set_operation(after(15_000), typo.crates.socket.Cancel.Never)
+    assert line(try ws.read()) == "Ping 6869"
+    assert (try ws.send(typo.crates.socket.Message.Text("client"))) is .Ok(_)
+    assert line(try ws.read()) == "Ping 6d6964"
+    assert line(try ws.read()) == "Text 48656c6c6f"
+    let message = try ws.read()
+    assert message is .Ok(.Binary(b)) && b.len() == 307200 && b[0] == 0 && b[255] == 255 && b[307199] == 255
+    if message is .Ok(.Binary(b)) { assert (try ws.send(typo.crates.socket.Message.Binary(b.clone()))) is .Ok(_) }
+    assert line(try ws.read()) == "Close 1011 676f696e672061776179"
+    assert !ws.can_read() && !ws.can_write()
+    assert (try ws.send(typo.crates.socket.Message.Text("late"))) is .Err(x) && x.display() == "WebSocket protocol error: Sending after closing is not allowed"
+    assert (try ws.flush()) is .Ok(_)
+}
+
+priv const CONVERSATION: str = "81 6 636c69656e74\n8a 2 6869\n8a 3 6d6964\n82 307200 True\n88 12 03f3676f696e672061776179\n"
+
+test "a plain connection talks to a real server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = try serve("talk", "plain")
+        assert server is .Ok(_)
+        if move server is .Ok(s) {
+            let conn = try dialled(s.port)
+            assert conn is .Ok(_)
+            if move conn is .Ok(c) {
+                let url = "ws://127.0.0.1:${s.port}/stream?session=test"
+                let ws = try opened(move c, url)
+                assert ws is .Ok(_)
+                if move ws is .Ok(w) {
+                    converse(mut w)
+                    w.dispose()
+                }
+                assert finish(mut s) == "GET /stream?session=test HTTP/1.1\nHost: 127.0.0.1:${url.split(":")[2].split("/")[0]}\n$CONVERSATION"
+            }
+        }
+    } }
+}
+
+test "a TLS connection talks to a real server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = try serve("talk", "tls")
+        assert server is .Ok(_)
+        if move server is .Ok(s) {
+            let conn = try dialled(s.port)
+            assert conn is .Ok(_)
+            if move conn is .Ok(c) {
+                assert (try c.secure("ws.fixture.test", roots())) is .Ok(_)
+                let ws = try opened(move c, "wss://ws.fixture.test/stream")
+                assert ws is .Ok(_)
+                if move ws is .Ok(w) {
+                    converse(mut w)
+                    w.dispose()
+                }
+                assert finish(mut s) == "GET /stream HTTP/1.1\nHost: ws.fixture.test\n$CONVERSATION"
+            }
+        }
+    } }
+}
+
+test "a tunnel runs TLS to the server inside TLS to the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = try serve("talk", "proxy")
+        assert server is .Ok(_)
+        if move server is .Ok(s) {
+            let conn = try dialled(s.port)
+            assert conn is .Ok(_)
+            if move conn is .Ok(c) {
+                assert (try c.secure("ws.fixture.test", roots())) is .Ok(_)
+                let request = std.bytes.of_str("CONNECT ws.fixture.test:443 HTTP/1.1\r\nHost: ws.fixture.test:443\r\n\r\n")
+                assert (try c.write_all(request.view_of())) is .Ok(_)
+                let reply: Vec<u8> = []
+                while !typo.rt.lossy(reply).ends_with("\r\n\r\n") && reply.len() < 200 {
+                    match try c.read_exact(1) {
+                        .Ok(b) => reply.append_move(move b)
+                        .Err(e) => { assert e.message == "" }
+                    }
+                }
+                assert typo.rt.lossy(reply) == "HTTP/1.1 200 Connection Established\r\n\r\n"
+                assert (try c.secure("ws.fixture.test", roots())) is .Ok(_)
+                let ws = try opened(move c, "wss://ws.fixture.test/stream")
+                assert ws is .Ok(_)
+                if move ws is .Ok(w) {
+                    converse(mut w)
+                    w.dispose()
+                }
+                assert finish(mut s) == "'CONNECT ws.fixture.test:443 HTTP/1.1\\r\\nHost: ws.fixture.test:443'\nGET /stream HTTP/1.1\nHost: ws.fixture.test\n$CONVERSATION"
+            }
+        }
+    } }
+}
+
+/// The handshake error against a server in `mode`.
+priv fn refusal(mode: str, wrap: str, name: str, trusted: bool, timeout_ms: u64) -> str needs { typo.Sys } {
+    let server = try serve(mode, wrap)
+    if move server is .Ok(s) {
+        let said = ""
+        let conn = try dialled(s.port)
+        if move conn is .Ok(c) {
+            let trust = if trusted { roots() } else { typo.crates.socket.Trust.System }
+            if wrap == "tls" { let _ = try c.secure(name, trust) }
+            if timeout_ms > 0 { c.read_timeout = .Some(typo.rt.millis(timeout_ms)) }
+            match move try opened(move c, "ws://h.test/x") {
+                .Ok(w) => {
+                    said = "opened"
+                    w.dispose()
+                }
+                .Err(e) => said = e.display()
+            }
+        }
+        let _ = finish(mut s)
+        return said
+    }
+    "no server"
+}
+
+test "a refused, lying or stalled handshake fails as tungstenite does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert refusal("wrong-key", "plain", "", true, 0) == "WebSocket protocol error: Key mismatch in \"Sec-WebSocket-Accept\" header"
+        assert refusal("refuse", "plain", "", true, 0) == "HTTP error: 401 Unauthorized"
+        assert refusal("stall", "plain", "", true, 100) == "Interrupted handshake (WouldBlock)"
+    } }
+}
+
+test "rejects_untrusted_certificates_and_wrong_hostnames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert refusal("talk", "tls", "ws.fixture.test", false, 0) == "IO error: invalid peer certificate: UnknownIssuer"
+        // rustls goes on to list the certificate's names, which `tls` does not expose.
+        assert refusal("talk", "tls", "wrong.test", true, 0) == "IO error: invalid peer certificate: certificate not valid for name \"wrong.test\""
+    } }
+}
+
+test "an open socket observes its timeout, deadline, abort and a cut connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for mode in ["silent", "cut"] {
+            let server = try serve(mode, "tls")
+            if move server is .Ok(s) {
+                let conn = try dialled(s.port)
+                if move conn is .Ok(c) {
+                    let _ = try c.secure("ws.fixture.test", roots())
+                    match move try opened(move c, "wss://ws.fixture.test/x") {
+                        .Ok(w) => {
+                            assert line(try w.read()) == "Ping 6869"
+                            assert (try w.flush()) is .Ok(_)
+                            if mode == "silent" {
+                                w.conn.set_read_timeout(.Some(typo.rt.millis(60)))
+                                let e = try w.read()
+                                assert e is .Err(x) && x.kind() == "WouldBlock" && x.display() == "IO error: Resource temporarily unavailable (os error 35)"
+                                w.conn.set_read_timeout(.None)
+                                w.conn.set_operation(after(60), typo.crates.socket.Cancel.Never)
+                                assert line(try w.read()) == "ERR IO error: WebSocket operation timed out"
+                                let flag = typo.rt.Flag.new(true)
+                                w.conn.set_operation(after(5000), typo.crates.socket.Cancel.Flag(flag))
+                                assert line(try w.read()) == "ERR IO error: WebSocket operation aborted"
+                                w.conn.set_polling(true)
+                                let p = try w.read()
+                                assert p is .Err(x) && x.kind() == "WouldBlock"
+                                assert w.can_read() && w.can_write()
+                            } else {
+                                w.conn.set_operation(after(5000), typo.crates.socket.Cancel.Never)
+                                assert line(try w.read()) == "ERR IO error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+                            }
+                            w.dispose()
+                        }
+                        .Err(e) => { assert e.display() == "" }
+                    }
+                }
+                let _ = finish(mut s)
+            }
+        }
+        let gone = try typo.crates.socket.Conn.connect("127.0.0.1", 1, after(5000), typo.crates.socket.Cancel.Never, false)
+        match move gone {
+            .Ok(c) => {
+                c.dispose()
+                assert false
+            }
+            .Err(e) => assert e.kind == "ConnectionRefused" && e.message == "Connection refused (os error 61)"
+        }
+    } }
+}
+
+/// Feeds `input` then end of file to a client, reads until it fails, reads and sends once more, and
+/// returns what was read and what went on the wire, unmasked.
+priv fn exchange(input: Vec<u8>, move config: typo.crates.socket.Config) -> (str, str) needs { typo.Sys } {
+    match try std.os.unix_pair() {
+        .Err(_) => ("pair", "")
+        .Ok(pair) => {
+            let (a, b) = pair
+            let peer = typo.rt.File { fd: std.os.into_raw(move b) }
+            let ws = typo.crates.socket.WebSocket.from_conn(typo.crates.socket.Conn.from_file(typo.rt.File { fd: std.os.into_raw(move a) }), move config)
+            let _ = try peer.write_all(input)
+            let _ = try std.os.Libc.shutdown(peer.fd, 1)
+            let got: Vec<str> = []
+            for _ in 0..10 {
+                let r = try ws.read()
+                let failed = r.is_err()
+                got.push(line(r))
+                if failed { break }
+            }
+            got.push(line(try ws.read()))
+            got.push(match try ws.send(typo.crates.socket.Message.Text("x")) { .Ok(_) => "ok", .Err(e) => "ERR ${e.display()}" })
+            ws.dispose()
+            let bytes = peer.read_all() ?? []
+            peer.close()
+            (std.text.join(got, "|"), unmask(bytes))
+        }
+    }
+}
+
+priv fn unmask(b: Vec<u8>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at + 2 <= b.len() {
+        let first = b[at]
+        let n = (b[at + 1] & 0x7f).to_u64()
+        at += 2
+        if n == 126 {
+            n = (b[at].to_u64() << 8) | b[at + 1].to_u64()
+            at += 2
+        }
+        let mask = at
+        at += 4
+        let body = [b[at + i] ^ b[mask + i % 4] for i in 0..n]
+        at += n
+        out.push("[${std.enc.hex_str([first])} ${std.enc.hex_str(body)}]")
+    }
+    out
+}
+
+priv fn hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+priv fn case(input: str, want: str, wrote: str) needs { typo.Sys } {
+    let (got, sent) = exchange(hex(input), typo.crates.socket.Config {})
+    assert got == want
+    assert sent == wrote
+}
+
+priv const RESET: str = "ERR WebSocket protocol error: Connection reset without closing handshake"
+priv const CLOSED: str = "ERR Trying to work with closed connection"
+priv const NORMAL: str = "ERR Connection closed normally"
+priv const P: str = "ERR WebSocket protocol error: "
+priv const U: str = "ERR UTF-8 encoding error: "
+
+test "frames are read as tungstenite reads them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let end = "|$CLOSED|$CLOSED"
+        case("890201028a0103010748656c6c6f2c208006576f726c64218203010203", "Ping 0102|Pong 03|Text 48656c6c6f2c20576f726c6421|Binary 010203|$RESET$end", "[8a 0102]")
+        case("02020102890109000103800104", "Ping 09|Binary 01020304|$RESET$end", "[8a 09]")
+        case("0101c38001a9", "Text c3a9|$RESET$end", "")
+        let dead = "|$RESET|$CLOSED"
+        case("810361ff62", "${U}invalid utf-8 sequence of 1 bytes from index 1$dead", "")
+        case("810261c3", "${U}incomplete utf-8 byte sequence from index 1$dead", "")
+        case("0101610002ff62800163", "${U}\u{fffd}|Text 6163|ok", "[81 78]")
+        case("0101c3800141", "${U}\u{fffd}$dead", "")
+        case("0101e2000182800141", "${U}\u{fffd}$dead", "")
+        case("010261c38000", "${U}incomplete string: Incomplete { buffer: [195, 0, 0, 0], buffer_len: 1 }$dead", "")
+        case("0102e2828000", "${U}incomplete string: Incomplete { buffer: [226, 130, 0, 0], buffer_len: 2 }$dead", "")
+        case("800101", "${P}Continue frame but nothing to continue$dead", "")
+        case("010161810162", "${P}While waiting for more fragments received: TEXT$dead", "")
+        case("020161820162", "${P}While waiting for more fragments received: BINARY$dead", "")
+        case("0900", "${P}Fragmented control frame$dead", "")
+        case("897e007e", "$RESET$end", "")
+        case("c10161", "${P}Reserved bits are non-zero$dead", "")
+        case("81810000000061", "${P}Received a masked frame from server$dead", "")
+        case("8300", "${P}Encountered invalid opcode: 3|${P}Encountered invalid opcode: 3|ok", "[81 78]")
+        case("8b00", "${P}Encountered invalid opcode: 11|${P}Encountered invalid opcode: 11|ok", "[81 78]")
+    } }
+}
+
+test "close frames, ends of stream and limits are reported as tungstenite reports them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let end = "|$CLOSED|$CLOSED"
+        let dead = "|$RESET|$CLOSED"
+        let violation = "Close 1002 50726f746f636f6c2076696f6c6174696f6e"
+        let reply = "[88 03ea50726f746f636f6c2076696f6c6174696f6e]"
+        case("8800", "Close none|$NORMAL$end", "[88 ]")
+        case("880103", "${P}Invalid close sequence$dead", "")
+        case("880503e8627965810161", "Close 1000 627965|${P}Remote sent after having closed|$NORMAL|$CLOSED", "[88 03e8627965]")
+        case("880203f3", "Close 1011 |$NORMAL$end", "[88 03f3]")
+        case("880203ed", "$violation|$NORMAL$end", reply)
+        case("880303e761", "$violation|$NORMAL$end", reply)
+        case("88020fa0", "Close 4000 |$NORMAL$end", "[88 0fa0]")
+        case("880303e8ff", "${U}invalid utf-8 sequence of 1 bytes from index 0$dead", "")
+        case("", "$RESET$end", "")
+        case("810561", "$RESET$end", "")
+        case("890101890102", "Ping 01|Ping 02|$RESET$end", "[8a 01][8a 02]")
+        case("88008900", "Close none|${P}Remote sent after having closed|$NORMAL|$CLOSED", "[88 ]")
+        let long = "ERR Space limit exceeded: Message too long: 11 > 10"
+        let (got, sent) = exchange(hex("820b0000000000000000000000"), typo.crates.socket.Config { max_message_size: 10, max_frame_size: 10 })
+        assert got == "$long|$long|ok" && sent == "[81 78]"
+        let (got2, _) = exchange(hex("010748656c6c6f2c208006576f726c6421"), typo.crates.socket.Config { max_message_size: 10, max_frame_size: 10 })
+        assert got2 == "ERR Space limit exceeded: Message too long: 13 > 10$dead"
+        case("827fffffffffffffffff", "ERR Space limit exceeded: Message too long: 18446744073709551615 > 16777216$dead", "")
+        let (got3, _) = exchange(hex(""), typo.crates.socket.Config { max_write_buffer_size: 6 })
+        assert got3 == "$RESET$end"
+    } }
+}
+
+test "closing from this side waits for the reply and sends no pong meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        match try std.os.unix_pair() {
+            .Err(_) => assert false
+            .Ok(pair) => {
+                let (a, b) = pair
+                let peer = typo.rt.File { fd: std.os.into_raw(move b) }
+                let ws = typo.crates.socket.WebSocket.from_conn(typo.crates.socket.Conn.from_file(typo.rt.File { fd: std.os.into_raw(move a) }), typo.crates.socket.Config {})
+                let _ = try peer.write_all(hex("810161890107880403e86f6b810162"))
+                let _ = try std.os.Libc.shutdown(peer.fd, 1)
+                assert (try ws.close(.Some(typo.crates.socket.CloseFrame { code: 1000, reason: "done" }))) is .Ok(_)
+                let got: Vec<str> = []
+                for _ in 0..6 { got.push(line(try ws.read())) }
+                assert std.text.join(got, "|") == "Text 61|Ping 07|Close 1000 6f6b|${P}Remote sent after having closed|$NORMAL|$CLOSED"
+                assert (try ws.send(typo.crates.socket.Message.Ping([]))) is .Err(.AlreadyClosed)
+                assert (try ws.close(.None)) is .Ok(_)
+                ws.dispose()
+                assert unmask(peer.read_all() ?? []) == "[88 03e8646f6e65]"
+                peer.close()
+            }
+        }
+    } }
+}
+
+test "a write past the buffer limit is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        match try std.os.unix_pair() {
+            .Err(_) => assert false
+            .Ok(pair) => {
+                let (a, b) = pair
+                let ws = typo.crates.socket.WebSocket.from_conn(typo.crates.socket.Conn.from_file(typo.rt.File { fd: std.os.into_raw(move a) }), typo.crates.socket.Config { max_write_buffer_size: 20 })
+                assert (try ws.send(typo.crates.socket.Message.Text("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))) is .Err(.WriteBufferFull)
+                ws.dispose()
+                typo.rt.File { fd: std.os.into_raw(move b) }.close()
+            }
+        }
+    } }
+}
+
+test "written frames carry tungstenite's headers" {
+    for (n, head) in [(125u64, "82fd"), (126, "82fe007e"), (65535, "82feffff"), (65536, "82ff0000000000010000")] {
+        let out = std.bytes.Bytes.new()
+        let payload = Vec.filled<u8>(n, 0)
+        encode_frame(2, payload.view_of(), [1, 2, 3, 4], mut out)
+        let size = head.len() / 2
+        assert std.enc.hex_str(std.slice.to_vec(out.view_of()[0..size])) == head
+        assert out.len() == size + 4 + n
+        assert out.view_of()[size + 4] == 1 && out.view_of()[size + 7] == 4
+    }
+}
+
+priv fn request_text(url: str, headers: Vec<(str, str)>) -> str {
+    let r: Result<str, typo.crates.socket.WsError> = try {
+        let request = typo.crates.socket.Request.new(url)?
+        for (n, v) in headers { request.insert(n, v)? }
+        Result.Ok(request.bytes("K"))
+    } catch {
+        e => Result.Err(e)
+    }
+    match r {
+        .Ok(t) => t
+        .Err(e) => e.display()
+    }
+}
+
+priv fn get(target: str, host: str, rest: str) -> str {
+    "GET $target HTTP/1.1\r\nHost: $host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: K\r\n$rest\r\n"
+}
+
+test "the request is written as tungstenite writes it" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert request_text("ws://example.test/a/b?c=1&d=%20", []) == get("/a/b?c=1&d=%20", "example.test", "")
+    assert request_text("wss://example.test:443", []) == get("/", "example.test:443", "")
+    assert request_text("ws://example.test?x=1", []) == get("?x=1", "example.test", "")
+    assert request_text("ws://u:p@[::1]:8080/p#frag", []) == get("/p", "[::1]:8080", "")
+    assert request_text("ws://h.test/x", [("Authorization", "Bearer t"), ("X-A", "1"), ("Origin", "http://o"), ("x-a", "2"), ("Session_id", "s")]) == get("/x", "h.test", "session_id: s\r\nOrigin: http://o\r\nx-a: 2\r\nauthorization: Bearer t\r\n")
+    assert request_text("ws://h.test/x", [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5"), ("f", "6"), ("g", "7")]) == get("/x", "h.test", "g: 7\r\nf: 6\r\ne: 5\r\nd: 4\r\nc: 3\r\na: 1\r\nb: 2\r\n")
+    assert request_text("ws://h.test/x", [("a", "1")]) == get("/x", "h.test", "a: 1\r\n")
+    assert request_text("ws://h.test/x", [("host", "other"), ("a", "1")]) == get("/x", "other", "a: 1\r\n")
+    assert request_text("ws://h.test/x", [("Sec-WebSocket-Protocol", "a, b")]) == get("/x", "h.test", "Sec-WebSocket-Protocol: a, b\r\n")
+    assert request_text("ws://h.test/x", [("bad name", "1")]) == "HTTP format error: invalid HTTP header name"
+    assert request_text("ws://h.test/x", [("a", "1\n2")]) == "HTTP format error: failed to parse header value"
+    assert request_text("ws://h.test/x", [("a", "é")]) == "HTTP format error: failed to parse header value"
+    assert request_text("/x", []) == "URL error: No host name in the URL"
+    assert request_text("", []) == "HTTP format error: empty string"
+    assert request_text("ws://h/a b", []) == "HTTP format error: invalid uri character"
+    assert request_text("ws://u@/x", []) == "HTTP format error: invalid authority"
+    assert request_text("ws://h/é", []) == get("/é", "h", "")
+    assert request_text("ws://h/a{b}|\"^`\\", []) == "HTTP format error: invalid uri character"
+    assert request_text("ws://h:99999/", []) == get("/", "h:99999", "")
+}
+
+priv fn checked(response: str, protocols: str) -> str {
+    let r: Result<str, typo.crates.socket.WsError> = try {
+        let request = typo.crates.socket.Request.new("ws://h.test/x")?
+        if !protocols.is_empty() { request.insert("Sec-WebSocket-Protocol", protocols)? }
+        let bytes = std.bytes.of_str(response.replace("{ACC}", accept_key("K")))
+        match parse_response(bytes.view_of())? {
+            .None => Result.Ok("partial")
+            .Some(parsed) => {
+                verify(parsed.1, accept_key("K"), request)?
+                Result.Ok("ok")
+            }
+        }
+    } catch {
+        e => Result.Err(e)
+    }
+    match r {
+        .Ok(t) => t
+        .Err(e) => e.display()
+    }
+}
+
+test "the response is checked as tungstenite checks it" {
+    let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ACC}\r\n"
+    let ok = "HTTP/1.1 101 x\r\n$ws\r\n"
+    let p = "WebSocket protocol error: "
+    assert checked(ok, "") == "ok"
+    assert checked("HTTP/1.1 101\r\nUpgrade: WebSocket\r\nConnection: upgrade\r\nSec-WebSocket-Accept: {ACC}\r\n\r\n", "") == "ok"
+    assert checked("HTTP/1.1 101 x\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Accept: {ACC}\n\n", "") == "ok"
+    assert checked("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno", "") == "HTTP error: 401 Unauthorized"
+    assert checked("HTTP/1.1 503 whatever\r\n\r\n", "") == "HTTP error: 503 Service Unavailable"
+    assert checked("HTTP/1.1 599 x\r\n\r\n", "") == "HTTP error: 599 <unknown status code>"
+    assert checked("HTTP/1.1 200 OK\r\n\r\n", "") == "HTTP error: 200 OK"
+    assert checked("HTTP/1.1 101 x\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ACC}\r\n\r\n", "") == "${p}No \"Upgrade: websocket\" header"
+    assert checked("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {ACC}\r\n\r\n", "") == "${p}No \"Connection: upgrade\" header"
+    assert checked("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n", "") == "${p}No \"Connection: upgrade\" header"
+    let mismatch = "${p}Key mismatch in \"Sec-WebSocket-Accept\" header"
+    assert checked("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: nope\r\n\r\n", "") == mismatch
+    assert checked("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", "") == mismatch
+    assert checked("HTTP/1.0 101 x\r\nUpgrade: websocket\r\n\r\n", "") == "${p}HTTP version must be 1.1 or higher"
+    assert checked("HTTP/2.0 101 x\r\n\r\n", "") == "${p}httparse error: invalid HTTP version"
+    assert checked("not http at all\r\n\r\n", "") == "${p}httparse error: invalid HTTP version"
+    assert checked("HTTP/1.1 101 x\r\nBad Header: 1\r\n\r\n", "") == "${p}httparse error: invalid header name"
+    assert checked("HTTP/1.1 101 x\r\nnocolon\r\n\r\n", "") == "${p}httparse error: invalid header name"
+    assert checked("HTTP/1.1 1x1 x\r\n\r\n", "") == "${p}httparse error: invalid response status"
+    assert checked("HTTP/1.1 099 x\r\n\r\n", "") == "HTTP format error: invalid status code"
+    assert checked("HTTP/1.1 101 x\r\nA: \u{1}\r\n\r\n", "") == "${p}httparse error: invalid header value"
+    assert checked("HTTP/1.1 101 x\r\n", "") == "partial"
+    let many = ""
+    for i in 0..125 { many.push("h$i: 1\r\n") }
+    assert checked("HTTP/1.1 101 x\r\n$many\r\n", "") == "Space limit exceeded: Too many headers"
+    let sub = "${p}SubProtocol error: "
+    assert checked(ok, "a, b") == "${sub}Server sent no subprotocol"
+    assert checked("HTTP/1.1 101 x\r\n${ws}Sec-WebSocket-Protocol: z\r\n\r\n", "a, b") == "${sub}Server sent an invalid subprotocol"
+    assert checked("HTTP/1.1 101 x\r\n${ws}Sec-WebSocket-Protocol: b\r\n\r\n", "a, b") == "ok"
+    assert checked("HTTP/1.1 101 x\r\n${ws}Sec-WebSocket-Protocol: b\r\n\r\n", "") == "${sub}Server sent a subprotocol but none was requested"
+}

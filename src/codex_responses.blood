@@ -1,12 +1,115 @@
+/// HTTP and WebSocket transports for the OpenAI Codex Responses API.
 namespace typo.codex_responses
 
-pub fn endpoint(move base: Option<str>) -> str { typo.todo() }
+pub fn endpoint(move base: Option<str>) -> str {
+    let text: str = "https://chatgpt.com/backend-api"
+    if base is .Some(given) {
+        let trimmed = typo.text.trim(given)
+        if !trimmed.is_empty() { text = trimmed.clone() }
+    }
+    while text.ends_with("/") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with("/codex/responses") {
+        text
+    } else if text.ends_with("/codex") {
+        "$text/responses"
+    } else {
+        "$text/codex/responses"
+    }
+}
 
-pub fn account_id(token: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn account_id(token: str) -> Option<str> needs { typo.Sys } {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let payload = std.bytes.of_str(parts[1])
+    let decoded: Option<Vec<u8>> = .None
+    for alphabet in [std.enc.Base64.UrlNoPad, std.enc.Base64.Url, std.enc.Base64.StandardNoPad, std.enc.Base64.Standard] {
+        if (try std.enc.base64_decode_vec(payload.view_of(), alphabet)) is .Ok(bytes) {
+            decoded = .Some(bytes.clone())
+            break
+        }
+    }
+    let .Some(bytes) = decoded else { return .None }
+    if (try std.bytes.validate_utf8(bytes.view_of())) is .Err(_) { return .None }
+    match try typo.json.parse(std.sys.decode_utf8_lossy(bytes.clone())) {
+        .Err(_) => .None
+        .Ok(claims) => match claims.at("https://api.openai.com/auth").at("chatgpt_account_id").as_str() {
+            .Some(id) => if id.is_empty() { Option.None } else { .Some(id.clone()) }
+            .None => .None
+        }
+    }
+}
 
-pub fn apply_headers(mut headers: Vec<str>, token: str, move session: Option<str>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn set_header(mut headers: Vec<str>, name: str, value: str) {
+    let lowered = std.text.ascii_lower_str(name)
+    let kept: Vec<str> = []
+    for h in headers {
+        let end: u64 = 0
+        while end < h.len() && h.byte(end) != ':' && h.byte(end) != ';' { end += 1 }
+        if !(end < h.len() && std.text.ascii_lower_str(h[0..end].clone()) == lowered) { kept.push(h.clone()) }
+    }
+    kept.push("$name: $value")
+    headers = move kept
+}
 
-pub fn event_error(event: typo.json.Value) -> typo.Error { typo.todo() }
+pub fn apply_headers(mut headers: Vec<str>, token: str, move session: Option<str>) needs { typo.Sys } fails { typo.Error } {
+    let .Some(account) = account_id(token) else { fail typo.Error.new("Failed to extract accountId from token") }
+    set_header(mut headers, "Authorization", "Bearer $token")
+    set_header(mut headers, "chatgpt-account-id", account)
+    set_header(mut headers, "originator", "pi")
+    set_header(mut headers, "User-Agent", typo.connection.user_agent())
+    set_header(mut headers, "OpenAI-Beta", "responses=experimental")
+    set_header(mut headers, "accept", "text/event-stream")
+    set_header(mut headers, "content-type", "application/json")
+    if session is .Some(given) && !given.is_empty() {
+        let id = typo.text.take_chars(given, 64)
+        set_header(mut headers, "session-id", id)
+        set_header(mut headers, "x-client-request-id", id)
+    }
+}
 
-pub fn http_error(status: u16, reason: str, raw: str) -> typo.Error needs { typo.Sys } { typo.todo() }
+pub fn event_error(event: typo.json.Value) -> typo.Error {
+    let found = first_of(first_of(event.at("message").as_str(), event.at("error").at("message").as_str()), first_of(event.at("code").as_str(), event.at("error").at("code").as_str()))
+    let message: str = match found {
+        .Some(m) => m.clone()
+        .None => event.dump()
+    }
+    typo.Error.new("Codex error: $message")
+}
 
+/// `Option::or`.
+priv fn first_of(move first: Option<str>, move second: Option<str>) -> Option<str> {
+    match move first {
+        .Some(v) => .Some(v)
+        .None => second
+    }
+}
+
+pub fn http_error(status: u16, reason: str, raw: str) -> typo.Error needs { typo.Sys } {
+    let parsed: typo.json.Value = match try typo.json.parse(raw) {
+        .Ok(v) => v.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+    let code = std.text.ascii_lower_str(first_of(parsed.at("error").at("code").as_str(), parsed.at("error").at("type").as_str()) ?? "")
+    if parsed.at("error").is_object() && (status == 429 || code.contains("usage_limit_reached") || code.contains("usage_not_included") || code.contains("rate_limit_exceeded")) {
+        let plan = ""
+        if parsed.at("error").at("plan_type").as_str() is .Some(p) && !p.is_empty() { plan = " (${std.text.lower(p)} plan)" }
+        let message = "You have hit your ChatGPT usage limit$plan."
+        if parsed.at("error").at("resets_at").as_f64() is .Some(reset) && reset != 0.0 {
+            let minutes = std.f64.round((reset * 1000.0 - typo.session.millis().to_f64()) / 60000.0)
+            // Whole numbers print without a fraction, as Rust's `{}` does.
+            let shown: u64 = if minutes >= 1.0 { (if minutes < 1.0e19 { minutes } else { 1.0e19 }).to_u64() } else { 0 }
+            message.push(" Try again in ~$shown min.")
+        }
+        return typo.Error.new(message)
+    }
+    let chosen: Option<str> = match parsed.at("error").at("message").as_str() {
+        .Some(m) => if m.is_empty() { Option.None } else { .Some(m.clone()) }
+        .None => .None
+    }
+    if chosen.is_none() && !raw.is_empty() { chosen = .Some(raw.clone()) }
+    if chosen.is_none() && !reason.is_empty() { chosen = .Some(reason.clone()) }
+    match chosen {
+        .Some(text) => typo.Error.new(typo.provider.cut_error_page(text))
+        .None => typo.Error.new("Request failed")
+    }
+}

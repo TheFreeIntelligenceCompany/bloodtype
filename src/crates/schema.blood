@@ -1,0 +1,2923 @@
+/// What typo uses of the `jsonschema` 0.63.1 crate: draft 4, 6, 7, 2019-09 and 2020-12 validation over
+/// `typo.json.Value`, with formats asserted and the crate's error kinds, instance paths and messages.
+///
+/// Compile: `let v = typo.crates.schema.Validator.new(schema)?` (the error text is the crate's).
+/// Use: `v.is_valid(x)`, `v.iter_errors(x)`.
+namespace typo.crates.schema
+
+// Errors
+
+/// `ValidationErrorKind`, as far as the callers tell kinds apart. Limits and `multiple_of` are already
+/// printed the way Rust's `Display` prints them.
+pub enum Kind {
+    Required(str),
+    TypeSingle(str),
+    TypeMultiple(Vec<str>),
+    AnyOf,
+    OneOfMultipleValid,
+    OneOfNotValid,
+    Not,
+    Enum,
+    Constant,
+    FalseSchema,
+    MultipleOf(str),
+    MinItems(u64),
+    MaxItems(u64),
+    Minimum(str),
+    Maximum(str),
+    ExclusiveMinimum(str),
+    ExclusiveMaximum(str),
+    MinLength(u64),
+    MaxLength(u64),
+    Pattern(str),
+    Format(str),
+    AdditionalProperties,
+    UniqueItems,
+    Other,
+}
+
+pub struct ValidationError {
+    /// A JSON pointer into the instance, empty at the root.
+    pub instance_path: str,
+    pub kind: Kind,
+    /// The crate's `Display` of the error.
+    pub message: str,
+}
+
+// Numbers, as serde_json reads the text typo.json writes
+
+@derive(Copy)
+priv struct Num { int: bool, neg: bool, mag: u64, f: f64 }
+
+priv fn num(n: typo.json.Number) -> Num {
+    let text = typo.json.Value.Number(n).dump()
+    let plain = true
+    for b in std.bytes.of_str(text) { if b == '.' || b == 'e' || b == 'E' { plain = false } }
+    if plain && text.len() <= 21 {
+        // A plain literal can still carry a power of ten: `1e2` dumps as `100`.
+        let bytes = std.bytes.of_str(text)
+        let neg = bytes[0] == '-'
+        let mag: u64 = 0
+        let fits = true
+        let start: u64 = if neg { 1 } else { 0 }
+        for i in start..bytes.len() {
+            let d = (bytes[i] - '0').to_u64()
+            if mag > 1844674407370955161 || (mag == 1844674407370955161 && d > 5) { fits = false }
+            if fits { mag = mag * 10 + d }
+        }
+        if fits && (!neg || (mag != 0 && mag <= 9223372036854775808)) {
+            let f = mag.to_f64()
+            return Num { int: true, neg, mag, f: if neg { -f } else { f } }
+        }
+    }
+    Num { int: false, neg: !n.positive, mag: 0, f: n.as_f64() }
+}
+
+priv fn sign_of<T: std.Ord>(a: T, b: T) -> i64 { if a < b { -1 } else if b < a { 1 } else { 0 } }
+
+/// An integer against a float, exactly.
+priv fn int_float(a: Num, f: f64) -> i64 {
+    let fneg = f < 0.0
+    if a.neg != fneg && !(a.mag == 0 && f == 0.0) { return if a.neg { -1 } else { 1 } }
+    let g = if fneg { -f } else { f }
+    let c = if g >= 18446744073709551616.0 {
+        -1
+    } else {
+        let whole = g.to_u64()
+        if a.mag != whole { sign_of(a.mag, whole) } else if g > std.f64.floor(g) { -1 } else { 0 }
+    }
+    if a.neg { -c } else { c }
+}
+
+priv fn compare(a: Num, b: Num) -> i64 {
+    if a.int && b.int {
+        if a.neg != b.neg { return if a.neg { -1 } else { 1 } }
+        let c = sign_of(a.mag, b.mag)
+        return if a.neg { -c } else { c }
+    }
+    if a.int { return int_float(a, b.f) }
+    if b.int { return -int_float(b, a.f) }
+    sign_of(a.f, b.f)
+}
+
+priv fn is_whole(a: Num) -> bool { a.int || a.f == std.f64.floor(a.f) }
+
+/// The shortest decimal of a finite float: digits without trailing zeros, and the power of ten.
+priv fn decimal(x: f64) -> (str, i64) {
+    let n = typo.json.Number.from_f64(if x < 0.0 { -x } else { x })
+    if n.mantissa == 0 { return ("0", 0) }
+    let m = n.mantissa
+    let e = n.exponent
+    while m % 10 == 0 { m /= 10; e += 1 }
+    ("$m", e)
+}
+
+priv fn zeros(n: i64) -> str { std.text.repeat("0", n.to_u64()) }
+
+/// A float as serde_json writes it.
+priv fn json_float(x: f64) -> str {
+    let (d, k) = decimal(x)
+    let sign = if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { "-" } else { "" }
+    let len = d.len().to_i64()
+    let kk = len + k
+    if x == 0.0 { return "${sign}0.0" }
+    if k >= 0 && kk <= 16 { return "${sign}${d}${zeros(k)}.0" }
+    if kk > 0 && kk <= 16 { return "${sign}${d[0..kk.to_u64()]}.${d[kk.to_u64()..d.len()]}" }
+    if kk > -5 && kk <= 0 { return "${sign}0.${zeros(-kk)}${d}" }
+    let rest = if len > 1 { ".${d[1..d.len()]}" } else { "" }
+    let e = kk - 1
+    let plus = if e >= 0 { "+" } else { "" }
+    "${sign}${d[0..1]}${rest}e${plus}${e}"
+}
+
+/// A float as Rust's `Display` writes it.
+priv fn plain_float(x: f64) -> str {
+    let (d, k) = decimal(x)
+    let sign = if x < 0.0 { "-" } else { "" }
+    let kk = d.len().to_i64() + k
+    if k >= 0 { return "${sign}${d}${zeros(k)}" }
+    if kk > 0 { return "${sign}${d[0..kk.to_u64()]}.${d[kk.to_u64()..d.len()]}" }
+    "${sign}0.${zeros(-kk)}${d}"
+}
+
+// Values, printed and compared as serde_json does
+
+/// The members of an object by key, as serde_json's ordered map holds them.
+priv fn sorted_members(o: typo.json.Object) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..o.keys.len() { out.push((o.keys[i].clone(), i)) }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn quote(s: str) -> str { typo.json.Value.Str(s.clone()).dump() }
+
+priv fn show(v: typo.json.Value) -> str {
+    let out = ""
+    write(v, mut out)
+    out
+}
+
+priv fn write(v: typo.json.Value, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Str(s) => out.push(quote(s))
+        .Number(n) => {
+            let x = num(n)
+            if x.int {
+                if x.neg { out.push("-") }
+                out.push("${x.mag}")
+            } else {
+                out.push(json_float(x.f))
+            }
+        }
+        .Array(a) => {
+            out.push("[")
+            for i in 0..a.len() {
+                if i > 0 { out.push(",") }
+                write(a[i], mut out)
+            }
+            out.push("]")
+        }
+        .Object(o) => {
+            out.push("{")
+            let first = true
+            for member in sorted_members(o) {
+                if !first { out.push(",") }
+                first = false
+                out.push(quote(member.0))
+                out.push(":")
+                write(o.values[member.1], mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+
+/// Equal values write the same key: numbers by value, objects by sorted members.
+priv fn identity(v: typo.json.Value, mut out: str) {
+    match v {
+        .Number(n) => {
+            let x = num(n)
+            if x.int {
+                if x.neg && x.mag != 0 { out.push("-") }
+                out.push("${x.mag}")
+            } else if x.f == std.f64.floor(x.f) && x.f > -18446744073709551616.0 && x.f < 18446744073709551616.0 {
+                if x.f < 0.0 { out.push("-") }
+                let g = if x.f < 0.0 { -x.f } else { x.f }
+                out.push("${g.to_u64()}")
+            } else {
+                out.push(json_float(x.f))
+            }
+        }
+        .Array(a) => {
+            out.push("[")
+            for i in 0..a.len() {
+                identity(a[i], mut out)
+                out.push(",")
+            }
+            out.push("]")
+        }
+        .Object(o) => {
+            out.push("{")
+            for member in sorted_members(o) {
+                out.push(quote(member.0))
+                out.push(":")
+                identity(o.values[member.1], mut out)
+                out.push(",")
+            }
+            out.push("}")
+        }
+        _ => write(v, mut out)
+    }
+}
+
+priv fn key_of(v: typo.json.Value) -> str {
+    let out = ""
+    identity(v, mut out)
+    out
+}
+
+priv fn member(v: typo.json.Value, key: str) -> Option<u64> {
+    match v { .Object(o) => o.find(key), _ => .None }
+}
+
+/// `v[key]` as an owned copy.
+priv fn field(v: typo.json.Value, key: str) -> Option<typo.json.Value> {
+    match v {
+        .Object(o) => match o.find(key) { .Some(i) => .Some(o.values[i].clone()), .None => .None }
+        _ => .None
+    }
+}
+
+priv fn text_of(v: typo.json.Value, key: str) -> Option<str> {
+    match v {
+        .Object(o) => match o.find(key) { .Some(i) => o.values[i].as_str(), .None => .None }
+        _ => .None
+    }
+}
+
+// ECMA 262 patterns: `jsonschema_regex::is_valid_ecma_regex`, then the translation to the engine
+
+/// `strict` is the ECMA grammar of `format: regex`; otherwise what the crate's `regex` syntax takes,
+/// which is what the `pattern` keyword compiles.
+priv struct Pat { c: Vec<u32>, i: u64, out: str, strict: bool }
+
+priv fn Pat.peek(p: Pat) -> u32 { if p.i < p.c.len() { p.c[p.i] } else { 0 } }
+priv fn Pat.more(p: Pat) -> bool { p.i < p.c.len() }
+priv fn Pat.eat(mut p: Pat, c: u8) -> bool {
+    if p.i < p.c.len() && p.c[p.i] == c.to_u32() {
+        p.i += 1
+        return true
+    }
+    false
+}
+priv fn Pat.bump(mut p: Pat) -> u32 fails { typo.Error } {
+    if p.i >= p.c.len() { fail bad() }
+    p.i += 1
+    p.c[p.i - 1]
+}
+priv fn bad() -> typo.Error { typo.Error.new("invalid regex") }
+
+priv fn is_byte(c: u32, set: str) -> bool { c < 128 && one_of(c.to_u8(), set) }
+
+priv fn hex_value(c: u32) -> u64 fails { typo.Error } {
+    if c >= 48 && c <= 57 { return (c - 48).to_u64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_u64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_u64() }
+    fail bad()
+}
+
+priv fn Pat.hex(mut p: Pat, count: u64) -> u64 fails { typo.Error } {
+    let v: u64 = 0
+    for _ in 0..count {
+        let c = p.bump()?
+        v = v * 16 + hex_value(c)?
+    }
+    v
+}
+
+priv fn Pat.unicode_escape(mut p: Pat) -> u64 fails { typo.Error } {
+    if p.eat('{') {
+        let value: u64 = 0
+        let digits: u64 = 0
+        while !p.eat('}') {
+            let c = p.bump()?
+            value = value * 16 + hex_value(c)?
+            if value > 1114111 { fail bad() }
+            digits += 1
+        }
+        if digits == 0 { fail bad() }
+        return value
+    }
+    let lead = p.hex(4)?
+    if lead >= 0xD800 && lead <= 0xDBFF && p.i + 1 < p.c.len() && p.c[p.i] == 92 && p.c[p.i + 1] == 117 {
+        let at = p.i
+        p.i += 2
+        match try { p.hex(4)? } {
+            .Ok(trail) => if trail >= 0xDC00 && trail <= 0xDFFF { return 0x10000 + ((lead - 0xD800) << 10) + (trail - 0xDC00) }
+            .Err(_) => ()
+        }
+        p.i = at
+    }
+    lead
+}
+
+/// The character an escape stands for, after its `\` and first letter `c`.
+priv fn Pat.character_escape(mut p: Pat, c: u32) -> u64 fails { typo.Error } {
+    match c {
+        102 => 12
+        110 => 10
+        114 => 13
+        116 => 9
+        118 => 11
+        99 => {
+            let l = p.bump()?
+            if !((l >= 65 && l <= 90) || (l >= 97 && l <= 122)) { fail bad() }
+            (l % 32).to_u64()
+        }
+        48 => {
+            if !p.strict { fail bad() }
+            let n = p.peek()
+            if n >= 48 && n <= 57 { fail bad() }
+            0
+        }
+        120 => if !p.strict && p.peek() == 123 { p.unicode_escape()? } else { p.hex(2)? }
+        117 => p.unicode_escape()?
+        _ => {
+            if typo.crates.unicode.is_alphabetic(c) || numeric(c) { fail bad() }
+            c.to_u64()
+        }
+    }
+}
+
+priv fn numeric(c: u32) -> bool {
+    match typo.crates.unicode.general_category(c) {
+        .DecimalNumber => true
+        .LetterNumber => true
+        .OtherNumber => true
+        _ => false
+    }
+}
+
+priv fn push_point(mut out: str, c: u64) {
+    if c < 128 && alnum(c.to_u8()) {
+        std.text.push_scalar(mut out, c.to_u32())
+        return
+    }
+    out.push("\\x{")
+    let digits = "0123456789abcdef"
+    let shift: u64 = 20
+    while shift > 0 && (c >> shift) == 0 { shift -= 4 }
+    loop {
+        out.push(digits[((c >> shift) & 15)..((c >> shift) & 15) + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push("}")
+}
+
+/// The class members of `\d \D \w \W \s \S` as ECMA reads them.
+priv fn perl_members(c: u32) -> str {
+    match c {
+        100 => "0-9"
+        68 => r"\x{0}-\x{2f}\x{3a}-\x{10ffff}"
+        119 => "A-Za-z0-9_"
+        87 => r"\x{0}-\x{2f}\x{3a}-\x{40}\x{5b}-\x{5e}\x{60}\x{7b}-\x{10ffff}"
+        115 => r"\x{9}-\x{d}\x{20}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}-\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}"
+        _ => r"\x{0}-\x{8}\x{e}-\x{1f}\x{21}-\x{9f}\x{a1}-\x{167f}\x{1681}-\x{1fff}\x{200b}-\x{2027}\x{202a}-\x{202e}\x{2030}-\x{205e}\x{2060}-\x{2fff}\x{3001}-\x{fefe}\x{ff00}-\x{10ffff}"
+    }
+}
+
+/// `\p{..}` or `\p{..=..}`: its text goes through unchanged.
+priv fn Pat.property(mut p: Pat, letter: u32) fails { typo.Error } {
+    let text = "\\"
+    std.text.push_scalar(mut text, letter)
+    if !p.eat('{') { fail bad() }
+    text.push("{")
+    for part in 0..2 {
+        let start = p.i
+        while p.more() && ((p.peek() < 128 && alnum(p.peek().to_u8())) || p.peek() == 95) {
+            std.text.push_scalar(mut text, p.peek())
+            p.i += 1
+        }
+        if p.i == start { fail bad() }
+        if part == 1 || !p.eat('=') { break }
+        text.push("=")
+    }
+    if !p.eat('}') { fail bad() }
+    text.push("}")
+    p.out.push(text)
+}
+
+/// One class member; `None` for a set such as `\d`.
+priv fn Pat.class_atom(mut p: Pat) -> Option<u64> fails { typo.Error } {
+    let c = p.bump()?
+    if c != 92 {
+        push_point(mut p.out, c.to_u64())
+        return .Some(c.to_u64())
+    }
+    let e = p.bump()?
+    if e == 98 && !p.strict { fail bad() }
+    if e == 98 || e == 45 {
+        let v = if e == 98 { 8 } else { 45 }
+        push_point(mut p.out, v)
+        return .Some(v)
+    }
+    if is_byte(e, "dDwWsS") {
+        p.out.push(perl_members(e))
+        return .None
+    }
+    if e == 112 || e == 80 {
+        p.property(e)?
+        return .None
+    }
+    let v = p.character_escape(e)?
+    push_point(mut p.out, v)
+    .Some(v)
+}
+
+priv fn Pat.class(mut p: Pat) fails { typo.Error } {
+    p.out.push("[")
+    if p.eat('^') { p.out.push("^") }
+    let empty = true
+    loop {
+        if (p.strict || !empty) && p.eat(']') {
+            if empty && !p.strict { fail bad() }
+            p.out.push("]")
+            return
+        }
+        empty = false
+        let start = p.class_atom()?
+        if p.peek() == 45 && p.i + 1 < p.c.len() && p.c[p.i + 1] != 93 {
+            p.i += 1
+            p.out.push("-")
+            let end = p.class_atom()?
+            match (start, end) {
+                (.Some(a), .Some(b)) => if a > b { fail bad() }
+                _ => fail bad()
+            }
+        }
+    }
+}
+
+priv fn Pat.group_name(mut p: Pat) -> str fails { typo.Error } {
+    let name = ""
+    loop {
+        let c = p.bump()?
+        if c == 62 { break }
+        if c == 92 {
+            if !p.eat('u') { fail bad() }
+            let v = p.unicode_escape()?
+            c = v.to_u32()
+        }
+        let ok = c == 36 || c == 95 || typo.crates.unicode.is_alphabetic(c) || (!name.is_empty() && (numeric(c) || c == 0x200C || c == 0x200D))
+        if !ok { fail bad() }
+        std.text.push_scalar(mut name, c)
+    }
+    if name.is_empty() { fail bad() }
+    name
+}
+
+/// Whether a quantifier may follow. The crate's syntax also repeats an assertion or a repetition,
+/// which the engine takes only in a group.
+priv fn Pat.repeatable(mut p: Pat, previous: u64, from: u64) fails { typo.Error } {
+    if previous == 1 { return }
+    if p.strict || previous == 0 { fail bad() }
+    let wrapped = "${p.out[0..from]}(?:${p.out[from..p.out.len()]})"
+    p.out = wrapped
+}
+
+/// `previous` is 0 nothing, 1 atom, 2 assertion, 3 quantifier.
+priv fn translate(pattern: str, strict: bool) -> str fails { typo.Error } {
+    let cps: Vec<u32> = []
+    for ch in pattern.chars() {
+        let x: u32 = ch
+        cps.push(x)
+    }
+    let p = Pat { c: cps, i: 0, out: "", strict }
+    let previous: u64 = 0
+    let item: u64 = 0
+    let lookarounds: Vec<(bool, u64)> = []
+    let captures: u64 = 0
+    let highest: u64 = 0
+    let names: Vec<str> = []
+    let referenced: Vec<str> = []
+    while p.more() {
+        let c = p.c[p.i]
+        p.i += 1
+        // Where this atom or assertion starts in the output.
+        if !(c == 42 || c == 43 || c == 63 || c == 123 || c == 41) { item = p.out.len() }
+        match c {
+            124 => {
+                p.out.push("|")
+                previous = 0
+            }
+            40 => {
+                let lookaround = false
+                p.out.push("(")
+                if p.eat('?') {
+                    let k = p.bump()?
+                    if k == 58 {
+                        p.out.push("?:")
+                    } else if k == 61 || k == 33 {
+                        p.out.push(if k == 61 { "?=" } else { "?!" })
+                        lookaround = true
+                    } else if k == 60 {
+                        if p.peek() == 61 || p.peek() == 33 {
+                            p.out.push(if p.peek() == 61 { "?<=" } else { "?<!" })
+                            p.i += 1
+                            lookaround = true
+                        } else {
+                            let name = p.group_name()?
+                            let repeated = false
+                            for n in names { if n == name { repeated = true } }
+                            if repeated && strict { fail bad() }
+                            if !repeated { p.out.push("?<$name>") }
+                            names.push(name)
+                            captures += 1
+                        }
+                    } else {
+                        p.out.push("?")
+                        let dashes: u64 = 0
+                        let flags = ""
+                        let m = k
+                        while m != 58 && (strict || m != 41) {
+                            if is_byte(m, "ims") {
+                                let one = ""
+                                std.text.push_scalar(mut one, m)
+                                if flags.contains(one) { fail bad() }
+                                flags.push(one)
+                            } else if m == 45 && dashes == 0 {
+                                dashes = 1
+                            } else {
+                                fail bad()
+                            }
+                            std.text.push_scalar(mut p.out, m)
+                            m = p.bump()?
+                        }
+                        if flags.is_empty() { fail bad() }
+                        if m == 41 {
+                            // `(?i)`: a flag directive, which opens no group.
+                            p.out.push(")")
+                            previous = 0
+                            continue
+                        }
+                        p.out.push(":")
+                    }
+                } else {
+                    captures += 1
+                }
+                lookarounds.push((lookaround, item))
+                previous = 0
+            }
+            41 => {
+                let .Ok(open) = try { lookarounds.pop()? } else { fail bad() }
+                let (lookaround, from) = open
+                item = from
+                p.out.push(")")
+                previous = if lookaround { 2 } else { 1 }
+            }
+            42 => {
+                p.repeatable(previous, item)?
+                p.out.push(if p.eat('?') { "*?" } else { "*" })
+                previous = 3
+            }
+            43 => {
+                p.repeatable(previous, item)?
+                p.out.push(if p.eat('?') { "+?" } else { "+" })
+                previous = 3
+            }
+            63 => {
+                p.repeatable(previous, item)?
+                p.out.push(if p.eat('?') { "??" } else { "?" })
+                previous = 3
+            }
+            123 => {
+                let start = p.i
+                let low: u64 = 0
+                while p.peek() >= 48 && p.peek() <= 57 {
+                    if low < 1000000000 { low = low * 10 + (p.peek() - 48).to_u64() }
+                    p.i += 1
+                }
+                if p.i == start { fail bad() }
+                let text = "{$low"
+                if p.eat(',') {
+                    text.push(",")
+                    if p.peek() != 125 {
+                        let from = p.i
+                        let high: u64 = 0
+                        while p.peek() >= 48 && p.peek() <= 57 {
+                            if high < 1000000000 { high = high * 10 + (p.peek() - 48).to_u64() }
+                            p.i += 1
+                        }
+                        if p.i == from || low > high { fail bad() }
+                        text.push("$high")
+                    }
+                }
+                if !p.eat('}') { fail bad() }
+                p.repeatable(previous, item)?
+                text.push("}")
+                if p.eat('?') { text.push("?") }
+                p.out.push(text)
+                previous = 3
+            }
+            125 => {
+                if strict { fail bad() }
+                p.out.push("\\}")
+                previous = 1
+            }
+            93 => {
+                if strict { fail bad() }
+                p.out.push("\\]")
+                previous = 1
+            }
+            94 => {
+                p.out.push("^")
+                previous = 2
+            }
+            36 => {
+                p.out.push("\\z")
+                previous = 2
+            }
+            46 => {
+                p.out.push(r"[^\n\r\x{2028}\x{2029}]")
+                previous = 1
+            }
+            91 => {
+                p.class()?
+                previous = 1
+            }
+            92 => {
+                let e = p.bump()?
+                previous = 1
+                if e == 98 || e == 66 {
+                    p.out.push(if e == 98 { "\\b" } else { "\\B" })
+                    previous = 2
+                } else if is_byte(e, "dDwWsS") {
+                    p.out.push("[")
+                    p.out.push(perl_members(e))
+                    p.out.push("]")
+                } else if !strict && (e == 65 || e == 122) {
+                    p.out.push(if e == 65 { "\\A" } else { "\\z" })
+                    previous = 2
+                } else if e == 112 || e == 80 {
+                    p.property(e)?
+                } else if e == 107 {
+                    if !p.eat('<') { fail bad() }
+                    let name = p.group_name()?
+                    p.out.push("\\k<$name>")
+                    referenced.push(name)
+                } else if e >= 49 && e <= 57 {
+                    let n = (e - 48).to_u64()
+                    while p.peek() >= 48 && p.peek() <= 57 {
+                        if n < 1000000 { n = n * 10 + (p.peek() - 48).to_u64() }
+                        p.i += 1
+                    }
+                    if n > highest { highest = n }
+                    p.out.push("\\$n")
+                } else {
+                    let v = p.character_escape(e)?
+                    push_point(mut p.out, v)
+                }
+            }
+            _ => {
+                push_point(mut p.out, c.to_u64())
+                previous = 1
+            }
+        }
+    }
+    if lookarounds.len() > 0 || highest > captures { fail bad() }
+    for r in referenced {
+        let found = false
+        for n in names { if n == r { found = true } }
+        if !found { fail bad() }
+    }
+    p.out.clone()
+}
+
+priv fn valid_ecma(pattern: str) -> bool { try { translate(pattern, true)? } is .Ok(_) }
+
+priv fn compile_pattern(pattern: str) -> regex.PcreMatcher fails { typo.Error } {
+    let refused = typo.Error.new("${quote(pattern)} is not a \"regex\"")
+    let .Ok(text) = try { translate(pattern, false)? } else { fail refused }
+    let .Ok(matcher) = try { regex.compile_pcre(text)? } else { fail refused }
+    matcher
+}
+
+// Formats (`should_validate_formats(true)`; unknown names are ignored)
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn alnum(b: u8) -> bool { alpha(b) || digit(b) }
+priv fn hex(b: u8) -> bool { digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+priv fn one_of(b: u8, set: str) -> bool {
+    for c in std.bytes.of_str(set) { if c == b { return true } }
+    false
+}
+
+/// The number written by `count` digits at `at`.
+priv fn digits_at(s: [u8], at: u64, count: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in at..at + count {
+        if i >= s.len() || !digit(s[i]) { return .None }
+        n = n * 10 + (s[i] - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn valid_date(s: [u8]) -> bool {
+    if s.len() != 10 || s[4] != '-' || s[7] != '-' { return false }
+    let .Some(year) = digits_at(s, 0, 4) else { return false }
+    let .Some(month) = digits_at(s, 5, 2) else { return false }
+    let .Some(day) = digits_at(s, 8, 2) else { return false }
+    if month < 1 || month > 12 || day == 0 { return false }
+    if month == 2 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return day <= (if leap { 29 } else { 28 })
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { day <= 30 } else { day <= 31 }
+}
+
+priv fn valid_time(s: [u8]) -> bool {
+    let len = s.len()
+    if len < 9 || s[2] != ':' || s[5] != ':' { return false }
+    let .Some(hour) = digits_at(s, 0, 2) else { return false }
+    let .Some(minute) = digits_at(s, 3, 2) else { return false }
+    let .Some(second) = digits_at(s, 6, 2) else { return false }
+    if hour > 23 || minute > 59 || second > 60 { return false }
+    let i: u64 = 8
+    if i < len && s[i] == '.' {
+        i += 1
+        let start = i
+        while i < len && digit(s[i]) { i += 1 }
+        if i == start { return false }
+    }
+    if i == len { return false }
+    if s[i] == 'Z' || s[i] == 'z' { return i == len - 1 && (second != 60 || (hour == 23 && minute == 59)) }
+    if s[i] != '+' && s[i] != '-' { return false }
+    if len - i != 6 || s[i + 3] != ':' { return false }
+    let .Some(oh) = digits_at(s, i + 1, 2) else { return false }
+    let .Some(om) = digits_at(s, i + 4, 2) else { return false }
+    if oh > 23 || om > 59 { return false }
+    if second != 60 { return true }
+    let offset = (oh * 60 + om).to_i64()
+    let utc = (hour * 60 + minute).to_i64() - (if s[i] == '+' { offset } else { -offset })
+    (utc + 2880) % 1440 == 1439
+}
+
+priv fn valid_datetime(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        if s[i] == 'T' || s[i] == 't' { return valid_date(s[0..i]) && valid_time(s[i + 1..s.len()]) }
+    }
+    false
+}
+
+priv fn valid_duration(s: [u8]) -> bool {
+    let len = s.len()
+    if len < 2 || s[0] != 'P' { return false }
+    let i: u64 = 1
+    let any = false
+    let time = false
+    let weeks = false
+    let timed = false
+    let last_date: u64 = 0
+    let last_time: u64 = 0
+    let seen = [false; 7]
+    while i < len {
+        if s[i] == 'T' {
+            if time || weeks { return false }
+            time = true
+            i += 1
+            continue
+        }
+        let start = i
+        while i < len && digit(s[i]) { i += 1 }
+        if i == start || i == len { return false }
+        let unit = s[i]
+        if !time {
+            let idx: u64 = if unit == 'Y' { 0 } else if unit == 'M' { 1 } else if unit == 'W' { 2 } else if unit == 'D' { 3 } else { 9 }
+            if idx == 9 { return false }
+            if unit == 'W' {
+                if any { return false }
+                weeks = true
+            } else if weeks {
+                return false
+            }
+            if idx < last_date || seen[idx] { return false }
+            seen[idx] = true
+            last_date = idx
+        } else {
+            let idx: u64 = if unit == 'H' { 0 } else if unit == 'M' { 1 } else if unit == 'S' { 2 } else { 9 }
+            if idx == 9 || idx < last_time || seen[idx + 4] { return false }
+            seen[idx + 4] = true
+            last_time = idx
+            timed = true
+        }
+        any = true
+        i += 1
+    }
+    if !any || (time && !timed) { return false }
+    if seen[0] && seen[3] && !seen[1] { return false }
+    !(seen[4] && seen[6] && !seen[5])
+}
+
+priv fn split_bytes(s: [u8], sep: u8) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s[i] == sep {
+            out.push((start, i))
+            start = i + 1
+        }
+    }
+    out.push((start, s.len()))
+    out
+}
+
+/// `Ipv4Addr::from_str`
+priv fn valid_ipv4(s: [u8]) -> bool {
+    if s.len() > 15 { return false }
+    let parts = split_bytes(s, '.')
+    if parts.len() != 4 { return false }
+    for p in parts {
+        let n = p.1 - p.0
+        if n < 1 || n > 3 || (n > 1 && s[p.0] == '0') { return false }
+        let .Some(v) = digits_at(s, p.0, n) else { return false }
+        if v > 255 { return false }
+    }
+    true
+}
+
+/// The groups of one side of a `::`, or `None` when it is not a list of groups.
+priv fn ipv6_groups(s: [u8], v4_allowed: bool) -> Option<u64> {
+    if s.is_empty() { return .Some(0) }
+    let parts = split_bytes(s, ':')
+    let n: u64 = 0
+    for i in 0..parts.len() {
+        let (a, b) = parts[i]
+        let dotted = false
+        for j in a..b { if s[j] == '.' { dotted = true } }
+        if dotted {
+            if !v4_allowed || i + 1 != parts.len() || !valid_ipv4(s[a..b]) { return .None }
+            n += 2
+        } else {
+            if b - a < 1 || b - a > 4 { return .None }
+            for j in a..b { if !hex(s[j]) { return .None } }
+            n += 1
+        }
+    }
+    .Some(n)
+}
+
+/// `Ipv6Addr::from_str`
+priv fn valid_ipv6(s: [u8]) -> bool {
+    if s.len() > 45 { return false }
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s[i] == ':' && s[i + 1] == ':' {
+            let .Some(a) = ipv6_groups(s[0..i], false) else { return false }
+            let .Some(b) = ipv6_groups(s[i + 2..s.len()], true) else { return false }
+            return a + b <= 7
+        }
+        i += 1
+    }
+    ipv6_groups(s, true) == .Some(8)
+}
+
+priv fn hostname_label(s: [u8], a: u64, b: u64) -> bool {
+    b > a && b - a <= 63 && s[a] != '-' && s[b - 1] != '-'
+}
+
+priv fn ascii_hostname(s: [u8]) -> bool {
+    let len = s.len()
+    if len == 0 || len > 253 || s[len - 1] == '.' { return false }
+    for c in s { if !(alnum(c) || c == '-' || c == '.') { return false } }
+    for p in split_bytes(s, '.') { if !hostname_label(s, p.0, p.1) { return false } }
+    true
+}
+
+priv fn punycode_adapt(delta: u64, count: u64, first: bool) -> u64 {
+    let d = delta / (if first { 700 } else { 2 })
+    d += d / count
+    let k: u64 = 0
+    while d > (35 * 26) / 2 {
+        d /= 35
+        k += 36
+    }
+    k + (36 * d) / (d + 38)
+}
+
+/// A label after `xn--`. Labels are at most 59 bytes here, so the insertions stay small.
+priv fn decode_punycode(s: [u8]) -> Option<Vec<u32>> {
+    let dash: u64 = 0
+    for i in 0..s.len() { if s[i] == '-' { dash = i } }
+    let out: Vec<u32> = []
+    for i in 0..dash { out.push(s[i].to_u32()) }
+    let pos = if dash > 0 { dash + 1 } else { 0 }
+    let code: u64 = 128
+    let index: u64 = 0
+    let bias: u64 = 72
+    while pos < s.len() {
+        let previous = index
+        let weight: u64 = 1
+        let k: u64 = 36
+        loop {
+            if pos >= s.len() { return .None }
+            let b = s[pos]
+            let d = if digit(b) { (b - '0').to_u64() + 26 } else if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() } else if b >= 'a' && b <= 'z' { (b - 'a').to_u64() } else { return .None }
+            pos += 1
+            index += d * weight
+            if index > 4294967295 { return .None }
+            let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+            if d < t { break }
+            weight *= 36 - t
+            if weight > 4294967295 { return .None }
+            k += 36
+        }
+        let count = out.len() + 1
+        bias = punycode_adapt(index - previous, count, previous == 0)
+        code += index / count
+        index %= count
+        if code > 1114111 || (code >= 55296 && code <= 57343) { return .None }
+        let next: Vec<u32> = []
+        for i in 0..index { next.push(out[i]) }
+        next.push(code.to_u32())
+        for i in index..out.len() { next.push(out[i]) }
+        out = next
+        index += 1
+    }
+    .Some(out)
+}
+
+priv fn pvalid_category(c: u32) -> bool {
+    match typo.crates.unicode.general_category(c) {
+        .UppercaseLetter => true
+        .LowercaseLetter => true
+        .TitlecaseLetter => true
+        .ModifierLetter => true
+        .OtherLetter => true
+        .NonspacingMark => true
+        .SpacingMark => true
+        .DecimalNumber => true
+        _ => false
+    }
+}
+
+priv fn virama(c: u32) -> bool {
+    let list: [u32; 49] = [
+        0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D4D, 0x0DCA, 0x0E3A, 0x0F84, 0x1039,
+        0x1714, 0x1734, 0x17D2, 0x1A60, 0x1B44, 0x1BAA, 0x1BF2, 0x1BF3, 0x2D7F, 0xA806, 0xA8C4, 0xA953, 0xABED,
+        0x10A3F, 0x11046, 0x1107F, 0x110B9, 0x11133, 0x111C0, 0x11235, 0x112EA, 0x1134D, 0x11442, 0x114C2,
+        0x115BF, 0x1163F, 0x116B6, 0x1172B, 0x11839, 0x119E0, 0x11A34, 0x11A47, 0x11A99, 0x11C3F, 0x11D44, 0x11D97,
+    ]
+    for v in list { if v == c { return true } }
+    c == 0x11D45
+}
+
+priv fn unicode_label(label: Vec<u32>) -> bool {
+    if label.len() > 0 {
+        let first = typo.crates.unicode.general_category(label[0])
+        match first {
+            .SpacingMark => return false
+            .NonspacingMark => return false
+            .EnclosingMark => return false
+            _ => ()
+        }
+    }
+    let previous: u32 = 0
+    let middle_dot = false
+    let japanese = false
+    let arabic = false
+    let extended = false
+    for i in 0..label.len() {
+        let c = label[i]
+        let next = if i + 1 < label.len() { label[i + 1] } else { 0 }
+        if c == 0x200D && !virama(previous) { return false }
+        if c == 0x00B7 && (previous != 108 || next != 108) { return false }
+        if c == 0x0375 && !(next >= 0x0370 && next <= 0x03FF) { return false }
+        if (c == 0x05F3 || c == 0x05F4) && !(previous >= 0x0590 && previous <= 0x05FF) { return false }
+        if c == 0x30FB {
+            middle_dot = true
+        } else if (c >= 0x3040 && c <= 0x30FF) || (c >= 0x4E00 && c <= 0x9FFF) {
+            japanese = true
+        } else if c >= 0x0660 && c <= 0x0669 {
+            arabic = true
+        } else if c >= 0x06F0 && c <= 0x06F9 {
+            extended = true
+        } else if c == 0x0640 || c == 0x07FA || c == 0x302E || c == 0x302F || (c >= 0x3031 && c <= 0x3035) || c == 0x303B {
+            return false
+        } else if c == 0x200C || c == 0x200D || c == 0x00B7 || c == 0x0375 || c == 0x05F3 || c == 0x05F4 || c == 0x06FD || c == 0x06FE || c == 0x0F0B || c == 0x3007 {
+            ()
+        } else if c >= 128 && !pvalid_category(c) {
+            return false
+        }
+        previous = c
+    }
+    !((middle_dot && !japanese) || (arabic && extended))
+}
+
+priv fn valid_hostname(s: [u8]) -> bool {
+    if !ascii_hostname(s) { return false }
+    for p in split_bytes(s, '.') {
+        let (a, b) = p
+        if b - a >= 4 && s[a + 2] == '-' && s[a + 3] == '-' {
+            if s[a] != 'x' || s[a + 1] != 'n' { return false }
+            let .Some(label) = decode_punycode(s[a + 4..b]) else { return false }
+            if !unicode_label(label) { return false }
+        }
+    }
+    true
+}
+
+// email_address 0.2.10 with its default options
+
+priv fn atext(c: u8) -> bool { alnum(c) || c >= 128 || one_of(c, "!#$$%&'*+-/=?^_`{|}~") }
+
+/// Dot-atoms: at least one non-empty run of atext between the dots.
+priv fn dot_atom(s: [u8]) -> bool {
+    for p in split_bytes(s, '.') {
+        if p.0 == p.1 { return false }
+        for i in p.0..p.1 { if !atext(s[i]) { return false } }
+    }
+    true
+}
+
+priv fn quoted_local(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == 92 {
+            if i + 1 >= s.len() || s[i + 1] < 0x21 || s[i + 1] > 0x7E { return false }
+            i += 2
+            continue
+        }
+        if !(c == ' ' || c == 9 || c == 0x21 || (c >= 0x23 && c <= 0x5B) || (c >= 0x5D && c <= 0x7E) || c >= 128) { return false }
+        i += 1
+    }
+    true
+}
+
+/// White space as `str::trim` strips it.
+priv fn trim_range(s: str, a: u64, b: u64) -> (u64, u64) {
+    let text = s[a..b].clone()
+    let lead = text.len() - text.trim_start().len()
+    (a + lead, a + lead + text.trim().len())
+}
+
+priv fn valid_email(email: str) -> bool {
+    let s = email.clone()
+    if s.starts_with("\"\"@") { s = "\"a\"@${s[3..s.len()]}" }
+    let bytes = std.bytes.of_str(s)
+    let quoted = false
+    let escaped = false
+    let sep: u64 = 0
+    let has_sep = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if !quoted && c == ' ' && i + 1 < bytes.len() && bytes[i + 1] == '<' {
+            sep = i
+            has_sep = true
+        }
+        if escaped { escaped = false }
+        else if quoted && c == 92 { escaped = true }
+        else if c == 34 { quoted = !quoted }
+    }
+    let start: u64 = 0
+    let end = bytes.len()
+    let display = false
+    if has_sep {
+        let (a, b) = trim_range(s, sep + 2, bytes.len())
+        if b <= a || bytes[b - 1] != '>' { return false }
+        start = a
+        end = b - 1
+        let (x, y) = trim_range(s, 0, sep)
+        display = y > x
+    }
+    let at = end
+    let i = end
+    while i > start {
+        i -= 1
+        if bytes[i] == '@' {
+            at = i
+            break
+        }
+    }
+    if at == end { return false }
+    let local_len = at - start
+    if !display && local_len > 0 && bytes[start] == '<' { return false }
+    if local_len == 0 || local_len > 64 { return false }
+    if bytes[start] == 34 && bytes[at - 1] == 34 {
+        if local_len <= 2 || !quoted_local(bytes[start + 1..at - 1]) { return false }
+    } else if !dot_atom(bytes[start..at]) {
+        return false
+    }
+    for j in start..at { if bytes[j] >= 128 { return false } }
+    let from = at + 1
+    let domain = bytes[from..end]
+    let n = domain.len()
+    if n == 0 || n > 254 { return false }
+    if domain[0] == '[' && domain[n - 1] == ']' {
+        let inner = domain[1..n - 1]
+        if inner.len() >= 5 && (inner[0] == 'I' || inner[0] == 'i') && (inner[1] == 'P' || inner[1] == 'p') && (inner[2] == 'v' || inner[2] == 'V') && inner[3] == '6' && inner[4] == ':' {
+            return valid_ipv6(inner[5..inner.len()])
+        }
+        return valid_ipv4(inner)
+    }
+    valid_hostname(domain)
+}
+
+// URIs and IRIs (RFC 3986 and 3987)
+
+/// `ucschar`, and `iprivate` where the query allows it.
+priv fn ucschar(c: u32, private: bool) -> bool {
+    if private && ((c >= 0xE000 && c <= 0xF8FF) || (c >= 0xF0000 && c <= 0x10FFFD && (c & 0xFFFF) <= 0xFFFD)) { return true }
+    if c < 0xA0 { return false }
+    if c <= 0xD7FF || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFEF) { return true }
+    c >= 0x10000 && c <= 0xEFFFD && (c & 0xFFFF) <= 0xFFFD && !(c >= 0xE0000 && c < 0xE1000)
+}
+
+/// How far the characters of a component reach: unreserved, sub-delims, `%XX`, `extra`, and for IRIs
+/// `ucschar`. `None` for a broken `%XX`.
+priv fn uri_scan(s: str, at: u64, extra: str, iri: bool, private: bool) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = at
+    while i < bytes.len() {
+        let b = bytes[i]
+        if alnum(b) || one_of(b, "-._~!$$&'()*+,;=") || one_of(b, extra) {
+            i += 1
+        } else if b == '%' {
+            if i + 2 >= bytes.len() || !hex(bytes[i + 1]) || !hex(bytes[i + 2]) { return .None }
+            i += 3
+        } else if iri && b >= 128 {
+            let d = std.text.decode_char(s, i)
+            let c: u32 = d.c
+            if !ucschar(c, private) { break }
+            i += d.len
+        } else {
+            break
+        }
+    }
+    .Some(i)
+}
+
+priv fn scheme_length(b: [u8]) -> Option<u64> {
+    if b.is_empty() || !alpha(b[0]) { return .None }
+    for i in 1..b.len() {
+        if b[i] == ':' { return .Some(i) }
+        if !(alnum(b[i]) || b[i] == '+' || b[i] == '-' || b[i] == '.') { return .None }
+    }
+    .None
+}
+
+priv fn ip_literal(b: [u8]) -> bool {
+    if b.len() > 1 && (b[0] == 'v' || b[0] == 'V') {
+        let i: u64 = 1
+        while i < b.len() && hex(b[i]) { i += 1 }
+        if i == 1 || i >= b.len() || b[i] != '.' || i + 1 >= b.len() { return false }
+        for j in i + 1..b.len() { if !(alnum(b[j]) || one_of(b[j], "-._~!$$&'()*+,;=:")) { return false } }
+        return true
+    }
+    valid_ipv6(b)
+}
+
+priv fn valid_authority(s: str, iri: bool) -> bool {
+    let b = std.bytes.of_str(s)
+    let at: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '@' {
+            if uri_scan(s, 0, ":", iri, false) != .Some(i) { return false }
+            at = i + 1
+            break
+        }
+    }
+    let i = at
+    if i < b.len() && b[i] == '[' {
+        let close = i + 1
+        while close < b.len() && b[close] != ']' { close += 1 }
+        if close == b.len() || !ip_literal(b[i + 1..close]) { return false }
+        i = close + 1
+    } else {
+        let .Some(end) = uri_scan(s, i, "", iri, false) else { return false }
+        i = end
+    }
+    if i == b.len() { return true }
+    if b[i] != ':' { return false }
+    for j in i + 1..b.len() { if !digit(b[j]) { return false } }
+    true
+}
+
+priv fn valid_uri(s: str, absolute: bool, iri: bool) -> bool {
+    let b = std.bytes.of_str(s)
+    let scheme = scheme_length(b)
+    if absolute && scheme is .None { return false }
+    let at = match scheme { .Some(n) => n + 1, .None => 0 }
+    if at + 1 < b.len() && b[at] == '/' && b[at + 1] == '/' {
+        let end = at + 2
+        while end < b.len() && b[end] != '/' && b[end] != '?' && b[end] != '#' { end += 1 }
+        let authority = s[at + 2..end].clone()
+        if !valid_authority(authority, iri) { return false }
+        at = end
+    } else if scheme is .None {
+        for c in b {
+            if c == ':' { return false }
+            if c == '/' || c == '?' || c == '#' { break }
+        }
+    }
+    let .Some(path) = uri_scan(s, at, ":@/", iri, false) else { return false }
+    at = path
+    if at < b.len() && b[at] == '?' {
+        let .Some(end) = uri_scan(s, at + 1, ":@/?", iri, iri) else { return false }
+        at = end
+    }
+    if at < b.len() && b[at] == '#' {
+        let .Some(end) = uri_scan(s, at + 1, ":@/?", iri, false) else { return false }
+        at = end
+    }
+    at == b.len()
+}
+
+priv fn template_varchars(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        if alnum(s[i]) || s[i] == '_' {
+            i += 1
+        } else if s[i] == '%' && i + 2 < s.len() && hex(s[i + 1]) && hex(s[i + 2]) {
+            i += 3
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// The end of one `varspec`, or `None`.
+priv fn template_varspec(s: [u8], at: u64) -> Option<u64> {
+    let i = template_varchars(s, at)
+    if i == at { return .None }
+    while i < s.len() && s[i] == '.' {
+        let next = template_varchars(s, i + 1)
+        if next == i + 1 { return .None }
+        i = next
+    }
+    if i < s.len() && s[i] == ':' {
+        i += 1
+        if i >= s.len() || !digit(s[i]) || s[i] == '0' { return .None }
+        i += 1
+        let count: u64 = 1
+        while i < s.len() && digit(s[i]) && count < 4 {
+            i += 1
+            count += 1
+        }
+    } else if i < s.len() && s[i] == '*' {
+        i += 1
+    }
+    .Some(i)
+}
+
+priv fn valid_uri_template(s: [u8]) -> bool {
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let b = s[i]
+        if b == '{' {
+            i += 1
+            if i >= len { return false }
+            if one_of(s[i], "+#./;?&=,!@|") { i += 1 }
+            loop {
+                let .Some(end) = template_varspec(s, i) else { return false }
+                i = end
+                if i < len && s[i] == ',' {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if i >= len || s[i] != '}' { return false }
+            i += 1
+        } else if b == '%' {
+            if i + 2 >= len || !hex(s[i + 1]) || !hex(s[i + 2]) { return false }
+            i += 3
+        } else if b <= 0x20 || b == 0x7F || one_of(b, "\"<>\\^`|}") {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn pointer_tail(s: [u8], at: u64) -> bool {
+    let escaped = false
+    for i in at..s.len() {
+        let c = s[i]
+        if escaped {
+            if c != '0' && c != '1' { return false }
+            escaped = false
+        } else if c == '~' {
+            escaped = true
+        }
+    }
+    !escaped
+}
+
+priv fn valid_pointer(s: [u8]) -> bool { s.is_empty() || (s[0] == '/' && pointer_tail(s, 1)) }
+
+priv fn valid_relative_pointer(s: [u8]) -> bool {
+    if s.is_empty() || !digit(s[0]) { return false }
+    let i: u64 = 1
+    if s[0] != '0' { while i < s.len() && digit(s[i]) { i += 1 } }
+    if i == s.len() { return true }
+    if s[i] == '#' { return i + 1 == s.len() }
+    s[i] == '/' && pointer_tail(s, i + 1)
+}
+
+/// `8-4-4-4-12`
+priv fn valid_uuid(s: [u8]) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if s[i] != '-' { return false }
+        } else if !hex(s[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `s` has the format `name` in `draft`. Names the draft does not know pass.
+priv fn format_ok(draft: u64, name: str, s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    match name {
+        "date" => valid_date(b)
+        "date-time" => valid_datetime(b)
+        "time" => valid_time(b)
+        "duration" => draft < 19 || valid_duration(b)
+        "email" => valid_email(s)
+        "hostname" => if draft <= 6 { ascii_hostname(b) } else { valid_hostname(b) }
+        "ipv4" => valid_ipv4(b)
+        "ipv6" => valid_ipv6(b)
+        "iri" => draft < 7 || valid_uri(s, true, true)
+        "iri-reference" => draft < 7 || valid_uri(s, false, true)
+        "json-pointer" => draft < 6 || valid_pointer(b)
+        "regex" => valid_ecma(s)
+        "relative-json-pointer" => draft < 7 || valid_relative_pointer(b)
+        "uri" => valid_uri(s, true, false)
+        "uri-reference" => draft < 6 || valid_uri(s, false, false)
+        "uri-template" => draft < 6 || valid_uri_template(b)
+        "uuid" => draft < 19 || valid_uuid(b)
+        _ => true
+    }
+}
+
+// Compiled schemas
+
+priv struct Node {
+    /// The schema resource the node belongs to, for `$$dynamicRef` and `$$recursiveRef`.
+    res: u64,
+    kws: Vec<Kw> = [],
+}
+
+priv enum Kw {
+    FalseSchema,
+    /// `additionalProperties: false` with nothing to allow: the crate reports the first value.
+    NoProperties,
+    Ref(u64),
+    /// `additionalProperties: true`, which still evaluates every member.
+    AnyProperties,
+    /// The static target, and the anchor to look for in the dynamic scope.
+    DynamicRef(u64, str),
+    RecursiveRef(u64),
+    /// Allowed types in serde's order, and whether draft 4 reads `integer`.
+    Type(Vec<str>, bool),
+    Const(typo.json.Value),
+    Enum(Vec<typo.json.Value>),
+    /// Limit, is it a maximum, is it exclusive.
+    Bound(typo.json.Value, bool, bool),
+    MultipleOf(f64),
+    MinLength(u64),
+    MaxLength(u64),
+    MinItems(u64),
+    MaxItems(u64),
+    MinProperties(u64),
+    MaxProperties(u64),
+    Required(Vec<str>),
+    DependentRequired(Vec<(str, Vec<str>)>),
+    DependentSchemas(Vec<(str, u64)>),
+    Dependencies(Vec<(str, Vec<str>, u64)>),
+    Pattern(str, regex.PcreMatcher),
+    Format(str),
+    /// Base64 flavour (empty for none) and whether the text must be JSON.
+    Content(str, bool),
+    UniqueItems,
+    Properties(Vec<(str, u64)>),
+    PatternProperties(Vec<(regex.PcreMatcher, u64)>),
+    /// `additionalProperties` other than `true`, which takes `properties` and `patternProperties` with it.
+    Additional(Vec<(str, u64)>, Vec<(regex.PcreMatcher, u64)>, u64),
+    PropertyNames(u64),
+    NoPropertyNames,
+    /// Positional schemas: an `items` array or `prefixItems`.
+    Tuple(Vec<u64>),
+    /// One schema for every element from an index on.
+    Items(u64, u64),
+    NoAdditionalItems(u64),
+    Contains(u64, u64, u64, bool),
+    AllOf(Vec<u64>),
+    AnyOf(Vec<u64>),
+    OneOf(Vec<u64>),
+    Not(u64, str),
+    If(u64, u64, u64),
+    UnevaluatedProperties(u64),
+    UnevaluatedItems(u64),
+    /// `type: array` with `items`, `minItems` and `maxItems` reported in the crate's order.
+    ArrayShape(u64, u64, u64),
+}
+
+/// No schema.
+priv const NONE: u64 = 18446744073709551615
+
+priv struct Resource {
+    uri: str,
+    doc: u64,
+    at: Vec<str>,
+    draft: u64,
+    recursive: bool = false,
+    anchors: Map<str, u64> = Map.new(),
+    anchor_paths: Vec<Vec<str>> = [],
+    dynamic: Map<str, u64> = Map.new(),
+    dynamic_names: Vec<str> = [],
+    root: u64 = NONE,
+}
+
+/// A compiled schema.
+pub struct Validator {
+    nodes: Vec<Node>,
+    resources: Vec<Resource>,
+    root: u64,
+}
+
+priv struct Compiler {
+    docs: Vec<typo.json.Value> = [],
+    nodes: Vec<Node> = [],
+    resources: Vec<Resource> = [],
+    by_uri: Map<str, u64> = Map.new(),
+    /// `doc pointer` of each resource root.
+    roots: Map<str, u64> = Map.new(),
+    memo: Map<str, u64> = Map.new(),
+    /// Draft 4 to 7 meta-schemas assert formats; 2019-09 and 2020-12 ones do not.
+    formats: bool = true,
+}
+
+// Drafts: 4, 6, 7, 19 and 20
+
+priv fn draft_of(uri: str) -> u64 {
+    let end = uri.len()
+    let bytes = std.bytes.of_str(uri)
+    while end > 0 && bytes[end - 1] == '#' { end -= 1 }
+    let u = uri[0..end].clone()
+    let rest = if u.starts_with("https://json-schema.org/") { u[24..u.len()].clone() }
+        else if u.starts_with("http://json-schema.org/") { u[23..u.len()].clone() }
+        else { return 0 }
+    match rest {
+        "draft/2020-12/schema" => 20
+        "draft/2019-09/schema" => 19
+        "draft-07/schema" => 7
+        "draft-06/schema" => 6
+        "draft-04/schema" => 4
+        "schema" => 20
+        _ => 0
+    }
+}
+
+priv fn pointer_escape(s: str) -> str { s.replace("~", "~0").replace("/", "~1") }
+
+priv fn location(doc: u64, at: Vec<str>) -> str {
+    let out = "$doc"
+    for segment in at {
+        out.push("/")
+        out.push(pointer_escape(segment))
+    }
+    out
+}
+
+priv fn extend(at: Vec<str>, key: str) -> Vec<str> {
+    let out = at.clone()
+    out.push(key.clone())
+    out
+}
+
+priv fn parse_index(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 18 { return .None }
+    match digits_at(std.bytes.of_str(s), 0, s.len()) { .Some(n) => .Some(n), .None => .None }
+}
+
+priv fn value_at(v: typo.json.Value, at: Vec<str>, from: u64) -> Option<typo.json.Value> {
+    if from == at.len() { return .Some(v.clone()) }
+    match v {
+        .Object(o) => match o.find(at[from].clone()) { .Some(i) => value_at(o.values[i], at, from + 1), .None => .None }
+        .Array(a) => match parse_index(at[from].clone()) {
+            .Some(i) => if i < a.len() { value_at(a[i], at, from + 1) } else { .None }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+// URI references (RFC 3986 section 5), as far as `$$id` and `$$ref` need
+
+priv const DEFAULT_BASE: str = "json-schema:///"
+
+priv fn invalid_uri(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '%' {
+            if i + 2 >= bytes.len() || !hex(bytes[i + 1]) || !hex(bytes[i + 2]) { return "${i}" }
+            i += 3
+        } else if alnum(b) || one_of(b, "-._~!$$&'()*+,;=:@/?#[]") {
+            i += 1
+        } else {
+            return "${i}"
+        }
+    }
+    ""
+}
+
+priv fn remove_dots(path: str) -> str {
+    let out: Vec<str> = []
+    let parts = split_bytes(std.bytes.of_str(path), '/')
+    for i in 0..parts.len() {
+        let segment = path[parts[i].0..parts[i].1].clone()
+        let last = i + 1 == parts.len()
+        if segment == "." {
+            if last { out.push("") }
+        } else if segment == ".." {
+            if out.len() > 1 { let _ = try out.pop() }
+            if last { out.push("") }
+        } else {
+            out.push(segment)
+        }
+    }
+    let text = ""
+    for i in 0..out.len() {
+        if i > 0 { text.push("/") }
+        text.push(out[i].clone())
+    }
+    text
+}
+
+/// `base` without its fragment.
+priv fn without_fragment(uri: str) -> str {
+    let b = std.bytes.of_str(uri)
+    for i in 0..b.len() { if b[i] == '#' { return uri[0..i].clone() } }
+    uri.clone()
+}
+
+priv fn resolve(base: str, reference: str) -> str fails { typo.Error } {
+    let bad_at = invalid_uri(reference)
+    if !bad_at.is_empty() {
+        fail typo.Error.new("Invalid URI reference '${reference}': unexpected character at index ${bad_at}")
+    }
+    if scheme_length(std.bytes.of_str(reference)) is .Some(_) { return reference.clone() }
+    let from = without_fragment(base)
+    if reference.is_empty() { return from }
+    if reference.starts_with("#") { return "${from}${reference}" }
+    let .Some(colon) = scheme_length(std.bytes.of_str(from)) else { return reference.clone() }
+    let scheme = from[0..colon + 1].clone()
+    if reference.starts_with("//") { return "${scheme}${reference}" }
+    let path_at = colon + 1
+    let b = std.bytes.of_str(from)
+    if from[path_at..from.len()].starts_with("//") {
+        path_at += 2
+        while path_at < b.len() && b[path_at] != '/' && b[path_at] != '?' { path_at += 1 }
+    }
+    let path_end = path_at
+    while path_end < b.len() && b[path_end] != '?' { path_end += 1 }
+    let head = from[0..path_at].clone()
+    if reference.starts_with("?") { return "${head}${from[path_at..path_end]}${reference}" }
+    let r = std.bytes.of_str(reference)
+    let cut: u64 = 0
+    while cut < r.len() && r[cut] != '?' && r[cut] != '#' { cut += 1 }
+    let tail = reference[cut..reference.len()].clone()
+    let path = reference[0..cut].clone()
+    if path.starts_with("/") { return "${head}${remove_dots(path)}${tail}" }
+    let dir = path_at
+    for i in path_at..path_end { if b[i] == '/' { dir = i + 1 } }
+    let merged = if dir == path_at && path_at > colon + 1 { "/${path}" } else { "${from[path_at..dir]}${path}" }
+    "${head}${remove_dots(merged)}${tail}"
+}
+
+priv fn percent_decode(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex(b[i + 1]) && hex(b[i + 2]) {
+            let v: u64 = 0
+            for j in i + 1..i + 3 {
+                let c = b[j]
+                v = v * 16 + (if digit(c) { c - '0' } else if c >= 'a' { c - 'a' + 10 } else { c - 'A' + 10 }).to_u64()
+            }
+            out.push(v.to_u8())
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// Registry
+
+/// The embedded meta-schema of a URI.
+priv fn known_document(uri: str) -> Option<str> {
+    let rest = if uri.starts_with("https://json-schema.org/") { uri[24..uri.len()].clone() }
+        else if uri.starts_with("http://json-schema.org/") { uri[23..uri.len()].clone() }
+        else { return .None }
+    metaschema(rest)
+}
+
+priv fn Compiler.add_resource(mut c: Compiler, uri: str, doc: u64, at: Vec<str>, draft: u64) -> u64 {
+    let id = c.resources.len()
+    if c.by_uri.lookup(uri.clone()) is .None { c.by_uri.insert(uri.clone(), id) }
+    c.roots.insert(location(doc, at), id)
+    c.resources.push(Resource { uri: uri.clone(), doc, at: at.clone(), draft })
+    id
+}
+
+priv fn Compiler.load(mut c: Compiler, uri: str, text: str) -> u64 fails { typo.Error } {
+    let doc = c.docs.len()
+    let value = typo.json.parse(text)?
+    let draft = match text_of(value, "$$schema") { .Some(s) => draft_of(s), .None => 20 }
+    let root: Vec<str> = []
+    let id = c.add_resource(uri, doc, root, draft)
+    c.index(value, doc, root, id)?
+    c.docs.push(move value)
+    id
+}
+
+/// Records the ids and anchors below `v`, which belongs to resource `res`.
+priv fn Compiler.index(mut c: Compiler, v: typo.json.Value, doc: u64, at: Vec<str>, res: u64) fails { typo.Error } {
+    let .Object(o) = v else { return }
+    let draft = c.resources[res].draft
+    let here = res
+    let ref_hides = draft <= 7 && o.find("$$ref") is .Some(_)
+    let id_key = if draft == 4 { "id" } else { "$$id" }
+    if !ref_hides {
+        if text_of(v, id_key) is .Some(id) {
+            if draft <= 7 && id.starts_with("#") {
+                let name = id[1..id.len()].clone()
+                c.resources[here].anchors.insert(name, c.resources[here].anchor_paths.len())
+                c.resources[here].anchor_paths.push(at.clone())
+            } else {
+                let full = without_fragment(resolve(c.resources[res].uri.clone(), id)?)
+                if c.roots.lookup(location(doc, at)) is .Some(existing) {
+                    here = existing
+                    if c.by_uri.lookup(full.clone()) is .None { c.by_uri.insert(full.clone(), here) }
+                    c.resources[here].uri = full
+                } else {
+                    here = c.add_resource(full, doc, at, draft)
+                }
+            }
+        }
+    }
+    if draft >= 19 {
+        if text_of(v, "$$anchor") is .Some(name) {
+            c.resources[here].anchors.insert(name, c.resources[here].anchor_paths.len())
+            c.resources[here].anchor_paths.push(at.clone())
+        }
+    }
+    if draft >= 20 {
+        if text_of(v, "$$dynamicAnchor") is .Some(name) {
+            let slot = c.resources[here].anchor_paths.len()
+            c.resources[here].anchors.insert(name.clone(), slot)
+            c.resources[here].anchor_paths.push(at.clone())
+            c.resources[here].dynamic.insert(name.clone(), slot)
+            c.resources[here].dynamic_names.push(name)
+        }
+    }
+    if draft == 19 {
+        if field(v, "$$recursiveAnchor") is .Some(flag) {
+            if flag.as_bool() == .Some(true) { c.resources[here].recursive = true }
+        }
+    }
+    for i in 0..o.keys.len() {
+        let key = o.keys[i].clone()
+        match key {
+            "additionalItems" | "additionalProperties" | "contains" | "not" | "if" | "then" | "else" | "propertyNames" | "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" | "items" | "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                match o.values[i] {
+                    .Array(a) => {
+                        let inner = extend(at, key)
+                        for j in 0..a.len() { c.index(a[j], doc, extend(inner, "$j"), here)? }
+                    }
+                    _ => c.index(o.values[i], doc, extend(at, key), here)?
+                }
+            }
+            "properties" | "patternProperties" | "definitions" | "$$defs" | "dependentSchemas" | "dependencies" => {
+                if o.values[i] is .Object(members) {
+                    let inner = extend(at, key)
+                    for j in 0..members.keys.len() {
+                        c.index(members.values[j], doc, extend(inner, members.keys[j].clone()), here)?
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn unretrievable(uri: str, reference: str) -> typo.Error {
+    let shown = if uri.starts_with("json-schema:") { without_fragment(reference) } else { uri.clone() }
+    let why = if uri.starts_with("http:") || uri.starts_with("https:") { "`resolve-http` feature or a custom resolver is required to resolve external schemas via HTTP" }
+        else if uri.starts_with("file:") { "`resolve-file` feature or a custom resolver is required to resolve external schemas via files" }
+        else if uri.starts_with("json-schema:") { "No base URI is available" }
+        else {
+            match scheme_length(std.bytes.of_str(uri)) { .Some(n) => return typo.Error.new("Resource '${shown}' is not present in a registry and retrieving it failed: Unknown scheme ${uri[0..n]}"), .None => "No base URI is available" }
+        }
+    typo.Error.new("Resource '${shown}' is not present in a registry and retrieving it failed: ${why}")
+}
+
+/// Where a reference points: resource and path in its document.
+priv fn Compiler.locate(mut c: Compiler, base: u64, reference: str) -> (u64, Vec<str>) fails { typo.Error } {
+    let full = resolve(c.resources[base].uri.clone(), reference)?
+    let target = without_fragment(full)
+    let fragment = if full.len() > target.len() { full[target.len() + 1..full.len()].clone() } else { "" }
+    let res = match c.by_uri.lookup(target.clone()) {
+        .Some(r) => r
+        .None => match known_document(target) {
+            .Some(text) => c.load(target, text)?
+            .None => fail unretrievable(target, reference)
+        }
+    }
+    let at = c.resources[res].at.clone()
+    if fragment.is_empty() { return (res, at) }
+    let doc = c.resources[res].doc
+    if fragment.starts_with("/") {
+        let pointer = percent_decode(fragment)
+        let parts = split_bytes(std.bytes.of_str(pointer), '/')
+        for i in 1..parts.len() {
+            at.push(pointer[parts[i].0..parts[i].1].clone().replace("~1", "/").replace("~0", "~"))
+            if c.roots.lookup(location(doc, at)) is .Some(inner) { res = inner }
+        }
+        if value_at(c.docs[doc], at, 0) is .None { fail typo.Error.new("Pointer '${pointer}' does not exist") }
+        return (res, at)
+    }
+    match c.resources[res].anchors.lookup(fragment.clone()) {
+        .Some(slot) => (res, c.resources[res].anchor_paths[slot].clone())
+        .None => fail typo.Error.new("Anchor '${fragment}' does not exist")
+    }
+}
+
+priv fn Compiler.target(mut c: Compiler, res: u64, at: Vec<str>) -> u64 fails { typo.Error } {
+    let doc = c.resources[res].doc
+    let .Some(value) = value_at(c.docs[doc], at, 0) else { fail typo.Error.new("Pointer does not exist") }
+    c.compile(value, doc, at, res)?
+}
+
+// Compiling
+
+priv fn type_error(v: typo.json.Value, name: str) -> typo.Error {
+    typo.Error.new("${show(v)} is not of type \"${name}\"")
+}
+
+/// A size limit: a whole number, written with a fraction only after draft 4.
+priv fn size(v: typo.json.Value, draft: u64) -> u64 fails { typo.Error } {
+    if v is .Number(n) {
+        let x = num(n)
+        if x.int && !x.neg { return x.mag }
+        if !x.int {
+            if draft > 4 && x.f >= 0.0 && x.f == std.f64.floor(x.f) && x.f < 18446744073709551616.0 { return x.f.to_u64() }
+        }
+        if x.neg { fail typo.Error.new("${show(v)} is less than the minimum of 0") }
+    }
+    fail type_error(v, "integer")
+}
+
+priv fn names(v: typo.json.Value) -> Vec<str> fails { typo.Error } {
+    let .Array(a) = v else { fail type_error(v, "array") }
+    let out: Vec<str> = []
+    for i in 0..a.len() {
+        match a[i] {
+            .Str(s) => out.push(s.clone())
+            _ => fail type_error(a[i], "string")
+        }
+    }
+    out
+}
+
+priv fn Compiler.list(mut c: Compiler, v: typo.json.Value, doc: u64, at: Vec<str>, res: u64) -> Vec<u64> fails { typo.Error } {
+    let .Array(a) = v else { fail type_error(v, "array") }
+    let out: Vec<u64> = []
+    for j in 0..a.len() { out.push(c.compile(a[j], doc, extend(at, "$j"), res)?) }
+    out
+}
+
+priv fn Compiler.named(mut c: Compiler, v: typo.json.Value, doc: u64, at: Vec<str>, res: u64) -> Vec<(str, u64)> fails { typo.Error } {
+    let .Object(o) = v else { fail type_error(v, "object") }
+    let out: Vec<(str, u64)> = []
+    for member in sorted_members(o) {
+        let key = member.0.clone()
+        let node = c.compile(o.values[member.1], doc, extend(at, key), res)?
+        out.push((key, node))
+    }
+    out
+}
+
+priv fn Compiler.patterns(mut c: Compiler, v: typo.json.Value, doc: u64, at: Vec<str>, res: u64) -> Vec<(regex.PcreMatcher, u64)> fails { typo.Error } {
+    let .Object(o) = v else { fail type_error(v, "object") }
+    let out: Vec<(regex.PcreMatcher, u64)> = []
+    for member in sorted_members(o) {
+        let matcher = compile_pattern(member.0.clone())?
+        let node = c.compile(o.values[member.1], doc, extend(at, member.0.clone()), res)?
+        out.push((move matcher, node))
+    }
+    out
+}
+
+priv fn type_names(v: typo.json.Value) -> Vec<str> {
+    let wanted: Vec<str> = []
+    match v {
+        .Str(s) => wanted.push(s.clone())
+        .Array(a) => for i in 0..a.len() { if a[i] is .Str(s) { wanted.push(s.clone()) } }
+        _ => ()
+    }
+    let out: Vec<str> = []
+    let order: [str; 7] = ["null", "boolean", "integer", "number", "string", "array", "object"]
+    for name in order { for w in wanted { if w == name { out.push(name.clone()) } } }
+    out
+}
+
+/// The node of the schema `v` at `at` in document `doc`.
+priv fn Compiler.compile(mut c: Compiler, v: typo.json.Value, doc: u64, at: Vec<str>, outer: u64) -> u64 fails { typo.Error } {
+    let here = location(doc, at)
+    if c.memo.lookup(here.clone()) is .Some(done) { return done }
+    let res = match c.roots.lookup(here.clone()) { .Some(r) => r, .None => outer }
+    let id = c.nodes.len()
+    c.nodes.push(Node { res })
+    c.memo.insert(here, id)
+    if c.resources[res].root == NONE && location(doc, c.resources[res].at) == location(doc, at) {
+        c.resources[res].root = id
+        // Anchors a `$$dynamicRef` can reach at validation time.
+        let pending = c.resources[res].dynamic_names.clone()
+        for name in pending {
+            if c.resources[res].dynamic.lookup(name.clone()) is .Some(slot) {
+                let path = c.resources[res].anchor_paths[slot].clone()
+                let node = c.target(res, path)?
+                c.resources[res].dynamic.insert(name.clone(), node)
+            }
+        }
+    }
+    let kws: Vec<Kw> = []
+    match v {
+        .Bool(b) => if !b { kws.push(Kw.FalseSchema) }
+        .Object(o) => c.keywords(v, o, doc, at, res, mut kws)?
+        _ => fail typo.Error.new("${show(v)} is not of types \"boolean\", \"object\"")
+    }
+    c.nodes[id].kws = move kws
+    id
+}
+
+priv fn Compiler.keywords(mut c: Compiler, v: typo.json.Value, o: typo.json.Object, doc: u64, at: Vec<str>, res: u64, mut kws: Vec<Kw>) fails { typo.Error } {
+    let draft = c.resources[res].draft
+    if draft <= 7 && o.find("$$ref") is .Some(i) {
+        c.reference(o.values[i], doc, at, res, mut kws)?
+        return
+    }
+    // `type: array` with plain `items` and size limits is one validator at the `items` position.
+    let shaped = false
+    if text_of(v, "type") == .Some("array") {
+        if field(v, "items") is .Some(items) {
+            shaped = (items.is_object() || items == typo.json.Value.Bool(false))
+                && o.find("prefixItems") is .None && o.find("additionalItems") is .None && o.find("contains") is .None
+                && o.find("unevaluatedItems") is .None && o.find("uniqueItems") is .None
+        }
+    }
+    if !shaped {
+        if field(v, "type") is .Some(t) {
+            let list = type_names(t)
+            if !list.is_empty() { kws.push(Kw.Type(move list, draft == 4)) }
+        }
+    }
+    if draft >= 6 {
+        if field(v, "const") is .Some(x) { kws.push(Kw.Const(move x)) }
+    }
+    if field(v, "enum") is .Some(x) {
+        let .Array(a) = x else { fail type_error(x, "array") }
+        kws.push(Kw.Enum(a.clone()))
+    }
+    let bounds: [(str, bool, bool); 4] = [("minimum", false, false), ("maximum", true, false), ("exclusiveMinimum", false, true), ("exclusiveMaximum", true, true)]
+    for bound in bounds {
+        if draft == 4 && bound.2 { continue }
+        if field(v, bound.0) is .Some(limit) {
+            if !limit.is_number() { fail type_error(limit, "number") }
+            let exclusive = bound.2
+            if draft == 4 {
+                let flag = if bound.1 { "exclusiveMaximum" } else { "exclusiveMinimum" }
+                if field(v, flag) is .Some(f) { exclusive = f.as_bool() == .Some(true) }
+            }
+            kws.push(Kw.Bound(move limit, bound.1, exclusive))
+        }
+    }
+    if field(v, "multipleOf") is .Some(x) {
+        match x {
+            .Number(n) => kws.push(Kw.MultipleOf(num(n).f))
+            _ => fail type_error(x, "number")
+        }
+    }
+    if field(v, "minLength") is .Some(x) { kws.push(Kw.MinLength(size(x, draft)?)) }
+    if field(v, "maxLength") is .Some(x) { kws.push(Kw.MaxLength(size(x, draft)?)) }
+    if !shaped {
+        if field(v, "minItems") is .Some(x) { kws.push(Kw.MinItems(size(x, draft)?)) }
+        if field(v, "maxItems") is .Some(x) { kws.push(Kw.MaxItems(size(x, draft)?)) }
+    }
+    if field(v, "minProperties") is .Some(x) { kws.push(Kw.MinProperties(size(x, draft)?)) }
+    if field(v, "maxProperties") is .Some(x) { kws.push(Kw.MaxProperties(size(x, draft)?)) }
+    if field(v, "required") is .Some(x) { kws.push(Kw.Required(names(x)?)) }
+    if draft >= 19 {
+        if field(v, "dependentRequired") is .Some(x) {
+            let .Object(map) = x else { fail type_error(x, "object") }
+            let out: Vec<(str, Vec<str>)> = []
+            for member in sorted_members(map) { out.push((member.0.clone(), names(map.values[member.1])?)) }
+            kws.push(Kw.DependentRequired(move out))
+        }
+    }
+    if field(v, "pattern") is .Some(x) {
+        let .Str(pattern) = x else { fail type_error(x, "string") }
+        kws.push(Kw.Pattern(pattern.clone(), compile_pattern(pattern.clone())?))
+    }
+    if c.formats {
+        if field(v, "format") is .Some(x) {
+            let .Str(name) = x else { fail type_error(x, "string") }
+            kws.push(Kw.Format(name.clone()))
+        }
+    }
+    if draft == 7 {
+        let encoding = match text_of(v, "contentEncoding") { .Some(e) => e, .None => "" }
+        let known = encoding == "base64" || encoding == "base64url"
+        let json = text_of(v, "contentMediaType") == .Some("application/json")
+        if known || json { kws.push(Kw.Content(if known { encoding } else { "" }, json)) }
+    }
+    if field(v, "uniqueItems") is .Some(x) { if x.as_bool() == .Some(true) { kws.push(Kw.UniqueItems) } }
+
+    let additional = field(v, "additionalProperties")
+    if additional is .Some(a) {
+        if a.as_bool() == .Some(true) { kws.push(Kw.AnyProperties) }
+    }
+    let closed = match additional { .Some(a) => a.as_bool() != .Some(true), .None => false }
+    if !closed {
+        if field(v, "properties") is .Some(x) { kws.push(Kw.Properties(c.named(x, doc, extend(at, "properties"), res)?)) }
+        if field(v, "patternProperties") is .Some(x) { kws.push(Kw.PatternProperties(c.patterns(x, doc, extend(at, "patternProperties"), res)?)) }
+    } else {
+        let props: Vec<(str, u64)> = []
+        if field(v, "properties") is .Some(x) { props = c.named(x, doc, extend(at, "properties"), res)? }
+        let patterns: Vec<(regex.PcreMatcher, u64)> = []
+        if field(v, "patternProperties") is .Some(x) { patterns = c.patterns(x, doc, extend(at, "patternProperties"), res)? }
+        if additional is .Some(extra) {
+            if extra == typo.json.Value.Bool(false) && o.find("properties") is .None && o.find("patternProperties") is .None {
+                kws.push(Kw.NoProperties)
+                extra = typo.json.Value.Bool(true)
+            }
+            let node = NONE
+            if extra != typo.json.Value.Bool(false) && extra != typo.json.Value.Bool(true) {
+                if !extra.is_object() { fail typo.Error.new("${show(extra)} is not of types \"boolean\", \"object\"") }
+                node = c.compile(extra, doc, extend(at, "additionalProperties"), res)?
+            }
+            if extra != typo.json.Value.Bool(true) { kws.push(Kw.Additional(move props, move patterns, node)) }
+        }
+    }
+    if draft >= 6 {
+        if field(v, "propertyNames") is .Some(x) {
+            if !(x.is_object() || x.is_boolean()) { fail type_error(x, "object") }
+            if x == typo.json.Value.Bool(false) {
+                kws.push(Kw.NoPropertyNames)
+            } else {
+                kws.push(Kw.PropertyNames(c.compile(x, doc, extend(at, "propertyNames"), res)?))
+            }
+        }
+    }
+    let prefix: u64 = 0
+    if field(v, "items") is .Some(items) {
+        match items {
+            .Array(_) => kws.push(Kw.Tuple(c.list(items, doc, extend(at, "items"), res)?))
+            _ => {
+                if draft >= 20 {
+                    if field(v, "prefixItems") is .Some(p) { prefix = p.len() }
+                }
+                if items.is_object() || items == typo.json.Value.Bool(false) {
+                    let node = c.compile(items, doc, extend(at, "items"), res)?
+                    if shaped {
+                        let low: u64 = 0
+                        let high = NONE
+                        if field(v, "minItems") is .Some(x) { low = size(x, draft)? }
+                        if field(v, "maxItems") is .Some(x) { high = size(x, draft)? }
+                        kws.push(Kw.ArrayShape(low, high, node))
+                    } else {
+                        kws.push(Kw.Items(node, prefix))
+                    }
+                }
+            }
+        }
+    }
+    if draft >= 20 {
+        if field(v, "prefixItems") is .Some(x) { kws.push(Kw.Tuple(c.list(x, doc, extend(at, "prefixItems"), res)?)) }
+    }
+    if field(v, "additionalItems") is .Some(x) {
+        if field(v, "items") is .Some(items) {
+            if items is .Array(a) {
+                match x {
+                    .Object(_) => kws.push(Kw.Items(c.compile(x, doc, extend(at, "additionalItems"), res)?, a.len()))
+                    .Bool(b) => if !b { kws.push(Kw.NoAdditionalItems(a.len())) }
+                    _ => fail typo.Error.new("${show(x)} is not of types \"boolean\", \"object\"")
+                }
+            }
+        }
+    }
+    if draft >= 6 {
+        if field(v, "contains") is .Some(x) {
+            let node = c.compile(x, doc, extend(at, "contains"), res)?
+            let low = NONE
+            let high = NONE
+            if draft >= 19 {
+                if field(v, "minContains") is .Some(n) { low = size(n, draft)? }
+                if field(v, "maxContains") is .Some(n) { high = size(n, draft)? }
+            }
+            kws.push(Kw.Contains(node, low, high, draft >= 20))
+        }
+    }
+    if field(v, "dependencies") is .Some(x) {
+        let .Object(map) = x else { fail type_error(x, "object") }
+        let out: Vec<(str, Vec<str>, u64)> = []
+        let inner = extend(at, "dependencies")
+        for member in sorted_members(map) {
+            let key = member.0.clone()
+            if map.values[member.1] is .Array(_) {
+                out.push((key, names(map.values[member.1])?, NONE))
+            } else {
+                let node = c.compile(map.values[member.1], doc, extend(inner, key), res)?
+                let none: Vec<str> = []
+                out.push((key, move none, node))
+            }
+        }
+        kws.push(Kw.Dependencies(move out))
+    }
+    if draft >= 19 {
+        if field(v, "dependentSchemas") is .Some(x) { kws.push(Kw.DependentSchemas(c.named(x, doc, extend(at, "dependentSchemas"), res)?)) }
+    }
+    if field(v, "allOf") is .Some(x) { kws.push(Kw.AllOf(c.list(x, doc, extend(at, "allOf"), res)?)) }
+    if field(v, "anyOf") is .Some(x) { kws.push(Kw.AnyOf(c.list(x, doc, extend(at, "anyOf"), res)?)) }
+    if field(v, "oneOf") is .Some(x) { kws.push(Kw.OneOf(c.list(x, doc, extend(at, "oneOf"), res)?)) }
+    if field(v, "not") is .Some(x) {
+        let node = c.compile(x, doc, extend(at, "not"), res)?
+        kws.push(Kw.Not(node, show(x)))
+    }
+    if draft >= 7 {
+        if field(v, "if") is .Some(x) {
+            let then = NONE
+            let other = NONE
+            if field(v, "then") is .Some(t) { then = c.compile(t, doc, extend(at, "then"), res)? }
+            if field(v, "else") is .Some(e) { other = c.compile(e, doc, extend(at, "else"), res)? }
+            if then != NONE || other != NONE { kws.push(Kw.If(c.compile(x, doc, extend(at, "if"), res)?, then, other)) }
+        }
+    }
+    if draft >= 19 {
+        if field(v, "unevaluatedProperties") is .Some(x) { kws.push(Kw.UnevaluatedProperties(c.compile(x, doc, extend(at, "unevaluatedProperties"), res)?)) }
+        if field(v, "unevaluatedItems") is .Some(x) { kws.push(Kw.UnevaluatedItems(c.compile(x, doc, extend(at, "unevaluatedItems"), res)?)) }
+    }
+    if o.find("$$ref") is .Some(i) { c.reference(o.values[i], doc, at, res, mut kws)? }
+    if draft == 19 {
+        if field(v, "$$recursiveRef") is .Some(x) {
+            let .Str(text) = x else { fail type_error(x, "string") }
+            let (target, path) = c.locate(res, text.clone())?
+            kws.push(Kw.RecursiveRef(c.target(target, path)?))
+        }
+    }
+    if draft >= 20 {
+        if field(v, "$$dynamicRef") is .Some(x) {
+            let .Str(text) = x else { fail type_error(x, "string") }
+            let (target, path) = c.locate(res, text.clone())?
+            let full = resolve(c.resources[res].uri.clone(), text.clone())?
+            let base = without_fragment(full)
+            let anchor = if full.len() > base.len() { full[base.len() + 1..full.len()].clone() } else { "" }
+            if anchor.starts_with("/") || c.resources[target].dynamic.lookup(anchor.clone()) is .None { anchor = "" }
+            kws.push(Kw.DynamicRef(c.target(target, path)?, anchor))
+        }
+    }
+}
+
+priv fn Compiler.reference(mut c: Compiler, x: typo.json.Value, doc: u64, at: Vec<str>, res: u64, mut kws: Vec<Kw>) fails { typo.Error } {
+    let .Str(text) = x else { fail type_error(x, "string") }
+    if text.is_empty() { return }
+    let (target, path) = c.locate(res, text.clone())?
+    // A reference to its own schema adds nothing.
+    if location(c.resources[target].doc, path) == location(doc, at) { return }
+    kws.push(Kw.Ref(c.target(target, path)?))
+}
+
+/// Compiles `schema`, a resource of draft `draft`, against no meta-schema.
+priv fn compile_document(move schema: typo.json.Value, draft: u64, formats: bool) -> Validator fails { typo.Error } {
+    let c = Compiler { formats }
+    let root: Vec<str> = []
+    let base = DEFAULT_BASE.clone()
+    let id_key = if draft == 4 { "id" } else { "$$id" }
+    if !(draft <= 7 && member(schema, "$$ref") is .Some(_)) {
+        if text_of(schema, id_key) is .Some(id) {
+            if !id.starts_with("#") { base = without_fragment(resolve(DEFAULT_BASE.clone(), id)?) }
+        }
+    }
+    let res = c.add_resource(base, 0, root, draft)
+    c.index(schema, 0, root, res)?
+    c.docs.push(move schema)
+    let top = c.docs[0].clone()
+    let node = c.compile(top, 0, root, res)?
+    let Compiler { nodes, resources, .. } = move c
+    Validator { nodes: move nodes, resources: move resources, root: node }
+}
+
+priv fn draft_uri(draft: u64) -> str {
+    match draft {
+        4 => "http://json-schema.org/draft-04/schema"
+        6 => "http://json-schema.org/draft-06/schema"
+        7 => "http://json-schema.org/draft-07/schema"
+        19 => "https://json-schema.org/draft/2019-09/schema"
+        _ => "https://json-schema.org/draft/2020-12/schema"
+    }
+}
+
+/// `jsonschema::options().should_validate_formats(true).build(schema)`
+pub fn Validator.new(schema: typo.json.Value) -> Validator fails { typo.Error } {
+    let draft: u64 = 20
+    if text_of(schema, "$$schema") is .Some(uri) {
+        if !uri.is_empty() {
+            draft = draft_of(uri)
+            if draft == 0 {
+                fail typo.Error.new("Unknown meta-schema: '${uri}'. Custom meta-schemas must be registered in the registry before use")
+            }
+        }
+    }
+    let trivial = match schema { .Bool(_) => true, .Object(o) => o.keys.len() == 0, _ => false }
+    if !trivial {
+        let uri = draft_uri(draft)
+        let .Some(text) = known_document(uri) else { fail typo.Error.new("missing meta-schema") }
+        let meta = compile_document(typo.json.parse(text)?, draft, draft <= 7)?
+        let errors = meta.iter_errors(schema)
+        if errors.len() > 0 { fail typo.Error.new(errors[0].message.clone()) }
+    }
+    compile_document(schema.clone(), draft, true)?
+}
+
+// Validating
+
+priv struct Walk {
+    errs: Vec<ValidationError> = [],
+    /// The resources entered, outermost first.
+    scope: Vec<u64> = [],
+    quiet: bool = false,
+    depth: u64 = 0,
+}
+
+pub fn Validator.is_valid(v: Validator, instance: typo.json.Value) -> bool {
+    let w = Walk { quiet: true }
+    v.run(v.root, instance, "", mut w)
+}
+
+pub fn Validator.iter_errors(v: Validator, instance: typo.json.Value) -> Vec<ValidationError> {
+    let w = Walk {}
+    let _ = v.run(v.root, instance, "", mut w)
+    w.errs.clone()
+}
+
+priv fn Validator.valid(v: Validator, node: u64, x: typo.json.Value, mut w: Walk) -> bool {
+    let quiet = w.quiet
+    w.quiet = true
+    let ok = v.run(node, x, "", mut w)
+    w.quiet = quiet
+    ok
+}
+
+priv fn child(mut w: Walk, path: str, key: str) -> str {
+    if w.quiet { return "" }
+    "${path}/${pointer_escape(key)}"
+}
+
+priv fn report(mut w: Walk, path: str, move kind: Kind, move message: str) {
+    w.errs.push(ValidationError { instance_path: path.clone(), kind: move kind, message: move message })
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+
+priv fn quoted_list(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push("'")
+        out.push(items[i].clone())
+        out.push("'")
+    }
+    out
+}
+
+priv fn was(n: u64) -> str { if n == 1 { "was" } else { "were" } }
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { if (b & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn has_type(x: typo.json.Value, types: Vec<str>, draft4: bool) -> bool {
+    for t in types {
+        let ok = match x {
+            .Null => t == "null"
+            .Bool(_) => t == "boolean"
+            .Str(_) => t == "string"
+            .Array(_) => t == "array"
+            .Object(_) => t == "object"
+            .Number(n) => {
+                let p = num(n)
+                // Draft 4 reads how the number is written: serde writes an exponent only far from zero.
+                let written = p.int || (json_float(p.f).contains("e") && (p.f >= 9223372036854775808.0 || p.f <= -9223372036854775808.0))
+                t == "number" || (t == "integer" && (if draft4 { written } else { is_whole(p) }))
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// `numeric::is_multiple_of_integer` and `is_multiple_of_float`.
+priv fn multiple(x: Num, m: f64) -> bool {
+    if m == std.f64.floor(m) {
+        if x.int && m > 0.0 && m <= 9007199254740992.0 { return x.mag % m.to_u64() == 0 }
+        return x.f == std.f64.floor(x.f) && x.f % m == 0.0
+    }
+    if x.f == 0.0 { return true }
+    let a = if x.f < 0.0 { -x.f } else { x.f }
+    if a < m { return false }
+    // Exact in decimal where both scale into 128 bits, else exact in binary.
+    let (ad, ak) = decimal(a)
+    let (md, mk) = decimal(m)
+    let low = if ak < mk { ak } else { mk }
+    if md.len().to_i64() + mk - low <= 18 {
+        let bottom = whole(md)
+        for _ in 0..mk - low { bottom *= 10 }
+        // The dividend can be long, so only its remainder is kept.
+        let rest = whole(ad) % bottom
+        for _ in 0..ak - low { rest = rest * 10 % bottom }
+        return rest == 0
+    }
+    let (am, ae) = binary(a)
+    let (mm, me) = binary(m)
+    ae >= me && am % mm == 0
+}
+
+priv fn whole(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { n = n * 10 + (b - '0').to_u64() }
+    n
+}
+
+/// A positive finite float as an odd mantissa and a power of two.
+priv fn binary(x: f64) -> (u64, i64) {
+    let m = x
+    let e: i64 = 0
+    while m != std.f64.floor(m) {
+        m *= 2.0
+        e -= 1
+    }
+    while m >= 18446744073709551616.0 {
+        m /= 2.0
+        e += 1
+    }
+    let n = m.to_u64()
+    while n != 0 && n % 2 == 0 {
+        n /= 2
+        e += 1
+    }
+    (n, e)
+}
+
+priv fn base64_ok(s: str, url: bool) -> Option<Vec<u8>> {
+    let b = std.bytes.of_str(s)
+    if b.len() % 4 != 0 { return .None }
+    let pad: u64 = 0
+    while pad < 2 && pad < b.len() && b[b.len() - 1 - pad] == '=' { pad += 1 }
+    let out: Vec<u8> = []
+    let bits: u64 = 0
+    let count: u64 = 0
+    for i in 0..b.len() - pad {
+        let c = b[i]
+        let d = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() }
+            else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 26 }
+            else if digit(c) { (c - '0').to_u64() + 52 }
+            else if c == (if url { '-' } else { '+' }) { 62 }
+            else if c == (if url { '_' } else { '/' }) { 63 }
+            else { return .None }
+        bits = ((bits << 6) | d) & 0xFFFFFF
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push(((bits >> count) & 255).to_u8())
+        }
+    }
+    // The unused bits of the last character are zero.
+    if (bits & ((1 << count) - 1)) != 0 { return .None }
+    .Some(out)
+}
+
+/// Whether node `n` accepts `x`, collecting every error unless `w.quiet`.
+priv fn Validator.run(v: Validator, n: u64, x: typo.json.Value, path: str, mut w: Walk) -> bool {
+    let res = v.nodes[n].res
+    let entered = w.scope.len() == 0 || w.scope[w.scope.len() - 1] != res
+    if entered { w.scope.push(res) }
+    // ponytail: a reference cycle that never descends into the instance stops here and passes.
+    w.depth += 1
+    let ok = true
+    if w.depth <= 1000 {
+        let before = w.errs.len()
+        for i in 0..v.nodes[n].kws.len() {
+            // A quiet walk stops at the first failure.
+            if !v.keyword(n, i, x, path, mut w) {
+                ok = false
+                if w.quiet { break }
+            }
+        }
+        if !w.quiet { ok = w.errs.len() == before }
+    }
+    w.depth -= 1
+    if entered { let _ = try w.scope.pop() }
+    ok
+}
+
+/// One keyword of a node. Returns `false` on failure; a walk that is not quiet has then reported it.
+priv fn Validator.keyword(v: Validator, n: u64, k: u64, x: typo.json.Value, path: str, mut w: Walk) -> bool {
+    match v.nodes[n].kws[k] {
+        .FalseSchema => {
+            if !w.quiet { report(mut w, path, Kind.FalseSchema, "False schema does not allow ${show(x)}") }
+            false
+        }
+        .NoProperties => {
+            let .Object(o) = x else { return true }
+            if o.keys.len() == 0 { return true }
+            if !w.quiet {
+                let first = sorted_members(o)[0].1
+                report(mut w, path, Kind.FalseSchema, "False schema does not allow ${show(o.values[first])}")
+            }
+            false
+        }
+        .Ref(target) => v.run(target, x, path, mut w)
+        .DynamicRef(target, anchor) => {
+            let node = v.dynamic(target, anchor, w.scope)
+            v.run(node, x, path, mut w)
+        }
+        .RecursiveRef(target) => {
+            let node = v.recursive(target, w.scope)
+            v.run(node, x, path, mut w)
+        }
+        .Type(types, draft4) => {
+            if has_type(x, types, draft4) { return true }
+            if !w.quiet {
+                if types.len() == 1 {
+                    report(mut w, path, Kind.TypeSingle(types[0].clone()), "${show(x)} is not of type \"${types[0]}\"")
+                } else {
+                    let list = ""
+                    for i in 0..types.len() {
+                        if i > 0 { list.push(", ") }
+                        list.push(quote(types[i].clone()))
+                    }
+                    report(mut w, path, Kind.TypeMultiple(types.clone()), "${show(x)} is not of types ${list}")
+                }
+            }
+            false
+        }
+        .Const(wanted) => {
+            if key_of(x) == key_of(wanted) { return true }
+            if !w.quiet { report(mut w, path, Kind.Constant, "${show(wanted)} was expected") }
+            false
+        }
+        .Enum(options) => {
+            let found = key_of(x)
+            for i in 0..options.len() { if key_of(options[i]) == found { return true } }
+            if !w.quiet { report(mut w, path, Kind.Enum, enum_message(x, options)) }
+            false
+        }
+        .Bound(limit, maximum, exclusive) => {
+            let .Number(value) = x else { return true }
+            let .Number(bound) = limit else { return true }
+            let c = compare(num(value), num(bound))
+            let ok = if maximum { if exclusive { c < 0 } else { c <= 0 } } else { if exclusive { c > 0 } else { c >= 0 } }
+            if ok { return true }
+            if !w.quiet {
+                let text = show(limit)
+                let shown = show(x)
+                if maximum && exclusive { report(mut w, path, Kind.ExclusiveMaximum(text.clone()), "${shown} is greater than or equal to the maximum of ${text}") }
+                else if maximum { report(mut w, path, Kind.Maximum(text.clone()), "${shown} is greater than the maximum of ${text}") }
+                else if exclusive { report(mut w, path, Kind.ExclusiveMinimum(text.clone()), "${shown} is less than or equal to the minimum of ${text}") }
+                else { report(mut w, path, Kind.Minimum(text.clone()), "${shown} is less than the minimum of ${text}") }
+            }
+            false
+        }
+        .MultipleOf(m) => {
+            let .Number(value) = x else { return true }
+            if multiple(num(value), m) { return true }
+            if !w.quiet { report(mut w, path, Kind.MultipleOf(plain_float(m)), "${show(x)} is not a multiple of ${plain_float(m)}") }
+            false
+        }
+        .MinLength(limit) => {
+            let .Str(s) = x else { return true }
+            if char_count(s) >= limit { return true }
+            if !w.quiet { report(mut w, path, Kind.MinLength(limit), "${show(x)} is shorter than ${limit} ${plural(limit, "character", "characters")}") }
+            false
+        }
+        .MaxLength(limit) => {
+            let .Str(s) = x else { return true }
+            if char_count(s) <= limit { return true }
+            if !w.quiet { report(mut w, path, Kind.MaxLength(limit), "${show(x)} is longer than ${limit} ${plural(limit, "character", "characters")}") }
+            false
+        }
+        .MinItems(limit) => {
+            let .Array(a) = x else { return true }
+            if a.len() >= limit { return true }
+            if !w.quiet { report(mut w, path, Kind.MinItems(limit), "${show(x)} has less than ${limit} ${plural(limit, "item", "items")}") }
+            false
+        }
+        .MaxItems(limit) => {
+            let .Array(a) = x else { return true }
+            if a.len() <= limit { return true }
+            if !w.quiet { report(mut w, path, Kind.MaxItems(limit), "${show(x)} has more than ${limit} ${plural(limit, "item", "items")}") }
+            false
+        }
+        .MinProperties(limit) => {
+            let .Object(o) = x else { return true }
+            if o.keys.len() >= limit { return true }
+            if !w.quiet { report(mut w, path, Kind.Other, "${show(x)} has less than ${limit} ${plural(limit, "property", "properties")}") }
+            false
+        }
+        .MaxProperties(limit) => {
+            let .Object(o) = x else { return true }
+            if o.keys.len() <= limit { return true }
+            if !w.quiet { report(mut w, path, Kind.Other, "${show(x)} has more than ${limit} ${plural(limit, "property", "properties")}") }
+            false
+        }
+        .Required(wanted) => {
+            let .Object(o) = x else { return true }
+            missing(o, wanted, path, mut w)
+        }
+        .DependentRequired(list) => {
+            let .Object(o) = x else { return true }
+            let ok = true
+            for i in 0..list.len() {
+                if o.find(list[i].0.clone()) is .Some(_) {
+                    if !missing(o, list[i].1, path, mut w) { ok = false }
+                }
+            }
+            ok
+        }
+        .DependentSchemas(list) => {
+            let .Object(o) = x else { return true }
+            let ok = true
+            for i in 0..list.len() {
+                if o.find(list[i].0.clone()) is .Some(_) {
+                    if !v.run(list[i].1, x, path, mut w) { ok = false }
+                }
+            }
+            ok
+        }
+        .Dependencies(list) => {
+            let .Object(o) = x else { return true }
+            let ok = true
+            for i in 0..list.len() {
+                if o.find(list[i].0.clone()) is .None { continue }
+                let passed = if list[i].2 == NONE { missing(o, list[i].1, path, mut w) } else { v.run(list[i].2, x, path, mut w) }
+                if !passed { ok = false }
+            }
+            ok
+        }
+        .Pattern(text, matcher) => {
+            let .Str(s) = x else { return true }
+            if matcher.is_match(std.bytes.of_str(s)) { return true }
+            if !w.quiet { report(mut w, path, Kind.Pattern(text.clone()), "${show(x)} does not match \"${text}\"") }
+            false
+        }
+        .Format(name) => {
+            let .Str(s) = x else { return true }
+            if format_ok(v.resources[v.nodes[n].res].draft, name, s) { return true }
+            if !w.quiet { report(mut w, path, Kind.Format(name.clone()), "${show(x)} is not a \"${name}\"") }
+            false
+        }
+        .Content(encoding, json) => {
+            let .Str(s) = x else { return true }
+            let text = s.clone()
+            if !encoding.is_empty() {
+                match base64_ok(s, encoding == "base64url") {
+                    .Some(bytes) => if json { text = std.text.from_utf8_lossy(bytes) }
+                    .None => {
+                        if !w.quiet { report(mut w, path, Kind.Other, "${show(x)} is not compliant with \"${encoding}\" content encoding") }
+                        return false
+                    }
+                }
+            }
+            if !json || try { typo.json.parse(text)? } is .Ok(_) { return true }
+            if !w.quiet { report(mut w, path, Kind.Other, "${show(x)} is not compliant with \"application/json\" media type") }
+            false
+        }
+        .UniqueItems => {
+            let .Array(a) = x else { return true }
+            let seen: Map<str, bool> = Map.new()
+            for i in 0..a.len() {
+                let key = key_of(a[i])
+                if seen.lookup(key.clone()) is .Some(_) {
+                    if !w.quiet { report(mut w, path, Kind.UniqueItems, "${show(x)} has non-unique elements") }
+                    return false
+                }
+                seen.insert(key, true)
+            }
+            true
+        }
+        .Properties(props) => {
+            let .Object(o) = x else { return true }
+            let ok = true
+            for i in 0..props.len() {
+                if o.find(props[i].0.clone()) is .Some(j) {
+                    let at = child(mut w, path, props[i].0.clone())
+                    if !v.run(props[i].1, o.values[j], at, mut w) { ok = false }
+                }
+            }
+            ok
+        }
+        .PatternProperties(patterns) => {
+            let .Object(o) = x else { return true }
+            let ok = true
+            let members = sorted_members(o)
+            for i in 0..patterns.len() {
+                for member in members {
+                    if patterns[i].0.is_match(std.bytes.of_str(member.0)) {
+                        let at = child(mut w, path, member.0.clone())
+                        if !v.run(patterns[i].1, o.values[member.1], at, mut w) { ok = false }
+                    }
+                }
+            }
+            ok
+        }
+        .Additional(props, patterns, extra) => {
+            let .Object(o) = x else { return true }
+            let ok = true
+            let known: Map<str, u64> = Map.new()
+            for i in 0..props.len() { known.insert(props[i].0.clone(), props[i].1) }
+            let unexpected: Vec<str> = []
+            for member in sorted_members(o) {
+                let key = member.0.clone()
+                let at = child(mut w, path, key)
+                let matched = false
+                if known.lookup(key.clone()) is .Some(node) {
+                    matched = true
+                    if !v.run(node, o.values[member.1], at, mut w) { ok = false }
+                }
+                for i in 0..patterns.len() {
+                    if patterns[i].0.is_match(std.bytes.of_str(key)) {
+                        matched = true
+                        if !v.run(patterns[i].1, o.values[member.1], at, mut w) { ok = false }
+                    }
+                }
+                if !matched {
+                    if extra == NONE { unexpected.push(key) }
+                    else if !v.run(extra, o.values[member.1], at, mut w) { ok = false }
+                }
+            }
+            if unexpected.len() > 0 {
+                if !w.quiet { report(mut w, path, Kind.AdditionalProperties, "Additional properties are not allowed (${quoted_list(unexpected)} ${was(unexpected.len())} unexpected)") }
+                ok = false
+            }
+            ok
+        }
+        .PropertyNames(node) => {
+            let .Object(o) = x else { return true }
+            let ok = true
+            for member in sorted_members(o) {
+                let name = typo.json.Value.Str(member.0.clone())
+                let before = w.errs.len()
+                if !v.run(node, name, path, mut w) {
+                    ok = false
+                    // `PropertyNames` wraps the inner error: its kind is its own, its text the inner one.
+                    for i in before..w.errs.len() { w.errs[i].kind = Kind.Other }
+                }
+            }
+            ok
+        }
+        .NoPropertyNames => {
+            let .Object(o) = x else { return true }
+            if o.keys.len() == 0 { return true }
+            if !w.quiet { report(mut w, path, Kind.FalseSchema, "False schema does not allow ${show(x)}") }
+            false
+        }
+        .AnyProperties => true
+        .Tuple(list) => {
+            let .Array(a) = x else { return true }
+            let ok = true
+            for i in 0..list.len() {
+                if i >= a.len() { break }
+                let at = child(mut w, path, "$i")
+                if !v.run(list[i], a[i], at, mut w) { ok = false }
+            }
+            ok
+        }
+        .Items(node, from) => {
+            let .Array(a) = x else { return true }
+            v.elements(node, a, from, path, mut w)
+        }
+        .ArrayShape(low, high, node) => {
+            let .Array(a) = x else {
+                if !w.quiet { report(mut w, path, Kind.TypeSingle("array"), "${show(x)} is not of type \"array\"") }
+                return false
+            }
+            let ok = true
+            if a.len() < low {
+                if !w.quiet { report(mut w, path, Kind.MinItems(low), "${show(x)} has less than ${low} ${plural(low, "item", "items")}") }
+                ok = false
+            }
+            if a.len() > high {
+                if !w.quiet { report(mut w, path, Kind.MaxItems(high), "${show(x)} has more than ${high} ${plural(high, "item", "items")}") }
+                ok = false
+            }
+            if !v.elements(node, a, 0, path, mut w) { ok = false }
+            ok
+        }
+        .NoAdditionalItems(from) => {
+            let .Array(a) = x else { return true }
+            if a.len() <= from { return true }
+            if !w.quiet {
+                let extra = ""
+                for i in from..a.len() {
+                    if i > from { extra.push(", ") }
+                    extra.push(show(a[i]))
+                }
+                report(mut w, path, Kind.Other, "Additional items are not allowed (${extra} ${was(a.len() - from)} unexpected)")
+            }
+            false
+        }
+        .Contains(node, low, high, _) => {
+            let .Array(a) = x else { return true }
+            let count: u64 = 0
+            for i in 0..a.len() { if v.valid(node, a[i], mut w) { count += 1 } }
+            if low != NONE && count < low {
+                if !w.quiet { report(mut w, path, Kind.Other, "${show(x)} has less than ${low} ${plural(low, "item", "items")} valid under the given schema") }
+                return false
+            }
+            if high != NONE && count > high {
+                if !w.quiet { report(mut w, path, Kind.Other, "${show(x)} has more than ${high} ${plural(high, "item", "items")} valid under the given schema") }
+                return false
+            }
+            if low == NONE && count == 0 {
+                if !w.quiet { report(mut w, path, Kind.Other, "None of ${show(x)} are valid under the given schema") }
+                return false
+            }
+            true
+        }
+        .AllOf(list) => {
+            let ok = true
+            for i in 0..list.len() { if !v.run(list[i], x, path, mut w) { ok = false } }
+            ok
+        }
+        .AnyOf(list) => {
+            for i in 0..list.len() { if v.valid(list[i], x, mut w) { return true } }
+            if !w.quiet { report(mut w, path, Kind.AnyOf, "${show(x)} is not valid under any of the schemas listed in the 'anyOf' keyword") }
+            false
+        }
+        .OneOf(list) => {
+            let count: u64 = 0
+            for i in 0..list.len() { if v.valid(list[i], x, mut w) { count += 1 } }
+            if count == 1 { return true }
+            if !w.quiet {
+                if count == 0 { report(mut w, path, Kind.OneOfNotValid, "${show(x)} is not valid under any of the schemas listed in the 'oneOf' keyword") }
+                else { report(mut w, path, Kind.OneOfMultipleValid, "${show(x)} is valid under more than one of the schemas listed in the 'oneOf' keyword") }
+            }
+            false
+        }
+        .Not(node, text) => {
+            if !v.valid(node, x, mut w) { return true }
+            if !w.quiet { report(mut w, path, Kind.Not, "${text} is not allowed for ${show(x)}") }
+            false
+        }
+        .If(condition, then, other) => {
+            let branch = if v.valid(condition, x, mut w) { then } else { other }
+            if branch == NONE { return true }
+            v.run(branch, x, path, mut w)
+        }
+        .UnevaluatedProperties(node) => {
+            let .Object(o) = x else { return true }
+            let seen = falses(o.keys.len())
+            v.evaluated(n, x, mut seen, false, mut w)
+            let unexpected: Vec<str> = []
+            for member in sorted_members(o) {
+                if !seen[member.1] && !v.valid(node, o.values[member.1], mut w) { unexpected.push(member.0.clone()) }
+            }
+            if unexpected.len() == 0 { return true }
+            if !w.quiet { report(mut w, path, Kind.Other, "Unevaluated properties are not allowed (${quoted_list(unexpected)} ${was(unexpected.len())} unexpected)") }
+            false
+        }
+        .UnevaluatedItems(node) => {
+            let .Array(a) = x else { return true }
+            let seen = falses(a.len())
+            v.evaluated(n, x, mut seen, false, mut w)
+            let unexpected: Vec<str> = []
+            for i in 0..a.len() {
+                if !seen[i] && !v.valid(node, a[i], mut w) { unexpected.push(show(a[i])) }
+            }
+            if unexpected.len() == 0 { return true }
+            if !w.quiet { report(mut w, path, Kind.Other, "Unevaluated items are not allowed (${quoted_list(unexpected)} ${was(unexpected.len())} unexpected)") }
+            false
+        }
+    }
+}
+
+priv fn falses(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..n { out.push(false) }
+    out
+}
+
+priv fn missing(o: typo.json.Object, wanted: Vec<str>, path: str, mut w: Walk) -> bool {
+    let ok = true
+    for name in wanted {
+        if o.find(name.clone()) is .None {
+            ok = false
+            if w.quiet { break }
+            report(mut w, path, Kind.Required(name.clone()), "${quote(name)} is a required property")
+        }
+    }
+    ok
+}
+
+priv fn enum_message(x: typo.json.Value, options: Vec<typo.json.Value>) -> str {
+    let n = options.len()
+    if n == 0 { return "Empty \"enum\" does not allow ${show(x)}" }
+    let out = "${show(x)} is not one of ${show(options[0])}"
+    if n <= 3 {
+        for i in 1..n {
+            out.push(if i + 1 == n { " or " } else { ", " })
+            out.push(show(options[i]))
+        }
+    } else {
+        out.push(", ${show(options[1])} or ${n - 2} other candidates")
+    }
+    out
+}
+
+priv fn Validator.elements(v: Validator, node: u64, a: Vec<typo.json.Value>, from: u64, path: str, mut w: Walk) -> bool {
+    let ok = true
+    for i in from..a.len() {
+        let at = child(mut w, path, "$i")
+        if !v.run(node, a[i], at, mut w) {
+            ok = false
+            if w.quiet { break }
+        }
+    }
+    ok
+}
+
+/// The node `$$dynamicRef` reaches: the outermost resource in scope with the anchor.
+priv fn Validator.dynamic(v: Validator, target: u64, anchor: str, scope: Vec<u64>) -> u64 {
+    if anchor.is_empty() { return target }
+    for i in 0..scope.len() {
+        if v.resources[scope[i]].dynamic.lookup(anchor.clone()) is .Some(node) { return node }
+    }
+    target
+}
+
+priv fn Validator.recursive(v: Validator, target: u64, scope: Vec<u64>) -> u64 {
+    if !v.resources[v.nodes[target].res].recursive { return target }
+    for i in 0..scope.len() {
+        let r = scope[i]
+        if v.resources[r].recursive && v.resources[r].root != NONE { return v.resources[r].root }
+    }
+    target
+}
+
+/// Marks the members or elements of `x` that the keywords of `n` evaluate. `inner` also counts the
+/// node's own `unevaluated*`.
+priv fn Validator.evaluated(v: Validator, n: u64, x: typo.json.Value, mut seen: Vec<bool>, inner: bool, mut w: Walk) {
+    if w.depth > 1000 { return }
+    w.depth += 1
+    for k in 0..v.nodes[n].kws.len() {
+        match v.nodes[n].kws[k] {
+            .Ref(target) => v.branch(target, x, mut seen, mut w)
+            .DynamicRef(target, anchor) => {
+                let node = v.dynamic(target, anchor, w.scope)
+                v.branch(node, x, mut seen, mut w)
+            }
+            .RecursiveRef(target) => {
+                let node = v.recursive(target, w.scope)
+                v.branch(node, x, mut seen, mut w)
+            }
+            .Properties(props) => {
+                if x is .Object(o) { for i in 0..props.len() { if o.find(props[i].0.clone()) is .Some(j) { seen[j] = true } } }
+            }
+            .PatternProperties(patterns) => {
+                if x is .Object(o) {
+                    for j in 0..o.keys.len() {
+                        for i in 0..patterns.len() { if patterns[i].0.is_match(std.bytes.of_str(o.keys[j])) { seen[j] = true } }
+                    }
+                }
+            }
+            .AnyProperties => {
+                if x is .Object(_) { for j in 0..seen.len() { seen[j] = true } }
+            }
+            .Additional(_, _, _) => {
+                if x is .Object(_) { for j in 0..seen.len() { seen[j] = true } }
+            }
+            .Tuple(list) => {
+                if x is .Array(_) { for j in 0..seen.len() { if j < list.len() { seen[j] = true } } }
+            }
+            .Items(_, _) => {
+                if x is .Array(_) { for j in 0..seen.len() { seen[j] = true } }
+            }
+            .ArrayShape(_, _, _) => {
+                if x is .Array(_) { for j in 0..seen.len() { seen[j] = true } }
+            }
+            .NoAdditionalItems(_) => {
+                if x is .Array(_) { for j in 0..seen.len() { seen[j] = true } }
+            }
+            .Contains(node, _, _, counts) => {
+                if counts {
+                    if x is .Array(a) { for j in 0..a.len() { if v.valid(node, a[j], mut w) { seen[j] = true } } }
+                }
+            }
+            .AllOf(list) => for i in 0..list.len() { v.branch(list[i], x, mut seen, mut w) }
+            .AnyOf(list) => for i in 0..list.len() { v.branch(list[i], x, mut seen, mut w) }
+            .OneOf(list) => {
+                let count: u64 = 0
+                let one = NONE
+                for i in 0..list.len() {
+                    if v.valid(list[i], x, mut w) {
+                        count += 1
+                        one = list[i]
+                    }
+                }
+                if count == 1 { v.evaluated(one, x, mut seen, true, mut w) }
+            }
+            .If(condition, then, other) => {
+                if v.valid(condition, x, mut w) {
+                    v.evaluated(condition, x, mut seen, true, mut w)
+                    if then != NONE { v.branch(then, x, mut seen, mut w) }
+                } else if other != NONE {
+                    v.branch(other, x, mut seen, mut w)
+                }
+            }
+            .DependentSchemas(list) => {
+                if x is .Object(o) {
+                    for i in 0..list.len() { if o.find(list[i].0.clone()) is .Some(_) { v.branch(list[i].1, x, mut seen, mut w) } }
+                }
+            }
+            .Dependencies(list) => {
+                if x is .Object(o) {
+                    for i in 0..list.len() { if list[i].2 != NONE && o.find(list[i].0.clone()) is .Some(_) { v.branch(list[i].2, x, mut seen, mut w) } }
+                }
+            }
+            .UnevaluatedProperties(node) => {
+                if inner {
+                    if x is .Object(o) { for j in 0..o.keys.len() { if !seen[j] && v.valid(node, o.values[j], mut w) { seen[j] = true } } }
+                }
+            }
+            .UnevaluatedItems(node) => {
+                if inner {
+                    if x is .Array(a) { for j in 0..a.len() { if !seen[j] && v.valid(node, a[j], mut w) { seen[j] = true } } }
+                }
+            }
+            _ => ()
+        }
+    }
+    w.depth -= 1
+}
+
+priv fn Validator.branch(v: Validator, node: u64, x: typo.json.Value, mut seen: Vec<bool>, mut w: Walk) {
+    if v.valid(node, x, mut w) { v.evaluated(node, x, mut seen, true, mut w) }
+}
+
+// The meta-schemas of `referencing` 0.63.1, minified
+
+priv fn metaschema(name: str) -> Option<str> {
+    match name {
+        "draft-04/schema" => .Some(r##"{"id":"http://json-schema.org/draft-04/schema#","$schema":"http://json-schema.org/draft-04/schema#","description":"Core schema meta-schema","definitions":{"schemaArray":{"type":"array","minItems":1,"items":{"$ref":"#"}},"positiveInteger":{"type":"integer","minimum":0},"positiveIntegerDefault0":{"allOf":[{"$ref":"#/definitions/positiveInteger"},{"default":0}]},"simpleTypes":{"enum":["array","boolean","integer","null","number","object","string"]},"stringArray":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true}},"type":"object","properties":{"id":{"type":"string"},"$schema":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"default":{},"multipleOf":{"type":"number","minimum":0,"exclusiveMinimum":true},"maximum":{"type":"number"},"exclusiveMaximum":{"type":"boolean","default":false},"minimum":{"type":"number"},"exclusiveMinimum":{"type":"boolean","default":false},"maxLength":{"$ref":"#/definitions/positiveInteger"},"minLength":{"$ref":"#/definitions/positiveIntegerDefault0"},"pattern":{"type":"string","format":"regex"},"additionalItems":{"anyOf":[{"type":"boolean"},{"$ref":"#"}],"default":{}},"items":{"anyOf":[{"$ref":"#"},{"$ref":"#/definitions/schemaArray"}],"default":{}},"maxItems":{"$ref":"#/definitions/positiveInteger"},"minItems":{"$ref":"#/definitions/positiveIntegerDefault0"},"uniqueItems":{"type":"boolean","default":false},"maxProperties":{"$ref":"#/definitions/positiveInteger"},"minProperties":{"$ref":"#/definitions/positiveIntegerDefault0"},"required":{"$ref":"#/definitions/stringArray"},"additionalProperties":{"anyOf":[{"type":"boolean"},{"$ref":"#"}],"default":{}},"definitions":{"type":"object","additionalProperties":{"$ref":"#"},"default":{}},"properties":{"type":"object","additionalProperties":{"$ref":"#"},"default":{}},"patternProperties":{"type":"object","additionalProperties":{"$ref":"#"},"default":{}},"dependencies":{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#"},{"$ref":"#/definitions/stringArray"}]}},"enum":{"type":"array","minItems":1,"uniqueItems":true},"type":{"anyOf":[{"$ref":"#/definitions/simpleTypes"},{"type":"array","items":{"$ref":"#/definitions/simpleTypes"},"minItems":1,"uniqueItems":true}]},"format":{"type":"string"},"allOf":{"$ref":"#/definitions/schemaArray"},"anyOf":{"$ref":"#/definitions/schemaArray"},"oneOf":{"$ref":"#/definitions/schemaArray"},"not":{"$ref":"#"}},"dependencies":{"exclusiveMaximum":["maximum"],"exclusiveMinimum":["minimum"]},"default":{}}"##)
+        "draft-06/schema" => .Some(r##"{"$schema":"http://json-schema.org/draft-06/schema#","$id":"http://json-schema.org/draft-06/schema#","title":"Core schema meta-schema","definitions":{"schemaArray":{"type":"array","minItems":1,"items":{"$ref":"#"}},"nonNegativeInteger":{"type":"integer","minimum":0},"nonNegativeIntegerDefault0":{"allOf":[{"$ref":"#/definitions/nonNegativeInteger"},{"default":0}]},"simpleTypes":{"enum":["array","boolean","integer","null","number","object","string"]},"stringArray":{"type":"array","items":{"type":"string"},"uniqueItems":true,"default":[]}},"type":["object","boolean"],"properties":{"$id":{"type":"string","format":"uri-reference"},"$schema":{"type":"string","format":"uri"},"$ref":{"type":"string","format":"uri-reference"},"title":{"type":"string"},"description":{"type":"string"},"default":{},"examples":{"type":"array","items":{}},"multipleOf":{"type":"number","exclusiveMinimum":0},"maximum":{"type":"number"},"exclusiveMaximum":{"type":"number"},"minimum":{"type":"number"},"exclusiveMinimum":{"type":"number"},"maxLength":{"$ref":"#/definitions/nonNegativeInteger"},"minLength":{"$ref":"#/definitions/nonNegativeIntegerDefault0"},"pattern":{"type":"string","format":"regex"},"additionalItems":{"$ref":"#"},"items":{"anyOf":[{"$ref":"#"},{"$ref":"#/definitions/schemaArray"}],"default":{}},"maxItems":{"$ref":"#/definitions/nonNegativeInteger"},"minItems":{"$ref":"#/definitions/nonNegativeIntegerDefault0"},"uniqueItems":{"type":"boolean","default":false},"contains":{"$ref":"#"},"maxProperties":{"$ref":"#/definitions/nonNegativeInteger"},"minProperties":{"$ref":"#/definitions/nonNegativeIntegerDefault0"},"required":{"$ref":"#/definitions/stringArray"},"additionalProperties":{"$ref":"#"},"definitions":{"type":"object","additionalProperties":{"$ref":"#"},"default":{}},"properties":{"type":"object","additionalProperties":{"$ref":"#"},"default":{}},"patternProperties":{"type":"object","additionalProperties":{"$ref":"#"},"propertyNames":{"format":"regex"},"default":{}},"dependencies":{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#"},{"$ref":"#/definitions/stringArray"}]}},"propertyNames":{"$ref":"#"},"const":{},"enum":{"type":"array"},"type":{"anyOf":[{"$ref":"#/definitions/simpleTypes"},{"type":"array","items":{"$ref":"#/definitions/simpleTypes"},"minItems":1,"uniqueItems":true}]},"format":{"type":"string"},"allOf":{"$ref":"#/definitions/schemaArray"},"anyOf":{"$ref":"#/definitions/schemaArray"},"oneOf":{"$ref":"#/definitions/schemaArray"},"not":{"$ref":"#"}},"default":{}}"##)
+        "draft-07/schema" => .Some(r##"{"$schema":"http://json-schema.org/draft-07/schema#","$id":"http://json-schema.org/draft-07/schema#","title":"Core schema meta-schema","definitions":{"schemaArray":{"type":"array","minItems":1,"items":{"$ref":"#"}},"nonNegativeInteger":{"type":"integer","minimum":0},"nonNegativeIntegerDefault0":{"allOf":[{"$ref":"#/definitions/nonNegativeInteger"},{"default":0}]},"simpleTypes":{"enum":["array","boolean","integer","null","number","object","string"]},"stringArray":{"type":"array","items":{"type":"string"},"uniqueItems":true,"default":[]}},"type":["object","boolean"],"properties":{"$id":{"type":"string","format":"uri-reference"},"$schema":{"type":"string","format":"uri"},"$ref":{"type":"string","format":"uri-reference"},"$comment":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"default":true,"readOnly":{"type":"boolean","default":false},"writeOnly":{"type":"boolean","default":false},"examples":{"type":"array","items":true},"multipleOf":{"type":"number","exclusiveMinimum":0},"maximum":{"type":"number"},"exclusiveMaximum":{"type":"number"},"minimum":{"type":"number"},"exclusiveMinimum":{"type":"number"},"maxLength":{"$ref":"#/definitions/nonNegativeInteger"},"minLength":{"$ref":"#/definitions/nonNegativeIntegerDefault0"},"pattern":{"type":"string","format":"regex"},"additionalItems":{"$ref":"#"},"items":{"anyOf":[{"$ref":"#"},{"$ref":"#/definitions/schemaArray"}],"default":true},"maxItems":{"$ref":"#/definitions/nonNegativeInteger"},"minItems":{"$ref":"#/definitions/nonNegativeIntegerDefault0"},"uniqueItems":{"type":"boolean","default":false},"contains":{"$ref":"#"},"maxProperties":{"$ref":"#/definitions/nonNegativeInteger"},"minProperties":{"$ref":"#/definitions/nonNegativeIntegerDefault0"},"required":{"$ref":"#/definitions/stringArray"},"additionalProperties":{"$ref":"#"},"definitions":{"type":"object","additionalProperties":{"$ref":"#"},"default":{}},"properties":{"type":"object","additionalProperties":{"$ref":"#"},"default":{}},"patternProperties":{"type":"object","additionalProperties":{"$ref":"#"},"propertyNames":{"format":"regex"},"default":{}},"dependencies":{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#"},{"$ref":"#/definitions/stringArray"}]}},"propertyNames":{"$ref":"#"},"const":true,"enum":{"type":"array","items":true},"type":{"anyOf":[{"$ref":"#/definitions/simpleTypes"},{"type":"array","items":{"$ref":"#/definitions/simpleTypes"},"minItems":1,"uniqueItems":true}]},"format":{"type":"string"},"contentMediaType":{"type":"string"},"contentEncoding":{"type":"string"},"if":{"$ref":"#"},"then":{"$ref":"#"},"else":{"$ref":"#"},"allOf":{"$ref":"#/definitions/schemaArray"},"anyOf":{"$ref":"#/definitions/schemaArray"},"oneOf":{"$ref":"#/definitions/schemaArray"},"not":{"$ref":"#"}},"default":true}"##)
+        "draft/2019-09/schema" => .Some(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://json-schema.org/draft/2019-09/schema","$vocabulary":{"https://json-schema.org/draft/2019-09/vocab/core":true,"https://json-schema.org/draft/2019-09/vocab/applicator":true,"https://json-schema.org/draft/2019-09/vocab/validation":true,"https://json-schema.org/draft/2019-09/vocab/meta-data":true,"https://json-schema.org/draft/2019-09/vocab/format":false,"https://json-schema.org/draft/2019-09/vocab/content":true},"$recursiveAnchor":true,"title":"Core and Validation specifications meta-schema","allOf":[{"$ref":"meta/core"},{"$ref":"meta/applicator"},{"$ref":"meta/validation"},{"$ref":"meta/meta-data"},{"$ref":"meta/format"},{"$ref":"meta/content"}],"type":["object","boolean"],"properties":{"definitions":{"$comment":"While no longer an official keyword as it is replaced by $defs, this keyword is retained in the meta-schema to prevent incompatible extensions as it remains in common use.","type":"object","additionalProperties":{"$recursiveRef":"#"},"default":{}},"dependencies":{"$comment":"\"dependencies\" is no longer a keyword, but schema authors should avoid redefining it to facilitate a smooth transition to \"dependentSchemas\" and \"dependentRequired\"","type":"object","additionalProperties":{"anyOf":[{"$recursiveRef":"#"},{"$ref":"meta/validation#/$defs/stringArray"}]}}}}"##)
+        "draft/2019-09/meta/applicator" => .Some(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://json-schema.org/draft/2019-09/meta/applicator","$vocabulary":{"https://json-schema.org/draft/2019-09/vocab/applicator":true},"$recursiveAnchor":true,"title":"Applicator vocabulary meta-schema","type":["object","boolean"],"properties":{"additionalItems":{"$recursiveRef":"#"},"unevaluatedItems":{"$recursiveRef":"#"},"items":{"anyOf":[{"$recursiveRef":"#"},{"$ref":"#/$defs/schemaArray"}]},"contains":{"$recursiveRef":"#"},"additionalProperties":{"$recursiveRef":"#"},"unevaluatedProperties":{"$recursiveRef":"#"},"properties":{"type":"object","additionalProperties":{"$recursiveRef":"#"},"default":{}},"patternProperties":{"type":"object","additionalProperties":{"$recursiveRef":"#"},"propertyNames":{"format":"regex"},"default":{}},"dependentSchemas":{"type":"object","additionalProperties":{"$recursiveRef":"#"}},"propertyNames":{"$recursiveRef":"#"},"if":{"$recursiveRef":"#"},"then":{"$recursiveRef":"#"},"else":{"$recursiveRef":"#"},"allOf":{"$ref":"#/$defs/schemaArray"},"anyOf":{"$ref":"#/$defs/schemaArray"},"oneOf":{"$ref":"#/$defs/schemaArray"},"not":{"$recursiveRef":"#"}},"$defs":{"schemaArray":{"type":"array","minItems":1,"items":{"$recursiveRef":"#"}}}}"##)
+        "draft/2019-09/meta/content" => .Some(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://json-schema.org/draft/2019-09/meta/content","$vocabulary":{"https://json-schema.org/draft/2019-09/vocab/content":true},"$recursiveAnchor":true,"title":"Content vocabulary meta-schema","type":["object","boolean"],"properties":{"contentMediaType":{"type":"string"},"contentEncoding":{"type":"string"},"contentSchema":{"$recursiveRef":"#"}}}"##)
+        "draft/2019-09/meta/core" => .Some(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://json-schema.org/draft/2019-09/meta/core","$vocabulary":{"https://json-schema.org/draft/2019-09/vocab/core":true},"$recursiveAnchor":true,"title":"Core vocabulary meta-schema","type":["object","boolean"],"properties":{"$id":{"type":"string","format":"uri-reference","$comment":"Non-empty fragments not allowed.","pattern":"^[^#]*#?$"},"$schema":{"type":"string","format":"uri"},"$anchor":{"type":"string","pattern":"^[A-Za-z][-A-Za-z0-9.:_]*$"},"$ref":{"type":"string","format":"uri-reference"},"$recursiveRef":{"type":"string","format":"uri-reference"},"$recursiveAnchor":{"type":"boolean","default":false},"$vocabulary":{"type":"object","propertyNames":{"type":"string","format":"uri"},"additionalProperties":{"type":"boolean"}},"$comment":{"type":"string"},"$defs":{"type":"object","additionalProperties":{"$recursiveRef":"#"},"default":{}}}}"##)
+        "draft/2019-09/meta/format" => .Some(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://json-schema.org/draft/2019-09/meta/format","$vocabulary":{"https://json-schema.org/draft/2019-09/vocab/format":true},"$recursiveAnchor":true,"title":"Format vocabulary meta-schema","type":["object","boolean"],"properties":{"format":{"type":"string"}}}"##)
+        "draft/2019-09/meta/meta-data" => .Some(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://json-schema.org/draft/2019-09/meta/meta-data","$vocabulary":{"https://json-schema.org/draft/2019-09/vocab/meta-data":true},"$recursiveAnchor":true,"title":"Meta-data vocabulary meta-schema","type":["object","boolean"],"properties":{"title":{"type":"string"},"description":{"type":"string"},"default":true,"deprecated":{"type":"boolean","default":false},"readOnly":{"type":"boolean","default":false},"writeOnly":{"type":"boolean","default":false},"examples":{"type":"array","items":true}}}"##)
+        "draft/2019-09/meta/validation" => .Some(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://json-schema.org/draft/2019-09/meta/validation","$vocabulary":{"https://json-schema.org/draft/2019-09/vocab/validation":true},"$recursiveAnchor":true,"title":"Validation vocabulary meta-schema","type":["object","boolean"],"properties":{"multipleOf":{"type":"number","exclusiveMinimum":0},"maximum":{"type":"number"},"exclusiveMaximum":{"type":"number"},"minimum":{"type":"number"},"exclusiveMinimum":{"type":"number"},"maxLength":{"$ref":"#/$defs/nonNegativeInteger"},"minLength":{"$ref":"#/$defs/nonNegativeIntegerDefault0"},"pattern":{"type":"string","format":"regex"},"maxItems":{"$ref":"#/$defs/nonNegativeInteger"},"minItems":{"$ref":"#/$defs/nonNegativeIntegerDefault0"},"uniqueItems":{"type":"boolean","default":false},"maxContains":{"$ref":"#/$defs/nonNegativeInteger"},"minContains":{"$ref":"#/$defs/nonNegativeInteger","default":1},"maxProperties":{"$ref":"#/$defs/nonNegativeInteger"},"minProperties":{"$ref":"#/$defs/nonNegativeIntegerDefault0"},"required":{"$ref":"#/$defs/stringArray"},"dependentRequired":{"type":"object","additionalProperties":{"$ref":"#/$defs/stringArray"}},"const":true,"enum":{"type":"array","items":true},"type":{"anyOf":[{"$ref":"#/$defs/simpleTypes"},{"type":"array","items":{"$ref":"#/$defs/simpleTypes"},"minItems":1,"uniqueItems":true}]}},"$defs":{"nonNegativeInteger":{"type":"integer","minimum":0},"nonNegativeIntegerDefault0":{"$ref":"#/$defs/nonNegativeInteger","default":0},"simpleTypes":{"enum":["array","boolean","integer","null","number","object","string"]},"stringArray":{"type":"array","items":{"type":"string"},"uniqueItems":true,"default":[]}}}"##)
+        "draft/2020-12/schema" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/unevaluated":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/meta-data":true,"https://json-schema.org/draft/2020-12/vocab/format-annotation":true,"https://json-schema.org/draft/2020-12/vocab/content":true},"$dynamicAnchor":"meta","title":"Core and Validation specifications meta-schema","allOf":[{"$ref":"meta/core"},{"$ref":"meta/applicator"},{"$ref":"meta/unevaluated"},{"$ref":"meta/validation"},{"$ref":"meta/meta-data"},{"$ref":"meta/format-annotation"},{"$ref":"meta/content"}],"type":["object","boolean"],"$comment":"This meta-schema also defines keywords that have appeared in previous drafts in order to prevent incompatible extensions as they remain in common use.","properties":{"definitions":{"$comment":"\"definitions\" has been replaced by \"$defs\".","type":"object","additionalProperties":{"$dynamicRef":"#meta"},"deprecated":true,"default":{}},"dependencies":{"$comment":"\"dependencies\" has been split and replaced by \"dependentSchemas\" and \"dependentRequired\" in order to serve their differing semantics.","type":"object","additionalProperties":{"anyOf":[{"$dynamicRef":"#meta"},{"$ref":"meta/validation#/$defs/stringArray"}]},"deprecated":true,"default":{}},"$recursiveAnchor":{"$comment":"\"$recursiveAnchor\" has been replaced by \"$dynamicAnchor\".","$ref":"meta/core#/$defs/anchorString","deprecated":true},"$recursiveRef":{"$comment":"\"$recursiveRef\" has been replaced by \"$dynamicRef\".","$ref":"meta/core#/$defs/uriReferenceString","deprecated":true}}}"##)
+        "draft/2020-12/meta/applicator" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/applicator","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/applicator":true},"$dynamicAnchor":"meta","title":"Applicator vocabulary meta-schema","type":["object","boolean"],"properties":{"prefixItems":{"$ref":"#/$defs/schemaArray"},"items":{"$dynamicRef":"#meta"},"contains":{"$dynamicRef":"#meta"},"additionalProperties":{"$dynamicRef":"#meta"},"properties":{"type":"object","additionalProperties":{"$dynamicRef":"#meta"},"default":{}},"patternProperties":{"type":"object","additionalProperties":{"$dynamicRef":"#meta"},"propertyNames":{"format":"regex"},"default":{}},"dependentSchemas":{"type":"object","additionalProperties":{"$dynamicRef":"#meta"},"default":{}},"propertyNames":{"$dynamicRef":"#meta"},"if":{"$dynamicRef":"#meta"},"then":{"$dynamicRef":"#meta"},"else":{"$dynamicRef":"#meta"},"allOf":{"$ref":"#/$defs/schemaArray"},"anyOf":{"$ref":"#/$defs/schemaArray"},"oneOf":{"$ref":"#/$defs/schemaArray"},"not":{"$dynamicRef":"#meta"}},"$defs":{"schemaArray":{"type":"array","minItems":1,"items":{"$dynamicRef":"#meta"}}}}"##)
+        "draft/2020-12/meta/content" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/content","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/content":true},"$dynamicAnchor":"meta","title":"Content vocabulary meta-schema","type":["object","boolean"],"properties":{"contentEncoding":{"type":"string"},"contentMediaType":{"type":"string"},"contentSchema":{"$dynamicRef":"#meta"}}}"##)
+        "draft/2020-12/meta/core" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/core","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true},"$dynamicAnchor":"meta","title":"Core vocabulary meta-schema","type":["object","boolean"],"properties":{"$id":{"$ref":"#/$defs/uriReferenceString","$comment":"Non-empty fragments not allowed.","pattern":"^[^#]*#?$"},"$schema":{"$ref":"#/$defs/uriString"},"$ref":{"$ref":"#/$defs/uriReferenceString"},"$anchor":{"$ref":"#/$defs/anchorString"},"$dynamicRef":{"$ref":"#/$defs/uriReferenceString"},"$dynamicAnchor":{"$ref":"#/$defs/anchorString"},"$vocabulary":{"type":"object","propertyNames":{"$ref":"#/$defs/uriString"},"additionalProperties":{"type":"boolean"}},"$comment":{"type":"string"},"$defs":{"type":"object","additionalProperties":{"$dynamicRef":"#meta"}}},"$defs":{"anchorString":{"type":"string","pattern":"^[A-Za-z_][-A-Za-z0-9._]*$"},"uriString":{"type":"string","format":"uri"},"uriReferenceString":{"type":"string","format":"uri-reference"}}}"##)
+        "draft/2020-12/meta/format-annotation" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/format-annotation","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/format-annotation":true},"$dynamicAnchor":"meta","title":"Format vocabulary meta-schema for annotation results","type":["object","boolean"],"properties":{"format":{"type":"string"}}}"##)
+        "draft/2020-12/meta/format-assertion" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/format-assertion","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/format-assertion":true},"$dynamicAnchor":"meta","title":"Format vocabulary meta-schema for assertion results","type":["object","boolean"],"properties":{"format":{"type":"string"}}}"##)
+        "draft/2020-12/meta/meta-data" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/meta-data","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/meta-data":true},"$dynamicAnchor":"meta","title":"Meta-data vocabulary meta-schema","type":["object","boolean"],"properties":{"title":{"type":"string"},"description":{"type":"string"},"default":true,"deprecated":{"type":"boolean","default":false},"readOnly":{"type":"boolean","default":false},"writeOnly":{"type":"boolean","default":false},"examples":{"type":"array","items":true}}}"##)
+        "draft/2020-12/meta/unevaluated" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/unevaluated","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/unevaluated":true},"$dynamicAnchor":"meta","title":"Unevaluated applicator vocabulary meta-schema","type":["object","boolean"],"properties":{"unevaluatedItems":{"$dynamicRef":"#meta"},"unevaluatedProperties":{"$dynamicRef":"#meta"}}}"##)
+        "draft/2020-12/meta/validation" => .Some(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/validation","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/validation":true},"$dynamicAnchor":"meta","title":"Validation vocabulary meta-schema","type":["object","boolean"],"properties":{"type":{"anyOf":[{"$ref":"#/$defs/simpleTypes"},{"type":"array","items":{"$ref":"#/$defs/simpleTypes"},"minItems":1,"uniqueItems":true}]},"const":true,"enum":{"type":"array","items":true},"multipleOf":{"type":"number","exclusiveMinimum":0},"maximum":{"type":"number"},"exclusiveMaximum":{"type":"number"},"minimum":{"type":"number"},"exclusiveMinimum":{"type":"number"},"maxLength":{"$ref":"#/$defs/nonNegativeInteger"},"minLength":{"$ref":"#/$defs/nonNegativeIntegerDefault0"},"pattern":{"type":"string","format":"regex"},"maxItems":{"$ref":"#/$defs/nonNegativeInteger"},"minItems":{"$ref":"#/$defs/nonNegativeIntegerDefault0"},"uniqueItems":{"type":"boolean","default":false},"maxContains":{"$ref":"#/$defs/nonNegativeInteger"},"minContains":{"$ref":"#/$defs/nonNegativeInteger","default":1},"maxProperties":{"$ref":"#/$defs/nonNegativeInteger"},"minProperties":{"$ref":"#/$defs/nonNegativeIntegerDefault0"},"required":{"$ref":"#/$defs/stringArray"},"dependentRequired":{"type":"object","additionalProperties":{"$ref":"#/$defs/stringArray"}}},"$defs":{"nonNegativeInteger":{"type":"integer","minimum":0},"nonNegativeIntegerDefault0":{"$ref":"#/$defs/nonNegativeInteger","default":0},"simpleTypes":{"enum":["array","boolean","integer","null","number","object","string"]},"stringArray":{"type":"array","items":{"type":"string"},"uniqueItems":true,"default":[]}}}"##)
+        _ => .None
+    }
+}

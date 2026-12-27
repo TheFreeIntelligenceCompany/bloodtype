@@ -1,4 +1,185 @@
+/// Read tool content blocks and continuation offsets using Pi's head-truncation rules.
 namespace typo.read_tool
 
-pub fn read(cwd: str, args: typo.json.Value, model: typo.json.Value, resize: bool, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
 
+priv fn size(bytes: u64) -> str {
+    if bytes < 1024 { "${bytes}B" }
+    else if bytes < 1048576 { "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1024.0, 1)}KB" }
+    else { "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1048576.0, 1)}MB" }
+}
+
+pub fn read(cwd: str, args: typo.json.Value, model: typo.json.Value, resize: bool, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let agent_dir = (try typo.resources.agent_dir()).ok()
+    read_in(cwd, args, model, resize, cancel, move agent_dir)?
+}
+
+priv fn read_in(cwd: str, args: typo.json.Value, model: typo.json.Value, resize: bool, cancel: typo.provider.Cancellation, move agent_dir: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    let .Some(name) = args.at("path").as_str() else { fail typo.Error.new("Expected string field path") }
+    let path = typo.tools.read_path(cwd, name)?
+    try { typo.tools.check_file_access(path, false)? } catch {
+        typo.Error { message, kind } => fail typo.tools.fs_error(typo.Error { message, kind }, "access", .Some(path.clone()))
+    }
+    let is_dir = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(st) => st.kind == std.sys.FileKind.Dir, .Err(_) => false }
+    if is_dir { fail typo.tools.fs_error(typo.Error.of("IsADirectory", "is a directory"), "read", .None) }
+    let opened: Option<typo.rt.File> = try { typo.file_mutation.open_readable(.Read, path)? } catch {
+        typo.Error { message, kind } => fail typo.tools.fs_error(typo.Error { message, kind }, "open", .Some(path.clone()))
+    }
+    let .Some(file) = opened else { fail typo.Error.new("Cannot read $name: not a regular file (a pipe or device).") }
+    defer file.close()
+    // The permission check approved a path; it may have been swapped for a link to a credential
+    // file since. Check what was actually opened.
+    if typo.permissions.is_credential_handle(file, move agent_dir) {
+        fail typo.Error.new("Blocked by hard safety floor: direct access to a credential file")
+    }
+    let bytes: Vec<u8> = []
+    // Bounded by what is read, not by the reported size: /proc files report zero.
+    while bytes.len() <= typo.edit.MAX_BYTES {
+        let part: Vec<u8> = try { file.read(std.num.min<u64>(65536, typo.edit.MAX_BYTES + 1 - bytes.len()))? } catch {
+            typo.Error { message, kind } => fail typo.tools.fs_error(typo.Error { message, kind }, "read", .None)
+        }
+        if part.is_empty() { break }
+        bytes.append_move(move part)
+    }
+    if bytes.len() > typo.edit.MAX_BYTES {
+        fail typo.Error.new("Cannot read $name: it is larger than 100 MiB. Use bash (head, sed or rg) to read part of it.")
+    }
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    if typo.image.mime(bytes) is .Some(mime) {
+        let content = typo.image.read_blocks(bytes, mime, model, resize)
+        if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+        let o = typo.json.object()
+        o.put("content", move content)
+        return o
+    }
+    text(typo.rt.lossy(bytes), name, args.at("offset").as_f64() ?? 1.0, args.at("limit").as_f64())?
+}
+
+/// Rust's `{}` for an `f64`: the shortest digits, never an exponent.
+priv fn number(x: f64) -> str {
+    if x != x { return "NaN" }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    if !s.contains("e") { return s }
+    let parts = s.split("e")
+    let negative = parts[0].starts_with("-")
+    let mantissa = parts[0].replace("-", "")
+    let dot = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    let exponent = std.num.parse_i64(parts[1].replace("+", "")) ?? 0
+    let point = dot.to_i64() + exponent
+    let out = if negative { "-" } else { "" }
+    if point <= 0 {
+        out.push("0.")
+        for _i in point..0 { out.push("0") }
+        out.push(digits)
+    } else {
+        out.push(digits)
+        for _i in digits.len().to_i64()..point { out.push("0") }
+    }
+    out
+}
+
+/// The byte index of the `n`th newline, counting from 1.
+priv fn newline_at(input: str, n: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..input.len() {
+        if input.byte(i) == 10 {
+            seen += 1
+            if seen == n { return i }
+        }
+    }
+    assert false
+    input.len()
+}
+
+priv fn text(input: str, path: str, offset: f64, move limit: Option<f64>) -> typo.json.Value fails { typo.Error } {
+    let max_lines: u64 = 2000
+    let max_bytes: u64 = 51200
+    let newlines: u64 = 0
+    for i in 0..input.len() { if input.byte(i) == 10 { newlines += 1 } }
+    let file_lines = newlines + 1
+    let total = file_lines.to_f64()
+    let start_line = if offset - 1.0 > 0.0 { offset - 1.0 } else { 0.0 }
+    if start_line >= total {
+        fail typo.Error.new("Offset ${number(offset)} is beyond end of file ($file_lines lines total)")
+    }
+    let end_line = match limit {
+        .Some(limit) => if start_line + limit < total { start_line + limit } else { total }
+        .None => total
+    }
+    let start = start_line.to_u64()
+    // JavaScript slice truncates fractional indices and interprets negative ends from EOF.
+    let end = if end_line <= -1.0 {
+        let from_eof = total + std.f64.ceil(end_line)
+        if from_eof > 0.0 { from_eof.to_u64() } else { 0 }
+    } else if end_line > 0.0 {
+        end_line.to_u64()
+    } else {
+        0
+    }
+    if end < start { end = start }
+    let content: str = if end == start {
+        ""
+    } else {
+        let first = if start == 0 { 0 } else { newline_at(input, start) + 1 }
+        let last = if end == file_lines { input.len() } else { newline_at(input, end) }
+        input[first..last].clone()
+    }
+    let total_lines = if content.is_empty() { 0 } else { end - start - (if content.ends_with("\n") { 1 } else { 0 }) }
+    let total_bytes = content.len()
+    let result = typo.json.object()
+    let output: str = if total_bytes > max_bytes || total_lines > max_lines {
+        let bytes: u64 = 0
+        let take: u64 = 0
+        let lines = content.split("\n")
+        if content.ends_with("\n") { let _ = try lines.pop() }
+        for line in lines {
+            if take == max_lines { break }
+            let n = bytes + line.len() + (if take > 0 { 1 } else { 0 })
+            if n > max_bytes { break }
+            bytes = n
+            take += 1
+        }
+        let prefix = content[..bytes].clone()
+        let first = take == 0
+        let reason = if take == max_lines || take == total_lines { "lines" } else { "bytes" }
+        let t = typo.json.object()
+        t.put("content", prefix.clone())
+        t.put("truncated", true)
+        t.put("truncatedBy", reason.clone())
+        t.put("totalLines", total_lines)
+        t.put("totalBytes", total_bytes)
+        t.put("outputLines", take)
+        t.put("outputBytes", bytes)
+        t.put("lastLinePartial", false)
+        t.put("firstLineExceedsLimit", first)
+        t.put("maxLines", max_lines)
+        t.put("maxBytes", max_bytes)
+        let details = typo.json.object()
+        details.put("truncation", move t)
+        result.put("details", move details)
+        let line = start_line + 1.0
+        if first {
+            // Pi's oversized-line diagnostic indexes the original array with the raw offset.
+            if start_line != std.f64.floor(start_line) {
+                fail typo.Error.new("The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received undefined")
+            }
+            let first_line = content.find("\n") ?? total_bytes
+            "[Line ${number(line)} is ${size(first_line)}, exceeds ${size(max_bytes)} limit. Use bash: sed -n '${number(line)}p' $path | head -c $max_bytes]"
+        } else {
+            let extra = if reason == "bytes" { " (${size(max_bytes)} limit)" } else { "" }
+            "$prefix\n\n[Showing lines ${number(line)}-${number(start_line + take.to_f64())} of $file_lines$extra. Use offset=${number(line + take.to_f64())} to continue.]"
+        }
+    } else if end_line < total {
+        "$content\n\n[${number(total - end_line)} more lines in file. Use offset=${number(end_line + 1.0)} to continue.]"
+    } else {
+        content.clone()
+    }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", move output)
+    let blocks: Vec<typo.json.Value> = [move block]
+    result.put("content", typo.json.array(move blocks))
+    result
+}

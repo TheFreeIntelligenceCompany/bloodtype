@@ -1,0 +1,152 @@
+namespace typo.idle_compaction
+
+priv fn obj(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(value) => move value
+        .Err(_) => typo.todo()
+    }
+}
+
+priv fn due(move message: typo.json.Value, descriptor: typo.json.Value) -> Option<u64> needs { typo.Sys } {
+    message.put("timestamp", 0u64)
+    match turn_window(message, descriptor) {
+        .Some(w) => .Some(w.due)
+        .None => .None
+    }
+}
+
+priv fn read(path: str) -> str needs { typo.Sys } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => typo.rt.lossy(bytes)
+        .Err(_) => typo.todo()
+    }
+}
+
+priv fn canonical_path(path: str) -> str needs { typo.Sys } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(resolved) => resolved.clone()
+        .Err(_) => typo.todo()
+    }
+}
+
+priv fn ok<T>(move result: Result<T, typo.Error>) -> T {
+    match move result {
+        .Ok(value) => move value
+        .Err(e) => typo.todo()
+    }
+}
+
+test "idle_session_reopens_with_the_checkpoint_and_the_recent_turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Run with a genuinely isolated agent home. The real session writer and
+        // loader must agree on the projection, even after a failed save.
+        // The Rust test re-runs itself in a child for this; here the test's own
+        // environment and working directory are replaced.
+        let made = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", ok(try typo.session.uuid_v4()))
+        assert (try std.sys.Fs.make_dir_all(made)).is_ok()
+        provide { std.mem.Arena } {
+            let .Ok(c) = try std.ffi.CStr.from_str(made) else { assert false; return }
+            assert (try typo.rt.Posix.chdir(c)).is_ok()
+        }
+        let path_var = typo.rt.var("PATH") ?? ""
+        typo.rt.with_world { mut w =>
+            w.env = Map.new()
+            w.env.insert("HOME", made.clone())
+            w.env.insert("PATH", path_var.clone())
+            w.env.insert("TYPO_AGENT_DIR", made.clone())
+        }
+        let .Ok(here) = try std.sys.Fs.resolve(".") else { assert false; return }
+        let root = canonical_path(here)
+        assert root == canonical_path(made)
+        assert root == canonical_path(ok(try typo.resources.agent_dir()))
+        assert (try std.sys.Fs.list(root)) is .Ok(found) && found.is_empty()
+        assert (try std.sys.Fs.write(std.path.join(root, "settings.json"), std.bytes.of_str(r#"{"compaction":{"keepRecentTokens":1}}"#))).is_ok()
+        let path = std.path.join(root, "session.jsonl")
+        let session = ok(try typo.session.Session.fresh(.None, root, .None, .Some(path.clone())))
+        let old = "Earlier request for a detailed review. ".repeat(3500)
+        let first = obj(r#"{"role":"user"}"#)
+        first.put("content", old.clone())
+        ok(try session.record(first))
+        ok(try session.record(obj(r#"{"role":"user","content":"Keep the final request"}"#)))
+        let args = typo.Args { offline: true, no_extensions: true }
+        // Reloading fills the persisted history consumed by Agent::load.
+        let session = ok(try typo.session.Session.load(path.clone()))
+        let agent = ok(try typo.agent.Agent.load(args, .Some(move session)))
+        assert agent.settings.idle_compaction
+        let sink = typo.events.Events.new(false)
+        let before = agent.messages_snapshot()
+        let original = read(path)
+        // A file in place of the handoffs directory blocks the real save.
+        let blocker = std.path.join(root, "handoffs")
+        assert (try std.sys.Fs.write(blocker, std.bytes.of_str("occupied"))).is_ok()
+        assert (try agent.compact_idle(sink)).is_err()
+        assert agent.messages_snapshot() == before
+        assert read(path) == original
+        assert (try std.sys.Fs.remove(blocker)).is_ok()
+        let .Some(log) = ok(try agent.compact_idle(sink)) else { assert false; return }
+        assert read(log).contains("Keep the final request")
+        assert agent.messages_snapshot().dump().len() < before.dump().len()
+        let reopened = ok(try typo.session.Session.load(path.clone()))
+        let checkpoint = reopened.transcript[reopened.transcript.len() - 1].clone()
+        assert checkpoint.at("type").is("compaction")
+        assert checkpoint.at("details").at("workDocument").is(log)
+        let messages = ok(try reopened.projected_messages())
+        let .Ok(filename) = try std.path.file_name(log) else { assert false; return }
+        let mentioned = false
+        for i in 0..messages.len() {
+            if messages[i].at("summary").as_str() is .Some(s) && s.contains(filename) { mentioned = true }
+        }
+        assert mentioned
+        assert messages[messages.len() - 1].at("content").is("Keep the final request")
+        assert ok(try agent.compact_idle(sink)) == .None
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "work_documents_are_private_and_never_replace_an_earlier_checkpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", ok(try typo.session.uuid_v4()))
+        let first = ok(try save(root, "First checkpoint"))
+        let second = ok(try save(root, "Second checkpoint"))
+        assert first != second
+        assert read(first) == "First checkpoint"
+        assert read(second) == "Second checkpoint"
+        assert (try std.sys.Fs.stat(first)) is .Ok(st) && (st.mode & 0o777u16) == 0o600u16
+        assert (try save(first, "Cannot write here")).is_err()
+        assert (try std.sys.Fs.remove_tree(root)).is_ok()
+    } }
+}
+
+test "the_reply_cache_report_wins_over_the_catalog_default" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let descriptor = obj(r#"{"promptCache":{"short":3600}}"#)
+        assert !server_reports(obj("{}"), descriptor)
+        assert server_reports(obj(r#"{"cacheSeconds":0}"#), descriptor)
+        // Personal providers and older FreePi servers send no reports: the model default applies.
+        assert due(obj("{}"), descriptor) == .Some(3240000)
+        descriptor.put("freepiCacheReports", true)
+        assert due(obj(r#"{"cacheSeconds":300}"#), descriptor) == .Some(270000)
+        // A retry sent a minute later starts the lifetime a minute later.
+        assert due(obj(r#"{"cacheSeconds":300,"cacheSentAt":60000}"#), descriptor) == .Some(330000)
+        assert due(obj(r#"{"cacheSeconds":0}"#), descriptor) == .None
+        assert due(obj("{}"), descriptor) == .None
+    } }
+}
+
+test "idle_window_requires_inactivity_and_skips_expired_or_unknown_cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let .Some(window) = window_new(1000, 300000) else { assert false; return }
+        assert !window.ready(270999, 200000)
+        assert !window.ready(271000, 59999)
+        assert window.ready(271000, 60000)
+        assert window.ready(291000, 60000)
+        assert !window.ready(291001, 60000)
+        assert !window.ready(301000, 300000)
+        assert window_new(0, 3600000) is .Some(w) && w.due == 3240000
+        assert window_new(0, 0) is .None
+        assert window_new(std.u64.MAX, 300000) is .None
+        assert !has_cache(obj(r#"{"input":100000,"cacheRead":0}"#))
+        assert has_cache(obj(r#"{"cacheWrite":1024}"#))
+        assert has_cache(obj(r#"{"cacheRead":1024}"#))
+    } }
+}

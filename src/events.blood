@@ -1,6 +1,17 @@
 namespace typo.events
 
-pub fn content_end(kind: str, index: u64, block: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn content_end(kind: str, index: u64, block: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let event = typo.json.object()
+    event.put("type", "${kind}_end")
+    event.put("contentIndex", index)
+    event.put("content", block.at(kind).value())
+    let field = if kind == "thinking" { "thinkingSignature" } else { "textSignature" }
+    if block.at(field).as_str() is .Some(signature) && !signature.is_empty() {
+        event.put("contentSignature", signature.clone())
+    }
+    if block.at("redacted").as_bool() ?? false { event.put("redacted", true) }
+    event
+}
 
 @derive(Eq, Show) pub enum EditorChange {
     Set(str)
@@ -44,7 +55,12 @@ pub struct MessageUpdateQueue {
     replaced_arguments: Vec<u64>
 }
 
-pub fn ProgressIndicator.dispose(mut this: typo.events.ProgressIndicator) { typo.todo() }
+pub fn ProgressIndicator.dispose(mut this: typo.events.ProgressIndicator) needs { typo.Sys } {
+    if this.worker is .Some(_) {
+        this.stop()
+        let _ = try ProgressIndicator.display(false)
+    }
+}
 
 /// Lifetime of the inference a print session's original prompt is awaiting.
 /// A competing hook that completes while this is active is rejected instead
@@ -54,6 +70,76 @@ pub fn ProgressIndicator.dispose(mut this: typo.events.ProgressIndicator) { typo
 /// the reader can never observe the result before the decision. Each competing
 /// print invocation claims a new epoch, and the invocation guard disarms it on
 /// drop, so a hook that outlives its run cannot reject a later prompt.
+/// The threads this module starts.
+pub enum Job {
+    /// Repeats the terminal's progress sequence every second until the channel closes.
+    Progress(typo.world.Chan)
+    /// Delivers message updates while `run_with_message_updates` runs its work. The cell keeps a
+    /// delivery failure.
+    Updates(typo.events.Events, typo.world.CellOptionStr)
+}
+
+pub fn run_job(move job: typo.events.Job) needs { typo.Sys } {
+    match move job {
+        .Progress(stop) => {
+            while stop.recv_timeout(1000000000) is .Err(e) && e == typo.rt.TryRecv.Empty {
+                if (try ProgressIndicator.display(true)) is .Err(_) { break }
+            }
+        }
+        .Updates(events, failure) => events.consume_message_updates(failure)
+    }
+}
+
+/// The known receivers of `Events::with_callback`.
+pub enum Callback {
+    Collect(typo.world.CellVecTypoJsonValue)
+    Send(typo.world.ChanJsonValue)
+    /// The client of one `typo acp` session.
+    Acp(str, typo.world.CellTasksLoopTodoList, typo.world.CellAcpServerClientOutput)
+}
+
+priv fn Callback.call(this: typo.events.Callback, move v: typo.json.Value) needs { typo.Sys } {
+    match this {
+        .Collect(seen) => seen.with { mut values => values.push(v.clone()) }
+        .Send(values) => { let _ = values.send(move v) }
+        .Acp(session_id, todos, out) => typo.acp_server.forward_event_as_acp_update(session_id, v, todos, out)
+    }
+}
+
+priv fn ProgressIndicator.display(active: bool) needs { typo.Sys } fails { typo.Error } {
+    let out = typo.rt.stdout()
+    out.write(if active { "\x1b]9;4;3\x07" } else { "\x1b]9;4;0\x07" })?
+    out.flush()?
+}
+
+priv fn ProgressIndicator.stop(mut this: typo.events.ProgressIndicator) needs { typo.Sys } {
+    match std.mem.replace(mut this.worker, Option.None) {
+        .Some(running) => {
+            running.0.close()
+            running.1.join()
+        }
+        .None => {}
+    }
+}
+
+priv fn ProgressIndicator.set(mut this: typo.events.ProgressIndicator, active: bool) needs { typo.Sys } fails { typo.Error } {
+    if !active {
+        this.stop()
+        if this.frame_owned {
+            this.pending_clear = true
+            return
+        }
+    } else if std.mem.replace(mut this.pending_clear, false) {
+        ProgressIndicator.display(false)?
+    }
+    ProgressIndicator.display(active)?
+    if active && this.worker is .None {
+        let stop = typo.world.Chan.new()
+        let worker = typo.rt.spawn(typo.jobs.Job.Events(typo.events.Job.Progress(stop)))
+        this.worker = .Some((stop, worker))
+    }
+}
+
 pub struct PrintRun {
     state: typo.world.CellEventsPrintRunState
 }
@@ -100,43 +186,167 @@ pub struct PrintRunState {
 /// stale from this point on and cannot publish or abort anything. The
 /// guard disarms the invocation on every return path, including early
 /// errors, so a hook that outlives its run cannot reject a later prompt.
-pub fn PrintRun.begin(run: typo.events.PrintRun) -> typo.events.PrintRunGuard needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.begin(run: typo.events.PrintRun) -> typo.events.PrintRunGuard needs { typo.Sys } {
+    let epoch = begin_run(run)
+    typo.events.PrintRunGuard { run: run.clone(), epoch }
+}
+
+pub fn PrintRun.new() -> typo.events.PrintRun needs { typo.Sys } {
+    let idle = typo.events.PrintRunState {
+        epoch: 0,
+        armed: false,
+        active: false,
+        rejected: false,
+        allow_send: false,
+        dispatched: false,
+        request: typo.events.RequestPhase.Idle,
+        late: Option.None,
+    }
+    typo.events.PrintRun { state: typo.world.CellEventsPrintRunState.new(move idle) }
+}
+
+priv fn begin_run(run: typo.events.PrintRun) -> u64 needs { typo.Sys } {
+    run.state.with { mut state =>
+        state.epoch += 1
+        state.armed = true
+        state.active = false
+        state.rejected = false
+        state.allow_send = false
+        state.dispatched = false
+        state.request = typo.events.RequestPhase.Idle
+        state.late = Option.None
+        state.epoch
+    }
+}
+
+priv fn PrintRun.end(this: typo.events.PrintRun, epoch: u64) needs { typo.Sys } {
+    this.state.with { mut state =>
+        if state.epoch == epoch {
+            state.armed = false
+            state.active = false
+            state.rejected = false
+            state.allow_send = false
+            state.dispatched = false
+            state.request = typo.events.RequestPhase.Idle
+            state.late = Option.None
+        }
+    }
+}
 
 /// Mark the winning inference's lifetime. Unarmed runs (JSON without a
 /// competing hook, RPC and interactive) keep no lifetime state at all.
-pub fn PrintRun.start(this: typo.events.PrintRun) needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.start(this: typo.events.PrintRun) needs { typo.Sys } {
+    this.state.with { mut state => if state.armed { state.active = true } }
+}
 
-pub fn PrintRun.finish(this: typo.events.PrintRun) needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.finish(this: typo.events.PrintRun) needs { typo.Sys } {
+    this.state.with { mut state => state.active = false }
+}
 
-pub fn PrintRun.rejected(this: typo.events.PrintRun) -> bool needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.rejected(this: typo.events.PrintRun) -> bool needs { typo.Sys } {
+    this.state.with { mut state => state.armed && state.rejected }
+}
 
 /// Publish a hook outcome and decide, in the same critical section, whether
 /// the winner may still dispatch and whether its transport must be aborted.
-pub fn PrintRun.decide(this: typo.events.PrintRun, epoch: u64, move outcome: Result<typo.json.Value, typo.Error>) -> (typo.events.PrintCompletion, bool) needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.decide(this: typo.events.PrintRun, epoch: u64, move outcome: Result<typo.json.Value, typo.Error>) -> (typo.events.PrintCompletion, bool) needs { typo.Sys } {
+    this.state.with { mut state =>
+        if !state.armed || state.epoch != epoch {
+            (typo.events.PrintCompletion.Stale, false)
+        } else {
+            state.late = .Some(outcome.clone())
+            if !state.active {
+                (typo.events.PrintCompletion.Deferred, false)
+            } else {
+                state.rejected = true
+                match state.request {
+                    // The original hook completed before the winner dispatched its
+                    // first provider request. Pi still lets the selected winner send
+                    // that request; its turn is discarded when the rejected run
+                    // unwinds.
+                    .Idle | .BeforeHook if !state.dispatched => {
+                        state.allow_send = true
+                        (typo.events.PrintCompletion.Rejected, false)
+                    }
+                    // Any later rejection lands at a request boundary: the finished
+                    // request already belongs to the turn, so Pi disposes the run
+                    // instead of starting another provider turn for it.
+                    _ => (typo.events.PrintCompletion.Rejected, true)
+                }
+            }
+        }
+    }
+}
+
+/// Publish a hook outcome and atomically decide whether it collides with
+/// the winning run. The reader takes the same outcome only after this. Only tests use it.
+pub fn PrintRun.complete(this: typo.events.PrintRun, epoch: u64, move outcome: Result<typo.json.Value, typo.Error>) -> typo.events.PrintCompletion needs { typo.Sys } {
+    this.decide(epoch, move outcome).0
+}
 
 /// Mark the winning inference as preparing its first provider request.
 /// Returns false when a competing hook already rejected the run.
-pub fn PrintRun.begin_request(this: typo.events.PrintRun) -> bool needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.begin_request(this: typo.events.PrintRun) -> bool needs { typo.Sys } {
+    this.state.with { mut state =>
+        if !state.armed || !state.active {
+            true
+        } else if state.rejected && !state.allow_send {
+            false
+        } else {
+            state.request = typo.events.RequestPhase.BeforeHook
+            true
+        }
+    }
+}
 
 /// Enter the pre-send hook. A rejection that landed while the payload was
 /// being assembled already allowed this winner to send; one that arrives
 /// while the hook runs cancels the request.
-pub fn PrintRun.enter_request_hook(this: typo.events.PrintRun) -> bool needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.enter_request_hook(this: typo.events.PrintRun) -> bool needs { typo.Sys } {
+    this.state.with { mut state =>
+        if !state.armed || !state.active {
+            true
+        } else if state.rejected && !state.allow_send {
+            false
+        } else {
+            state.request = typo.events.RequestPhase.InHook
+            true
+        }
+    }
+}
 
 /// Mark the pre-send hooks as complete. A rejection that arrived while the
 /// request was held before dispatch cancels it here; an earlier rejection
 /// already allowed this winner to send.
-pub fn PrintRun.request_ready(this: typo.events.PrintRun) -> bool needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.request_ready(this: typo.events.PrintRun) -> bool needs { typo.Sys } {
+    this.state.with { mut state =>
+        if !state.armed || !state.active {
+            true
+        } else if state.rejected && !state.allow_send {
+            false
+        } else {
+            state.request = typo.events.RequestPhase.Ready
+            state.dispatched = true
+            true
+        }
+    }
+}
 
 /// The provider request finished, so a later rejection belongs to the next
 /// request boundary rather than to the transport that just completed.
-pub fn PrintRun.end_request(this: typo.events.PrintRun) needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.end_request(this: typo.events.PrintRun) needs { typo.Sys } {
+    this.state.with { mut state => if state.armed && state.active { state.request = typo.events.RequestPhase.Idle } }
+}
 
-pub fn PrintRun.take_late(this: typo.events.PrintRun) -> Option<Result<typo.json.Value, typo.Error>> needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.take_late(this: typo.events.PrintRun) -> Option<Result<typo.json.Value, typo.Error>> needs { typo.Sys } {
+    this.state.with { mut state => std.mem.replace(mut state.late, Option.None) }
+}
 
 /// Whether `epoch` is still the armed invocation. A watcher uses this to
 /// stop waiting for a hook once its run has been disposed or replaced.
-pub fn PrintRun.current(this: typo.events.PrintRun, epoch: u64) -> bool needs { typo.Sys } { typo.todo() }
+pub fn PrintRun.current(this: typo.events.PrintRun, epoch: u64) -> bool needs { typo.Sys } {
+    this.state.with { mut state => state.armed && state.epoch == epoch }
+}
 
 /// Disarms a print invocation on every return path, including early errors.
 pub struct PrintRunGuard {
@@ -144,9 +354,9 @@ pub struct PrintRunGuard {
     epoch: u64
 }
 
-pub fn PrintRunGuard.epoch(this: typo.events.PrintRunGuard) -> u64 { typo.todo() }
+pub fn PrintRunGuard.epoch(this: typo.events.PrintRunGuard) -> u64 { this.epoch }
 
-pub fn PrintRunGuard.dispose(mut this: typo.events.PrintRunGuard) { typo.todo() }
+pub fn PrintRunGuard.dispose(mut this: typo.events.PrintRunGuard) needs { typo.Sys } { this.run.end(this.epoch) }
 
 pub struct Events {
     /// Another program sends these prompts, so terminal commands are refused.
@@ -176,103 +386,726 @@ pub struct Events {
     print_preflight_collisions: u64
     print_run: typo.events.PrintRun
     preflight_request: Option<typo.json.Value>
-    callback: Option<typo.world.CellRtCallback>
+    callback: Option<typo.events.Callback>
     queue: Option<typo.world.CellRpcQueues>
     cancel: typo.provider.Cancellation
 }
 
-pub fn Events.new(enabled: bool) -> typo.events.Events needs { typo.Sys } { typo.todo() }
+pub fn Events.new(enabled: bool) -> typo.events.Events needs { typo.Sys } {
+    let draft = empty_draft()
+    let queue = typo.rpc.Queues {
+        steer: std.VecDeque.new(),
+        follow: std.VecDeque.new(),
+        modes: typo.rpc.QueueModes { all_steer: false, all_follow: false },
+        next_turn_custom: [],
+        deferred_custom: [],
+    }
+    let active = typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }
+    typo.events.Events {
+        from_client: false,
+        enabled,
+        terminal: false,
+        fullscreen: false,
+        terminal_output: typo.world.Cell.new(()),
+        transcript: Option.None,
+        hide_thinking: false,
+        hide_thinking_live: Option.None,
+        interrupt_key: "escape",
+        show_cache_miss_notices: typo.rt.Flag.new(false),
+        transcript_display: typo.world.CellInteractiveTranscriptDisplay.new(empty_display()),
+        shutdown_requested: typo.rt.Flag.new(false),
+        draft: typo.world.CellEventsDraft.new(move draft),
+        progress: typo.world.CellOptionTypoEventsProgressIndicator.new(Option.None),
+        usage: typo.world.CellJsonValue.new(typo.json.Value.Null),
+        message_updates: Option.None,
+        buffered_updates: typo.world.CellOptionVecTypoJsonValue.new(Option.None),
+        channel: Option.None,
+        preflight_turns: Option.None,
+        concurrent_navigation: false,
+        preflight_turn: false,
+        print_preflight_collisions: 0,
+        print_run: PrintRun.new(),
+        preflight_request: Option.None,
+        callback: Option.None,
+        queue: Option.Some(typo.world.CellRpcQueues.new(move queue)),
+        cancel: typo.provider.Cancellation {
+            v0: typo.world.CellProviderActiveRequest.new(move active),
+            v1: typo.rt.Signal.new(),
+            v2: Option.None,
+        },
+    }
+}
 
-pub fn Events.with_callback(callback: (move typo.json.Value) -> () from { callback }) -> typo.events.Events needs { typo.Sys } { typo.todo() }
+priv fn empty_draft() -> typo.events.Draft {
+    typo.events.Draft { declined_prompts: [], before: "", after: "", changes: [] }
+}
 
-pub fn Events.mode(this: typo.events.Events) -> str { typo.todo() }
+priv fn empty_display() -> typo.interactive.transcript.Display {
+    typo.interactive.transcript.Display {
+        expanded: false,
+        hidden_label: Option.None,
+        freepi: false,
+        endpoint: Option.None,
+        attempts: 0,
+        pins_notices: false,
+    }
+}
 
-pub fn Events.terminal(fullscreen: bool, hide_thinking: bool, show_cache_miss_notices: bool) -> typo.events.Events needs { typo.Sys } { typo.todo() }
+pub fn Events.with_callback(move callback: typo.events.Callback) -> typo.events.Events needs { typo.Sys } {
+    let events = Events.new(false)
+    events.callback = .Some(move callback)
+    events
+}
 
-pub fn Events.set_transcript_renderers(this: typo.events.Events, agent: typo.agent.Agent) needs { typo.Sys } { typo.todo() }
+pub fn Events.mode(this: typo.events.Events) -> str {
+    if this.channel is .Some(_) { "rpc" }
+    else if this.terminal { "tui" }
+    else if this.enabled { "json" }
+    else { "print" }
+}
+
+pub fn Events.terminal(fullscreen: bool, hide_thinking: bool, show_cache_miss_notices: bool) -> typo.events.Events needs { typo.Sys } {
+    let events = Events.new(false)
+    events.terminal = true
+    events.fullscreen = fullscreen
+    events.transcript = .Some(typo.world.CellInteractiveTranscriptLive.new(empty_live()))
+    events.hide_thinking = hide_thinking
+    events.show_cache_miss_notices = typo.rt.Flag.new(show_cache_miss_notices)
+    events
+}
+
+priv fn empty_live() -> typo.interactive.transcript.Live needs { typo.Sys } {
+    typo.interactive.transcript.Live {
+        commands: typo.extensions.Commands {
+            settings: Option.None,
+            host: Option.None,
+            warnings: [],
+            entries: [],
+            llama_command: Option.None,
+            shortcuts: [],
+            intercepts_input: false,
+            renderers: Set.new(),
+            message_renderers: Set.new(),
+            entry_renderers: Set.new(),
+            transforms_markdown: false,
+        },
+        output_pad: 0,
+        markdown: typo.interactive.markdown.Markdown.default(),
+        images: typo.interactive.transcript.Images.default(),
+        show_cache_miss_notices: false,
+        show_response_stats: false,
+        stream: typo.interactive.transcript.StreamText {
+            source: "",
+            displayed: "",
+            painted_len: 0,
+            painted_at: Option.None,
+            thinking: false,
+            continuation: false,
+        },
+        seen: Set.new(),
+        last: Option.None,
+        partial: Option.None,
+        tool_labels: Map.new(),
+        tool_args: Map.new(),
+        in_flight_tools: Set.new(),
+        rows: typo.interactive.tool_rows.ToolRows { rows: [], painted: 0, seen: 0 },
+        open_calls: Map.new(),
+        under: Option.None,
+        under_seen: 0,
+        hidden_tool_count: 0,
+        seen_user_prompt: false,
+        goes_on: false,
+        block: Option.None,
+        shown_error: Option.None,
+        retries: 0,
+        retry_error: "",
+    }
+}
+
+pub fn Events.set_transcript_renderers(this: typo.events.Events, agent: typo.agent.Agent) needs { typo.Sys } {
+    this.set_cache_miss_notices(agent.settings.show_cache_miss_notices)
+    if this.transcript is .Some(cell) {
+        cell.with { mut live =>
+            live.markdown = typo.interactive.markdown.Markdown.for_agent(agent)
+            live.commands = agent.extension_commands().to_owned()
+            live.output_pad = agent.settings.output_pad
+            live.images = typo.interactive.transcript.Images.for_agent(agent)
+            live.show_response_stats = agent.settings.show_response_stats
+        }
+    }
+}
 
 /// Shows streamed text the renderer held back to limit repaints. Without it
 /// the end of a sentence stays hidden while the model pauses.
-pub fn Events.held_text_flusher(this: typo.events.Events) -> Option<typo.rt.Callback> needs { typo.Sys } { typo.todo() }
+pub fn Events.held_text_flusher(this: typo.events.Events) -> Option<typo.events.HeldTextFlusher> needs { typo.Sys } {
+    let .Some(live) = this.transcript else { return .None }
+    .Some(typo.events.HeldTextFlusher { live, order: this.terminal_output })
+}
 
-pub fn Events.set_cache_miss_notices(this: typo.events.Events, shown: bool) needs { typo.Sys } { typo.todo() }
+/// Paints what `held_text_flusher` found held back.
+@derive(Copy) pub struct HeldTextFlusher {
+    live: typo.world.CellInteractiveTranscriptLive
+    order: typo.world.Cell
+}
+
+/// ponytail: the cells have no `try_lock`, so a tick waits for a busy printer where the original
+/// skips it; flushing then paints only what is still held.
+pub fn HeldTextFlusher.call(this: typo.events.HeldTextFlusher) needs { typo.Sys } {
+    this.order.with { mut _held =>
+        let out = typo.rt.Writer.memory()
+        let flushed = this.live.with { mut live => (try live.flush_held(mut out)) is .Ok(_) }
+        if flushed { let _ = try typo.working_indicator.output(out.buf) }
+    }
+}
+
+pub fn Events.set_cache_miss_notices(this: typo.events.Events, shown: bool) needs { typo.Sys } {
+    this.show_cache_miss_notices.store(shown)
+    if this.transcript is .Some(cell) {
+        cell.with { mut live => live.show_cache_miss_notices = shown }
+    }
+}
 
 /// Terminal-only transcript notice. Not persisted and never sent over RPC
 /// or JSON mode, matching Pi's derived cache/warning notices.
-pub fn Events.notice(this: typo.events.Events, painted: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.notice(this: typo.events.Events, painted: str) needs { typo.Sys } fails { typo.Error } {
+    if !this.terminal || painted.is_empty() { return }
+    this.terminal_output.with { mut _held =>
+        typo.working_indicator.output(std.bytes.of_str("\n$painted\n"))?
+    }?
+}
 
-pub fn Events.fullscreen(this: typo.events.Events) -> bool { typo.todo() }
+pub fn Events.fullscreen(this: typo.events.Events) -> bool { this.fullscreen }
 
 /// `/settings` can switch layouts while the prompt is idle. Events is
 /// shared with the agent for the duration of a turn, so flipping the mode
 /// here is safer than rebuilding the sink and replacing its cancel token.
-pub fn Events.set_fullscreen(mut this: typo.events.Events, fullscreen: bool) { typo.todo() }
+pub fn Events.set_fullscreen(mut this: typo.events.Events, fullscreen: bool) { this.fullscreen = fullscreen }
 
-pub fn Events.already_rendered_error(this: typo.events.Events, error: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Events.already_rendered_error(this: typo.events.Events, error: str) -> bool needs { typo.Sys } {
+    let .Some(cell) = this.transcript else { return false }
+    let shown = cell.with { mut live => std.mem.replace(mut live.shown_error, Option.None) }
+    shown is .Some(s) && s == error
+}
 
-pub fn Events.set_editor_cursor(this: typo.events.Events, move before: str, move after: str) needs { typo.Sys } { typo.todo() }
+pub fn Events.set_editor_cursor(this: typo.events.Events, move before: str, move after: str) needs { typo.Sys } {
+    this.draft.with { mut draft =>
+        draft.before = before.clone()
+        draft.after = after.clone()
+    }
+}
 
 /// A handle a live turn keeps while it owns the editor, so extension draft
 /// edits and the cursor stay live even though the turn holds `Events`.
-pub fn Events.draft_handle(this: typo.events.Events) -> typo.world.CellEventsDraft { typo.todo() }
+pub fn Events.draft_handle(this: typo.events.Events) -> typo.world.CellEventsDraft { this.draft }
 
-pub fn Events.shutdown_handle(this: typo.events.Events) -> typo.rt.Flag { typo.todo() }
+pub fn Events.shutdown_handle(this: typo.events.Events) -> typo.rt.Flag { this.shutdown_requested }
 
-pub fn Events.edit_draft(this: typo.events.Events, move change: typo.events.EditorChange) needs { typo.Sys } { typo.todo() }
+pub fn Events.edit_draft(this: typo.events.Events, move change: typo.events.EditorChange) needs { typo.Sys } {
+    this.draft.with { mut draft =>
+        match change {
+            .Set(text) => {
+                draft.before = text.clone()
+                draft.after = ""
+            }
+            .Paste(text) => draft.before.push(text)
+            .Restore { text, cursor } => {
+                draft.before = text[0..cursor].clone()
+                draft.after = text[cursor..text.len()].clone()
+            }
+        }
+        draft.changes.push(change.clone())
+    }
+}
 
-pub fn Events.take_editor_changes(this: typo.events.Events) -> Vec<typo.events.EditorChange> needs { typo.Sys } { typo.todo() }
+pub fn Events.take_editor_changes(this: typo.events.Events) -> Vec<typo.events.EditorChange> needs { typo.Sys } {
+    this.draft.with { mut draft => std.mem.replace(mut draft, empty_draft()).changes.clone() }
+}
 
-pub fn Events.editor_context(this: typo.events.Events) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Events.editor_context(this: typo.events.Events) -> typo.json.Value needs { typo.Sys } {
+    this.draft.with { mut draft =>
+        let o = typo.json.object()
+        o.put("before", draft.before.clone())
+        o.put("after", draft.after.clone())
+        o
+    }
+}
 
-pub fn Events.configure_terminal_progress(this: typo.events.Events, enabled: bool) needs { typo.Sys } { typo.todo() }
+pub fn Events.configure_terminal_progress(this: typo.events.Events, enabled: bool) needs { typo.Sys } {
+    let fresh: Option<typo.events.ProgressIndicator> = if enabled {
+        .Some(typo.events.ProgressIndicator { frame_owned: false, pending_clear: false, worker: Option.None })
+    } else { .None }
+    let old = this.progress.with { mut progress => std.mem.replace(mut progress, fresh.clone()) }
+    if move old is .Some(indicator) {
+        let dropped = move indicator
+        dropped.dispose()
+    }
+}
 
-pub fn Events.frame_terminal_progress(this: typo.events.Events, owned: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.frame_terminal_progress(this: typo.events.Events, owned: bool) needs { typo.Sys } fails { typo.Error } {
+    this.progress.with { mut progress =>
+        if std.mem.replace(mut progress, Option.None) is .Some(indicator) {
+            let kept = indicator.clone()
+            kept.frame_owned = owned
+            let clear = !owned && std.mem.replace(mut kept.pending_clear, false)
+            progress = .Some(move kept)
+            if clear { ProgressIndicator.display(false)? }
+        }
+    }?
+}
 
-pub fn Events.set_terminal_progress(this: typo.events.Events, active: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.set_terminal_progress(this: typo.events.Events, active: bool) needs { typo.Sys } fails { typo.Error } {
+    this.progress.with { mut progress =>
+        if std.mem.replace(mut progress, Option.None) is .Some(indicator) {
+            let kept = indicator.clone()
+            let done = try kept.set(active)
+            progress = .Some(move kept)
+            if done is .Err(e) { fail e.clone() }
+        }
+    }?
+}
 
-pub fn Events.shutdown_requested(this: typo.events.Events) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Events.shutdown_requested(this: typo.events.Events) -> bool needs { typo.Sys } { this.shutdown_requested.load() }
 
-pub fn Events.emit(this: typo.events.Events, move v: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.emit(this: typo.events.Events, move v: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if v.at("type").is("extension_abort") {
+        this.cancel.abort()
+        return
+    }
+    if v.at("type").is("extension_shutdown") && this.channel is .None {
+        this.shutdown_requested.store(true)
+        return
+    }
+    if this.callback is .Some(callback) {
+        callback.call(move v)
+        return
+    }
+    if this.channel is .Some(sender) {
+        if !sender.send(typo.rpc.Input.Event(move v)) { fail typo.Error.new("RPC output closed") }
+        return
+    }
+    if this.terminal && !v.has_key("parentToolCallId") {
+        // Preserve the renderer's event order when tools publish concurrently.
+        let edited = this.terminal_output.with { mut _held => this.render_terminal(v)? }?
+        if edited { return }
+    }
+    if this.enabled {
+        let out = typo.rt.stdout()
+        out.write("${v.dump()}\n")?
+        out.flush()?
+    }
+}
 
-pub fn Events.codemode_progress(calls: Vec<typo.json.Value>) -> typo.json.Value { typo.todo() }
+/// The terminal's part of `emit`. `true` means the event was an editor change and goes no further.
+priv fn Events.render_terminal(this: typo.events.Events, v: typo.json.Value) -> bool needs { typo.Sys } fails { typo.Error } {
+    let kind = v.at("type").as_str() ?? ""
+    match kind {
+        "turn_start" => typo.working_indicator.active(true)?
+        "agent_end" => typo.working_indicator.active(false)?
+        "compaction_start" => typo.working_indicator.compacting(true)?
+        "compaction_end" => typo.working_indicator.compacting(false)?
+        "auto_retry_start" => {
+            // A crowded account gets more tries than the setting: keep hiding each failure.
+            let attempts = v.at("maxAttempts").as_u32() ?? 0
+            this.transcript_display.with { mut display => display.attempts = attempts }
+            let endpoint = this.transcript_display.with { mut display => display.endpoint.clone() }
+            let reason = typo.interactive.transcript.retry_reason(v.at("errorMessage").as_str() ?? "", move endpoint)
+            typo.working_indicator.retry_start(
+                v.at("attempt").as_u64() ?? 0,
+                v.at("maxAttempts").as_u64() ?? 0,
+                this.interrupt_key,
+                reason,
+            )?
+        }
+        "auto_retry_end" => typo.working_indicator.retry_end(v.at("success").as_bool() ?? false)?
+        _ => {}
+    }
+    match kind {
+        "turn_start" | "compaction_start" => this.set_terminal_progress(true)?
+        "agent_end" | "compaction_end" => this.set_terminal_progress(false)?
+        _ => {}
+    }
+    if kind == "extension_ui_request" && v.at("method").is("set_editor_text") {
+        let text = v.at("text").as_str() ?? ""
+        this.edit_draft(if v.at("paste").as_bool() ?? false {
+            typo.events.EditorChange.Paste(move text)
+        } else {
+            typo.events.EditorChange.Set(move text)
+        })
+        return true
+    }
+    let out = typo.rt.Writer.memory()
+    let skip = kind == "entry_appended"
+        && typo.cache_warmer.entry_text(v.at("entry").value()) is .Some(_)
+        && !this.show_cache_miss_notices.load()
+    if !skip {
+        if this.fullscreen
+            && this.queue is .None
+            && kind == "extension_ui_request"
+            && v.at("method").is("notify")
+            && v.at("message").as_str() is .Some(msg) && !msg.is_empty() {
+            typo.interactive.emit_notice(true, typo.width.normalize_terminal_text(typo.interactive.printable(msg)))
+        }
+        if this.transcript is .Some(renderer) {
+            let display = this.transcript_display.get()
+            let hide_thinking = match this.hide_thinking_live {
+                .Some(flag) => flag.load()
+                .None => this.hide_thinking
+            }
+            renderer.with { mut live => live.render(v, this.fullscreen, hide_thinking, display, mut out)? }?
+        } else {
+            typo.interactive.render(v, mut out)?
+        }
+    }
+    typo.working_indicator.output(out.buf)?
+    false
+}
 
-pub fn Events.tool_update(this: typo.events.Events, call: typo.json.Value, args: typo.json.Value, calls: Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.codemode_progress(calls: Vec<typo.json.Value>) -> typo.json.Value {
+    let details = typo.json.object()
+    details.put("calls", calls.clone())
+    let o = typo.json.object()
+    o.put("content", typo.json.array(Vec.new<typo.json.Value>()))
+    o.put("details", move details)
+    o
+}
 
-pub fn Events.dequeue(this: typo.events.Events, allow_follow: bool) -> Vec<typo.rpc.TurnInput> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.tool_update(this: typo.events.Events, call: typo.json.Value, args: typo.json.Value, calls: Vec<typo.json.Value>) needs { typo.Sys } fails { typo.Error } {
+    if !this.enabled && this.channel is .None && !this.terminal { return }
+    let o = typo.json.object()
+    o.put("type", "tool_execution_update")
+    o.put("toolCallId", call.at("id").value())
+    o.put("toolName", call.at("function").at("name").value())
+    o.put("args", args.clone())
+    o.put("partialResult", Events.codemode_progress(calls))
+    this.emit(move o)?
+}
 
-pub fn Events.update(this: typo.events.Events, move event: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.dequeue(this: typo.events.Events, allow_follow: bool) -> Vec<typo.rpc.TurnInput> needs { typo.Sys } fails { typo.Error } {
+    let .Some(queue) = this.queue else { return [] }
+    let taken = queue.with { mut q =>
+        let items = q.take(allow_follow)
+        // Agent-level custom messages are not reflected in Pi's queue update.
+        let user = false
+        for input in items { if input is .User(_) { user = true } }
+        let event: Option<typo.json.Value> = if user { .Some(q.event()) } else { .None }
+        (move items, move event)
+    }
+    if taken.1 is .Some(event) { this.emit(event.clone())? }
+    taken.0.clone()
+}
 
-pub fn Events.deliver_update(this: typo.events.Events, move event: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.update(this: typo.events.Events, move event: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let usage = this.usage.get()
+    let o = typo.json.object()
+    o.put("type", "message_update")
+    o.put("usage", move usage)
+    o.put("assistantMessageEvent", move event)
+    this.emit_update(move o)?
+}
 
-pub fn Events.set_message_update_hook(mut this: typo.events.Events, move context: Option<typo.extensions.RetainedContext>, initial: typo.json.Value) needs { typo.Sys } { typo.todo() }
+priv fn Events.emit_update(this: typo.events.Events, move event: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if this.message_updates is .Some(updates) {
+        updates.state.with { mut state => state.collecting.push(event.clone()) }
+        return
+    }
+    this.deliver_update(move event)?
+}
 
-pub fn Events.message_update_context_id(this: typo.events.Events) -> typo.json.Value { typo.todo() }
+pub fn Events.deliver_update(this: typo.events.Events, move event: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let held = this.buffered_updates.with { mut buffer =>
+        if std.mem.replace(mut buffer, Option.None) is .Some(events) {
+            let kept = events.clone()
+            kept.push(event.clone())
+            buffer = .Some(move kept)
+            true
+        } else {
+            false
+        }
+    }
+    if !held { this.emit(move event)? }
+}
 
-pub fn Events.has_pending_messages(this: typo.events.Events) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Events.set_message_update_hook(mut this: typo.events.Events, move context: Option<typo.extensions.RetainedContext>, initial: typo.json.Value) needs { typo.Sys } {
+    let fresh: Option<typo.events.MessageUpdates> = .None
+    if move context is .Some(c) {
+        let pending = initial.clone()
+        pending.put("stopReason", "pending")
+        fresh = .Some(typo.events.MessageUpdates {
+            context: move c,
+            initial: move pending,
+            state: typo.world.CellEventsMessageUpdateQueue.new(empty_updates()),
+            ready: typo.rt.Signal.new(),
+        })
+    }
+    let old = std.mem.replace(mut this.message_updates, move fresh)
+    release(move old)
+}
 
-pub fn Events.run_with_message_updates<T>(this: typo.events.Events, run: () -> T from { run } fails E) -> T needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+priv fn empty_updates() -> typo.events.MessageUpdateQueue {
+    typo.events.MessageUpdateQueue {
+        collecting: [],
+        queued: std.VecDeque.new(),
+        latest: Option.None,
+        first: Option.None,
+        started: false,
+        running: false,
+        next_frame: 0,
+        chat_sweep_start: Option.None,
+        replaced_arguments: [],
+    }
+}
 
-pub fn Events.begin_chat_content_sweep(this: typo.events.Events) needs { typo.Sys } { typo.todo() }
+/// Where Rust drops the hook, and with it the extension's context.
+priv fn release(move updates: Option<typo.events.MessageUpdates>) needs { typo.Sys } {
+    if move updates is .Some(u) {
+        let dropped = u.context.clone()
+        dropped.dispose()
+    }
+}
 
-pub fn Events.record_tool_arguments_replaced(this: typo.events.Events, index: u64) needs { typo.Sys } { typo.todo() }
+pub fn Events.message_update_context_id(this: typo.events.Events) -> typo.json.Value {
+    match this.message_updates {
+        .Some(updates) => updates.context.id()
+        .None => typo.json.Value.Null
+    }
+}
 
-pub fn Events.publish_message_updates(this: typo.events.Events, snapshot: (mut typo.json.Value) -> () from { snapshot }) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.has_pending_messages(this: typo.events.Events) -> bool needs { typo.Sys } {
+    match this.queue {
+        .Some(queue) => queue.with { mut q => q.has_messages() }
+        .None => false
+    }
+}
 
-pub fn Events.finish_message_updates(mut this: typo.events.Events, mut message: typo.json.Value) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `run` hands back its own failure, so that a delivery failure can take its place.
+pub fn Events.run_with_message_updates<T>(this: typo.events.Events, run: () -> Result<T, typo.Error> from { run }) -> T needs { typo.Sys } fails { typo.Error } {
+    if this.message_updates is .None {
+        return match move run() { .Ok(value) => value, .Err(e) => fail e.clone() }
+    }
+    let failure = typo.world.CellOptionStr.new(Option.None)
+    if this.message_updates is .Some(updates) {
+        updates.state.with { mut state => state.running = true }
+    }
+    let consumer = typo.rt.spawn(typo.jobs.Job.Events(typo.events.Job.Updates(this.clone(), failure)))
+    let result = run()
+    if this.message_updates is .Some(updates) {
+        updates.state.with { mut state => state.running = false }
+        updates.ready.notify()
+    }
+    consumer.join()
+    if failure.get() is .Some(error) { fail typo.Error.new(error.clone()) }
+    match move result {
+        .Ok(value) => value
+        .Err(e) => fail e.clone()
+    }
+}
 
-pub fn Events.buffer_updates(this: typo.events.Events) needs { typo.Sys } { typo.todo() }
+priv fn Events.consume_message_updates(this: typo.events.Events, failure: typo.world.CellOptionStr) needs { typo.Sys } {
+    if this.message_updates is .Some(updates) {
+        while this.next_message_update(updates) is .Some(next) {
+            if (try this.deliver_message_update(next.0.clone(), next.1)) is .Err(error) {
+                this.cancel.abort()
+                failure.set(.Some(error.display()))
+                break
+            }
+        }
+    }
+}
 
-pub fn Events.flush_updates(this: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Events.next_message_update(this: typo.events.Events, updates: typo.events.MessageUpdates) -> Option<(typo.json.Value, typo.json.Value)> needs { typo.Sys } {
+    while true {
+        let seen = updates.ready.epoch()
+        let waiting = updates.state.with { mut state => state.queued.is_empty() && state.running }
+        if !waiting { break }
+        let _ = updates.ready.wait(seen, typo.rt.FOREVER)
+    }
+    updates.state.with { mut state =>
+        let taken: Option<(typo.json.Value, typo.json.Value)> = .None
+        if state.queued.pop_front() is .Some(frame) {
+            let partial = std.mem.replace(mut state.first, Option.None)
+            if partial is .None { partial = state.latest.clone() }
+            if partial is .Some(p) { taken = .Some((frame.clone(), p.clone())) }
+        }
+        taken
+    }
+}
 
-pub fn Events.signed_content_end(this: typo.events.Events, kind: str, index: u64, block: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.begin_chat_content_sweep(this: typo.events.Events) needs { typo.Sys } {
+    if this.message_updates is .Some(updates) {
+        updates.state.with { mut state => state.chat_sweep_start = .Some(state.collecting.len()) }
+    }
+}
 
-pub fn Events.native_tool_delta(this: typo.events.Events, index: u64, delta: str, tool_call: () -> typo.json.Value from { tool_call }) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.record_tool_arguments_replaced(this: typo.events.Events, index: u64) needs { typo.Sys } {
+    if this.message_updates is .Some(updates) {
+        updates.state.with { mut state => state.replaced_arguments.push(index) }
+    }
+}
 
-pub fn Events.scripted_update(this: typo.events.Events, move event: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.publish_message_updates(this: typo.events.Events, snapshot: (mut typo.json.Value) -> () from { snapshot }) needs { typo.Sys } fails { typo.Error } {
+    if this.message_updates is .Some(updates) {
+        let idle = updates.state.with { mut state =>
+            state.collecting.is_empty() && state.replaced_arguments.is_empty() && !state.started
+        }
+        if idle { return }
+        let partial = updates.initial.clone()
+        snapshot(mut partial)
+        let _ = partial.remove("thinkingLevel")
+        let pending = updates.state.with { mut state => collect(mut state, updates, partial)? }?
+        for frame in pending { this.deliver_message_update(frame.clone(), partial)? }
+    }
+}
 
-pub fn Events.set_usage(this: typo.events.Events, move usage: typo.json.Value) needs { typo.Sys } { typo.todo() }
+/// The locked part of `publish_message_updates`: returns the frames to deliver on this thread.
+priv fn collect(mut state: typo.events.MessageUpdateQueue, updates: typo.events.MessageUpdates, partial: typo.json.Value) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let pending = std.mem.replace(mut state.collecting, [])
+    let frames: Vec<typo.json.Value> = []
+    for frame in mut pending {
+        let id = state.next_frame
+        state.next_frame += 1
+        let captured = typo.json.object()
+        captured.put("id", id)
+        captured.put("event", frame.remove("assistantMessageEvent"))
+        frames.push(move captured)
+        frame.put("captureId", id)
+    }
+    let replaced_arguments = std.mem.replace(mut state.replaced_arguments, [])
+    let same = match state.latest {
+        .Some(latest) => latest == partial
+        .None => false
+    }
+    if !same || !frames.is_empty() || !replaced_arguments.is_empty() {
+        let sweep = std.mem.replace(mut state.chat_sweep_start, Option.None)
+        updates.context.publish_assistant_partial(partial, move frames, move sweep, move replaced_arguments)?
+    }
+    if state.running {
+        // The initial update satisfies the waiting consumer. Later updates
+        // can accumulate while an extension handler is doing async work.
+        if !state.started && !pending.is_empty() {
+            state.started = true
+            state.first = .Some(partial.clone())
+        }
+        state.latest = .Some(partial.clone())
+        for frame in move pending { state.queued.push_back(move frame) }
+        updates.ready.notify()
+        return []
+    }
+    state.latest = .Some(partial.clone())
+    pending
+}
 
-pub fn Events.end(this: typo.events.Events, msg: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Events.deliver_message_update(this: typo.events.Events, move frame: typo.json.Value, partial: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if this.message_updates is .Some(updates) {
+        let message = partial.clone()
+        let _ = message.remove("content")
+        let event = typo.json.object()
+        event.put("type", "message_update")
+        event.put("message", move message)
+        event.put("captureId", frame.at("captureId").value())
+        let _ = updates.context.dispatch(event, this)?
+    }
+}
 
-pub fn Events.turn_end(this: typo.events.Events, msg: typo.json.Value, move results: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Events.finish_message_updates(mut this: typo.events.Events, mut message: typo.json.Value) -> bool needs { typo.Sys } fails { typo.Error } {
+    if this.message_updates is .Some(_) { this.flush_updates()? }
+    let result = try this.publish_message_updates { mut partial => partial = message.clone() }
+    let updates = std.mem.replace(mut this.message_updates, Option.None)
+    if result is .Err(e) {
+        release(move updates)
+        fail e.clone()
+    }
+    let replaced = false
+    if updates is .Some(u) && (u.state.with { mut state => state.latest is .Some(_) }) {
+        replaced = u.context.finish_assistant_partial(mut message, this)?
+    }
+    release(move updates)
+    replaced
+}
+
+pub fn Events.buffer_updates(this: typo.events.Events) needs { typo.Sys } {
+    this.buffered_updates.set(Option.Some(Vec.new<typo.json.Value>()))
+}
+
+pub fn Events.flush_updates(this: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let buffer = this.buffered_updates.with { mut held => std.mem.replace(mut held, Option.None) }
+    if move buffer is .Some(events) {
+        let usage = this.usage.get()
+        for event in move events {
+            if event.has_key("usage") { event.put("usage", usage.clone()) }
+            this.emit(move event)?
+        }
+    }
+}
+
+pub fn Events.signed_content_end(this: typo.events.Events, kind: str, index: u64, block: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let event = content_end(kind, index, block)
+    if this.enabled || this.channel is .None { let _ = event.remove("contentSignature") }
+    this.update(move event)?
+}
+
+pub fn Events.native_tool_delta(this: typo.events.Events, index: u64, delta: str, tool_call: () -> typo.json.Value from { tool_call }) needs { typo.Sys } fails { typo.Error } {
+    let event = typo.json.object()
+    event.put("type", "toolcall_delta")
+    event.put("contentIndex", index)
+    event.put("delta", delta.clone())
+    if !this.enabled && this.channel is .Some(_) {
+        let o = typo.json.object()
+        o.put("type", "message_update")
+        o.put("assistantMessageEvent", move event)
+        o.put("toolCall", tool_call())
+        this.emit_update(move o)?
+    } else {
+        this.update(move event)?
+    }
+}
+
+pub fn Events.scripted_update(this: typo.events.Events, move event: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if !this.enabled {
+        let o = typo.json.object()
+        o.put("type", "message_update")
+        o.put("message", event.at("partial").value())
+        o.put("assistantMessageEvent", move event)
+        this.emit(move o)?
+        return
+    }
+    let partial = event.remove("partial")
+    if event.at("type").is("toolcall_start") {
+        let .Some(index) = event.at("contentIndex").as_u64() else { fail typo.Error.new("Missing tool call content index") }
+        let call = partial.at("content").idx(index).value()
+        if !call.at("type").is("toolCall") {
+            fail typo.Error.new("toolcall_start content at index $index is not a tool call")
+        }
+        event.put("id", call.at("id").value())
+        event.put("toolName", call.at("name").value())
+    }
+    let o = typo.json.object()
+    o.put("type", "message_update")
+    o.put("usage", this.usage.get())
+    o.put("assistantMessageEvent", move event)
+    this.deliver_update(move o)?
+}
+
+pub fn Events.set_usage(this: typo.events.Events, move usage: typo.json.Value) needs { typo.Sys } {
+    this.usage.set(move usage)
+}
+
+/// The usage the next update will carry. Only tests use it.
+pub fn Events.test_usage(this: typo.events.Events) -> typo.json.Value needs { typo.Sys } {
+    this.usage.get()
+}
+
+pub fn Events.end(this: typo.events.Events, msg: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let o = typo.json.object()
+    o.put("type", "message_end")
+    o.put("message", msg.clone())
+    this.emit(move o)?
+}
+
+pub fn Events.turn_end(this: typo.events.Events, msg: typo.json.Value, move results: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let o = typo.json.object()
+    o.put("type", "turn_end")
+    o.put("message", msg.clone())
+    o.put("toolResults", move results)
+    this.emit(move o)?
+}
 

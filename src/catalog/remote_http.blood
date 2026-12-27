@@ -1,8 +1,237 @@
 namespace typo.catalog.remote_http
 
-pub fn is_fresh(entry: typo.json.Value, now: u64) -> bool needs { typo.Sys } { typo.todo() }
+priv const REFRESH_INTERVAL_MS: u64 = 14_400_000
+priv const USER_AGENT: str = "typo/${typo.VERSION}"
 
-pub fn refresh(directory: str, provider: str, force: bool, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `update_json_if` over `models-store.json`. A function that needs `typo.Sys` cannot take a callback
+/// that fails, so failures are carried out of the callbacks. Returns whether the file held
+/// something other than an object, which `update` then never saw.
+pub fn update_store(dir: str, update: (mut typo.json.Value) -> bool from { update }) -> bool needs { typo.Sys } fails { typo.Error } {
+    let broken: Option<typo.Error> = Option.None
+    let odd = false
+    let _ = typo.resources.update_json_if(dir, "models-store.json", { =>
+        let held = try typo.resources.config(dir, "models-store.json")
+        match move held {
+            .Ok(value) => value
+            .Err(e) => {
+                broken = .Some(e.clone())
+                typo.json.Value.Null
+            }
+        }
+    }) { mut store =>
+        if store.is_object() {
+            update(mut store)
+        } else {
+            odd = true
+            false
+        }
+    }?
+    if broken is .Some(e) { fail e.clone() }
+    odd
+}
 
-pub fn transfer(url: str, move validator: Option<str>, cancel: typo.provider.Cancellation) -> (u16, typo.json.Value, Vec<u8>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn is_fresh(entry: typo.json.Value, now: u64) -> bool needs { typo.Sys } {
+    let modified = if entry.at("lastModified").as_u64() is .Some(lm) { lm > 0 } else { false }
+    if !modified { return false }
+    let .Some(at) = entry.at("checkedAt").as_u64() else { return false }
+    (if now > at { now - at } else { 0 }) < REFRESH_INTERVAL_MS
+}
+
+priv fn cached_validator(entry: typo.json.Value) -> Option<str> {
+    if !entry.at("models").is_array() || entry.at("models").is_empty() { return .None }
+    let .Some(value) = entry.at("etag").as_str() else { return .None }
+    if value.is_empty() || value.contains("\r") || value.contains("\n") { return .None }
+    for c in value.chars() { if c == 0 { return .None } }
+    .Some(value.clone())
+}
+
+/// The public catalog of one provider: the name is one path segment, encoded as the `url` crate does.
+priv fn catalog_url(provider: str) -> str {
+    let url = "https://pi.dev/api/models/providers"
+    let segment: Vec<u8> = []
+    let digits = "0123456789ABCDEF"
+    for i in 0..provider.len() {
+        let b = provider.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { continue }
+        if b <= 32 || b >= 127 || b == '"' || b == '#' || b == '<' || b == '>' || b == '?' || b == '`'
+            || b == '{' || b == '}' || b == '/' || b == '%' || b == '\\' {
+            segment.push('%')
+            segment.push(digits.byte((b / 16).to_u64()))
+            segment.push(digits.byte((b % 16).to_u64()))
+        } else {
+            segment.push(b)
+        }
+    }
+    // `.` and `..` are never pushed as segments.
+    let segment = typo.rt.lossy(segment)
+    if segment != "." && segment != ".." {
+        url.push("/")
+        url.push(segment)
+    }
+    url.push("?types=chat%2Cimage%2Cclassifier")
+    url
+}
+
+pub fn refresh(directory: str, provider: str, force: bool, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let started = typo.session.millis()
+    let all = typo.resources.config(directory, "models-store.json")?
+    let stored = all.remove(provider)
+    if cancel.aborted() || (!force && is_fresh(stored, started)) { return }
+    let validator = cached_validator(stored)
+    let (status, headers, body) = transfer(catalog_url(provider), move validator, cancel)?
+    let checked_at = typo.session.millis()
+    let entry = updated_entry(provider, stored.clone(), status, headers, body, checked_at)?
+    let odd = update_store(directory) { mut store =>
+        if cancel.aborted() || store.at(provider).value() != stored {
+            false
+        } else {
+            store.put(provider, entry.clone())
+            true
+        }
+    }?
+    if odd && !cancel.aborted() { fail typo.Error.new("Expected models-store.json to contain an object") }
+    if (status < 200 || status >= 300) && status != 304 && status != 404 && status != 501 {
+        fail typo.Error.new("Model catalog request failed for $provider: $status")
+    }
+}
+
+pub fn transfer(url: str, move validator: Option<str>, cancel: typo.provider.Cancellation) -> (u16, typo.json.Value, Vec<u8>) needs { typo.Sys } fails { typo.Error } {
+    for attempt in 0..3u64 {
+        if cancel.aborted() { break }
+        let response = try request(url, validator, cancel)
+        let retry = match response {
+            .Ok(r) => is_transient(r.0)
+            .Err(_) => true
+        }
+        if !retry || attempt == 2 {
+            match move response {
+                .Ok(r) => { return r }
+                .Err(e) => { fail e }
+            }
+        }
+    }
+    fail typo.Error.new("Request was aborted")
+}
+
+priv fn is_transient(status: u16) -> bool {
+    match status {
+        408 | 425 | 429 | 500 | 502 | 503 | 504 => true
+        _ => false
+    }
+}
+
+priv fn is_redirect(status: u16) -> bool {
+    match status {
+        301 | 302 | 303 | 307 | 308 => true
+        _ => false
+    }
+}
+
+priv fn request(url: str, validator: Option<str>, cancel: typo.provider.Cancellation) -> (u16, typo.json.Value, Vec<u8>) needs { typo.Sys } fails { typo.Error } {
+    let curl = typo.process_env.command("curl")
+    curl.args.append_move([
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--include",
+        "--suppress-connect-headers",
+        "--location",
+        "--max-redirs",
+        "20",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        // The price list is 7 MB.
+        if url.ends_with("/api.json") { "30" } else { "4" },
+        "--user-agent",
+        USER_AGENT,
+        "--header",
+        "Accept: application/json",
+        "--config",
+        "-",
+        url.clone(),
+    ])
+    curl.stdin = .Piped
+    curl.stdout = .Piped
+    curl.stderr = .Null
+    let child = curl.spawn()?
+    let .Some(input) = child.stdin else { fail typo.Error.new("Missing model catalog transport input") }
+    child.stdin = .None
+    let written: Result<(), typo.Error> = if validator is .Some(etag) {
+        try input.write_str("header = ${typo.provider.config_value("If-None-Match: $etag")}\n")
+    } else {
+        .Ok(())
+    }
+    input.close()
+    let response = typo.catalog.refresh_output(move child, .Some(cancel.clone()))?
+    if written is .Err(e) { fail e.clone() }
+    if !response.status.success() { fail typo.Error.new("Model catalog transport failed") }
+    let body = typo.rt.Reader.of(response.stdout.clone())
+    while true {
+        let (status, _, headers) = typo.provider.response_headers(mut body)?
+        let rest = body.buf[body.at..].to_vec()
+        if is_redirect(status)
+            && headers.at("location").is_string()
+            && typo.rt.lossy(rest).starts_with("HTTP/") {
+            continue
+        }
+        return (status, headers, rest)
+    }
+    fail typo.Error.new("Model catalog transport failed")
+}
+
+priv fn listed_model(model: typo.json.Value, provider: str) -> Option<typo.json.Value> {
+    if !model.at("id").is_string()
+        || (model.has_key("type") && !(model.at("type").is("chat") || model.at("type").is("image") || model.at("type").is("classifier"))) {
+        return .None
+    }
+    let out = model.clone()
+    out.put("provider", provider.clone())
+    .Some(out)
+}
+
+priv fn updated_entry(provider: str, move stored: typo.json.Value, status: u16, headers: typo.json.Value, body: Vec<u8>, checked_at: u64) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if status == 304 && cached_validator(stored).is_none() {
+        fail typo.Error.new("Model catalog returned 304 without a cached validator for $provider")
+    }
+    let entry = move stored
+    if !entry.is_object() {
+        entry = typo.json.object()
+        entry.put("models", typo.json.Value.Array([]))
+    }
+    entry.put("checkedAt", checked_at)
+    if status == 404 || status == 501 {
+        // Record lastModified = 0 (not treated as fresh by `is_fresh`) while
+        // preserving any previously cached `models` array.
+        entry.put("lastModified", 0u64)
+        let _ = entry.remove("etag")
+    } else if status >= 200 && status < 300 {
+        let parsed = typo.json.parse(typo.rt.utf8(body)?)?
+        let rows: Vec<view typo.json.Value> = if parsed.is_array() {
+            parsed.members()
+        } else if parsed.at("models").is_array() {
+            parsed.at("models").members()
+        } else if parsed.is_object() {
+            let values: Vec<view typo.json.Value> = []
+            for (_, model) in parsed.entries() { values.push(move model) }
+            values
+        } else {
+            fail typo.Error.new("Invalid model catalog for provider \"$provider\"")
+        }
+        let models = typo.json.Value.Array([])
+        for row in rows {
+            if listed_model(row, provider) is .Some(model) { let _ = models.push(model.clone()) }
+        }
+        entry = typo.json.object()
+        entry.put("checkedAt", checked_at)
+        entry.put("models", move models)
+        let modified: u64 = 0
+        if headers.at("last-modified").as_str() is .Some(value) {
+            if typo.provider.classifier_http.date_delay(value, 0) is .Some(ms) { modified = std.f64.to_u64(ms) }
+        }
+        entry.put("lastModified", modified)
+        if headers.at("etag").as_str() is .Some(etag) { entry.put("etag", etag.clone()) }
+    }
+    entry
+}
 

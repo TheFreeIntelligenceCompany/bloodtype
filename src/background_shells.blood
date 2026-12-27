@@ -1,5 +1,22 @@
 namespace typo.background_shells
 
+const MAX_OUTPUT_LINES: u64 = 2000
+/// The most kept of one line; what comes before its last bytes is counted and dropped.
+const MAX_LINE_BYTES: u64 = 16384
+/// The most kept of one shell's output, oldest lines first to go.
+const MAX_BUFFER_BYTES: u64 = 1048576
+/// The most output one `status` or `wait` result carries, as for `bash`.
+const MAX_RETURN_BYTES: u64 = 51200
+const MAX_TIMEOUT_MS: f64 = 2147483647.0
+
+/// The threads one background shell runs.
+pub enum Job {
+    /// Splits one of the child's pipes into lines.
+    Reader(typo.rt.File, typo.world.CellBackgroundShellsShellInner, typo.rt.Counter)
+    /// Watches the child for its exit, its timeout and a read from the terminal.
+    Waiter(typo.world.CellBackgroundShellsShellInner, typo.world.CellOptionTypoRtChild, typo.rt.Counter, Option<typo.rt.Duration>)
+}
+
 /// Lifecycle state of a background shell task.
 @derive(Eq, Show) pub enum ShellStatus {
     Running
@@ -8,9 +25,16 @@ namespace typo.background_shells
     Failed(str)
 }
 
-pub fn ShellStatus.label(this: typo.background_shells.ShellStatus) -> str { typo.todo() }
+pub fn ShellStatus.label(this: typo.background_shells.ShellStatus) -> str {
+    match this {
+        .Running => "running"
+        .Exited(code) => if code == 0 { "done (exit 0)" } else { "exited ($code)" }
+        .Stopped => "stopped"
+        .Failed(err) => "failed ($err)"
+    }
+}
 
-pub fn ShellStatus.is_running(this: typo.background_shells.ShellStatus) -> bool { typo.todo() }
+pub fn ShellStatus.is_running(this: typo.background_shells.ShellStatus) -> bool { this is .Running }
 
 /// Point-in-time snapshot of a background shell for TUI rendering and tools.
 @derive(Show) pub struct ShellSnapshot {
@@ -25,7 +49,13 @@ pub fn ShellStatus.is_running(this: typo.background_shells.ShellStatus) -> bool 
     total_lines: u64
 }
 
-pub fn ShellSnapshot.elapsed(this: typo.background_shells.ShellSnapshot) -> typo.rt.Duration needs { typo.Sys } { typo.todo() }
+pub fn ShellSnapshot.elapsed(this: typo.background_shells.ShellSnapshot) -> typo.rt.Duration needs { typo.Sys } {
+    let end = match this.finished_at {
+        .Some(at) => at
+        .None => typo.rt.Instant.now()
+    }
+    end.since(this.started_at)
+}
 
 pub struct ShellInner {
     id: str
@@ -54,53 +84,693 @@ pub struct BackgroundShellManager {
     entries: typo.world.CellVecTypoBackgroundShellsShellEntry
 }
 
-pub const MANAGER: typo.world.CellOptionTypoBackgroundShellsBackgroundShellManager = typo.world.CellOptionTypoBackgroundShellsBackgroundShellManager { id: 0 }
+pub const MANAGER: typo.world.CellOptionTypoBackgroundShellsBackgroundShellManager = typo.world.BACKGROUND_SHELLS_MANAGER
 
-pub fn manager() -> typo.background_shells.BackgroundShellManager needs { typo.Sys } { typo.todo() }
+priv fn push_line(mut st: typo.background_shells.ShellInner, line: str) {
+    let cleaned = strip_control(line)
+    st.held_bytes += cleaned.len()
+    st.lines.push_back(cleaned)
+    while st.lines.len() > MAX_OUTPUT_LINES || st.held_bytes > MAX_BUFFER_BYTES {
+        match st.lines.pop_front() {
+            .Some(oldest) => st.held_bytes -= oldest.len()
+            .None => break
+        }
+    }
+    if st.total_lines < std.u64.MAX { st.total_lines += 1 }
+}
+
+priv fn snapshot(st: typo.background_shells.ShellInner) -> typo.background_shells.ShellSnapshot {
+    let lines: Vec<str> = []
+    for i in 0..st.lines.len() {
+        if st.lines.get(i) is .Some(line) { lines.push(line.to_owned()) }
+    }
+    ShellSnapshot {
+        id: st.id.clone(),
+        label: st.label.clone(),
+        command: st.command.clone(),
+        cwd: st.cwd.clone(),
+        status: st.status.clone(),
+        started_at: st.started_at,
+        finished_at: st.finished_at,
+        output_lines: lines,
+        total_lines: st.total_lines,
+    }
+}
+
+pub fn manager() -> typo.background_shells.BackgroundShellManager needs { typo.Sys } {
+    MANAGER.with { mut slot =>
+        if slot.is_none() { slot = .Some(new_manager()) }
+        match slot {
+            .Some(m) => m.clone()
+            .None => new_manager()
+        }
+    }
+}
+
+priv fn new_manager() -> typo.background_shells.BackgroundShellManager needs { typo.Sys } {
+    BackgroundShellManager { next_id: typo.rt.Counter.new(1), entries: typo.world.CellVecTypoBackgroundShellsShellEntry.new([]) }
+}
 
 /// Format an elapsed duration cleanly (`10s`, `7m 21s`, `1h 04m`).
-pub fn format_runtime(d: typo.rt.Duration) -> str { typo.todo() }
+pub fn format_runtime(d: typo.rt.Duration) -> str {
+    let secs = d.as_secs()
+    if secs < 60 {
+        "${secs}s"
+    } else if secs < 3600 {
+        "${secs / 60}m ${two(secs % 60)}s"
+    } else {
+        "${secs / 3600}h ${two((secs % 3600) / 60)}m"
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 /// `sh-1` is the id; people read `background command 1`.
-pub fn number(id: str) -> str { typo.todo() }
+pub fn number(id: str) -> str { typo.text.strip_prefix(id, "sh-") ?? id.clone() }
+
+priv fn default_label(command: str) -> str {
+    let first_line = typo.text.trim(typo.text.lines(command).get_cloned(0) ?? command.clone())
+    let out = typo.text.take_chars(first_line, 48)
+    if out.len() < first_line.len() { out.push("…") }
+    if out.is_empty() { "Background command" } else { out }
+}
+
+priv fn strip_control(input: str) -> str {
+    let out: str = ""
+    let cs: Vec<u32> = []
+    for c in input.chars() {
+        let scalar: u32 = c
+        cs.push(scalar)
+    }
+    let n = cs.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = cs[i]
+        i += 1
+        // A sequence starts with ESC and a byte, or with the single C1 form of the pair.
+        let introducer: u32 = 0
+        if ch == 0x1b {
+            // DCS, SOS, PM and APC carry a string, as OSC does.
+            if i < n && (cs[i] == '[' || cs[i] == ']' || cs[i] == 'P' || cs[i] == 'X' || cs[i] == '^' || cs[i] == '_') {
+                introducer = if cs[i] == '[' { '[' } else { ']' }
+                i += 1
+            } else {
+                // A short sequence such as `ESC =` or `ESC ( B`.
+                while i < n && cs[i] >= ' ' && cs[i] <= '/' { i += 1 }
+                if i < n && cs[i] >= '0' && cs[i] <= '~' { i += 1 }
+            }
+        } else if ch == 0x9b {
+            introducer = '['
+        } else if ch == 0x90 || ch == 0x98 || (ch >= 0x9d && ch <= 0x9f) {
+            introducer = ']'
+        }
+        if introducer == '[' {
+            while i < n {
+                let c = cs[i]
+                i += 1
+                if c >= '@' && c <= '~' { break }
+            }
+        } else if introducer != 0 {
+            while i < n {
+                let c = cs[i]
+                i += 1
+                if c == 0x07 || c == 0x9c { break }
+                if c == 0x1b && i < n && cs[i] == '\\' {
+                    i += 1
+                    break
+                }
+            }
+        } else if ch == '\t' || !(ch < 0x20 || (ch >= 0x7f && ch <= 0x9f)) {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+/// Split the pipe into lines, holding at most about two `MAX_LINE_BYTES` of one.
+/// `next` gives the next bytes of the pipe, empty at its end.
+///
+/// Bytes, not lines of text: stopping at the first byte that is not UTF-8 would
+/// close the pipe and kill the command with SIGPIPE at its next write.
+priv fn read_lines(next: () -> Vec<u8> from { next }, push: (str) -> () from { push }) {
+    let line: Vec<u8> = []
+    let cut: u64 = 0
+    while true {
+        let chunk = next()
+        if chunk.is_empty() { break }
+        let at: u64 = 0
+        while at < chunk.len() {
+            let end = at
+            while end < chunk.len() && chunk[end] != 10 { end += 1 }
+            line.append_copy(chunk[at..end].to_vec())
+            let newline = end < chunk.len()
+            at = if newline { end + 1 } else { end }
+            if line.len() > 2 * MAX_LINE_BYTES {
+                cut += line.len() - MAX_LINE_BYTES
+                line = line[line.len() - MAX_LINE_BYTES..].to_vec()
+            }
+            if newline { push(take_line(mut line, mut cut)) }
+        }
+    }
+    if !line.is_empty() { push(take_line(mut line, mut cut)) }
+}
+
+/// The last `MAX_LINE_BYTES` of a line as text, noting how much came before.
+priv fn take_line(mut line: Vec<u8>, mut cut: u64) -> str {
+    let start: u64 = if line.len() > MAX_LINE_BYTES { line.len() - MAX_LINE_BYTES } else { 0 }
+    // Do not begin inside a UTF-8 character.
+    let limit = if start + 3 < line.len() { start + 3 } else { line.len() }
+    while (start > 0 || cut > 0) && start < limit && (line[start] & 0xc0) == 0x80 { start += 1 }
+    let text = typo.rt.lossy(line[start..].to_vec())
+    let dropped = cut + start
+    line.clear()
+    cut = 0
+    if dropped == 0 { text } else { "[… $dropped bytes cut] $text" }
+}
+
+pub fn run_job(move job: typo.background_shells.Job) needs { typo.Sys } {
+    match move job {
+        .Reader(pipe, inner, readers) => {
+            read_output(pipe, inner)
+            pipe.close()
+            let _ = readers.add(-1)
+        }
+        .Waiter(inner, child, readers, timeout) => wait_for_shell(inner, child, readers, timeout)
+    }
+}
+
+priv fn read_output(pipe: typo.rt.File, inner: typo.world.CellBackgroundShellsShellInner) needs { typo.Sys } {
+    read_lines(
+        { => (try pipe.read(8192)).ok() ?? [] },
+        { line => inner.with { mut st => push_line(mut st, line) } },
+    )
+}
+
+priv fn spawn_output_reader(pipe: typo.rt.File, inner: typo.world.CellBackgroundShellsShellInner, active_readers: typo.rt.Counter) needs { typo.Sys } {
+    let _ = active_readers.add(1)
+    let _ = typo.rt.spawn(typo.jobs.Job.BackgroundShells(typo.background_shells.Job.Reader(pipe, inner, active_readers)))
+}
+
+priv fn wait_for_output_readers(active_readers: typo.rt.Counter) needs { typo.Sys } {
+    // Closed child pipes normally drain immediately. A short bound prevents a
+    // detached descendant that inherited stdout/stderr from holding the job open.
+    let deadline = typo.rt.Instant.now().plus(typo.rt.millis(300))
+    while active_readers.load() != 0 && typo.rt.Instant.now() < deadline {
+        typo.rt.sleep(typo.rt.millis(5))
+    }
+}
+
+priv fn finish_shell(inner: typo.world.CellBackgroundShellsShellInner, move status: typo.background_shells.ShellStatus, move cue: typo.sound.Cue) needs { typo.Sys } {
+    let should_play = inner.with { mut st =>
+        let running = st.status.is_running()
+        if running { st.status = status.clone() }
+        if st.finished_at.is_none() { st.finished_at = .Some(typo.rt.Instant.now()) }
+        running
+    }
+    if should_play { typo.sound.play(cue) }
+}
+
+priv fn terminate_process_group(pid: i32) needs { typo.Sys } {
+    if pid <= 1 { return }
+    let _ = typo.rt.kill_group(pid, 15)
+    typo.rt.sleep(typo.rt.millis(50))
+    let _ = typo.rt.kill_group(pid, 9)
+}
+
+priv fn take_child(child: typo.world.CellOptionTypoRtChild) -> Option<typo.rt.Child> needs { typo.Sys } {
+    child.with { mut slot => std.mem.replace(mut slot, Option.None) }
+}
+
+priv fn terminate_owned_child(move child: typo.rt.Child) needs { typo.Sys } {
+    // The caller owns the unreaped handle, so this PID cannot have been
+    // reaped and reused by a competing stop/wait path before group signalling.
+    terminate_process_group(child.pid)
+    child.kill()
+    reap(mut child)
+}
+
+/// `let _ = child.wait()`.
+priv fn reap(mut child: typo.rt.Child) needs { typo.Sys } {
+    let _ = try child.wait()
+}
+
+priv enum Poll {
+    Gone
+    Pending
+    Exited(i32)
+    Lost(str)
+}
+
+/// One look at the child, without holding the child lock continuously, so `stop()`
+/// can terminate the process group immediately.
+priv fn poll_child(child_cell: typo.world.CellOptionTypoRtChild, readers: typo.rt.Counter) -> Poll needs { typo.Sys } {
+    child_cell.with { mut slot =>
+        match move std.mem.replace(mut slot, Option.None) {
+            .None => Poll.Gone
+            .Some(child) => {
+                // While something still holds the output of a shell that has
+                // exited, leave it unreaped: its PID stays reserved, so `stop`
+                // can still kill the whole group.
+                let held = readers.load() != 0
+                match try typo.shell.shell_exited(mut child) {
+                    .Ok(exited) => if !exited || held {
+                        slot = .Some(move child)
+                        Poll.Pending
+                    } else {
+                        match try child.wait() {
+                            .Ok(status) => Poll.Exited(typo.shell.shell_exit_code(status).to_i32())
+                            .Err(e) => Poll.Lost(e.message.clone())
+                        }
+                    }
+                    .Err(e) => Poll.Lost(e.message.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn wait_for_shell(inner: typo.world.CellBackgroundShellsShellInner, child_cell: typo.world.CellOptionTypoRtChild, readers: typo.rt.Counter, move timeout: Option<typo.rt.Duration>) needs { typo.Sys } {
+    while true {
+        match poll_child(child_cell, readers) {
+            .Gone => break
+            .Pending => {}
+            .Exited(code) => {
+                wait_for_output_readers(readers)
+                let cue = if code == 0 { typo.sound.Cue.Release } else { typo.sound.Cue.Error }
+                finish_shell(inner, ShellStatus.Exited(code), cue)
+                break
+            }
+            .Lost(e) => {
+                wait_for_output_readers(readers)
+                finish_shell(inner, ShellStatus.Failed(e.clone()), typo.sound.Cue.Error)
+                break
+            }
+        }
+        let timed_out = if timeout is .Some(limit) {
+            inner.with { mut st => st.status.is_running() && st.started_at.elapsed() >= limit }
+        } else { false }
+        let wants_terminal = child_cell.with { mut slot =>
+            match slot {
+                .Some(child) => typo.shell.wants_terminal(child)
+                .None => false
+            }
+        }
+        if timed_out || wants_terminal {
+            match move take_child(child_cell) {
+                .Some(child) => terminate_owned_child(move child)
+                .None => break
+            }
+            wait_for_output_readers(readers)
+            let reason = match timeout {
+                .Some(limit) if !wants_terminal => timed_out_after(limit)
+                _ => typo.shell.WANTED_TERMINAL.clone()
+            }
+            finish_shell(inner, ShellStatus.Failed(reason), typo.sound.Cue.Error)
+            break
+        }
+        typo.rt.sleep(typo.rt.millis(80))
+    }
+}
+
+priv fn timed_out_after(limit: typo.rt.Duration) -> str {
+    let out: str = "timed out after "
+    std.text.push_f64(mut out, limit.as_secs_f64(), 3)
+    out.push("s")
+    out
+}
 
 /// Spawn a command in the background and return its initial snapshot.
-pub fn BackgroundShellManager.spawn(this: typo.background_shells.BackgroundShellManager, powershell: bool, shell: typo.shell.Settings, command: str, move label: Option<str>) -> typo.background_shells.ShellSnapshot needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn BackgroundShellManager.spawn(this: typo.background_shells.BackgroundShellManager, powershell: bool, shell: typo.shell.Settings, command: str, move label: Option<str>) -> typo.background_shells.ShellSnapshot needs { typo.Sys } fails { typo.Error } {
+    this.spawn_with_timeout(powershell, shell, command, label, Option.None)?
+}
 
 /// Spawn a command with an optional per-job timeout in seconds.
-pub fn BackgroundShellManager.spawn_with_timeout(this: typo.background_shells.BackgroundShellManager, powershell: bool, shell: typo.shell.Settings, command: str, move label: Option<str>, move timeout: Option<f64>) -> typo.background_shells.ShellSnapshot needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn BackgroundShellManager.spawn_with_timeout(this: typo.background_shells.BackgroundShellManager, powershell: bool, shell: typo.shell.Settings, command: str, move label: Option<str>, move timeout: Option<f64>) -> typo.background_shells.ShellSnapshot needs { typo.Sys } fails { typo.Error } {
+    let limit: Option<typo.rt.Duration> = .None
+    if timeout is .Some(seconds) {
+        // NaN and the infinities fail this test.
+        if !(seconds > 0.0 && seconds - seconds == 0.0) {
+            fail typo.Error.new("Invalid timeout: must be a finite number of seconds")
+        }
+        let millis = seconds * 1000.0
+        if millis > MAX_TIMEOUT_MS { fail typo.Error.new("Invalid timeout: maximum is 2147483.647 seconds") }
+        let whole = millis.to_u64()
+        if whole.to_f64() < millis { whole += 1 }
+        limit = .Some(typo.rt.millis(if whole < 1 { 1 } else { whole }))
+    }
+    // The same shell, environment and PATH as a foreground command.
+    let script = shell.prefixed(command)
+    let cmd = if powershell {
+        let c = typo.process_env.command("pwsh")
+        c.args.append_move(["-NoLogo", "-NoProfile", "-Command", script])
+        c
+    } else {
+        let c = typo.process_env.command(shell.executable()?)
+        c.args.append_move(["-c", script])
+        c
+    }
+
+    if !shell.cwd.is_empty() {
+        if !(std.sys.Fs.exists(shell.cwd) ?? false) {
+            let kind = if powershell { "PowerShell" } else { "bash" }
+            fail typo.Error.new("Working directory does not exist: ${shell.cwd}\nCannot execute $kind commands.")
+        }
+        cmd.cwd = .Some(shell.cwd.clone())
+    }
+    cmd.stdin = .Null
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+
+    // As for a command in the foreground: nobody can type in the editor.
+    cmd.env.push(("GIT_EDITOR", Option.Some("true")))
+    for (k, v) in shell.session_env { cmd.env.push((k.clone(), v.clone())) }
+    typo.shell.scrub_internal_shell_env(mut cmd)
+    cmd.env.push(("PATH", Option.Some(typo.shell.tool_path()?)))
+    cmd.group = true
+
+    let child = match try cmd.spawn() {
+        .Ok(c) => c
+        .Err(e) => fail typo.Error.new("Failed to spawn background shell: ${e.message}")
+    }
+    let stdout = std.mem.replace(mut child.stdout, Option.None)
+    let stderr = std.mem.replace(mut child.stderr, Option.None)
+
+    let id_num = this.next_id.add(1)
+    let id = "sh-$id_num"
+    let trimmed = match label {
+        .Some(text) => typo.text.trim(text)
+        .None => ""
+    }
+    let resolved_label = if trimmed.is_empty() { default_label(command) } else { trimmed }
+    // The model wrote it, and it is printed.
+    let printed_label = strip_control(resolved_label)
+
+    let inner = typo.world.CellBackgroundShellsShellInner.new(ShellInner {
+        id: id.clone(),
+        label: printed_label,
+        command: command.clone(),
+        cwd: shell.cwd.clone(),
+        status: ShellStatus.Running,
+        started_at: typo.rt.Instant.now(),
+        finished_at: Option.None,
+        lines: std.VecDeque.new(),
+        held_bytes: 0,
+        total_lines: 0,
+        announced: false,
+    })
+    let child_cell = typo.world.CellOptionTypoRtChild.new(.Some(move child))
+    let active_readers = typo.rt.Counter.new(0)
+
+    let snap = inner.with { mut st => snapshot(st) }
+
+    if stdout is .Some(out) { spawn_output_reader(out, inner, active_readers) }
+    if stderr is .Some(err) { spawn_output_reader(err, inner, active_readers) }
+
+    let _ = typo.rt.spawn(typo.jobs.Job.BackgroundShells(typo.background_shells.Job.Waiter(inner, child_cell, active_readers, limit)))
+
+    this.entries.with { mut entries => entries.push(ShellEntry { inner, child: child_cell }) }
+    snap
+}
+
+/// The registry's cells, without holding its lock.
+priv fn entry_cells(this: typo.background_shells.BackgroundShellManager) -> Vec<(typo.world.CellBackgroundShellsShellInner, typo.world.CellOptionTypoRtChild)> needs { typo.Sys } {
+    this.entries.with { mut entries => [(e.inner, e.child) for e in entries] }
+}
 
 /// Return snapshots of all background shells (newest first).
-pub fn BackgroundShellManager.list(this: typo.background_shells.BackgroundShellManager) -> Vec<typo.background_shells.ShellSnapshot> needs { typo.Sys } { typo.todo() }
+pub fn BackgroundShellManager.list(this: typo.background_shells.BackgroundShellManager) -> Vec<typo.background_shells.ShellSnapshot> needs { typo.Sys } {
+    let out: Vec<typo.background_shells.ShellSnapshot> = []
+    for (inner, _) in entry_cells(this) { out.push(inner.with { mut st => snapshot(st) }) }
+    out.reverse()
+    out
+}
 
 /// Count currently running background shells.
-pub fn BackgroundShellManager.running_count(this: typo.background_shells.BackgroundShellManager) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn BackgroundShellManager.running_count(this: typo.background_shells.BackgroundShellManager) -> u64 needs { typo.Sys } {
+    let count: u64 = 0
+    for (inner, _) in entry_cells(this) {
+        if (inner.with { mut st => st.status.is_running() }) { count += 1 }
+    }
+    count
+}
 
 /// Look up one background shell by ID.
-pub fn BackgroundShellManager.get(this: typo.background_shells.BackgroundShellManager, id: str) -> Option<typo.background_shells.ShellSnapshot> needs { typo.Sys } { typo.todo() }
+pub fn BackgroundShellManager.get(this: typo.background_shells.BackgroundShellManager, id: str) -> Option<typo.background_shells.ShellSnapshot> needs { typo.Sys } {
+    for (inner, _) in entry_cells(this) {
+        let found: Option<typo.background_shells.ShellSnapshot> = inner.with { mut st => if st.id == id { .Some(snapshot(st)) } else { Option.None } }
+        if found.is_some() { return found }
+    }
+    Option.None
+}
 
 /// Drop finished (non-running) shells from the registry and return their ids.
 /// Running jobs keep their entries — no process is signalled and nothing
 /// on disk is touched; this only prunes the in-memory list (Freepi
 /// `BgShellManager.clearFinished`).
-pub fn BackgroundShellManager.clear_finished(this: typo.background_shells.BackgroundShellManager) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn BackgroundShellManager.clear_finished(this: typo.background_shells.BackgroundShellManager) -> Vec<str> needs { typo.Sys } {
+    this.entries.with { mut entries =>
+        let removed: Vec<str> = []
+        let kept: Vec<typo.background_shells.ShellEntry> = []
+        for e in entries {
+            let finished: Option<str> = e.inner.with { mut st => if st.status.is_running() { Option.None } else { .Some(st.id.clone()) } }
+            match finished {
+                .Some(id) => removed.push(id.clone())
+                .None => kept.push(ShellEntry { inner: e.inner, child: e.child })
+            }
+        }
+        entries = kept
+        removed
+    }
+}
 
 /// Stop a running background shell by ID, terminating its entire process group.
-pub fn BackgroundShellManager.stop(this: typo.background_shells.BackgroundShellManager, id: str) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn BackgroundShellManager.stop(this: typo.background_shells.BackgroundShellManager, id: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    for (inner, child_cell) in entry_cells(this) {
+        if !(inner.with { mut st => st.id == id }) { continue }
+        match move take_child(child_cell) {
+            .None => { return false }
+            .Some(child) => {
+                let should_stop = inner.with { mut st =>
+                    if !st.status.is_running() {
+                        false
+                    } else {
+                        st.status = ShellStatus.Stopped
+                        st.finished_at = .Some(typo.rt.Instant.now())
+                        true
+                    }
+                }
+                if !should_stop {
+                    reap(mut child)
+                    return false
+                }
+                terminate_owned_child(move child)
+                return true
+            }
+        }
+    }
+    false
+}
 
 /// Once per shell that ended on its own: what to tell a user at the prompt.
-pub fn BackgroundShellManager.take_finished_notice(this: typo.background_shells.BackgroundShellManager) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn BackgroundShellManager.take_finished_notice(this: typo.background_shells.BackgroundShellManager) -> Option<str> needs { typo.Sys } {
+    for (inner, _) in entry_cells(this) {
+        let notice: Option<str> = inner.with { mut st => announce(mut st) }
+        if notice.is_some() { return notice }
+    }
+    Option.None
+}
+
+priv fn announce(mut st: typo.background_shells.ShellInner) -> Option<str> {
+    // `finished_at` is set once the output readers are done.
+    if st.announced || st.status.is_running() || st.finished_at.is_none() { return Option.None }
+    st.announced = true
+    // The user stopped it; there is nothing to announce.
+    if st.status == ShellStatus.Stopped { return Option.None }
+    let last = " · no output"
+    let i = st.lines.len()
+    while i > 0 {
+        i -= 1
+        if st.lines.get(i) is .Some(l) {
+            let text = typo.text.trim(l.clone())
+            if !text.is_empty() {
+                last = " · $text"
+                break
+            }
+        }
+    }
+    .Some("Background command ${number(st.id)} (${st.label}) finished: ${st.status.label()}$last")
+}
 
 /// `stop_all` for a run that is ending with nobody at a screen: says which commands
 /// it stopped, on stderr. A closed stderr is ignored.
-pub fn BackgroundShellManager.stop_all_reporting(this: typo.background_shells.BackgroundShellManager) needs { typo.Sys } { typo.todo() }
+pub fn BackgroundShellManager.stop_all_reporting(this: typo.background_shells.BackgroundShellManager) needs { typo.Sys } {
+    let running = this.list()
+    running.retain { s => s.status.is_running() }
+    this.stop_all()
+    running.reverse()
+    for shell in running {
+        let text = "Stopped background command ${number(shell.id)} (${shell.label}) because typo is exiting.\n"
+        let w = typo.rt.stderr()
+        let _ = try w.write(text)
+        let _ = try w.flush()
+    }
+}
 
 /// Stop all running background shells (called on shutdown).
-pub fn BackgroundShellManager.stop_all(this: typo.background_shells.BackgroundShellManager) needs { typo.Sys } { typo.todo() }
+pub fn BackgroundShellManager.stop_all(this: typo.background_shells.BackgroundShellManager) needs { typo.Sys } {
+    let ids: Vec<str> = []
+    for s in this.list() {
+        if s.status.is_running() { ids.push(s.id.clone()) }
+    }
+    for id in ids { let _ = try this.stop(id) }
+}
 
 pub const TOOL_NAME: str = "background_shell"
 
-pub fn tool_definition() -> typo.json.Value { typo.todo() }
+const TOOL_DEFINITION: str = r#"{"type":"function","function":{"name":"background_shell","description":"Run a long-running shell command in the background without blocking (e.g. builds, test suites, dev servers), or inspect, wait for, and stop running background shells. The user sees live progress in the footer and `/shells`.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","list","status","wait","stop"],"description":"`start`: launch `command` in background and return immediately; `list`: list all background shells; `status`: show status and recent output tail for `id`; `wait`: wait up to `timeout_secs` for `id` to finish; `stop`: terminate `id`."},"command":{"type":"string","description":"Shell command to run (required when `action` is `start`)."},"label":{"type":"string","description":"Short human-readable label shown in the footer and `/shells` (optional for `start`)."},"id":{"type":"string","description":"Background shell ID returned by `start`, e.g. `sh-1` (required for `status`, `wait`, `stop`)."},"tail_lines":{"type":"integer","description":"Number of recent output lines to return for `status` or `wait` (default: 40, max: 200)."},"timeout_secs":{"type":"integer","description":"Max seconds to wait when `action` is `wait` (default: 60, max: 600)."}},"required":["action"]}}}"#
 
-pub fn execute_tool(args: typo.json.Value, shell: typo.shell.Settings, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn tool_definition() -> typo.json.Value { typo.json.parse(TOOL_DEFINITION) ?? typo.json.Value.Null }
 
+priv fn format_snapshot_detail(snap: typo.background_shells.ShellSnapshot, tail_lines: u64) -> str needs { typo.Sys } {
+    let cap: u64 = if tail_lines < 1 { 1 } else if tail_lines > 200 { 200 } else { tail_lines }
+    let runtime = format_runtime(snap.elapsed())
+    let total = snap.output_lines.len()
+    let start: u64 = if total > cap { total - cap } else { 0 }
+    let tail = if total == 0 {
+        "(no output yet)"
+    } else {
+        std.text.join(snap.output_lines[start..].to_vec(), "\n")
+    }
+    let shown = total - start
+    if tail.len() > MAX_RETURN_BYTES {
+        let from = tail.len() - MAX_RETURN_BYTES
+        while !tail.is_char_boundary(from) { from += 1 }
+        // Start at a whole line unless the last line alone is too long.
+        if (try tail.find_from("\n", from)).ok() is .Some(newline) { from = newline + 1 }
+        let kept: str = tail[from..].clone()
+        shown = kept.split("\n").len()
+        tail = "[Output cut to the last 50.0KB]\n$kept"
+    }
+    "Shell ${snap.id} (${snap.label}) — status: ${snap.status.label()} · elapsed: $runtime · total lines: ${snap.total_lines}\nCommand: ${snap.command}\n\nLast $shown line(s):\n$tail"
+}
+
+/// A tool result with one text block; the caller adds `details`.
+priv fn tool_result(text: str, move details: typo.json.Value) -> typo.json.Value {
+    let part = typo.json.object()
+    part.put("type", "text")
+    part.put("text", text.clone())
+    let content: Vec<typo.json.Value> = [part]
+    let out = typo.json.object()
+    out.put("isError", false)
+    out.put("content", typo.json.array(content))
+    out.put("details", details)
+    out
+}
+
+priv fn status_result(text: str, snap: typo.background_shells.ShellSnapshot) -> typo.json.Value {
+    let details = typo.json.object()
+    details.put("shellId", snap.id.clone())
+    details.put("status", snap.status.label())
+    tool_result(text, details)
+}
+
+/// The trimmed, non-empty string argument `key`.
+priv fn required(args: typo.json.Value, key: str, action: str) -> str fails { typo.Error } {
+    let value = typo.text.trim(args.at(key).as_str() ?? "")
+    if value.is_empty() {
+        let what = if key == "command" { "a non-empty `command`" } else { "`id`" }
+        fail typo.Error.new("background_shell(action: \"$action\") requires $what")
+    }
+    value
+}
+
+priv fn found(mgr: typo.background_shells.BackgroundShellManager, id: str) -> typo.background_shells.ShellSnapshot needs { typo.Sys } fails { typo.Error } {
+    match mgr.get(id) {
+        .Some(snap) => snap.clone()
+        .None => fail typo.Error.new("Background command `$id` not found.")
+    }
+}
+
+pub fn execute_tool(args: typo.json.Value, shell: typo.shell.Settings, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let action = typo.text.trim(args.at("action").as_str() ?? "")
+    action = ascii_lower(action)
+    let mgr = manager()
+
+    if action == "start" {
+        let command = required(args, "command", "start")?
+        let snap = mgr.spawn(false, shell, command, args.at("label").as_str())?
+        let msg = "Started background command ${snap.id} (${snap.label}) — status: running. The user can inspect it with /shells.\n(Note for the assistant only, do not repeat it: carry on with other work; this tool's status, wait and stop actions take id ${snap.id}.)"
+        let details = typo.json.object()
+        details.put("shellId", snap.id.clone())
+        details.put("label", snap.label.clone())
+        details.put("status", "running")
+        return tool_result(msg, details)
+    }
+    if action == "list" {
+        let items = mgr.list()
+        let text = if items.is_empty() {
+            "No background commands have been started in this session."
+        } else {
+            let out = "Background commands (${items.len()}):\n"
+            for s in items {
+                out.push("- ${s.id} [${s.status.label()}] ${s.label} (${format_runtime(s.elapsed())}) · ${s.total_lines} lines — ${s.command}\n")
+            }
+            out
+        }
+        let details = typo.json.object()
+        details.put("count", items.len())
+        return tool_result(text, details)
+    }
+    if action == "status" {
+        let id = required(args, "id", "status")?
+        let tail_lines = args.at("tail_lines").as_u64() ?? 40
+        let snap = found(mgr, id)?
+        return status_result(format_snapshot_detail(snap, tail_lines), snap)
+    }
+    if action == "wait" {
+        let id = required(args, "id", "wait")?
+        let tail_lines = args.at("tail_lines").as_u64() ?? 60
+        let asked = args.at("timeout_secs").as_u64() ?? 60
+        let timeout_secs: u64 = if asked < 1 { 1 } else if asked > 600 { 600 } else { asked }
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(timeout_secs))
+        while true {
+            let snap = found(mgr, id)?
+            if !snap.status.is_running() || typo.rt.Instant.now() >= deadline || cancel.aborted() {
+                let note = if snap.status.is_running() && cancel.aborted() {
+                    "\n(Wait cancelled — shell is still running in the background.)"
+                } else if snap.status.is_running() {
+                    "\n(Wait timed out — shell is still running in the background.)"
+                } else {
+                    ""
+                }
+                let detail = format_snapshot_detail(snap, tail_lines)
+                return status_result("$detail$note", snap)
+            }
+            typo.rt.sleep(typo.rt.millis(150))
+        }
+    }
+    if action == "stop" {
+        let id = required(args, "id", "stop")?
+        let stopped = mgr.stop(id)?
+        let text = if stopped {
+            "Stopped background command $id."
+        } else {
+            "Background command $id was not running."
+        }
+        let details = typo.json.object()
+        details.put("shellId", id.clone())
+        details.put("stopped", stopped)
+        return tool_result(text, details)
+    }
+    fail typo.Error.new("Unknown background_shell action `$action` (expected start, list, status, wait, or stop)")
+}
+
+/// `to_ascii_lowercase`.
+priv fn ascii_lower(text: str) -> str {
+    let out: str = ""
+    for ch in text.chars() {
+        let c: u32 = ch
+        std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out
+}

@@ -1,11 +1,142 @@
 namespace typo.bedrock.stream
 
 pub struct Headers {
-    kind: str
-    event: str
-    exception: str
-    code: str
-    message: str
+    kind: str = ""
+    event: str = ""
+    exception: str = ""
+    code: str = ""
+    message: str = ""
+}
+
+/// Splits `n` bytes off the front of `data` at `at`.
+priv fn take(data: Vec<u8>, mut at: u64, n: u64) -> Vec<u8> fails { typo.Error } {
+    if data.len() - at < n { fail typo.Error.new("Truncated Amazon Event Stream header") }
+    let out = data[at..at + n].to_vec()
+    at += n
+    out
+}
+
+/// The text, or the words Rust's `Utf8Error` shows.
+priv fn utf8_text(bytes: Vec<u8>) -> str fails { typo.Error } {
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            i += 1
+            continue
+        }
+        let width: u64 = if b >= 0xc2 && b <= 0xdf { 2 } else if b >= 0xe0 && b <= 0xef { 3 } else if b >= 0xf0 && b <= 0xf4 { 4 } else { 0 }
+        if width == 0 { fail typo.Error.new("invalid utf-8 sequence of 1 bytes from index $i") }
+        for k in 1..width {
+            if i + k >= n { fail typo.Error.new("incomplete utf-8 byte sequence from index $i") }
+            let low: u8 = if k == 1 && b == 0xe0 { 0xa0 } else if k == 1 && b == 0xf0 { 0x90 } else { 0x80 }
+            let high: u8 = if k == 1 && b == 0xed { 0x9f } else if k == 1 && b == 0xf4 { 0x8f } else { 0xbf }
+            if bytes[i + k] < low || bytes[i + k] > high {
+                fail typo.Error.new("invalid utf-8 sequence of $k bytes from index $i")
+            }
+        }
+        i += width
+    }
+    typo.rt.lossy(bytes)
+}
+
+priv fn be(bytes: Vec<u8>, from: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for i in from..from + n { out = out * 256 + bytes[i].to_u64() }
+    out
+}
+
+priv fn parse_headers(data: Vec<u8>) -> typo.bedrock.stream.Headers fails { typo.Error } {
+    let headers = Headers {}
+    let names: Set<str> = Set.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let len = take(data, mut at, 1)?[0].to_u64()
+        let name = utf8_text(take(data, mut at, len)?)?
+        if name.is_empty() || !names.insert(name.clone()) {
+            fail typo.Error.new("Invalid Amazon Event Stream header name")
+        }
+        let kind = take(data, mut at, 1)?[0]
+        let size: u64 = if kind == 0 || kind == 1 {
+            0
+        } else if kind == 2 {
+            1
+        } else if kind == 3 {
+            2
+        } else if kind == 4 {
+            4
+        } else if kind == 5 || kind == 8 {
+            8
+        } else if kind == 9 {
+            16
+        } else if kind == 6 || kind == 7 {
+            be(take(data, mut at, 2)?, 0, 2)
+        } else {
+            fail typo.Error.new("Unknown Amazon Event Stream header type")
+        }
+        let raw = take(data, mut at, size)?
+        if name != ":message-type" && name != ":event-type" && name != ":exception-type" && name != ":error-code" && name != ":error-message" {
+            continue
+        }
+        if kind != 7 { fail typo.Error.new("Expected an Amazon Event Stream string header") }
+        let value = utf8_text(raw)?
+        if name == ":message-type" {
+            headers.kind = value
+        } else if name == ":event-type" {
+            headers.event = value
+        } else if name == ":exception-type" {
+            headers.exception = value
+        } else if name == ":error-code" {
+            headers.code = value
+        } else {
+            headers.message = value
+        }
+    }
+    headers
+}
+
+/// A stream cut off mid-frame is a dropped connection; "ended without" is what
+/// the retry policy recognizes, as for a cut between frames.
+const TRUNCATED: str = "Bedrock stream ended without a stop reason (truncated frame)"
+
+priv fn exact_or_truncated(mut input: typo.rt.Reader, n: u64) -> Vec<u8> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
+    match try input.exact(n) {
+        .Ok(bytes) => bytes.clone()
+        .Err(e) => {
+            if e.kind == "UnexpectedEof" { fail typo.Error.new(TRUNCATED.clone()) }
+            fail e.clone()
+        }
+    }
+}
+
+// Validate both checksums before exposing the event. Read incrementally so an inflated
+// length in a truncated frame cannot cause an allocation of the declared length.
+/// Puts the next message's headers and payload in `data` and answers the headers' length.
+priv fn frame(mut input: typo.rt.Reader, mut data: Vec<u8>) -> Option<u64> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
+    let prelude = match try input.exact(1) {
+        .Ok(first) => first.clone()
+        .Err(e) => {
+            if e.kind == "UnexpectedEof" { return Option.None }
+            fail e.clone()
+        }
+    }
+    prelude.append_move(exact_or_truncated(mut input, 11)?)
+    if std.hash.crc32(prelude[..8].to_vec()).to_u64() != be(prelude, 8, 4) {
+        fail typo.Error.new("Invalid Amazon Event Stream prelude CRC")
+    }
+    let total = be(prelude, 0, 4)
+    if total < 16 { fail typo.Error.new("Invalid Amazon Event Stream length") }
+    let len = total - 16
+    let headers = be(prelude, 4, 4)
+    if headers > len { fail typo.Error.new("Invalid Amazon Event Stream headers length") }
+    data.clear()
+    data.append_move(exact_or_truncated(mut input, len)?)
+    let end = exact_or_truncated(mut input, 4)?
+    if std.hash.crc32_from(std.hash.crc32(prelude), data).to_u64() != be(end, 0, 4) {
+        fail typo.Error.new("Invalid Amazon Event Stream message CRC")
+    }
+    .Some(headers)
 }
 
 pub enum Block {
@@ -14,23 +145,548 @@ pub enum Block {
     Tool { id: str, name: str, arguments: typo.stream_json.StreamingArguments }
 }
 
-pub struct Response {
-    blocks: Vec<typo.bedrock.stream.Block>
-    open: Map<u64, u64>
-    /// See `Stream::cut_off_call`.
-    cut_off_call: bool
-    reason: Option<str>
-    saw_stop: bool
-    usage: Option<typo.json.Value>
-    request_id: Option<str>
-    diagnostic: Option<typo.json.Value>
+priv fn typed(kind: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", kind.clone())
+    o
 }
 
-pub fn Response.set_request_id(mut this: typo.bedrock.stream.Response, id: typo.json.Value) { typo.todo() }
+priv fn block_value(block: typo.bedrock.stream.Block) -> typo.json.Value needs { typo.Sys } {
+    match block {
+        .Text(text) => {
+            let o = typed("text")
+            o.put("text", text.clone())
+            o
+        }
+        .Thinking { text, signature, redacted } => {
+            let o = typed("thinking")
+            o.put("thinking", text.clone())
+            if redacted.is_empty() {
+                o.put("thinkingSignature", signature.clone())
+            } else {
+                o.put("thinkingSignature", std.enc.base64_str(redacted, .Standard))
+                o.put("redacted", true)
+            }
+            o
+        }
+        .Tool { id, name, arguments } => {
+            let o = typed("toolCall")
+            o.put("id", id.clone())
+            o.put("name", name.clone())
+            o.put("arguments", arguments.clone().into_parsed())
+            o
+        }
+    }
+}
 
-pub fn Response.http_error(mut this: typo.bedrock.stream.Response, status: u16, reason: str, headers: typo.json.Value, body: str) -> typo.Error needs { typo.Sys } { typo.todo() }
+/// An update about the block at `index`.
+priv fn update_event(kind: str, index: u64) -> typo.json.Value {
+    let o = typed(kind)
+    o.put("contentIndex", index)
+    o
+}
 
-pub fn Response.read(mut this: typo.bedrock.stream.Response, move input: typo.rt.Reader, model: typo.json.Value, events: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move start: Option<typo.provider.MessageStart>, move sdk_hook: Option<typo.extensions.ModelHooks>) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn delta_event(kind: str, index: u64, delta: str) -> typo.json.Value {
+    let o = update_event(kind, index)
+    o.put("delta", delta.clone())
+    o
+}
 
-pub fn Response.apply(this: typo.bedrock.stream.Response, mut msg: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub struct Response {
+    blocks: Vec<typo.bedrock.stream.Block> = []
+    open: Map<u64, u64> = Map.new()
+    /// See `Stream::cut_off_call`.
+    cut_off_call: bool = false
+    reason: Option<str> = .None
+    saw_stop: bool = false
+    usage: Option<typo.json.Value> = .None
+    request_id: Option<str> = .None
+    diagnostic: Option<typo.json.Value> = .None
+}
 
+pub fn Response.set_request_id(mut this: typo.bedrock.stream.Response, id: typo.json.Value) {
+    let found: Option<str> = .None
+    if id.as_str() is .Some(text) {
+        let trimmed = typo.text.trim(text)
+        let count: u64 = 0
+        for _c in trimmed.chars() { count += 1 }
+        if !trimmed.is_empty() && count <= 200 { found = .Some(trimmed) }
+    }
+    this.request_id = found
+}
+
+priv fn add(mut response: typo.bedrock.stream.Response, index: u64, move block: typo.bedrock.stream.Block) -> u64 {
+    let offset = response.blocks.len()
+    response.blocks.push(block)
+    response.open.insert(index, offset)
+    offset
+}
+
+/// Appends a piece of a tool call's input; false when the block is not a tool call.
+priv fn append_arguments(mut block: typo.bedrock.stream.Block, part: str) -> bool needs { typo.Sys } {
+    match move std.mem.replace(mut block, Block.Text("")) {
+        .Tool { id, name, arguments } => {
+            arguments.append(part)
+            block = Block.Tool { id, name, arguments }
+            true
+        }
+        other => {
+            block = other
+            false
+        }
+    }
+}
+
+priv fn append_text(mut block: typo.bedrock.stream.Block, part: str) -> bool {
+    match move std.mem.replace(mut block, Block.Text("")) {
+        .Text(content) => {
+            content.push(part)
+            block = Block.Text(content)
+            true
+        }
+        other => {
+            block = other
+            false
+        }
+    }
+}
+
+/// Changes a thinking block; any other block is left alone.
+priv fn edit_thinking(mut block: typo.bedrock.stream.Block, f: (mut str, mut str, mut Vec<u8>) -> () from { f }) {
+    match move std.mem.replace(mut block, Block.Text("")) {
+        .Thinking { text, signature, redacted } => {
+            f(mut text, mut signature, mut redacted)
+            block = Block.Thinking { text, signature, redacted }
+        }
+        other => block = other
+    }
+}
+
+priv fn delta(mut response: typo.bedrock.stream.Response, index: u64, change: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let present = response.open.lookup(index)
+    if change.at("text").as_str() is .Some(text) {
+        let offset = match present {
+            .Some(i) => i
+            .None => {
+                let i = add(mut response, index, Block.Text(""))
+                events.update(update_event("text_start", i))?
+                i
+            }
+        }
+        if append_text(mut response.blocks[offset], text) {
+            events.update(delta_event("text_delta", offset, text))?
+        }
+    } else if change.at("toolUse").is_object() {
+        if present is .Some(offset) {
+            let part = change.at("toolUse").at("input").as_str() ?? ""
+            if append_arguments(mut response.blocks[offset], part) {
+                events.update(delta_event("toolcall_delta", offset, part))?
+            }
+        }
+    } else if change.at("reasoningContent").is_object() {
+        let offset = match present {
+            .Some(i) => i
+            .None => {
+                let i = add(mut response, index, Block.Thinking { text: "", signature: "", redacted: [] })
+                events.update(update_event("thinking_start", i))?
+                i
+            }
+        }
+        if response.blocks[offset] is .Thinking { .. } {
+            let reason = change.at("reasoningContent").value()
+            let part = reason.at("text").as_str() ?? ""
+            if !part.is_empty() {
+                edit_thinking(mut response.blocks[offset]) { mut text, mut _signature, mut _redacted => text.push(part) }
+                events.update(delta_event("thinking_delta", offset, part))?
+            }
+            if reason.at("signature").as_str() is .Some(piece) {
+                edit_thinking(mut response.blocks[offset]) { mut _text, mut signature, mut redacted =>
+                    if redacted.is_empty() { signature.push(piece) }
+                }
+            }
+            let encoded = reason.at("redactedContent").as_str() ?? ""
+            if !encoded.is_empty() {
+                let bytes = decode_base64(encoded)?
+                let first = false
+                edit_thinking(mut response.blocks[offset]) { mut text, mut signature, mut redacted =>
+                    if redacted.is_empty() {
+                        first = true
+                        text.push(PLACEHOLDER)
+                        signature.clear()
+                    }
+                }
+                if first { events.update(delta_event("thinking_delta", offset, PLACEHOLDER))? }
+                edit_thinking(mut response.blocks[offset]) { mut _text, mut _signature, mut redacted => redacted.append_copy(bytes) }
+            }
+        }
+    }
+}
+
+const PLACEHOLDER: str = "[Reasoning redacted]"
+
+priv fn decode_base64(encoded: str) -> Vec<u8> fails { typo.Error } {
+    match try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) {
+        .Ok(bytes) => bytes.clone()
+        .Err(_) => fail typo.Error.new("Invalid base64")
+    }
+}
+
+priv fn block_index(body: typo.json.Value) -> u64 fails { typo.Error } {
+    match body.at("contentBlockIndex").as_u64() {
+        .Some(i) => i
+        .None => fail typo.Error.new("Missing Bedrock content block index")
+    }
+}
+
+/// Ends the block that was open under `index`.
+priv fn stop_block(mut response: typo.bedrock.stream.Response, i: u64, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let event = match move std.mem.replace(mut response.blocks[i], Block.Text("")) {
+        .Text(s) => {
+            let o = update_event("text_end", i)
+            o.put("content", s.clone())
+            response.blocks[i] = Block.Text(s)
+            o
+        }
+        .Thinking { text, signature, redacted } => {
+            response.blocks[i] = Block.Thinking { text, signature, redacted }
+            typo.events.content_end("thinking", i, block_value(response.blocks[i]))
+        }
+        .Tool { id, name, arguments } => {
+            response.cut_off_call = response.cut_off_call || arguments.cut_off()
+            arguments.release_source()
+            response.blocks[i] = Block.Tool { id, name, arguments }
+            let o = update_event("toolcall_end", i)
+            o.put("toolCall", block_value(response.blocks[i]))
+            o
+        }
+    }
+    events.update(event)?
+}
+
+priv fn sum_1h(details: typo.json.Value) -> u64 {
+    let total: u64 = 0
+    for v in details.members() {
+        if v.at("ttl").is("1h") {
+            if v.at("inputTokens").as_u64() is .Some(n) { total = saturating_add(total, n) }
+        }
+    }
+    total
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+
+priv fn handle_event(mut response: typo.bedrock.stream.Response, name: str, body: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if name == "messageStart" && !body.at("role").is("assistant") {
+        fail typo.Error.new("Unexpected assistant message start but got user message start instead")
+    } else if name == "contentBlockStart" && body.at("start").at("toolUse").is_object() {
+        let tool = body.at("start").at("toolUse").value()
+        let id = tool.at("toolUseId").as_str() ?? ""
+        let tool_name = tool.at("name").as_str() ?? ""
+        let index = block_index(body)?
+        let arguments = typo.stream_json.StreamingArguments {}
+        let i = add(mut response, index, Block.Tool { id: id.clone(), name: tool_name.clone(), arguments })
+        let event = update_event("toolcall_start", i)
+        event.put("id", id)
+        event.put("toolName", tool_name)
+        events.update(event)?
+    } else if name == "contentBlockDelta" {
+        delta(mut response, block_index(body)?, body.at("delta").value(), events)?
+    } else if name == "contentBlockStop" {
+        if response.open.remove(block_index(body)?) is .Some(i) { stop_block(mut response, i, events)? }
+    } else if name == "messageStop" {
+        response.reason = body.at("stopReason").as_str()
+        response.saw_stop = true
+    } else if name == "metadata" && body.at("usage").is_object() {
+        let u = body.at("usage").value()
+        let input = u.at("inputTokens").as_u64() ?? 0
+        let output = u.at("outputTokens").as_u64() ?? 0
+        let default_total = saturating_add(input, output)
+        let total = u.at("totalTokens").as_u64() ?? 0
+        let usage = typo.json.object()
+        usage.put("input", input)
+        usage.put("output", output)
+        usage.put("cacheRead", u.at("cacheReadInputTokens").as_u64() ?? 0)
+        usage.put("cacheWrite", u.at("cacheWriteInputTokens").as_u64() ?? 0)
+        usage.put("totalTokens", if total > 0 { total } else { default_total })
+        if u.at("cacheDetails").is_array() {
+            usage.put("cacheWrite1h", sum_1h(u.at("cacheDetails").value()))
+        }
+        typo.session_message.price_usage(mut usage, model.at("cost").value())
+        events.set_usage(usage.clone())
+        response.usage = .Some(usage)
+    }
+}
+
+priv fn failure_diagnostic(move details: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let o = typed("bedrock_response_failure")
+    o.put("timestamp", typo.session.millis())
+    o.put("details", details)
+    o
+}
+
+/// `diagnostic.get_or_insert_with(..)["details"][key] = value`.
+priv fn put_detail(mut response: typo.bedrock.stream.Response, key: str, move value: typo.json.Value) needs { typo.Sys } {
+    let diagnostic = match std.mem.replace(mut response.diagnostic, Option.None) {
+        .Some(d) => d.clone()
+        .None => failure_diagnostic(typo.json.object())
+    }
+    diagnostic.edit("details") { mut d => d.put(key, value.clone()) }
+    response.diagnostic = .Some(diagnostic)
+}
+
+priv fn exception(mut response: typo.bedrock.stream.Response, name: str, message: str) -> typo.Error needs { typo.Sys } {
+    let code: str = name.clone()
+    if !code.is_empty() {
+        let first = code.byte(0)
+        if first >= 'a' && first <= 'z' {
+            let upper: str = ""
+            std.text.push_byte(mut upper, first - 32)
+            upper.push(code[1..])
+            code = upper
+        }
+    }
+    if code.ends_with("Exception") && code.len() <= 200 {
+        let details = typo.json.object()
+        details.put("errorCode", code.clone())
+        response.diagnostic = .Some(failure_diagnostic(details))
+    }
+    let prefix = if code == "InternalServerException" {
+        "Internal server error"
+    } else if code == "ModelStreamErrorException" {
+        "Model stream error"
+    } else if code == "ValidationException" {
+        "Validation error"
+    } else if code == "ThrottlingException" {
+        "Throttling error"
+    } else if code == "ServiceUnavailableException" {
+        "Service unavailable"
+    } else {
+        code.clone()
+    }
+    let text = if message.is_empty() { prefix.clone() } else { "$prefix: $message" }
+    if mentions_retention(text) {
+        text.push(" See https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html for supported data retention modes.")
+    }
+    typo.Error.new(text)
+}
+
+priv fn mentions_retention(text: str) -> bool {
+    let lower: str = ""
+    for ch in text.chars() {
+        let c: u32 = ch
+        std.text.push_scalar(mut lower, if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    lower.contains("data retention mode")
+}
+
+priv fn header_value(headers: typo.json.Value, key: str) -> Option<typo.json.Value> {
+    for (name, v) in headers.entries() {
+        if std.text.eq_ignore_ascii_case(name, key) { return .Some(v.to_owned()) }
+    }
+    Option.None
+}
+
+priv fn header_text(headers: typo.json.Value, key: str) -> Option<str> {
+    match header_value(headers, key) {
+        .Some(v) => v.as_str()
+        .None => Option.None
+    }
+}
+
+priv fn string_member(value: typo.json.Value, keys: Vec<str>) -> Option<str> {
+    for key in keys {
+        if value.at(key).as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    Option.None
+}
+
+/// Pi caps raw HTTP bodies using JavaScript string length (UTF-16).
+priv fn excerpt(body: str) -> str {
+    let units: u64 = 0
+    for ch in body.chars() {
+        let c: u32 = ch
+        units += if c >= 0x10000 { 2 } else { 1 }
+    }
+    if units <= 4000 { return body.clone() }
+    let prefix: str = ""
+    let taken: u64 = 0
+    for ch in body.chars() {
+        let c: u32 = ch
+        let width: u64 = if c >= 0x10000 { 2 } else { 1 }
+        if taken + width > 4000 {
+            // Half of a surrogate pair reads as a replacement character.
+            if taken < 4000 { prefix.push("\u{fffd}") }
+            break
+        }
+        std.text.push_scalar(mut prefix, c)
+        taken += width
+    }
+    "$prefix... [truncated ${units - 4000} chars]"
+}
+
+pub fn Response.http_error(mut this: typo.bedrock.stream.Response, status: u16, reason: str, headers: typo.json.Value, body: str) -> typo.Error needs { typo.Sys } {
+    let id: Option<typo.json.Value> = header_value(headers, "x-amzn-requestid")
+    if id.is_none() { id = header_value(headers, "x-amz-request-id") }
+    if id.is_none() { id = header_value(headers, "x-amz-requestid") }
+    if id is .Some(value) { this.set_request_id(value) }
+    let trimmed = typo.text.trim(body)
+    let parsed = typo.json.parse(trimmed) ?? typo.json.Value.Null
+    let raw_code: Option<str> = header_text(headers, "x-amzn-errortype")
+    if raw_code.is_none() { raw_code = string_member(parsed, ["code", "Code", "__type"]) }
+    let code: str = ""
+    if raw_code is .Some(raw) {
+        let head = raw.split(":")[0].clone()
+        let parts = head.split("#")
+        code = parts[parts.len() - 1].clone()
+    }
+    let message: Option<str> = string_member(parsed, ["message", "Message"])
+    if message.is_none() { message = header_text(headers, "x-amzn-errormessage") }
+    let given = message ?? ""
+    let detail = if !given.is_empty() {
+        given.clone()
+    } else if !trimmed.is_empty() && trimmed != "{}" {
+        "$status: ${excerpt(trimmed)}"
+    } else if !reason.is_empty() {
+        reason.clone()
+    } else {
+        "UnknownError"
+    }
+    let error = exception(mut this, if code.is_empty() { "Unknown" } else { code.clone() }, detail)
+    put_detail(mut this, "status", typo.json.of(status))
+    let request_id: Option<str> = this.request_id.clone()
+    if request_id is .Some(r) { put_detail(mut this, "requestId", typo.json.of(r.clone())) }
+    error
+}
+
+pub fn Response.read(mut this: typo.bedrock.stream.Response, move input: typo.rt.Reader, model: typo.json.Value, events: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move start: Option<typo.provider.MessageStart>, move sdk_hook: Option<typo.extensions.ModelHooks>) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    match try consume(mut this, mut input, model, events, observer, start, sdk_hook) {
+        .Ok((reply, reason)) => (reply.clone(), reason.clone())
+        .Err(error) => {
+            if !events.cancel.aborted() {
+                let request_id: Option<str> = this.request_id.clone()
+                if request_id is .Some(r) { put_detail(mut this, "requestId", typo.json.of(r.clone())) }
+            }
+            publish_partial(this, events, Option.Some(error.message.clone()))?
+            fail error.clone()
+        }
+    }
+}
+
+priv fn consume(mut response: typo.bedrock.stream.Response, mut input: typo.rt.Reader, model: typo.json.Value, events: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move start: Option<typo.provider.MessageStart>, move sdk_hook: Option<typo.extensions.ModelHooks>) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    let data: Vec<u8> = []
+    while frame(mut input, mut data)? is .Some(len) {
+        let payload = data[len..].to_vec()
+        let headers = parse_headers(data[..len].to_vec())?
+        if headers.kind == "error" { fail exception(mut response, headers.code, headers.message) }
+        let name = if headers.kind == "event" && !headers.event.is_empty() {
+            headers.event.clone()
+        } else if headers.kind == "exception" && !headers.exception.is_empty() {
+            headers.exception.clone()
+        } else {
+            fail typo.Error.new("Invalid Bedrock event message type")
+        }
+        let body = if payload.is_empty() {
+            typo.json.object()
+        } else {
+            typo.json.parse(utf8_text(payload)?)?
+        }
+        let packet = typo.json.object()
+        packet.put(name, body)
+        if sdk_hook is .Some(hook) && hook.has_stream_event() {
+            match try hook.on_stream_event(mut packet, model, events.cancel) {
+                .Ok(_) => {}
+                .Err(e) => fail typo.model_call.hook_error(e.clone())
+            }
+        }
+        if observer is .Some(hook) && hook.listens("provider_stream_event") {
+            let event = typed("provider_stream_event")
+            event.put("provider", model.at("provider").value())
+            event.put("api", model.at("api").value())
+            event.put("model", model.at("id").value())
+            event.put("data", packet.clone())
+            let _ = hook.dispatch(event, events)?
+        }
+        let body_after = packet.at(name).value()
+        if headers.kind == "exception" || name.ends_with("Exception") {
+            fail exception(mut response, name, body_after.at("message").as_str() ?? "")
+        }
+        if name == "messageStart" && body_after.at("role").is("assistant") {
+            if start is .Some(begin) { begin.publish(Option.None, events)? }
+        }
+        let result = try handle_event(mut response, name, body_after, model, events)
+        publish_partial(response, events, Option.None)?
+        if result is .Err(e) { fail e.clone() }
+    }
+    if events.cancel.aborted() { fail typo.Error.new("Request was aborted") }
+    let reason = match stop(response) {
+        .Ok(r) => r.clone()
+        .Err(e) => fail typo.Error.new(e.clone())
+    }
+    let message = typo.json.object()
+    message.put("role", "assistant")
+    message.put("content", content_of(response))
+    match typo.session_message.decode(message)? {
+        .Some(reply) => (reply.clone(), reason)
+        .None => fail typo.Error.new("Missing Bedrock assistant message")
+    }
+}
+
+priv fn stop(response: typo.bedrock.stream.Response) -> Result<str, str> {
+    let reason = match response.reason {
+        .Some(r) => r.clone()
+        .None => ""
+    }
+    if reason == "end_turn" || reason == "stop_sequence" {
+        .Ok("stop")
+    } else if reason == "max_tokens" || reason == "model_context_window_exceeded" {
+        .Ok("length")
+    } else if reason == "tool_use" {
+        .Ok("tool_calls")
+    } else if !reason.is_empty() {
+        .Err("Provider stopped with: $reason")
+    } else if response.saw_stop {
+        .Err("An unknown error occurred")
+    } else {
+        .Err("Bedrock stream ended without a stop reason")
+    }
+}
+
+priv fn content_of(response: typo.bedrock.stream.Response) -> typo.json.Value needs { typo.Sys } {
+    let content: Vec<typo.json.Value> = []
+    for i in 0..response.blocks.len() { content.push(block_value(response.blocks[i])) }
+    typo.json.array(content)
+}
+
+priv fn publish_partial(response: typo.bedrock.stream.Response, events: typo.events.Events, move failure: Option<str>) needs { typo.Sys } fails { typo.Error } {
+    events.publish_message_updates { mut partial =>
+        response.apply(mut partial)
+        let outcome: Option<Result<str, str>> = match failure {
+            .Some(error) => .Some(Result.Err(error.clone()))
+            .None => if response.saw_stop { .Some(stop(response)) } else { Option.None }
+        }
+        if outcome is .Some(result) {
+            let stop_reason = match result {
+                .Ok(reason) => if reason == "tool_calls" { "toolUse" } else { reason.clone() }
+                .Err(error) => {
+                    let named = match response.reason {
+                        .Some(r) => !r.is_empty()
+                        .None => false
+                    }
+                    if failure.is_some() || named { partial.put("errorMessage", error.clone()) }
+                    if events.cancel.aborted() { "aborted" } else { "error" }
+                }
+            }
+            partial.put("stopReason", stop_reason)
+        }
+    }?
+}
+
+pub fn Response.apply(this: typo.bedrock.stream.Response, mut msg: typo.json.Value) needs { typo.Sys } {
+    msg.put("content", content_of(this))
+    if this.reason is .Some(reason) { msg.put("rawStopReason", reason.clone()) }
+    if this.usage is .Some(usage) { msg.put("usage", usage.clone()) }
+    if this.diagnostic is .Some(diagnostic) {
+        let list: Vec<typo.json.Value> = [diagnostic.clone()]
+        msg.put("diagnostics", typo.json.array(list))
+    }
+}

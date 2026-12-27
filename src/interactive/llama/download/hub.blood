@@ -1,3 +1,4 @@
+/// Hugging Face model search and GGUF quantization metadata.
 namespace typo.interactive.llama.download.hub
 
 pub struct Hub {
@@ -15,9 +16,199 @@ pub struct Details {
     quants: Vec<(str, Option<u64>)>
 }
 
-pub fn Hub.new() -> typo.interactive.llama.download.hub.Hub needs { typo.Sys } { typo.todo() }
+const QUANT: str = r"(?:^|[-_.])((?:UD-)?(?:IQ[0-9](?:_[A-Z0-9]+)+|Q[0-9](?:_[A-Z0-9]+)+|BF16|F16|F32|MXFP[0-9](?:_[A-Z0-9]+)*))$$"
+const SHARD: str = r"-[0-9]{5}-OF-[0-9]{5}$$"
 
-pub fn Hub.search(this: typo.interactive.llama.download.hub.Hub, query: str, cancel: () -> bool from { cancel }) -> Vec<typo.interactive.llama.download.hub.Model> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Hub.new() -> typo.interactive.llama.download.hub.Hub needs { typo.Sys } {
+    let found: Option<str> = .None
+    if typo.rt.var("HF_TOKEN") is .Some(s) { found = token(s) }
+    if found.is_none() {
+        let paths: Vec<str> = []
+        if typo.rt.var("HF_TOKEN_PATH") is .Some(p) { paths.push(p) }
+        if typo.rt.var("HF_HOME") is .Some(p) { paths.push(join(p, "token")) }
+        if typo.rt.var("XDG_CACHE_HOME") is .Some(p) { paths.push(join(p, "huggingface/token")) }
+        if typo.path_input.home_dir() is .Some(p) { paths.push(join(p, ".cache/huggingface/token")) }
+        for p in paths {
+            let read: Option<str> = try std.sys.Fs.read_text(p)
+            if read is .Some(text) { found = token(text) }
+            if found.is_some() { break }
+        }
+    }
+    typo.interactive.llama.download.hub.Hub { token: found }
+}
 
-pub fn Hub.details(this: typo.interactive.llama.download.hub.Hub, id: str) -> typo.interactive.llama.download.hub.Details needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `PathBuf::join` for a relative second part.
+priv fn join(folder: str, name: str) -> str {
+    if folder.is_empty() {
+        name.clone()
+    } else if folder.ends_with("/") {
+        "$folder$name"
+    } else {
+        "$folder/$name"
+    }
+}
 
+priv fn Hub.request(this: typo.interactive.llama.download.hub.Hub, url: str, cancel: () -> bool from { cancel }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let config = "url = ${typo.provider.config_value(url)}\ninclude\nsuppress-connect-headers\nmax-filesize = 0\n"
+    if this.token is .Some(secret) {
+        for c in secret.chars() {
+            if c < 32 || (c >= 127 && c <= 159) { fail typo.Error.new("Invalid Hugging Face token") }
+        }
+        config.push("header = ${typo.provider.config_value("Authorization: Bearer $secret")}\n")
+    }
+    let answer = try typo.mcp.oauth_refresh.post_cancellable(config) { cancel() }
+    let (status, raw) = match move answer {
+        .Ok(pair) => pair
+        .Err(_) => fail typo.Error.new("Failed to reach Hugging Face")
+    }
+    response(status, raw)?
+}
+
+/// The payload of an answer as curl prints it with `include`, or what went wrong.
+priv fn response(status: u16, raw: str) -> typo.json.Value fails { typo.Error } {
+    let (headers, body) = typo.text.split_once(raw, "\r\n\r\n") ?? (typo.text.split_once(raw, "\n\n") ?? ("", raw.clone()))
+    let payload = (try typo.json.parse(body)).ok() ?? typo.json.Value.Null
+    if status == 429 {
+        let delay: Option<u64> = .None
+        if header(headers, "retry-after") is .Some(s) && number(s) is .Some(n) && n > 0 { delay = .Some(n) }
+        if delay.is_none() && header(headers, "ratelimit") is .Some(limit) {
+            for part in limit.split(";") {
+                if typo.text.strip_prefix(typo.text.trim(part), "t=") is .Some(t) && number(t) is .Some(n) {
+                    if n > 0 { delay = .Some(n) }
+                    break
+                }
+            }
+        }
+        let wait = if delay is .Some(n) { "; retry in ${n}s" } else { "" }
+        fail typo.Error.new("Hugging Face rate limit reached$wait")
+    }
+    if !(status >= 200 && status < 300) {
+        let message = payload.at("error").as_str() ?? ""
+        fail typo.Error.new(if message.is_empty() { "Hugging Face returned HTTP $status" } else { message })
+    }
+    payload
+}
+
+priv fn number(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+
+/// The value of the first header with this name, in any case.
+priv fn header(headers: str, name: str) -> Option<str> {
+    for line in typo.text.lines(headers) {
+        if typo.text.split_once(line, ":") is .Some((key, value)) && std.text.ascii_lower_str(key) == name {
+            return .Some(typo.text.trim(value))
+        }
+    }
+    .None
+}
+
+pub fn Hub.search(this: typo.interactive.llama.download.hub.Hub, query: str, cancel: () -> bool from { cancel }) -> Vec<typo.interactive.llama.download.hub.Model> needs { typo.Sys } fails { typo.Error } {
+    let payload = this.request(search_url(query)) { cancel() }?
+    models(payload)?
+}
+
+priv fn search_url(query: str) -> str {
+    let url = "https://huggingface.co/api/models?search="
+    std.url.encode_form(mut url, query)
+    url.push("&filter=gguf&sort=downloads&direction=-1&limit=20")
+    url
+}
+
+priv fn models(payload: typo.json.Value) -> Vec<typo.interactive.llama.download.hub.Model> fails { typo.Error } {
+    if !payload.is_array() { fail typo.Error.new("Hugging Face returned invalid search results") }
+    let found: Vec<Model> = []
+    for v in payload.members() {
+        if v.at("id").as_str() is .Some(id) {
+            found.push(typo.interactive.llama.download.hub.Model { id, downloads: v.at("downloads").as_u64() ?? 0 })
+        }
+    }
+    found
+}
+
+pub fn Hub.details(this: typo.interactive.llama.download.hub.Hub, id: str) -> typo.interactive.llama.download.hub.Details needs { typo.Sys } fails { typo.Error } {
+    let payload = this.request(details_url(id)) { false }?
+    parse_details(id, payload)?
+}
+
+/// The `url` crate's `path_segments_mut().extend(id.split('/'))` on the models URL.
+priv fn details_url(id: str) -> str {
+    let url = "https://huggingface.co/api/models"
+    let digits = "0123456789ABCDEF"
+    for segment in id.split("/") {
+        if segment == "." || segment == ".." { continue }
+        url.push("/")
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            // The crate drops tabs and line breaks before it encodes.
+            if b == '\t' || b == '\n' || b == '\r' { continue }
+            if b <= 32 || b >= 127 || b == '"' || b == '#' || b == '<' || b == '>' || b == '?' || b == '^'
+                || b == '`' || b == '{' || b == '}' || b == '%' || b == '\\' {
+                url.push("%")
+                std.text.push_scalar(mut url, digits.byte((b / 16).to_u64()).to_u32())
+                std.text.push_scalar(mut url, digits.byte((b % 16).to_u64()).to_u32())
+            } else {
+                std.text.push_scalar(mut url, b.to_u32())
+            }
+        }
+    }
+    url.push("?blobs=true")
+    url
+}
+
+priv fn token(value: str) -> Option<str> {
+    let token = typo.text.trim(value)
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// Where `pattern`, one of the constants above, first matches in `text`.
+// ponytail: compiles on each call; use `typo.rx.cached` once it exists.
+priv fn find_match(pattern: str, text: str) -> Option<(u64, u64)> {
+    match try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) {
+        .Ok(matcher) => match regex.find(matcher, text) {
+            .Some(span) => .Some((span.lo, span.hi))
+            .None => .None
+        }
+        .Err(_) => {
+            assert false
+            .None
+        }
+    }
+}
+
+/// The recommended quantization goes first.
+priv fn rank(name: str) -> u8 { if name == "Q4_K_M" { 0 } else { 1 } }
+
+priv fn parse_details(id: str, v: typo.json.Value) -> typo.interactive.llama.download.hub.Details fails { typo.Error } {
+    if !v.is_object() { fail typo.Error.new("Hugging Face returned invalid model details") }
+    let sizes: Map<str, Option<u64>> = Map.new()
+    for f in v.at("siblings").members() {
+        let Some(path) = f.at("rfilename").as_str() else { continue }
+        let file = if typo.text.rsplit_once(path, "/") is .Some((_, name)) { name } else { path }
+        let upper = std.text.ascii_upper_str(file)
+        let Some(stem) = typo.text.strip_suffix(upper, ".GGUF") else { continue }
+        if stem.starts_with("MMPROJ") { continue }
+        if find_match(SHARD, stem) is .Some((from, _)) { stem = stem[..from].clone() }
+        let Some((from, to)) = find_match(QUANT, stem) else { continue }
+        // The match may begin with the separator before the name, which no name starts with.
+        let first = stem.byte(from)
+        if first == '-' || first == '_' || first == '.' { from += 1 }
+        let q: str = stem[from..to].clone()
+        let size: Option<u64> = sizes.lookup(q) ?? .Some(0)
+        let total: Option<u64> = .None
+        if size is .Some(n) && f.at("size").as_u64() is .Some(more) && more <= std.u64.MAX - n { total = .Some(n + more) }
+        sizes.insert(q, total)
+    }
+    let quants: Vec<(str, Option<u64>)> = [(name.clone(), size) for (name, size) in sizes.entries()]
+    quants.sort_by { a, b =>
+        rank(a.0).cmp(rank(b.0)).then((a.1 ?? std.u64.MAX).cmp(b.1 ?? std.u64.MAX)).then(a.0.cmp(b.0))
+    }
+    let gated: Option<str> = .None
+    if v.at("gated").as_str() is .Some(s) && (s == "auto" || s == "manual") { gated = .Some(s) }
+    typo.interactive.llama.download.hub.Details {
+        id: v.at("id").as_str() ?? id.clone(),
+        gated,
+        quants,
+    }
+}

@@ -8,15 +8,227 @@ pub struct Report {
     files: Vec<(str, str)>
 }
 
-pub fn upload_endpoint() -> std.url.Url needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn upload_endpoint() -> std.url.Url needs { typo.Sys } fails { typo.Error } {
+    let configured: str = typo.rt.var("PI_RADIUS_GATEWAY") ?? ""
+    let chosen: str = if typo.text.trim(configured).is_empty() { "https://radius.pi.dev" } else { configured.clone() }
+    let gateway: str = typo.text.trim(chosen).clone()
+    while gateway.ends_with("/") { gateway = gateway[..gateway.len() - 1].clone() }
+    let text = if gateway.contains("://") { gateway.clone() } else { "https://$gateway" }
+    let url = match try std.url.parse(text) {
+        .Ok(u) => u.clone()
+        .Err(_) => fail typo.Error.new("invalid URL")
+    }
+    if (url.scheme != "http" && url.scheme != "https") || !url.userinfo.is_empty() {
+        fail typo.Error.new("Invalid Radius gateway URL")
+    }
+    match try std.url.Url.resolve(url, "/v1/bug-reports") {
+        .Ok(joined) => joined.clone()
+        .Err(_) => fail typo.Error.new("invalid URL")
+    }
+}
 
-pub fn Report.collect(agent: typo.agent.Agent, move hint: Option<str>, include_session: bool, move summary: Option<str>) -> typo.bug_report.Report needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn write_part(directory: str, name: str, text: str, mut files: Vec<(str, str)>) needs { typo.Sys } fails { typo.Error } {
+    let path = std.path.join(directory, name)
+    let file = typo.rt.open(path, .Truncate)?
+    let written = try file.write_str(text)
+    file.close()
+    if written is .Err(e) { fail e.clone() }
+    files.push((name.clone(), path))
+}
 
-pub fn Report.id(this: typo.bug_report.Report) -> str { typo.todo() }
+priv struct Parts {
+    metadata: typo.json.Value
+    crashes: typo.json.Value
+    files: Vec<(str, str)>
+}
 
-pub fn Report.write_zip(this: typo.bug_report.Report) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn gather(agent: typo.agent.Agent, id: str, directory: str, move hint: Option<str>, include_session: bool, move summary: Option<str>) -> Parts needs { typo.Sys } fails { typo.Error } {
+    let (metadata, diagnostics) = typo.bug_report.metadata.collect(agent, id, hint, include_session, summary.is_some())?
+    let files: Vec<(str, str)> = []
+    write_part(directory, "report.json", "${metadata.pretty(2)}\n", mut files)?
+    write_part(directory, "diagnostics.json", "${diagnostics.pretty(2)}\n", mut files)?
+    if include_session {
+        let path = std.path.join(directory, "session.jsonl")
+        let context = agent.export_context()
+        match agent.session {
+            .Some(session) => { let _ = typo.export.branch_jsonl(session, path, .Some(context))? }
+            .None => fail typo.Error.new("Missing session")
+        }
+        files.push(("session.jsonl", path))
+    }
+    if summary is .Some(text) {
+        write_part(directory, "summary.md", if text.ends_with("\n") { text.clone() } else { "$text\n" }, mut files)?
+    }
+    Parts { metadata, crashes: diagnostics.at("crashes").value(), files }
+}
 
-pub fn Report.upload(this: typo.bug_report.Report, agent: typo.agent.Agent) -> Option<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Report.collect(agent: typo.agent.Agent, move hint: Option<str>, include_session: bool, move summary: Option<str>) -> typo.bug_report.Report needs { typo.Sys } fails { typo.Error } {
+    let id = typo.session.uuid()?
+    let directory = typo.upload.Directory.create("pi-bug-report")?
+    match try gather(agent, id, directory.v0, hint, include_session, summary) {
+        .Ok(Parts { metadata, crashes, files }) => Report { id, metadata: metadata.clone(), crashes: crashes.clone(), directory, files: files.clone() }
+        .Err(e) => {
+            directory.dispose()
+            fail e.clone()
+        }
+    }
+}
 
-pub fn Report.record(this: typo.bug_report.Report, mut agent: typo.agent.Agent, move path: Option<str>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Removes the temporary files, as dropping the report does in Rust.
+pub fn Report.dispose(mut this: typo.bug_report.Report) needs { typo.Sys } { this.directory.dispose() }
 
+pub fn Report.id(this: typo.bug_report.Report) -> str { this.id.clone() }
+
+priv fn no_cancellation() -> typo.provider.Cancellation needs { typo.Sys } {
+    typo.provider.Cancellation {
+        v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+        v1: typo.rt.Signal.new(),
+        v2: Option.None,
+    }
+}
+
+priv fn mime_type(name: str) -> str {
+    if name == "session.jsonl" {
+        "application/x-ndjson"
+    } else if name == "summary.md" {
+        "text/markdown"
+    } else {
+        "application/json"
+    }
+}
+
+priv fn has_control(text: str) -> bool {
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true }
+    }
+    false
+}
+
+/// The report id in a successful reply.
+priv fn reply_id(stdout: str) -> str fails { typo.Error } {
+    let .Some((body, status)) = typo.text.rsplit_once(stdout, "\n") else {
+        fail typo.Error.new("Missing bug report HTTP status")
+    }
+    let response = typo.json.parse(body) ?? typo.json.Value.Null
+    let code: u64 = std.text.parse_u64(status) ?? 0
+    if code >= 200 && code < 300 && (response.at("ok").as_bool() ?? false) {
+        if response.at("bug_report").at("id").as_str() is .Some(id) { return id.clone() }
+    }
+    let reason: str = match response.at("description").as_str() {
+        .Some(text) => text.clone()
+        .None => response.at("error").as_str() ?? status.clone()
+    }
+    fail typo.Error.new("Bug report upload failed: $reason")
+}
+
+pub fn Report.write_zip(this: typo.bug_report.Report) -> str needs { typo.Sys } fails { typo.Error } {
+    let cwd = match try std.sys.Fs.resolve(".") {
+        .Ok(dir) => dir.clone()
+        .Err(e) => fail typo.rt.io_error(e)
+    }
+    let path = std.path.join(cwd, "pi-bug-report-${this.id}.zip")
+    typo.bug_report.archive.write(path, this.files)?
+    path
+}
+
+pub fn Report.upload(this: typo.bug_report.Report, agent: typo.agent.Agent) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let url = upload_endpoint()?
+    let token = typo.connection.stored_token(
+        "radius",
+        agent.prompt_resources.providers,
+        .Some(typo.extensions.oauth.Validity.require(300000)),
+        no_cancellation(),
+    )?
+    let config: str = ""
+    if token is .Some(secret) {
+        if has_control(secret) { fail typo.Error.new("Invalid Radius authorization header") }
+        config = "header = ${typo.provider.config_value("Authorization: Bearer $secret")}\n"
+    }
+    let curl = typo.process_env.command("curl")
+    curl.cwd = .Some(this.directory.v0.clone())
+    curl.args.append_move([
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--config",
+        "-",
+        "--write-out",
+        "\n%{http_code}",
+    ])
+    for (name, _) in this.files {
+        curl.args.push("--form")
+        curl.args.push("$name=@$name;type=${mime_type(name)}")
+    }
+    curl.args.push(url.href())
+    let .Some(reply) = typo.upload.capture(mut curl, this.directory.v0, "Uploading bug report...", .Some(config))? else {
+        return Option.None
+    }
+    if !reply.status.success() { fail typo.Error.new("Bug report upload failed: ${reply.stderr}") }
+    .Some(reply_id(reply.stdout)?)
+}
+
+/// The recorded crashes less those this report already carries.
+priv fn forget_reported(mut current: typo.json.Value, reported: typo.json.Value) -> bool {
+    let before = current.members()
+    let remaining: Vec<typo.json.Value> = []
+    let seen = reported.members()
+    for crash in before {
+        let record = crash.to_owned()
+        let _ = record.remove("notified")
+        let known = false
+        for r in seen {
+            if r.to_owned() == record { known = true }
+        }
+        if !known { remaining.push(crash.to_owned()) }
+    }
+    if current.len() == remaining.len() { return false }
+    current = typo.json.array(remaining)
+    true
+}
+
+priv fn forget_crashes(dir: str, reported: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    // `update_json_if` does not take a failing reader here, so a read error is
+    // kept aside; the empty list it stands in for leaves the file alone.
+    let broken: Option<typo.Error> = .None
+    let _ = typo.resources.update_json_if(
+        dir,
+        "crashes.json",
+        { =>
+            match try typo.resources.config(dir, "crashes.json") {
+                .Ok(value) => value.clone()
+                .Err(error) => {
+                    broken = .Some(error.clone())
+                    let none: Vec<typo.json.Value> = []
+                    typo.json.array(none)
+                }
+            }
+        },
+        { mut current => forget_reported(mut current, reported) },
+    )?
+    if broken is .Some(error) { fail error.clone() }
+}
+
+pub fn Report.record(this: typo.bug_report.Report, mut agent: typo.agent.Agent, move path: Option<str>) needs { typo.Sys } fails { typo.Error } {
+    let data = typo.json.object()
+    data.put("id", this.id.clone())
+    data.put("createdAt", this.metadata.at("createdAt").value())
+    data.put("hint", this.metadata.at("hint").value())
+    data.put("sessionIncluded", this.metadata.at("session").at("included").value())
+    data.put("summaryIncluded", this.metadata.at("session").at("summaryIncluded").value())
+    data.put("delivery", if path.is_some() { "zip" } else { "upload" })
+    if path is .Some(written) { data.put("path", written.clone()) }
+    let entry = typo.json.object()
+    entry.put("type", "custom")
+    entry.put("customType", "pi.bug-report")
+    entry.put("data", data)
+    let .Some(session) = std.mem.replace(mut agent.session, Option.None) else { fail typo.Error.new("Missing session") }
+    let appended = try session.append_entry(entry)
+    agent.session = .Some(session)
+    if appended is .Err(e) { fail e.clone() }
+    if !this.crashes.is_empty() {
+        let dir = typo.resources.agent_dir()?
+        forget_crashes(dir, this.crashes)?
+    }
+}

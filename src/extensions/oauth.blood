@@ -1,6 +1,14 @@
+/// Session-scoped OAuth providers and coordinated refresh-token rotation.
 namespace typo.extensions.oauth
 
-pub fn supported(provider: str, registration: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn supported(provider: str, registration: typo.json.Value) -> bool needs { typo.Sys } {
+    provider == "free-pi" || provider == "openai" || provider == "openai-codex" || provider == "kimi-coding"
+        || provider == "meta" || provider == "xai" || provider == "github-copilot" || provider == "openrouter"
+        || typo.radius_catalog.gateway(provider, registration).is_some()
+        || registration.at("oauth").is_object()
+}
+
+const DEFAULT_MINIMUM_VALIDITY_MS: u64 = 300_000
 
 /// How much OAuth validity a caller needs.
 /// Every resolution refreshes a token that expires inside the normal five
@@ -13,9 +21,23 @@ pub fn supported(provider: str, registration: typo.json.Value) -> bool needs { t
     required: bool
 }
 
-pub fn Validity.new(ms: u64) -> typo.extensions.oauth.Validity needs { typo.Sys } { typo.todo() }
+pub fn Validity.new(ms: u64) -> typo.extensions.oauth.Validity needs { typo.Sys } { Validity { ms, required: false } }
 
-pub fn Validity.require(ms: u64) -> typo.extensions.oauth.Validity needs { typo.Sys } { typo.todo() }
+pub fn Validity.require(ms: u64) -> typo.extensions.oauth.Validity needs { typo.Sys } { Validity { ms, required: true } }
+
+priv fn trigger(v: typo.extensions.oauth.Validity) -> u64 {
+    if v.ms > DEFAULT_MINIMUM_VALIDITY_MS { v.ms } else { DEFAULT_MINIMUM_VALIDITY_MS }
+}
+
+priv fn validate(record: typo.json.Value) fails { typo.Error } {
+    let finite = if record.at("expires").as_f64() is .Some(n) { std.f64.is_finite(n) } else { false }
+    if !record.at("type").is("oauth")
+        || !record.at("access").is_string()
+        || !record.at("refresh").is_string()
+        || !finite {
+        fail typo.Error.new("Invalid OAuth credential returned by provider")
+    }
+}
 
 /// Refresh one OAuth credential with the native transport for the SDK catalog.
 /// The package SDK exposes the same built-in provider auth objects that Pi's
@@ -23,26 +45,296 @@ pub fn Validity.require(ms: u64) -> typo.extensions.oauth.Validity needs { typo.
 /// than porting every provider's token endpoint into the extension bundle)
 /// keeps client ids, form fields and retry policy in one place. Radius gateways
 /// are provider instances with their own URL, so the caller supplies it.
-pub fn refresh_credential(provider: str, credential: typo.json.Value, move gateway: Option<str>, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn refresh_credential(provider: str, credential: typo.json.Value, move gateway: Option<str>, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    validate(credential)?
+    let next = match provider {
+        "radius" => typo.radius_oauth.refresh((move gateway).unwrap_or("https://radius.pi.dev"), credential, cancel)?
+        "github-copilot" => typo.copilot_oauth.refresh(credential, cancel)?
+        "xai" => typo.xai_oauth.refresh(credential, cancel)?
+        "meta" => typo.meta_oauth.refresh(credential, cancel)?
+        "kimi-coding" => typo.kimi_oauth.refresh(credential, cancel)?
+        "openai" => typo.chatgpt_oauth.refresh(credential, cancel)?
+        "openai-codex" => typo.codex_oauth.refresh(credential, cancel)?
+        _ => fail typo.Error.new("Unsupported OAuth refresh provider: $provider")
+    }
+    validate(next)?
+    next
+}
 
-pub fn js_string(value: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+// JavaScript's comparison converts malformed stored expiry values to numbers.
+// Non-numeric values become NaN, which does not trigger a refresh.
+pub fn js_string(value: typo.json.Value) -> str needs { typo.Sys } {
+    if value.is_array() {
+        let parts: Vec<str> = []
+        for element in value.members() {
+            parts.push(if element.is_null() { "" } else { js_string(element) })
+        }
+        std.text.join(parts, ",")
+    } else if value.is_object() {
+        "[object Object]"
+    } else if value.as_str() is .Some(text) {
+        text.clone()
+    } else if value.as_f64() is .Some(number) {
+        js_number_string(number)
+    } else {
+        value.dump()
+    }
+}
 
-pub fn js_truthy(value: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn js_truthy(value: typo.json.Value) -> bool needs { typo.Sys } {
+    match value {
+        .Null => false
+        .Bool(b) => b
+        .Number(number) => !number.is_zero()
+        .Str(text) => !text.is_empty()
+        _ => true
+    }
+}
+
+/// JavaScript `String(number)` in base 10. The shortest round-trip digits, in
+/// plain notation between 1e-6 and 1e21 and in exponent form with an explicit
+/// sign outside it.
+priv fn js_number_string(number: f64) -> str {
+    if number == 0.0 { return "0" }
+    if std.f64.is_nan(number) { return "NaN" }
+    if std.f64.is_infinite(number) { return if number < 0.0 { "-Infinity" } else { "Infinity" } }
+    let negative = number < 0.0
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, if negative { -number } else { number })
+    // Split whatever notation that is into significant digits and a decimal exponent.
+    let digits = ""
+    let before: i64 = 0
+    let zeros: i64 = 0
+    let dot = false
+    let power: i64 = 0
+    for i in 0..shortest.len() {
+        let b = shortest.byte(i)
+        if b == 46 {
+            dot = true
+        } else if b == 101 || b == 69 {
+            let rest: view str = shortest[i + 1..]
+            let minus = rest.starts_with("-")
+            let n: i64 = 0
+            for j in 0..rest.len() {
+                let d = rest.byte(j)
+                if d >= 48 && d <= 57 { n = n * 10 + (d - 48).to_i64() }
+            }
+            power = if minus { -n } else { n }
+            break
+        } else {
+            if !dot { before += 1 }
+            if b == 48 && digits.is_empty() {
+                zeros += 1
+            } else {
+                digits.push(shortest[i..i + 1])
+            }
+        }
+    }
+    let kept = digits.len()
+    while kept > 1 && digits.byte(kept - 1) == 48 { kept -= 1 }
+    let digits = digits[0..kept].clone()
+    let point = before - zeros + power
+    let exponent = point - 1
+    let count = digits.len().to_i64()
+    let magnitude = if exponent >= -6 && exponent < 21 {
+        if point <= 0 {
+            "0.${std.text.repeat("0", (-point).to_u64())}$digits"
+        } else if point >= count {
+            "$digits${std.text.repeat("0", (point - count).to_u64())}"
+        } else {
+            let at = point.to_u64()
+            "${digits[0..at]}.${digits[at..]}"
+        }
+    } else {
+        let mantissa = if digits.len() == 1 { digits.clone() } else { "${digits[0..1]}.${digits[1..]}" }
+        let sign = if exponent < 0 { "-" } else { "+" }
+        let size = if exponent < 0 { -exponent } else { exponent }
+        "${mantissa}e$sign$size"
+    }
+    if negative { "-$magnitude" } else { magnitude }
+}
 
 /// JSON number spelling used by `JSON.stringify`.
-pub fn js_json_number(number: f64) -> str needs { typo.Sys } { typo.todo() }
+pub fn js_json_number(number: f64) -> str needs { typo.Sys } {
+    if std.f64.is_finite(number) { js_number_string(number) } else { "null" }
+}
 
 /// `String(credential.access)` for a truthy stored access value.
-pub fn js_access(value: typo.json.Value) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn js_access(value: typo.json.Value) -> Option<str> needs { typo.Sys } {
+    if js_truthy(value) { .Some(js_string(value)) } else { .None }
+}
 
 /// `Date.now() + trigger >= Number(credential.expires)` for stored JSON.
-pub fn js_number(value: typo.json.Value) -> f64 needs { typo.Sys } { typo.todo() }
+pub fn js_number(value: typo.json.Value) -> f64 needs { typo.Sys } {
+    if value.is_object() {
+        0.0 / 0.0
+    } else if value.is_array() {
+        typo.js_number_text(js_string(value))
+    } else if value.is_null() {
+        0.0
+    } else if value.as_bool() is .Some(b) {
+        if b { 1.0 } else { 0.0 }
+    } else if value.as_str() is .Some(text) {
+        typo.js_number_text(text)
+    } else {
+        value.as_f64() ?? 0.0 / 0.0
+    }
+}
 
-pub fn expires_soon(credential: typo.json.Value, trigger_ms: u64) -> bool needs { typo.Sys } { typo.todo() }
+pub fn expires_soon(credential: typo.json.Value, trigger_ms: u64) -> bool needs { typo.Sys } {
+    if !credential.has_key("expires") { return false }
+    let number = js_number(credential.at("expires").value())
+    let now = typo.session.millis()
+    let limit = if now > std.u64.MAX - trigger_ms { std.u64.MAX } else { now + trigger_ms }
+    !std.f64.is_nan(number) && number <= limit.to_f64()
+}
 
-pub fn token(provider: str, registrations: typo.catalog.ProviderRegistrations, dir: str, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn token(provider: str, registrations: typo.catalog.ProviderRegistrations, dir: str, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } fails { typo.Error } {
+    let got = token_with_validity(provider, registrations, dir, cancel, Validity.new(DEFAULT_MINIMUM_VALIDITY_MS))?
+    let .Some(key) = got else { fail typo.Error.new("OAuth provider returned an empty API key") }
+    key.clone()
+}
 
-pub fn credential_with_validity(provider: str, registrations: typo.catalog.ProviderRegistrations, dir: str, cancel: typo.provider.Cancellation, move validity: typo.extensions.oauth.Validity) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn host_refresh(provider: str, registrations: typo.catalog.ProviderRegistrations, credential: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(host) = registrations.host else { fail typo.Error.new("OAuth extension host exited") }
+    let message = typo.json.object()
+    message.put("op", "oauth_refresh")
+    message.put("provider", provider.clone())
+    message.put("credential", credential.clone())
+    typo.extensions.Host.request(host.view(), move message, cancel.clone()) { move _ => {} }?
+}
 
-pub fn token_with_validity(provider: str, registrations: typo.catalog.ProviderRegistrations, dir: str, cancel: typo.provider.Cancellation, move validity: typo.extensions.oauth.Validity) -> Option<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn credential_with_validity(provider: str, registrations: typo.catalog.ProviderRegistrations, dir: str, cancel: typo.provider.Cancellation, move validity: typo.extensions.oauth.Validity) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let models = registrations.disk_config(dir)
+    let gateway = typo.radius_catalog.gateway(provider, models.at("providers").at(provider).value())
+    if registrations.has_extension_oauth(provider) { gateway = Option.None }
+    let openrouter = provider == "openrouter" && !registrations.has_extension_oauth(provider)
+    let copilot = provider == "github-copilot" && !registrations.has_extension_oauth(provider)
+    let xai = provider == "xai" && !registrations.has_extension_oauth(provider)
+    let meta = provider == "meta" && !registrations.has_extension_oauth(provider)
+    let kimi = provider == "kimi-coding" && !registrations.has_extension_oauth(provider)
+    let chatgpt = provider == "openai" && !registrations.has_extension_oauth(provider)
+    let codex = provider == "openai-codex" && !registrations.has_extension_oauth(provider)
+    // Pi acquires the auth lock before reading and keeps it across the
+    // provider request and the write, so both implementations share one
+    // rotation and a concurrent in-place Pi write cannot be read halfway.
+    let (path, lock) = typo.resources.lock_auth_json(dir) { => cancel.aborted() }?
+    defer lock.dispose()
+    let document = typo.resources.auth_config(dir)?
+    let credential = document.remove(provider)
+    // The stored credential is not validated here: the JavaScript store only
+    // requires an object record, and a token that is not due for refresh is
+    // handed to the provider's toAuth unchanged. Only refreshed credentials
+    // (which this process received from a provider) are validated.
+    if expires_soon(credential, trigger(validity)) {
+        let refreshed = try {
+            if gateway is .Some(url) {
+                typo.radius_oauth.refresh(url, credential, cancel)?
+            } else if openrouter {
+                credential.clone()
+            } else if copilot {
+                typo.copilot_oauth.refresh(credential, cancel)?
+            } else if xai {
+                typo.xai_oauth.refresh(credential, cancel)?
+            } else if meta {
+                typo.meta_oauth.refresh(credential, cancel)?
+            } else if kimi {
+                typo.kimi_oauth.refresh(credential, cancel)?
+            } else if chatgpt {
+                typo.chatgpt_oauth.refresh(credential, cancel)?
+            } else if codex {
+                typo.codex_oauth.refresh(credential, cancel)?
+            } else {
+                host_refresh(provider, registrations, credential, cancel)?
+            }
+        }
+        let next = match refreshed {
+            .Ok(v) => v.clone()
+            .Err(e) => fail sign_in_again(e.clone(), provider)
+        }
+        let latest = typo.resources.update_json_if_locked(lock, path, "auth.json", { => typo.resources.auth_config(dir)? }, { mut doc =>
+            // Preserve a new login or logout which completed during the provider callback.
+            if doc.at(provider).value() != credential {
+                false
+            } else {
+                doc.put(provider, next.clone())
+                true
+            }
+        })?
+        credential = latest.at(provider).value()
+        if validity.required && expires_soon(credential, trigger(validity)) {
+            fail typo.Error.new("OAuth refresh returned a token that expires too soon for $provider")
+        }
+    }
+    credential
+}
 
+pub fn token_with_validity(provider: str, registrations: typo.catalog.ProviderRegistrations, dir: str, cancel: typo.provider.Cancellation, move validity: typo.extensions.oauth.Validity) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let credential = credential_with_validity(provider, registrations, dir, cancel, validity)?
+    let described = registrations.describe_provider(dir, provider)?
+    let native = !registrations.has_extension_oauth(provider)
+    // `toAuth` maps a falsy stored access value to an absent API key; other
+    // values are stringified with JavaScript's `String()` rules.
+    if native && typo.radius_catalog.gateway(provider, described.0).is_some() {
+        return js_access(credential.at("access").value())
+    }
+    if native {
+        match provider {
+            "openai-codex" | "openrouter" | "github-copilot" | "kimi-coding" | "xai" | "meta" | "openai" =>
+                return js_access(credential.at("access").value())
+            _ => {}
+        }
+    }
+    let .Some(host) = registrations.host else { fail typo.Error.new("OAuth extension host exited") }
+    let message = typo.json.object()
+    message.put("op", "oauth_key")
+    message.put("provider", provider.clone())
+    message.put("credential", move credential)
+    let result = typo.extensions.Host.request(host.view(), move message, cancel.clone()) { move _ => {} }?
+    match result.as_str() {
+        .Some(s) if !s.is_empty() => .Some(s.clone())
+        _ => fail typo.Error.new("OAuth provider returned an empty API key")
+    }
+}
+
+/// A refresh the server turned down will not succeed until the next sign-in.
+priv fn sign_in_again(move error: typo.Error, provider: str) -> typo.Error {
+    let text = error.display()
+    let refused = text.starts_with("401 ") || text.starts_with("403 ")
+    for sign in ["(400)", "(401)", "(403)", "status 400", "status 401", "status 403", "invalid_grant"] {
+        if text.contains(sign) { refused = true }
+    }
+    if refused && !text.contains("/login") {
+        let end = text.len()
+        while end > 0 && text.byte(end - 1) == 46 { end -= 1 }
+        typo.Error.new("${text[0..end]}. Run /login $provider to sign in again.")
+    } else {
+        error
+    }
+}
+
+namespace typo.extensions
+
+pub fn Host.oauth_models(this: typo.extensions.Host, provider: str, move models: Vec<typo.json.Value>, credential: typo.json.Value) -> Vec<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let message = typo.json.object()
+    message.put("op", "oauth_models")
+    message.put("provider", provider.clone())
+    message.put("models", typo.json.array(move models))
+    message.put("credential", credential.clone())
+    let result = this.request(move message, typo.provider.Cancellation.new()) { move _ => {} }?
+    let bad = !result.is_array()
+    for m in result.members() {
+        if !m.at("id").is_string() { bad = true }
+    }
+    if bad { fail typo.Error.new("OAuth modifyModels must return model definitions") }
+    [m.to_owned() for m in result.members()]
+}
+
+pub fn Host.oauth_login(this: typo.extensions.Host, provider: str, notice: (move typo.json.Value) -> () from { notice } fails E) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error, E } {
+    let message = typo.json.object()
+    message.put("op", "oauth_login")
+    message.put("provider", provider.clone())
+    let value = this.request(move message, typo.provider.Cancellation.new(), notice)?
+    if value.is_null() { return .None }
+    .Some(move value)
+}

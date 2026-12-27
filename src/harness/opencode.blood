@@ -1,10 +1,198 @@
+/// Official OpenCode CLI (`opencode`) driver.
+///
+/// - Primary transport: `opencode acp` (delegated to `super::acp`).
+/// - Fallback JSONL transport (`opencode-run`): `opencode run --format json` with
+///   `OPENCODE_CONFIG_CONTENT` private env injection of `typo mcp bus-bridge`.
 namespace typo.harness.opencode
 
-pub fn probe(spec: typo.harness.HarnessSpec) -> typo.harness.HarnessProbeResult needs { typo.Sys } { typo.todo() }
+pub fn probe(spec: typo.harness.HarnessSpec) -> typo.harness.HarnessProbeResult needs { typo.Sys } {
+    let ver_args: Vec<str> = if spec.version_args.is_empty() { ["--version"] } else { spec.version_args.clone() }
+    let not_found = "Install OpenCode CLI (`curl -fsSL https://opencode.ai/install | bash`) and run `opencode auth login`."
+    let ver: str = match try typo.harness.process.run_bounded_probe(spec.command, ver_args, typo.rt.millis(2500)) {
+        .Ok(out) => {
+            if !(out.success() && !out.stdout.is_empty()) {
+                return typo.harness.HarnessProbeResult.not_installed(spec, not_found)
+            }
+            out.stdout.clone()
+        }
+        .Err(_) => return typo.harness.HarnessProbeResult.not_installed(spec, not_found)
+    }
+
+    let auth_args: Vec<str> = ["auth", "list"]
+    let (auth, auth_detail) = match try typo.harness.process.run_bounded_probe(spec.command, auth_args, typo.rt.millis(2500)) {
+        .Ok(out) => {
+            if out.success() && !typo.text.trim(out.stdout).is_empty() {
+                (typo.harness.HarnessAuthState.Ready, first_line(out.stdout))
+            } else {
+                (typo.harness.HarnessAuthState.LoginRequired, "no providers logged in")
+            }
+        }
+        .Err(_) => (typo.harness.HarnessAuthState.Unknown, "auth status unavailable")
+    }
+    typo.harness.HarnessProbeResult {
+        id: spec.id.clone(),
+        display_name: spec.display_name.clone(),
+        protocol: spec.protocol.as_str(),
+        command: spec.command.clone(),
+        installed: true,
+        version: .Some(first_line(ver)),
+        auth,
+        auth_detail: auth_detail.clone(),
+        enabled: spec.enabled,
+        login_hint: spec.login_hint(),
+    }
+}
 
 /// Run OpenCode in JSONL mode (`opencode run --format json`) with private env
 /// config injection (`OPENCODE_CONFIG_CONTENT`).
-pub fn run_jsonl(spec: typo.harness.HarnessSpec, ctx: typo.harness.HarnessLaunchContext, cancel: typo.provider.Cancellation, on_pid: (u32) -> () from { on_pid }, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn run_jsonl(spec: typo.harness.HarnessSpec, ctx: typo.harness.HarnessLaunchContext, cancel: typo.provider.Cancellation, on_pid: (u32) -> () from { on_pid }, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) -> str needs { typo.Sys } fails { typo.Error } {
+    if ctx.spec.read_only || typo.harness.only_reads(spec.permission_mode) {
+        fail typo.Error.new("`opencode-run` cannot be limited to reading. Use the `opencode` harness for a read-only agent.")
+    }
+    let env_obj = typo.json.object()
+    env_obj.put("TYPO_SUBAGENT_ID", ctx.spec.id.clone())
+    env_obj.put("TYPO_SUBAGENT_HANDLE", ctx.spec.handle.clone())
+    env_obj.put("TYPO_SUBAGENT_ROLE", ctx.spec.role.clone())
+    env_obj.put("TYPO_SUBAGENT_DEPTH", "${ctx.spec.depth}")
+    env_obj.put("TYPO_SESSION_ID", ctx.session_id.clone())
+    env_obj.put("TYPO_HARNESS_NAME", ctx.harness_id.clone())
+    env_obj.put("TYPO_SUBAGENT_MODEL", ctx.spec.model.clone())
+    env_obj.put(typo.bus.ENV_BUS_SOCKET, ctx.bus_socket.clone())
+    env_obj.put(typo.bus.ENV_BUS_TOKEN, ctx.bus_token.clone())
+    let typo_bus = typo.json.object()
+    typo_bus.put("type", "local")
+    let command: Vec<str> = [ctx.typo_exe.clone(), "mcp", "bus-bridge"]
+    typo_bus.put("command", typo.json.array(command))
+    typo_bus.put("enabled", true)
+    typo_bus.put("environment", env_obj)
+    let mcp = typo.json.object()
+    mcp.put("typo_bus", typo_bus)
+    let inline_cfg = typo.json.object()
+    inline_cfg.put("mcp", mcp)
 
-pub fn parse_opencode_event(ev: typo.json.Value, mut final_text: str, mut turn_error: Option<str>, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) needs { typo.Sys } { typo.todo() }
+    let cmd = typo.rt.Command.new(spec.command)
+    cmd.cwd = .Some(ctx.spec.cwd.clone())
+    cmd.args.push("run")
+    cmd.args.push("--format")
+    cmd.args.push("json")
+    let chosen: Option<str> = if ctx.explicit_model is .Some(m) { .Some(m.clone()) } else { spec.default_model.clone() }
+    if chosen is .Some(m) {
+        let m = typo.text.trim(m)
+        if !m.is_empty() {
+            cmd.args.push("-m")
+            cmd.args.push(m.clone())
+        }
+    }
 
+    typo.harness.process.scrub_typo_secrets(mut cmd)
+    cmd.env.push(("OPENCODE_CONFIG_CONTENT", .Some(inline_cfg.dump())))
+    typo.harness.limit_opencode(mut cmd, spec, ctx)
+    typo.harness.process.configure_isolated_process_group(mut cmd)
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+
+    let child = match try cmd.spawn() {
+        .Ok(child) => move child
+        .Err(e) => fail typo.Error.new("Failed to launch OpenCode harness (`${spec.command}`): ${e.message}. Run `/provider harnesses` to check installation.")
+    }
+    let pid = child.pid.to_u32()
+    on_pid(pid)
+
+    if child.stdin is .Some(stdin) {
+        child.stdin = .None
+        let full_prompt = "<typo_orchestration>\n${ctx.orchestration_prompt}\n</typo_orchestration>\n\n${ctx.spec.task}"
+        typo.harness.process.feed_stdin(stdin, move full_prompt)
+    }
+
+    let .Some(stdout) = child.stdout else { fail typo.Error.new("missing opencode stdout") }
+    child.stdout = .None
+    defer stdout.close()
+    let (errors, stderr_thread) = typo.harness.process.ErrorOutput.drain(child.stderr)
+    child.stderr = .None
+
+    let watchdog = typo.harness.process.Watchdog.start(pid, cancel, typo.rt.secs(ctx.spec.timeout_secs))
+
+    let reader = watchdog.output(stdout)
+    let line = ""
+    let final_text = ""
+    let turn_error: Option<str> = Option.None
+
+    let read_error: Option<str> = Option.None
+    loop {
+        match try typo.harness.process.next_line(mut reader, mut line) {
+            .Ok(more) => if !more { break }
+            .Err(error) => {
+                read_error = .Some(error.message.clone())
+                break
+            }
+        }
+        let trimmed = typo.text.trim(line)
+        if trimmed.is_empty() { continue() }
+        match try typo.json.parse(trimmed) {
+            .Ok(ev) => parse_opencode_event(ev, mut final_text, mut turn_error, on_event)
+            .Err(_) => {}
+        }
+    }
+
+    let timed_out = watchdog.finish()
+    let status = typo.harness.process.finish_harness_child(mut child, pid, stderr_thread)
+
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    if timed_out { fail typo.Error.new("OpenCode harness timed out after ${ctx.spec.timeout_secs}s") }
+    if read_error is .Some(error) {
+        fail typo.Error.new("Could not read the output of the OpenCode harness (`${spec.command}`): $error. Run the task again.")
+    }
+    if turn_error is .Some(err) { fail typo.Error.new(err.clone()) }
+    // `opencode run` sends no closing event, so its exit status says whether it finished.
+    if status is .Some(s) && !s.success() {
+        fail typo.Error.new(typo.harness.process.unfinished("OpenCode", status, errors.text(), final_text))
+    }
+    if final_text.is_empty() {
+        let stderr = errors.text()
+        if !stderr.is_empty() { fail typo.Error.new("OpenCode exited without output: $stderr") }
+    }
+    final_text
+}
+
+pub fn parse_opencode_event(ev: typo.json.Value, mut final_text: str, mut turn_error: Option<str>, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) needs { typo.Sys } {
+    match ev.at("type").as_str() ?? "" {
+        "text" => {
+            let said: Option<str> = if ev.at("part").at("text").as_str() is .Some(t) { .Some(t.clone()) } else { ev.at("text").as_str() }
+            if said is .Some(t) && !t.is_empty() {
+                final_text.push(t)
+                on_event(typo.harness.HarnessEvent.TextDelta(t.clone()))
+            }
+        }
+        "tool_use" => {
+            let part = ev.at("part")
+            let call_id = part.at("callID").as_str() ?? ""
+            let name = part.at("tool").as_str() ?? "tool"
+            match part.at("state").at("status").as_str() ?? "running" {
+                "completed" => on_event(typo.harness.HarnessEvent.ToolEnd { call_id, name, is_error: false })
+                "error" | "failed" => on_event(typo.harness.HarnessEvent.ToolEnd { call_id, name, is_error: true })
+                _ => on_event(typo.harness.HarnessEvent.ToolStart { call_id, name, summary: "" })
+            }
+        }
+        "step_finish" => {
+            let part = ev.at("part")
+            let tok = part.at("tokens")
+            let input = tok.at("input").as_u64() ?? 0
+            let output = tok.at("output").as_u64() ?? 0
+            let cost = part.at("cost").as_f64() ?? 0.0
+            if input + output > 0 || cost > 0.0 {
+                on_event(typo.harness.HarnessEvent.Usage { input, output, total: input + output, cost })
+            }
+        }
+        "error" => {
+            let msg = ev.at("error").at("message").as_str() ?? (ev.at("message").as_str() ?? "OpenCode error")
+            turn_error = .Some(msg)
+        }
+        _ => {}
+    }
+}
+
+priv fn first_line(s: str) -> str {
+    let lines = typo.text.lines(s)
+    if lines.is_empty() { "" } else { typo.text.trim(lines[0]) }
+}

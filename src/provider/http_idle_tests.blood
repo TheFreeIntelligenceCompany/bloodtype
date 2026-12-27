@@ -1,0 +1,206 @@
+namespace typo.provider.http_idle
+
+test "progress_extends_only_the_body_deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let start = typo.rt.Instant.now()
+        let child = try typo.rt.Command.new("/usr/bin/true").spawn()
+        assert child is .Ok(_)
+        if move child is .Ok(k) {
+            assert (try k.wait()) is .Ok(_)
+            let state = State {
+                child: typo.world.CellRtChild.new(move k),
+                idle: 100,
+                last: start,
+                awaiting_headers: true,
+                reading: true,
+                wake_on_read: false,
+                absolute: .Some(Deadline { at: ms_after(start, 80), ms: 80, kind: .Headers }),
+                failure: .None,
+                eof: false,
+            }
+            assert deadline_at(state) == ms_after(start, 80)
+            state.awaiting_headers = false
+            state.absolute = .None
+            for now in [50u64, 120, 180, 250] {
+                state.last = ms_after(start, now)
+                assert deadline_at(state) == ms_after(start, now + 100)
+            }
+            state.absolute = .Some(Deadline { at: ms_after(start, 300), ms: 300, kind: .Request })
+            assert deadline_at(state) == ms_after(start, 300)
+            state.absolute = .None
+            state.reading = false
+            assert state_deadline(state).is_none()
+            state.idle = 0
+            state.reading = true
+            assert state_deadline(state).is_none()
+        }
+    } }
+}
+
+priv fn ms_after(start: typo.rt.Instant, ms: u64) -> typo.rt.Instant { start.plus(typo.rt.millis(ms)) }
+
+priv fn deadline_at(state: typo.provider.http_idle.State) -> typo.rt.Instant {
+    match state_deadline(state) {
+        .Some(d) => d.at
+        .None => {
+            assert false
+            typo.rt.Instant { ns: 0 }
+        }
+    }
+}
+
+test "an_endless_answer_is_cut_off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let command = typo.rt.Command.new("/usr/bin/yes")
+        command.stdout = .Piped
+        let spawned = try command.spawn()
+        assert spawned is .Ok(_)
+        if move spawned is .Ok(child) {
+            let stdout = child.stdout ?? typo.rt.File { fd: -1 }
+            let state = State {
+                child: typo.world.CellRtChild.new(move child),
+                idle: 0,
+                last: typo.rt.Instant.now(),
+                awaiting_headers: false,
+                reading: true,
+                wake_on_read: false,
+                absolute: .None,
+                failure: .None,
+                eof: false,
+            }
+            let cell = typo.world.CellProviderHttpIdleState.new(move state)
+            let reader = Reader { stdout, state: cell, left: 100_000 }
+            let body: Vec<u8> = []
+            let error = ""
+            loop {
+                let buf = Vec.filled<u8>(8192, 0)
+                match try reader.read(mut buf) {
+                    .Ok(n) => {
+                        if n == 0 { break }
+                        body.append_cloned(buf[0..n].to_vec())
+                    }
+                    .Err(e) => {
+                        error = e.message.clone()
+                        break
+                    }
+                }
+            }
+            assert error.contains("larger than") && body.len() <= 100_000
+            let child_cell = cell.with { mut s => s.child }
+            child_cell.with { mut c =>
+                c.kill()
+                assert (try c.wait()) is .Ok(_)
+            }
+            stdout.close()
+        }
+    } }
+}
+
+/// The configured request limit, against a real process that never answers.
+test "every_provider_kind_keeps_a_configured_time_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for api in [
+            "typesafe-system-one",
+            "cloudflare-workers-ai-system-one",
+            "llama-cpp-classify",
+            "openrouter-images",
+            "openai-completions",
+            "openai-responses",
+            "azure-openai-responses",
+            "openai-codex-responses",
+            "anthropic-messages",
+            "mistral-conversations",
+            "google-generative-ai",
+            "google-vertex",
+            "bedrock-converse-stream",
+            "pi-messages",
+        ] {
+            let command = typo.rt.Command.new("/bin/sleep")
+            command.args = ["20"]
+            let spawned = try command.spawn()
+            assert spawned is .Ok(_)
+            if move spawned is .Ok(k) {
+                let child = typo.world.CellRtChild.new(move k)
+                let limit = Timeouts { idle: 0, provider: .Some(20) }
+                let watched = try Watch.new(child, limit, api)
+                assert watched is .Ok(_)
+                if move watched is .Ok(watch) {
+                    let started = typo.rt.Instant.now()
+                    while watch.failure().is_none() && started.elapsed().as_secs() < 3 {
+                        typo.rt.sleep(typo.rt.millis(5))
+                    }
+                    let failure = watch.failure()
+                    child.with { mut c =>
+                        c.kill()
+                        let _ = try c.wait()
+                    }
+                    watch.dispose()
+                    assert (failure ?? "").contains("20ms")
+                }
+            }
+        }
+    } }
+}
+
+test "timp_waits_at_least_five_minutes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (ms, expected) in [(30_000u64, 300_000u64), (300_000, 300_000), (600_000, 600_000), (0, 0)] {
+            assert idle_of(typo.timp.ID, ms) == expected
+        }
+        assert idle_of("openai", 30_000) == 30_000
+        assert idle_of(typo.freepi.PROVIDER_ID, DEFAULT) == 900_000
+    } }
+}
+
+priv fn idle_of(provider: str, ms: u64) -> u64 needs { typo.Sys } {
+    Timeouts { idle: ms, provider: .None }.for_provider(provider).idle
+}
+
+test "a_private_answer_gets_fifteen_minutes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert private_limits(30_000, .None) == (900_000, 900_000)
+        assert private_limits(30_000, .Some(500)) == (900_000, 900_000)
+        assert private_limits(1_200_000, .Some(1_800_000)) == (1_200_000, 1_800_000)
+        assert private_limits(0, .None) == (0, 2147483647)
+    } }
+}
+
+priv fn private_limits(idle: u64, move provider: Option<u64>) -> (u64, u64) needs { typo.Sys } {
+    let limits = Timeouts { idle, provider }.for_provider(typo.freepi.PRIVATE_PROVIDER_ID)
+    (limits.idle, limits.request_ms())
+}
+
+test "validates_defaults_custom_values_and_provider_overrides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert loaded("{}").request_ms() == 300000
+        let settings = loaded(r#"{"httpIdleTimeoutMs":" 12.9 ","retry":{"provider":{"timeoutMs":500}}}"#)
+        assert settings.idle == 12
+        assert settings.request_ms() == 500
+        assert label(1250) == "1.25 sec"
+        assert loaded(r#"{"httpIdleTimeoutMs":"DiSaBlEd"}"#).request_ms() == 2147483647
+        for invalid in ["null", r#""""#, "true", r#""-1""#, r#""NaN""#] {
+            let parsed = try typo.json.parse("{\"httpIdleTimeoutMs\":${invalid}}")
+            assert parsed is .Ok(_)
+            if move parsed is .Ok(settings) {
+                assert (try Timeouts.load(settings)) is .Err(_)
+            }
+        }
+    } }
+}
+
+priv fn loaded(source: str) -> Timeouts needs { typo.Sys } {
+    let parsed = try typo.json.parse(source)
+    match move parsed {
+        .Ok(v) => match try Timeouts.load(v) {
+            .Ok(t) => t
+            .Err(_) => {
+                assert false
+                Timeouts { idle: 0, provider: .None }
+            }
+        }
+        .Err(_) => {
+            assert false
+            Timeouts { idle: 0, provider: .None }
+        }
+    }
+}

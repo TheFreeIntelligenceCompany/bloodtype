@@ -1,8 +1,229 @@
+/// Filesystem completion for explicit Tab and @ attachments.
 namespace typo.editor_completion.paths
 
-pub fn separator(c: u32) -> bool { typo.todo() }
+pub fn separator(c: u32) -> bool {
+    std.text.is_whitespace(std.text.Char(c))
+        || (c >= 0x3001 && c <= 0x3003) || (c >= 0x3008 && c <= 0x301f)
+        || c == '，' || c == '．' || c == '：' || c == '；' || c == '！' || c == '？' || c == '（' || c == '）'
+        || c == '［' || c == '］' || c == '｛' || c == '｝' || c == '“' || c == '”' || c == '‘' || c == '’'
+        || c == '…' || c == '—'
+}
 
-pub fn prefix(line: str) -> str needs { typo.Sys } { typo.todo() }
+priv fn delimiter(c: u32) -> bool { separator(c) || c == '"' || c == '\'' || c == '=' }
 
-pub fn list(cwd: str, prefix: str, cancel: typo.rt.Flag) -> Vec<typo.json.Value> needs { typo.Sys } { typo.todo() }
+priv fn wrapper(c: u32) -> Option<str> {
+    if c == '(' { .Some(")") }
+    else if c == '[' { .Some("]") }
+    else if c == '{' { .Some("}") }
+    else if c == '<' { .Some(">") }
+    else if c == '`' { .Some("`") }
+    else { .None }
+}
 
+priv fn utf8_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+pub fn prefix(line: str) -> str needs { typo.Sys } {
+    let quotes: u64 = 0
+    let quote: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == '"' {
+            quotes += 1
+            quote = i
+        }
+    }
+    if quotes % 2 == 1 {
+        let from = if quote > 0 && line.byte(quote - 1) == '@' { quote - 1 } else { quote }
+        // The openers are ASCII, so a byte at a time does.
+        let end = from
+        while end > 0 && wrapper(line.byte(end - 1).to_u32()).is_some() { end -= 1 }
+        let delimited = true
+        for c in line[0..end].chars() { delimited = delimiter(c) }
+        if delimited { return line[from..line.len()].clone() }
+    }
+    let at: u64 = 0
+    let start: u64 = 0
+    for c in line.chars() {
+        at += utf8_len(c)
+        if delimiter(c) { start = at }
+    }
+    let token = line[start..line.len()].clone()
+    loop {
+        let first: u32 = 0
+        for c in token.chars() {
+            let scalar: u32 = c
+            first = scalar
+            break
+        }
+        let .Some(close) = wrapper(first) else { break }
+        let rest = token[utf8_len(first)..token.len()].clone()
+        if rest.contains(close) { break }
+        token = rest
+    }
+    token
+}
+
+/// `Path::join`: an absolute `raw` replaces the folder, and an empty one adds the slash.
+priv fn join(dir: str, raw: str) -> str {
+    if raw.starts_with("/") || dir.is_empty() { return raw.clone() }
+    if dir.ends_with("/") { "$dir$raw" } else { "$dir/$raw" }
+}
+
+priv fn expanded(cwd: str, raw: str) -> str needs { typo.Sys } {
+    let rest: Option<str> = typo.text.strip_prefix(raw, "~/")
+    if rest.is_none() && raw == "~" { rest = .Some("") }
+    if rest is .Some(below) && typo.path_input.home_dir() is .Some(home) {
+        return join(home, below)
+    }
+    join(cwd, raw)
+}
+
+priv fn item(path: str, name: str, dir: bool, at: bool, quoted: bool) -> typo.json.Value {
+    let suffix = if dir { "/" } else { "" }
+    let spaced = false
+    for c in path.chars() { if separator(c) { spaced = true } }
+    let quote = if quoted || spaced { "\"" } else { "" }
+    let symbol = if at { "@" } else { "" }
+    let out = typo.json.object()
+    out.put("label", "$name$suffix")
+    out.put("value", "$symbol$quote$path$suffix$quote")
+    if at { out.put("description", path.clone()) }
+    out
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(found) => .Some(found.kind)
+        .Err(_) => .None
+    }
+}
+
+priv fn has_control(name: str) -> bool {
+    for c in name.chars() { if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true } }
+    false
+}
+
+/// One row of the Tab listing, with what it sorts by.
+priv struct Row {
+    file: bool
+    lower: str
+    item: typo.json.Value
+}
+
+pub fn list(cwd: str, prefix: str, cancel: typo.rt.Flag) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let at = prefix.starts_with("@")
+    let token = typo.text.strip_prefix(prefix, "@") ?? prefix.clone()
+    let quoted = token.starts_with("\"")
+    let raw = typo.text.strip_prefix(token, "\"") ?? token.clone()
+    if at { return attachments(cwd, raw, quoted, cancel) }
+    let base = ""
+    let needle = raw.clone()
+    if raw == "~" {
+        base = "~/"
+        needle = ""
+    } else if (try raw.rfind("/")) is .Ok(i) {
+        base = raw[0..i + 1].clone()
+        needle = raw[i + 1..raw.len()].clone()
+    }
+    let dir = expanded(cwd, base)
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    needle = std.text.lower(needle)
+    let rows: Vec<Row> = []
+    for entry in entries {
+        let name = entry.name.clone()
+        // `.git` is only offered to someone typing it. A name with control characters would
+        // run them as terminal commands once inserted.
+        if has_control(name) || (name == ".git" && !needle.starts_with(".g")) { continue }
+        let lower = std.text.lower(name)
+        if lower.starts_with(needle) {
+            let directory = kind_of(join(dir, name)) is .Some(.Dir)
+            let row = item("$base$name", name, directory, false, quoted)
+            rows.push(Row { file: !directory, lower: lower.clone(), item: move row })
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.file != b.file { if b.file { Ordering.Less } else { Ordering.Greater } }
+        else { std.Ord.cmp(a.lower, b.lower) }
+    }
+    [row.item.clone() for row in rows]
+}
+
+/// A match below the search root, with what it sorts by.
+priv struct Match {
+    score: u32
+    depth: u64
+    len: u64
+    relative: str
+    row: typo.json.Value
+}
+
+/// A folder still to read, with the ignore rules of the folders above it.
+priv struct Pending {
+    dir: str
+    inherited: Vec<typo.ignore.Rule>
+}
+
+priv fn attachments(cwd: str, raw: str, quoted: bool, cancel: typo.rt.Flag) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let base = ""
+    let query = raw.clone()
+    if (try raw.rfind("/")) is .Ok(i) && kind_of(expanded(cwd, raw[0..i + 1].clone())) is .Some(.Dir) {
+        base = raw[0..i + 1].clone()
+        query = raw[i + 1..raw.len()].clone()
+    }
+    let root = expanded(cwd, base)
+    let root_prefix = if root.ends_with("/") || root.is_empty() { root.clone() } else { "$root/" }
+    query = std.text.lower(query)
+    let queue: std.VecDeque<Pending> = std.VecDeque.new()
+    queue.push_back(Pending { dir: root.clone(), inherited: [] })
+    let seen: Set<str> = Set.new()
+    let matches: Vec<Match> = []
+    while queue.pop_front() is .Some(next) {
+        let dir = next.dir.clone()
+        let inherited = next.inherited.clone()
+        if cancel.load() { return [] }
+        let .Ok(real) = try typo.rt.canonicalize(dir) else { continue }
+        if !seen.insert(real.clone()) { continue }
+        for rule in typo.ignore.Rule.load(dir) { inherited.push(rule.clone()) }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        for entry in entries {
+            if cancel.load() { return [] }
+            let name = entry.name.clone()
+            let path = join(dir, name)
+            if name == ".git" || has_control(name) || typo.ignore.Rule.ignores(path, inherited) { continue }
+            let kind = kind_of(path)
+            let directory = kind is .Some(.Dir)
+            if directory {
+                queue.push_back(Pending { dir: path.clone(), inherited: inherited.clone() })
+            } else if !(kind is .Some(.File)) {
+                continue
+            }
+            let relative = typo.text.strip_prefix(path, root_prefix) ?? path.clone()
+            let lower = std.text.lower(name)
+            let score: u32 = 0
+            if query.is_empty() { score = 1 }
+            else if lower == query { score = 100 }
+            else if lower.starts_with(query) { score = 80 }
+            else if lower.contains(query) { score = 50 }
+            else if query.contains("/") && std.text.lower(relative).contains(query) { score = 30 }
+            else { continue }
+            if directory && !query.is_empty() { score += 10 }
+            let depth = relative.split("/").len() - 1
+            let row = item("$base$relative", name, directory, true, quoted)
+            matches.push(Match { score, depth, len: relative.len(), relative: relative.clone(), row: move row })
+            if matches.len() >= 200 { break }
+        }
+        if matches.len() >= 200 { break }
+    }
+    matches.sort_by { a, b => compare(a, b) }
+    matches.truncate(20)
+    [found.row.clone() for found in matches]
+}
+
+/// Best score first, then the shallowest, the shortest and by name.
+priv fn compare(a: Match, b: Match) -> Ordering {
+    if a.score != b.score { return std.Ord.cmp(b.score, a.score) }
+    if a.depth != b.depth { return std.Ord.cmp(a.depth, b.depth) }
+    if a.len != b.len { return std.Ord.cmp(a.len, b.len) }
+    std.Ord.cmp(a.relative, b.relative)
+}

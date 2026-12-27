@@ -1,6 +1,206 @@
 namespace typo.freepi.images
 
-pub fn definitions() -> Vec<typo.json.Value> { typo.todo() }
+const MAX_GENERATED: u64 = 8 * 1024 * 1024
+const MAX_VISION: u64 = 5 * 1024 * 1024
 
-pub fn execute(name: str, args: typo.json.Value, base: str, ctx: typo.freepi.tools.Context) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The Unicode White_Space characters, which Rust's `trim` removes.
+priv const WHITESPACE: str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
 
+priv const GENERATE_PARAMETERS: str = r#"{"type":"object","properties":{"prompt":{"type":"string","minLength":1,"maxLength":1000,"description":"Subject, composition, style and exact text to draw"},"aspect_ratio":{"type":"string","enum":["1:1","16:9","9:16","4:3","3:2"]},"name":{"type":"string","maxLength":60,"description":"Filename hint"},"open":{"type":"boolean","description":"Open the saved image in the local viewer"}},"required":["prompt"]}"#
+
+priv const LOOK_PARAMETERS: str = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"question":{"type":"string","minLength":1,"maxLength":2000}},"required":["path","question"]}"#
+
+/// A constant schema of this file.
+priv fn schema(text: str) -> typo.json.Value {
+    let parsed = try typo.json.parse(text)
+    if parsed is .Ok(v) { return v.clone() }
+    assert false
+    typo.json.object()
+}
+
+pub fn definitions() -> Vec<typo.json.Value> {
+    [
+        typo.freepi.tools.tool_def(
+            "generate_image",
+            "Generate one image, save it in images/, and show it in the terminal. Use generate_image only when the user asks for an image, mockup, icon, illustration, or other visual asset. Each call uses part of the user's daily allowance. Do not regenerate unless the user asks. Use code or SVG for diagrams. Make one call per requested asset. Use look_at_image if you need to inspect the saved file.",
+            schema(GENERATE_PARAMETERS),
+        ),
+        typo.freepi.tools.tool_def(
+            "look_at_image",
+            "Ask one question about a project PNG, JPEG or WebP (up to 5 MiB). Uses the model's own vision when supported.",
+            schema(LOOK_PARAMETERS),
+        ),
+    ]
+}
+
+priv fn extension(mime: str) -> str fails { typo.Error } {
+    match mime {
+        "image/png" => "png"
+        "image/jpeg" => "jpg"
+        "image/webp" => "webp"
+        _ => fail typo.Error.new("Use a PNG, JPEG or WebP image.")
+    }
+}
+
+/// The value of a standard alphabet symbol, or 255.
+priv fn symbol(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    255
+}
+
+priv fn bad_symbol(c: u8, at: u64) -> Option<str> { .Some("Invalid symbol $c, offset $at.") }
+
+/// The message the Rust `base64` crate (`STANDARD`) gives for `data`, or `None` when it decodes.
+priv fn base64_error(data: str) -> Option<str> {
+    let len = data.len()
+    let rem = len % 4
+    if rem == 1 {
+        let last = data.byte(len - 1)
+        if last != '=' && symbol(last) == 255 { return bad_symbol(last, len - 1) }
+    }
+    let tail = if rem == 0 { 4 } else { rem }
+    let quads = if len > tail { len - tail } else { 0 }
+    for i in 0..quads {
+        if symbol(data.byte(i)) == 255 { return bad_symbol(data.byte(i), i) }
+    }
+    let symbols: u64 = 0
+    let padding: u64 = 0
+    let first_padding: u64 = 0
+    let last: u8 = 0
+    for i in quads..len {
+        let c = data.byte(i)
+        let at = i - quads
+        if c == '=' {
+            if at < 2 { return bad_symbol(c, i) }
+            if padding == 0 { first_padding = at }
+            padding += 1
+            continue
+        }
+        if padding > 0 { return bad_symbol('=', quads + first_padding) }
+        last = c
+        if symbol(c) == 255 { return bad_symbol(c, i) }
+        symbols += 1
+    }
+    if len > 0 && symbols < 2 { return .Some("Invalid input length: ${quads + symbols}") }
+    if (padding + symbols) % 4 != 0 { return .Some("Invalid padding") }
+    let spare: u8 = if symbols == 2 { 15 } else if symbols == 3 { 3 } else { 0 }
+    if spare != 0 && symbol(last) & spare != 0 {
+        return .Some("Invalid last symbol $last, offset ${quads + symbols - 1}.")
+    }
+    .None
+}
+
+priv fn save(cwd: str, hint: str, response: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(mime) = response.at("media_type").as_str() else { fail typo.Error.new("Missing image type.") }
+    let ext = extension(mime)?
+    let .Some(data) = response.at("image_b64").as_str() else { fail typo.Error.new("Missing image data.") }
+    if data.len() > (MAX_GENERATED + 2) / 3 * 4 { fail typo.Error.new("Generated image exceeds 8 MiB.") }
+    if base64_error(data) is .Some(message) { fail typo.Error.new(message.clone()) }
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+    let bytes: Vec<u8> = match decoded {
+        .Ok(b) => b.clone()
+        .Err(_) => fail typo.Error.new("Invalid padding")
+    }
+    if bytes.len() > MAX_GENERATED
+        || typo.image.mime(bytes) != Option.Some(mime.clone())
+        || typo.image_render.decode_rgba(bytes).is_none()
+    {
+        fail typo.Error.new("Invalid image, mismatched format or dimensions above 4096 pixels. Nothing saved.")
+    }
+    let path = typo.media_file.save(cwd, "images", hint, ext, bytes)?
+    let desc = "Saved image to $path ($ext, ${bytes.len()} bytes)."
+    let details = typo.json.object()
+    details.put("ok", true)
+    details.put("path", path.clone())
+    details.put("absPath", std.path.join(cwd, path))
+    details.put("cost_usd", response.at("cost_usd").value())
+    details.put("model", response.at("model").value())
+    result(desc, move details)
+}
+
+/// `{content:[{type:"text",text}],details}`.
+priv fn result(move text: str, move details: typo.json.Value) -> typo.json.Value {
+    let part = typo.json.object()
+    part.put("type", "text")
+    part.put("text", move text)
+    let out = typo.json.object()
+    out.put("content", typo.json.array(vec_of(move part)))
+    out.put("details", move details)
+    out
+}
+
+priv fn vec_of(move value: typo.json.Value) -> Vec<typo.json.Value> {
+    let out: Vec<typo.json.Value> = [move value]
+    out
+}
+
+priv fn required(args: typo.json.Value, key: str, max: u64) -> str fails { typo.Error } {
+    if args.at(key).as_str() is .Some(s) && !std.text.trim_matches(s, WHITESPACE).is_empty() {
+        let count: u64 = 0
+        for _c in s.chars() { count += 1 }
+        if count <= max { return s.clone() }
+    }
+    fail typo.Error.new("Provide $key (1 to $max characters).")
+}
+
+priv fn known_ratio(move ratio: Option<str>) -> bool {
+    match ratio {
+        .None => true
+        .Some(r) => r == "1:1" || r == "16:9" || r == "9:16" || r == "4:3" || r == "3:2"
+    }
+}
+
+pub fn execute(name: str, args: typo.json.Value, base: str, ctx: typo.freepi.tools.Context) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if name == "generate_image" {
+        let prompt = required(args, "prompt", 1000)?
+        let ratio = args.at("aspect_ratio").as_str()
+        if !known_ratio(args.at("aspect_ratio").as_str()) { fail typo.Error.new("Unsupported aspect ratio.") }
+        let response = typo.freepi.api.tool_generate_image(base, typo.freepi.tools.active_jwt()?, prompt, move ratio)?
+        return save(ctx.cwd, args.at("name").as_str() ?? prompt.clone(), response)?
+    }
+    let question = required(args, "question", 2000)?
+    let path = required(args, "path", 4096)?
+    let (_, bytes, mime) = typo.media_file.open_image(ctx.cwd, path, MAX_VISION)?
+    let _ = extension(mime)?
+    if typo.image_render.decode_rgba(bytes).is_none() {
+        fail typo.Error.new("Image could not be decoded within the 4096 pixel limit.")
+    }
+    let native = false
+    for kind in ctx.model.at("input").members() { if kind.is("image") { native = true } }
+    if native {
+        let content = typo.image.read_blocks(bytes, mime, ctx.model, ctx.resize)
+        let has_image = false
+        for part in content.members() { if part.at("type").is("image") { has_image = true } }
+        if !has_image { fail typo.Error.new("Image exceeds the selected model's input limit.") }
+        let description = content.idx(0).at("text").as_str() ?? ""
+        let text = "$description\nLoaded $path for native vision. Question: $question"
+        content.edit_at(0) { mut c => c.put("text", text.clone()) }
+        let details = typo.json.object()
+        details.put("ok", true)
+        details.put("path", path.clone())
+        details.put("native", true)
+        let out = typo.json.object()
+        out.put("content", move content)
+        out.put("details", move details)
+        return out
+    }
+    let response = typo.freepi.api.tool_vision(
+        base,
+        typo.freepi.tools.active_jwt()?,
+        std.enc.base64_str(bytes, .Standard),
+        mime,
+        question,
+    )?
+    let answer = if response.at("answer").is_string() { response.at("answer").as_str() } else { response.at("text").as_str() }
+    let .Some(answer) = answer else { fail typo.Error.new("FreePi Vision returned no answer.") }
+    if std.text.trim_matches(answer, WHITESPACE).is_empty() { fail typo.Error.new("FreePi Vision returned no answer.") }
+    let details = typo.json.object()
+    details.put("ok", true)
+    details.put("path", path.clone())
+    details.put("native", false)
+    result(answer.clone(), move details)
+}
