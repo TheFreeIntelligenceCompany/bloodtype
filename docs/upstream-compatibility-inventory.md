@@ -1,7 +1,7 @@
 # Upstream compatibility inventory — Pi 1.0.0
 
 Navigable mapping of every test file in the pinned Pi 1.0.0 upstream test trees to
-evidence in this Rust repository. This is item 6 in [HANDOFF.md](../HANDOFF.md)
+evidence in this Rust repository. This is item 6 in [HANDOFF.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/HANDOFF.md)
 (*Remaining verification → Close the upstream compatibility inventory*).
 
 ## Pin and sources inspected
@@ -134,8 +134,8 @@ Rust: PTY suite [tests/terminal.rs](../tests/terminal.rs) (e.g.
 `terminal_modes_editing_and_exit_output`, `fullscreen_scrolls_the_session_transcript_and_preserves_the_draft`,
 `extension_custom_editor_factory_preserves_draft_and_native_keybindings`,
 `navigates_session_tree_without_forking`) and unit tests in
-[src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs),
-[src/fuzzy.rs](../src/fuzzy.rs), [src/keybinding_config.rs](../src/keybinding_config.rs).
+[src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs),
+[src/fuzzy.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/fuzzy.rs), [src/keybinding_config.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/keybinding_config.rs).
 Execution in this pass: **blocked** (R2, out of PTY devices); upstream TUI oracle
 passed (U2). Native-Windows terminal behavior is HANDOFF-listed as still needing a
 native run — `UNRESOLVED` for native Windows.
@@ -169,13 +169,13 @@ Upstream: `package-{command-paths,distribution,manager,manager-ssh}.test.ts`,
 Rust CLI: [tests/packages.rs](../tests/packages.rs) (9 passed in R1),
 [tests/package_config.rs](../tests/package_config.rs),
 [tests/resources.rs](../tests/resources.rs) (`packages_supply_scoped_extensions_prompts_skills_and_export_themes`),
-[src/package_glob.rs](../src/package_glob.rs) (`agrees_with_pinned_minimatch_on_package_paths`,
+[src/package_glob.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/package_glob.rs) (`agrees_with_pinned_minimatch_on_package_paths`,
 fixture [package-globs.json](../tests/reference/package-globs.json)).
 **TypeScript-only explanation:** Pi's SDK is a TypeScript library API
 (`AgentSession`, managers, stream-option objects). The Rust port exposes no TS SDK;
 its observable equivalents are the CLI package commands and RPC, mapped above.
 Extension-visible package modules and the differential fixture are documented in
-[package-sdk-rust-surface.md](package-sdk-rust-surface.md).
+[package-sdk-rust-surface.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/package-sdk-rust-surface.md).
 SDK cases that assert in-process TS class behavior (not CLI/RPC wire behavior) are
 `TS-ONLY / N-A` or `PARTIAL` in the table and are **not** claimed as Rust parity.
 
@@ -197,7 +197,7 @@ Rust: [tests/resources.rs](../tests/resources.rs) (`mcp_validates_handshake_and_
 `mcp_stdio_batch_routes_out_of_order_results_and_progress`), and differential
 [mcp-dynamic-batch.py](../tests/reference/mcp-dynamic-batch.py) (HANDOFF: stdio +
 HTTP pagination/refresh matches Pi). Connection lifecycle (assignment 3):
-[src/mcp/registry.rs](../src/mcp/registry.rs) (`stdio_call_after_peer_exit_reconnects_with_a_fresh_handshake`,
+[src/mcp/registry.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/mcp/registry.rs) (`stdio_call_after_peer_exit_reconnects_with_a_fresh_handshake`,
 `stdio_batch_after_peer_exit_reconnects_for_the_next_batch`,
 `stdio_discovery_failure_makes_one_handshake_attempt`,
 `transient_http_error_text_matches_pi_retry_bounds`) against fixture
@@ -220,7 +220,7 @@ Rust: [tests/events.rs](../tests/events.rs)
 [tests/resources.rs](../tests/resources.rs)
 (`codemode_runs_deferred_mcp_calls_and_commits_only_successful_store_writes`,
 `codemode_only_calls_a_builtin_and_hides_its_direct_declaration`),
-[src/mcp/registry.rs](../src/mcp/registry.rs)
+[src/mcp/registry.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/mcp/registry.rs)
 (`enabling_codemode_only_preserves_discovery_and_model_only_tools`), and differential
 scenarios `codemode-*` in [parallel-tool-comparison.py](../tests/reference/parallel-tool-comparison.py)
 (HANDOFF: nested start/progress/end with parent ID, parallel scripts, nested MCP,
@@ -308,7 +308,7 @@ runtime row carries the Rust mapping and the TS-only row says so.
 - `packages/coding-agent/test/truncate-to-width.test.ts` (~6 cases) — no Rust/differential evidence identified in this pass.
 - `packages/coding-agent/test/version-check.test.ts` (~10 cases) — no Rust/differential evidence identified in this pass.
 
-At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool checks in the [pre-prompt comparison](../tests/reference/preprompt-compaction-followup.py) passed for each CLI. The [distribution layout comparison](../tests/reference/package-docs.py) also passed for an explicit package root, colocated files, a binary under `bin/`, and standalone executables. With the same explicit package root, Pi estimated 709 tokens and Rust estimated 710 in this fixture. The five extra UTF-16 code units come from the product name. The prompts matched after product-name normalization. Installed absolute paths also affect raw counts. Further comparisons include model selection during between-turn compaction, simultaneous MCP startup and HTTP resumption, native Windows execution and direct provider endpoints. See [remaining parity work](remaining-parity-work.md).
+At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool checks in the [pre-prompt comparison](../tests/reference/preprompt-compaction-followup.py) passed for each CLI. The [distribution layout comparison](../tests/reference/package-docs.py) also passed for an explicit package root, colocated files, a binary under `bin/`, and standalone executables. With the same explicit package root, Pi estimated 709 tokens and Rust estimated 710 in this fixture. The five extra UTF-16 code units come from the product name. The prompts matched after product-name normalization. Installed absolute paths also affect raw counts. Further comparisons include model selection during between-turn compaction, simultaneous MCP startup and HTTP resumption, native Windows execution and direct provider endpoints. See [remaining parity work](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/remaining-parity-work.md).
 
 ## Full inventory
 
@@ -317,7 +317,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 
 | Upstream file | Cases | Status | Rust / differential evidence |
 | --- | ---: | --- | --- |
-| `agent-session-auto-compaction-queue.test.ts` | 6 | RUST | [tests/rpc.rs::upstream_auto_compaction_queue](../tests/rpc.rs) + DIFF: [agent-session-auto-compaction-queue.py](../tests/reference/agent-session-auto-compaction-queue.py); suite report [S796664dc99](upstream-suites/S796664dc99.json), pending `reviewed.txt` promotion |
+| `agent-session-auto-compaction-queue.test.ts` | 6 | RUST | [tests/rpc.rs::upstream_auto_compaction_queue](../tests/rpc.rs) + DIFF: [agent-session-auto-compaction-queue.py](../tests/reference/agent-session-auto-compaction-queue.py); suite report [S796664dc99](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/upstream-suites/S796664dc99.json), pending `reviewed.txt` promotion |
 | `agent-session-branching.test.ts` | 3 | RUST | [tests/rpc.rs::exporting_active_rpc_session_includes_live_agent_context](../tests/rpc.rs) |
 | `agent-session-compaction.test.ts` | 5 | RUST | [tests/sessions.rs::migrates_legacy_session_and_preserves_compaction_boundary](../tests/sessions.rs) + DIFF: [between-turn-compaction.py](../tests/reference/between-turn-compaction.py), [post-error-compaction.py](../tests/reference/post-error-compaction.py), [preprompt-compaction-followup.py](../tests/reference/preprompt-compaction-followup.py) |
 | `agent-session-concurrent.test.ts` | 7 | RUST | [tests/rpc.rs::exporting_active_rpc_session_includes_live_agent_context](../tests/rpc.rs) |
@@ -328,7 +328,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `agent-session-stats.test.ts` | 9 | RUST | [tests/rpc.rs::exporting_active_rpc_session_includes_live_agent_context](../tests/rpc.rs) |
 | `agent-session-tree-navigation.test.ts` | 10 | RUST | [tests/terminal.rs::navigates_session_tree_without_forking](../tests/terminal.rs) |
 | `ansi-utils.test.ts` | 5 | UNRESOLVED | — |
-| `args.test.ts` | 80 | RUST | All 80 literal cases map to [Rust argument tests](../tests/arguments.rs). The [parser verification](args-remaining-case-mapping.md) also covers parameterized mode values. |
+| `args.test.ts` | 80 | RUST | All 80 literal cases map to [Rust argument tests](../tests/arguments.rs). The [parser verification](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/args-remaining-case-mapping.md) also covers parameterized mode values. |
 | `assistant-message.test.ts` | 12 | UNRESOLVED | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) |
 | `auth-check.test.ts` | 10 | DIFF | [tests/auth_command.rs::check_is_read_only_and_distinguishes_invalid_missing_and_unknown](../tests/auth_command.rs) + [tests/credential_lifecycle.rs](../tests/credential_lifecycle.rs) + DIFF: [credential-lifecycle.py](../tests/reference/credential-lifecycle.py) |
 | `auth-storage.test.ts` | 24 | DIFF | [tests/auth_command.rs::startup_initializes_private_empty_auth_storage](../tests/auth_command.rs) + [tests/credential_lifecycle.rs](../tests/credential_lifecycle.rs) + DIFF: [credential-lifecycle.py](../tests/reference/credential-lifecycle.py) |
@@ -348,7 +348,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `clipboard-image-native-errors.test.ts` | 1 | RUST | [tests/events.rs::native_stream_errors_follow_the_provider_sse_rules](../tests/events.rs) |
 | `clipboard-image.test.ts` | 5 | PARTIAL | [tests/sessions.rs::read_image_survives_resume_and_is_filtered_for_the_current_model](../tests/sessions.rs) |
 | `clipboard-paste-file-paths.test.ts` | 4 | RUST | [tests/sessions.rs::session_paths_expand_home_and_resolve_file_urls_before_opening](../tests/sessions.rs) |
-| `clipboard.test.ts` | 19 | PARTIAL | [src/session_message.rs::clipboard_text_uses_only_the_latest_assistant_text_blocks](../src/session_message.rs) |
+| `clipboard.test.ts` | 19 | PARTIAL | [src/session_message.rs::clipboard_text_uses_only_the_latest_assistant_text_blocks](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/session_message.rs) |
 | `codemode-renderer.test.ts` | 4 | PARTIAL | [tests/resources.rs::codemode_runs_deferred_mcp_calls_and_commits_only_successful_store_writes](../tests/resources.rs) |
 | `codemode-worker-config.test.ts` | 3 | PARTIAL | [tests/resources.rs::codemode_runs_deferred_mcp_calls_and_commits_only_successful_store_writes](../tests/resources.rs) |
 | `collapsible-message-components.test.ts` | 3 | PARTIAL | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) |
@@ -375,7 +375,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `experimental-client-tui.test.ts` | 0 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) |
 | `experimental-durable-support.ts` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
 | `experimental-internal-process.test.ts` | 2 | UNRESOLVED | [tests/terminal.rs::extension_custom_components_render_and_process_terminal_input](../tests/terminal.rs) |
-| `experimental-plugin-reload.test.ts` | 1 | UNRESOLVED | [src/display_rows.rs::plugin_colors_wrap_at_visible_columns_and_resume_on_scrolled_rows](../src/display_rows.rs) |
+| `experimental-plugin-reload.test.ts` | 1 | UNRESOLVED | [src/display_rows.rs::plugin_colors_wrap_at_visible_columns_and_resume_on_scrolled_rows](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/display_rows.rs) |
 | `experimental-presentation-facets.test.ts` | 4 | UNRESOLVED | — |
 | `experimental-radius-relay.test.ts` | 7 | PARTIAL | [tests/terminal.rs::shares_session_via_gist_or_radius_and_can_cancel](../tests/terminal.rs) |
 | `experimental-remote-runtime.test.ts` | 26 | UNRESOLVED | [tests/terminal.rs::extension_theme_catalog_named_selection_and_runtime_instance](../tests/terminal.rs) |
@@ -396,7 +396,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `extensions-discovery.test.ts` | 31 | PARTIAL | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) |
 | `extensions-input-event.test.ts` | 9 | PARTIAL | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) |
 | `extensions-runner.test.ts` | 49 | PARTIAL | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) |
-| `external-editor.test.ts` | 3 | RUST | [src/editor.rs::external_editor_preserves_windows_command_and_draft_arguments](../src/editor.rs) |
+| `external-editor.test.ts` | 3 | RUST | [src/editor.rs::external_editor_preserves_windows_command_and_draft_arguments](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs) |
 | `file-mutation-queue.test.ts` | 7 | UNRESOLVED | [tests/sessions.rs::session_paths_expand_home_and_resolve_file_urls_before_opening](../tests/sessions.rs) |
 | `first-time-setup-fork.test.ts` | 1 | UNRESOLVED | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) |
 | `first-time-setup.test.ts` | 8 | UNRESOLVED | [tests/sessions.rs::saves_first_user_message_before_provider_starts](../tests/sessions.rs) |
@@ -424,10 +424,10 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `fixtures/skills/valid-skill/SKILL.md` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
 | `fixtures/skills-collision/first/calendar/SKILL.md` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
 | `fixtures/skills-collision/second/calendar/SKILL.md` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
-| `footer-data-provider.test.ts` | 8 | RUST | [src/model_config.rs::validates_nested_overrides_without_coercing_provider_data](../src/model_config.rs) |
-| `footer-width.test.ts` | 11 | PARTIAL | [src/editor_layout.rs::extension_footer_truncates_one_line_at_grapheme_boundaries](../src/editor_layout.rs) |
+| `footer-data-provider.test.ts` | 8 | RUST | [src/model_config.rs::validates_nested_overrides_without_coercing_provider_data](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/model_config.rs) |
+| `footer-width.test.ts` | 11 | PARTIAL | [src/editor_layout.rs::extension_footer_truncates_one_line_at_grapheme_boundaries](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs) |
 | `format-resume-command.test.ts` | 8 | UNRESOLVED | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) |
-| `frontmatter.test.ts` | 8 | RUST | All eight pinned assertions run in [the frontmatter regression](../src/resources.rs). |
+| `frontmatter.test.ts` | 8 | RUST | All eight pinned assertions run in [the frontmatter regression](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/resources.rs). |
 | `git-merge-and-resolve-extension.test.ts` | 9 | RUST | [tests/resources.rs::extension_transcript_helpers_resolve_prompt_sections_and_tool_changes](../tests/resources.rs) |
 | `git-ssh-url.test.ts` | 10 | UNRESOLVED | [tests/rpc.rs::rpc_bash_accepts_a_custom_shell_file_url](../tests/rpc.rs) |
 | `git-update.test.ts` | 5 | RUST | [tests/packages.rs::real_git_clone_change_pin_update_and_remove_use_local_remote](../tests/packages.rs) |
@@ -435,7 +435,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `image-process.test.ts` | 3 | PARTIAL | [tests/terminal.rs::extension_custom_components_render_and_process_terminal_input](../tests/terminal.rs) |
 | `image-processing.test.ts` | 11 | PARTIAL | [tests/sessions.rs::read_image_survives_resume_and_is_filtered_for_the_current_model](../tests/sessions.rs) |
 | `image-resize-callers.test.ts` | 4 | PARTIAL | [tests/sessions.rs::read_image_survives_resume_and_is_filtered_for_the_current_model](../tests/sessions.rs) |
-| `initial-message.test.ts` | 3 | RUST | [src/input.rs::initial_message_cases_from_pi](../src/input.rs) |
+| `initial-message.test.ts` | 3 | RUST | [src/input.rs::initial_message_cases_from_pi](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/input.rs) |
 | `input-transform-streaming-example.test.ts` | 6 | UNRESOLVED | [tests/terminal.rs::renders_streaming_and_saved_tool_and_assistant_messages](../tests/terminal.rs) |
 | `interactive-mode-anthropic-warning.test.ts` | 4 | PARTIAL | [tests/terminal.rs::legacy_extension_warning_requires_one_key_before_startup](../tests/terminal.rs) |
 | `interactive-mode-assistant-diagnostics.test.ts` | 2 | RUST | [tests/events.rs::incomplete_stream_reports_assistant_error_in_json_mode](../tests/events.rs) |
@@ -478,7 +478,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `models-store.test.ts` | 4 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `nested-tool-calls.test.ts` | 6 | RUST | [tests/rpc.rs::configured_shell_and_prefix_apply_to_rpc_and_model_tool_calls](../tests/rpc.rs) |
 | `oauth-selector.test.ts` | 6 | PARTIAL | [tests/terminal.rs::xai_oauth_device_flow_refresh_and_inference](../tests/terminal.rs) |
-| `package-command-paths.test.ts` | 33 | RUST | [src/package_glob.rs::agrees_with_pinned_minimatch_on_package_paths](../src/package_glob.rs) |
+| `package-command-paths.test.ts` | 33 | RUST | [src/package_glob.rs::agrees_with_pinned_minimatch_on_package_paths](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/package_glob.rs) |
 | `package-distribution.test.ts` | 2 | PARTIAL | [tests/packages.rs::package_commands_stream_installer_output_and_preserve_settings_on_failure](../tests/packages.rs) |
 | `package-manager-ssh.test.ts` | 8 | PARTIAL | [tests/terminal.rs::mcp_manager_enables_servers_and_saves_tool_exposure](../tests/terminal.rs) |
 | `package-manager.test.ts` | 127 | PARTIAL | [tests/terminal.rs::mcp_manager_enables_servers_and_saves_tool_exposure](../tests/terminal.rs) |
@@ -489,13 +489,13 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `plan-mode-utils.test.ts` | 33 | UNRESOLVED | [tests/sessions.rs::json_mode_keeps_stdout_empty_when_an_attachment_cannot_be_loaded](../tests/sessions.rs) |
 | `powershell-tool.test.ts` | 1 | PARTIAL | [tests/terminal.rs::renders_streaming_and_saved_tool_and_assistant_messages](../tests/terminal.rs) |
 | `print-mode.test.ts` | 3 | UNRESOLVED | [tests/sessions.rs::json_mode_keeps_stdout_empty_when_an_attachment_cannot_be_loaded](../tests/sessions.rs) |
-| `prompt-templates.test.ts` | 93 | RUST | [Rust template evaluation](../src/templates.rs) executes all [110 argument assertions](../tests/reference/template-cases.jsonl). The [terminal and RPC comparison](../tests/reference/prompt-template-hints.py) covers all five hint cases and malformed YAML beside valid templates. |
+| `prompt-templates.test.ts` | 93 | RUST | [Rust template evaluation](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/templates.rs) executes all [110 argument assertions](../tests/reference/template-cases.jsonl). The [terminal and RPC comparison](../tests/reference/prompt-template-hints.py) covers all five hint cases and malformed YAML beside valid templates. |
 | `radius.test.ts` | 6 | PARTIAL | [tests/terminal.rs::shares_session_via_gist_or_radius_and_can_cancel](../tests/terminal.rs) |
 | `remote-catalog-provider.test.ts` | 8 | RUST | [tests/resources.rs::extension_refresh_revalidates_the_public_catalog_without_provider_credentials](../tests/resources.rs) |
 | `resolve-config-value.test.ts` | 7 | PARTIAL | [tests/sessions.rs::session_paths_expand_home_and_resolve_file_urls_before_opening](../tests/sessions.rs) |
 | `resource-loader-theme.test.ts` | 1 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) |
 | `resource-loader.test.ts` | 50 | PARTIAL | [tests/resources.rs::mcp_resource_discovery_pagination_partial_failures_and_read](../tests/resources.rs) |
-| `restore-sandbox-env.test.ts` | 3 | UNRESOLVED | [src/radius_catalog.rs::restore_filters_by_provider_and_preserves_user_definitions](../src/radius_catalog.rs) |
+| `restore-sandbox-env.test.ts` | 3 | UNRESOLVED | [src/radius_catalog.rs::restore_filters_by_provider_and_preserves_user_definitions](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/radius_catalog.rs) |
 | `rpc-client-clear-queue.test.ts` | 1 | RUST | [tests/rpc.rs::rpc_queue_modes_load_from_settings_and_persist_across_session_changes](../tests/rpc.rs) |
 | `rpc-client-clone.test.ts` | 1 | RUST | [tests/rpc.rs::rpc_clone_recovers_surviving_history_when_an_ancestor_is_missing](../tests/rpc.rs) |
 | `rpc-client-process-exit.test.ts` | 1 | RUST | [tests/rpc.rs::rpc_bash_combines_streams_and_records_the_exit_code](../tests/rpc.rs) |
@@ -515,7 +515,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `session-cwd.test.ts` | 3 | PARTIAL | [tests/terminal.rs::shares_session_via_gist_or_radius_and_can_cancel](../tests/terminal.rs) |
 | `session-file-invalid.test.ts` | 1 | RUST | [tests/arguments.rs::session_and_export_errors_match_the_reference_messages](../tests/arguments.rs) + [tests/sessions.rs::session_paths_expand_home_and_resolve_file_urls_before_opening](../tests/sessions.rs) |
 | `session-id-readonly.test.ts` | 6 | RUST | [tests/sessions.rs::refuses_invalid_session_id_before_contacting_provider](../tests/sessions.rs) |
-| `session-info-modified-timestamp.test.ts` | 1 | RUST | [src/session.rs::blank_session_info_clears_the_previous_title](../src/session.rs) |
+| `session-info-modified-timestamp.test.ts` | 1 | RUST | [src/session.rs::blank_session_info_clears_the_previous_title](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/session.rs) |
 | `session-manager/build-context.test.ts` | 16 | RUST | [tests/rpc.rs::exporting_active_rpc_session_includes_live_agent_context](../tests/rpc.rs) |
 | `session-manager/custom-session-id.test.ts` | 12 | RUST | [tests/sessions.rs::refuses_invalid_session_id_before_contacting_provider](../tests/sessions.rs) |
 | `session-manager/file-operations.test.ts` | 30 | RUST | [tests/sessions.rs::session_paths_expand_home_and_resolve_file_urls_before_opening](../tests/sessions.rs) |
@@ -619,7 +619,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `suite/regressions/8237-node-sea-extension-loading.test.ts` | 1 | RUST | [tests/events.rs::extension_flags_apply_after_loading_and_appear_in_help](../tests/events.rs) |
 | `suite/regressions/8261-subagent-project-trust.test.ts` | 2 | RUST | [tests/resources.rs::trust_handlers_run_before_project_factories_and_retain_state](../tests/resources.rs) |
 | `suite/regressions/8328-zero-usage-auto-compaction.test.ts` | 2 | RUST | [tests/rpc.rs::split_turn_compaction_keeps_call_results_with_the_call_and_combines_summary_usage](../tests/rpc.rs) + DIFF: [between-turn-compaction.py](../tests/reference/between-turn-compaction.py), [post-error-compaction.py](../tests/reference/post-error-compaction.py), [preprompt-compaction-followup.py](../tests/reference/preprompt-compaction-followup.py) |
-| `suite/regressions/8337-utf8-bom-parsing.test.ts` | 1 | RUST | [src/shell.rs::shell_output_strips_split_initial_bom_and_only_tools_flush_incomplete_utf8](../src/shell.rs) |
+| `suite/regressions/8337-utf8-bom-parsing.test.ts` | 1 | RUST | [src/shell.rs::shell_output_strips_split_initial_bom_and_only_tools_flush_incomplete_utf8](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/shell.rs) |
 | `suite/regressions/8423-extension-factory-failure.test.ts` | 2 | RUST | [tests/terminal.rs::extension_custom_editor_factory_preserves_draft_and_native_keybindings](../tests/terminal.rs) |
 | `suite/regressions/8537-custom-message-tool-result-ordering.test.ts` | 3 | RUST | [tests/rpc.rs::rpc_html_export_preserves_custom_tool_renderers](../tests/rpc.rs) |
 | `suite/regressions/8611-thinking-toggle-pending-bash-output.test.ts` | 1 | RUST | [tests/rpc.rs::rpc_bash_spills_large_raw_output_even_when_sanitized_output_fits](../tests/rpc.rs) |
@@ -653,9 +653,9 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `themed-text.test.ts` | 1 | PARTIAL | [tests/rpc.rs::rpc_bash_strips_terminal_character_set_escapes_without_eating_text](../tests/rpc.rs) |
 | `thinking-selector.test.ts` | 2 | UNRESOLVED | [tests/rpc.rs::thinking_notification_from_prompt_hook_does_not_block_the_request](../tests/rpc.rs) |
 | `tool-execution-component.test.ts` | 24 | PARTIAL | [tests/terminal.rs::renders_streaming_and_saved_tool_and_assistant_messages](../tests/terminal.rs) |
-| `tool-renderer-examples.test.ts` | 1 | RUST | [src/interactive/transcript.rs::fullscreen_replaces_tool_renderer_rows_as_progress_arrives](../src/interactive/transcript.rs) |
-| `tool-result-images.test.ts` | 7 | RUST | [src/provider.rs::copilot_marks_tool_followups_and_images_and_keeps_overrides](../src/provider.rs) |
-| `tool-search.test.ts` | 9 | RUST | [src/responses.rs::deferred_tool_search_replays_at_the_position_it_was_discovered](../src/responses.rs) |
+| `tool-renderer-examples.test.ts` | 1 | RUST | [src/interactive/transcript.rs::fullscreen_replaces_tool_renderer_rows_as_progress_arrives](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/interactive/transcript.rs) |
+| `tool-result-images.test.ts` | 7 | RUST | [src/provider.rs::copilot_marks_tool_followups_and_images_and_keeps_overrides](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/provider.rs) |
+| `tool-search.test.ts` | 9 | RUST | [src/responses.rs::deferred_tool_search_replays_at_the_position_it_was_discovered](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs) |
 | `tool-system-prompt-contributions.test.ts` | 0 | RUST | [tests/rpc.rs::context_with_system_can_remove_the_prompt_and_tools_for_one_request](../tests/rpc.rs) |
 | `tools-manager.test.ts` | 8 | PARTIAL | [tests/terminal.rs::mcp_manager_enables_servers_and_saves_tool_exposure](../tests/terminal.rs) |
 | `tools.test.ts` | 83 | PARTIAL | [tests/terminal.rs::concurrent_extension_tools_render_updates_in_fullscreen](../tests/terminal.rs) |
@@ -685,7 +685,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 
 | Upstream file | Cases | Status | Rust / differential evidence |
 | --- | ---: | --- | --- |
-| `abort.test.ts` | 39 | PARTIAL | [tests/terminal.rs::extension_dialogs_accept_keys_timeout_and_abort](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `abort.test.ts` | 39 | PARTIAL | [tests/terminal.rs::extension_dialogs_accept_keys_timeout_and_abort](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `anthropic-adaptive-thinking-models.test.ts` | 2 | RUST | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `anthropic-auth-token.test.ts` | 10 | PARTIAL | [tests/terminal.rs::chatgpt_sign_in_uses_the_issued_client_and_direct_responses_token](../tests/terminal.rs) |
 | `anthropic-cache-write-1h-cost.test.ts` | 3 | RUST | [tests/events.rs::anthropic_usage_deltas_preserve_unreported_cache_and_reasoning_counts](../tests/events.rs) |
@@ -705,13 +705,13 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `anthropic-thinking-binding-e2e.test.ts` | 1 | RUST | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `anthropic-thinking-disable.test.ts` | 8 | RUST | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `anthropic-tool-name-normalization.test.ts` | 4 | TS-ONLY / N-A | Deliberate difference: the renaming applies only to subscription tokens, which Typo refuses. |
-| `assistant-message-frame.test.ts` | 20 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `assistant-message-frame.test.ts` | 20 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `azure-openai-base-url.test.ts` | 17 | PARTIAL | [Azure base URL, API version, deployment and cache-key wire checks](../tests/reference/direct-provider-loopback.py). |
-| `azure-openai-responses-reasoning-replay.test.ts` | 2 | RUST | [src/responses.rs::azure_final_response_backfills_encrypted_reasoning_for_replay](../src/responses.rs) |
+| `azure-openai-responses-reasoning-replay.test.ts` | 2 | RUST | [src/responses.rs::azure_final_response_backfills_encrypted_reasoning_for_replay](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs) |
 | `azure-openai-tool-choice.test.ts` | 2 | RUST | [tests/events.rs::openai_direct_tool_choice_preserves_tool_definitions](../tests/events.rs) + DIFF: [provider-tool-sampling.py](../tests/reference/provider-tool-sampling.py) |
 | `azure-utils.ts` (non-test) | — | TS-ONLY / N-A | Shared TS helper, not a suite. |
 | `baseten-models.test.ts` | 5 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
-| `bedrock-cache-write-1h-cost.test.ts` | 1 | RUST | [src/image_generation.rs::image_cost_counts_cache_writes_once_and_prices_each_category](../src/image_generation.rs) |
+| `bedrock-cache-write-1h-cost.test.ts` | 1 | RUST | [src/image_generation.rs::image_cost_counts_cache_writes_once_and_prices_each_category](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/image_generation.rs) |
 | `bedrock-convert-messages.test.ts` | 12 | PARTIAL | [tests/terminal.rs::renders_streaming_and_saved_tool_and_assistant_messages](../tests/terminal.rs) |
 | `bedrock-credentials.test.ts` | 3 | RUST | [tests/events.rs::bedrock_keeps_signed_and_bearer_credentials_off_curl_argv](../tests/events.rs) |
 | `bedrock-custom-headers.test.ts` | 6 | RUST | [tests/events.rs::custom_pi_messages_endpoint_reports_http_diagnostic_and_keeps_credentials_in_headers](../tests/events.rs) |
@@ -723,25 +723,25 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `bedrock-response-headers.test.ts` | 1 | PARTIAL | [tests/sessions.rs::failed_virtual_model_response_does_not_replace_the_saved_physical_selection](../tests/sessions.rs) |
 | `bedrock-thinking-payload.test.ts` | 13 | PARTIAL | [tests/rpc.rs::thinking_notification_from_prompt_hook_does_not_block_the_request](../tests/rpc.rs) |
 | `bedrock-utils.ts` (non-test) | — | TS-ONLY / N-A | Shared TS helper, not a suite. |
-| `cache-retention.test.ts` | 11 | PARTIAL | [tests/rpc.rs::switching_models_invalidates_a_pending_cache_refresh](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `cache-retention.test.ts` | 11 | PARTIAL | [tests/rpc.rs::switching_models_invalidates_a_pending_cache_refresh](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `classifier-models.test.ts` | 4 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `cloudflare-ai-binding.test.ts` | 3 | PARTIAL | [tests/events.rs::cloudflare_routes_merge_credential_fields_and_send_the_provider_auth_header](../tests/events.rs) |
 | `cloudflare-stream.test.ts` | 2 | PARTIAL | [tests/rpc.rs::follows_queued_input_after_stream_finishes](../tests/rpc.rs) |
 | `cloudflare-utils.ts` (non-test) | — | TS-ONLY / N-A | Shared TS helper, not a suite. |
 | `cloudflare-workers-ai-system-one.test.ts` | 4 | RUST | [tests/rpc.rs::context_with_system_can_remove_the_prompt_and_tools_for_one_request](../tests/rpc.rs) |
 | `codex-websocket-cached-probe.ts` (non-test) | — | TS-ONLY / N-A | Standalone probe script, not a suite. |
-| `compat-env.test.ts` | 1 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `compat-env.test.ts` | 1 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `constrained-sampling.test.ts` | 7 | RUST | [tests/events.rs::mistral_direct_tool_schemas_honor_explicit_constrained_sampling](../tests/events.rs) + DIFF: [provider-tool-sampling.py](../tests/reference/provider-tool-sampling.py) |
-| `context-estimate.test.ts` | 2 | PARTIAL | [tests/sessions.rs::compaction_uses_summary_kept_messages_and_latest_context_edits](../tests/sessions.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `context-estimate.test.ts` | 2 | PARTIAL | [tests/sessions.rs::compaction_uses_summary_kept_messages_and_latest_context_edits](../tests/sessions.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `context-overflow.test.ts` | 32 | RUST | [tests/rpc.rs::context_overflow_recovers_a_single_oversized_turn_and_retries_only_once](../tests/rpc.rs) |
 | `cross-provider-handoff.test.ts` | 0 | RUST | [tests/sessions.rs::resuming_cross_provider_calls_pairs_results_and_repairs_an_interrupted_turn](../tests/sessions.rs) |
 | `data/red-circle.png` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
 | `empty.test.ts` | 104 | DIFF | All 104 literal cases and 16 conditional cases pass in the original Vitest suite and through both public SDKs. The loopback compares returned messages, wire histories, and local transport rejection. [Paired results](../tests/reference/upstream-suites/Sf64ca592bf.json) |
-| `env-api-keys.test.ts` | 7 | PARTIAL | [tests/terminal.rs::openrouter_permanent_keys_and_loopback_login](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `env-api-keys.test.ts` | 7 | PARTIAL | [tests/terminal.rs::openrouter_permanent_keys_and_loopback_login](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `error-body.test.ts` | 16 | RUST | [tests/events.rs::chat_completions_reports_http_status_and_gateway_error_body](../tests/events.rs) |
-| `event-stream.test.ts` | 5 | RUST | [src/mcp/http/events.rs::event_stream_tracks_cursor_and_dispatches_final_unterminated_reply](../src/mcp/http/events.rs) |
+| `event-stream.test.ts` | 5 | RUST | [src/mcp/http/events.rs::event_stream_tracks_cursor_and_dispatches_final_unterminated_reply](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/mcp/http/events.rs) |
 | `faux-provider.test.ts` | 23 | PARTIAL | [tests/terminal.rs::transport_setting_reaches_next_and_restarted_provider_requests](../tests/terminal.rs) |
-| `fetch-option.test.ts` | 6 | PARTIAL | [tests/resources.rs::mcp_shell_preserves_command_arguments_and_reports_scope_and_option_errors](../tests/resources.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `fetch-option.test.ts` | 6 | PARTIAL | [tests/resources.rs::mcp_shell_preserves_command_arguments_and_reports_scope_and_option_errors](../tests/resources.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `fireworks-model-generation.test.ts` | 4 | PARTIAL | [tests/terminal.rs::kimi_oauth_device_refresh_and_model_bearer_header_on_a_pseudoterminal](../tests/terminal.rs) |
 | `fireworks-models.test.ts` | 16 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `generate-models-strict.test.ts` | 1 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
@@ -753,21 +753,21 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `google-shared-image-tool-result-routing.test.ts` | 2 | RUST | [tests/events.rs::google_tool_modes_respect_explicit_choice_and_strict_schema](../tests/events.rs) |
 | `google-shared-retry.test.ts` | 3 | PARTIAL | [tests/rpc.rs::toggling_auto_retry_during_streaming_persists_for_the_next_process](../tests/rpc.rs) |
 | `google-shared-signed-empty-blocks.test.ts` | 4 | PARTIAL | [tests/sessions.rs::json_mode_keeps_stdout_empty_when_an_attachment_cannot_be_loaded](../tests/sessions.rs) |
-| `google-thinking-disable.test.ts` | 7 | RUST | [src/google.rs::google_model_ids_select_the_replay_and_thinking_formats](../src/google.rs) |
+| `google-thinking-disable.test.ts` | 7 | RUST | [src/google.rs::google_model_ids_select_the_replay_and_thinking_formats](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/google.rs) |
 | `google-thinking-level-map.test.ts` | 5 | RUST | [tests/rpc.rs::extension_command_reads_live_model_and_thinking_level_after_rpc_changes](../tests/rpc.rs) |
-| `google-thinking-signature.test.ts` | 5 | RUST | [src/google.rs::google_model_ids_select_the_replay_and_thinking_formats](../src/google.rs) |
+| `google-thinking-signature.test.ts` | 5 | RUST | [src/google.rs::google_model_ids_select_the_replay_and_thinking_formats](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/google.rs) |
 | `google-vertex-api-key-resolution.test.ts` | 9 | RUST | [tests/rpc.rs::explicit_api_key_only_authenticates_the_selected_provider](../tests/rpc.rs) |
 | `image-model-data.test.ts` | 4 | RUST | [tests/sessions.rs::read_image_survives_resume_and_is_filtered_for_the_current_model](../tests/sessions.rs) |
 | `image-tool-result.test.ts` | 34 | PARTIAL | [tests/terminal.rs::renders_streaming_and_saved_tool_and_assistant_messages](../tests/terminal.rs) |
 | `images-models.test.ts` | 13 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `images.test.ts` | 2 | PARTIAL | [tests/rpc.rs::rpc_prompt_resizes_images_and_queue_commands_forward_original_attachments](../tests/rpc.rs) |
-| `interleaved-thinking.test.ts` | 4 | PARTIAL | [tests/rpc.rs::thinking_notification_from_prompt_hook_does_not_block_the_request](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `interleaved-thinking.test.ts` | 4 | PARTIAL | [tests/rpc.rs::thinking_notification_from_prompt_hook_does_not_block_the_request](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `kimi-coding-oauth.test.ts` | 6 | RUST | [tests/terminal.rs::kimi_oauth_device_refresh_and_model_bearer_header_on_a_pseudoterminal](../tests/terminal.rs) |
-| `lax-message-content.test.ts` | 1 | PARTIAL | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `lax-message-content.test.ts` | 1 | PARTIAL | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `lazy-module-load.test.ts` | 5 | TS-ONLY / N-A | Asserts Node/TypeScript lazy module loading; Rust binary has no JS module graph (extension host loading covered separately in resources.rs). |
 | `llama-cpp-classify.test.ts` | 15 | PARTIAL | [tests/terminal.rs::llama_download_searches_selects_and_cancels_with_isolated_credentials](../tests/terminal.rs) |
-| `max-thinking.test.ts` | 2 | PARTIAL | [tests/rpc.rs::thinking_notification_from_prompt_hook_does_not_block_the_request](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
-| `message-types.test.ts` | 2 | PARTIAL | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `max-thinking.test.ts` | 2 | PARTIAL | [tests/rpc.rs::thinking_notification_from_prompt_hook_does_not_block_the_request](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
+| `message-types.test.ts` | 2 | PARTIAL | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `meta-oauth.test.ts` | 4 | RUST | [tests/terminal.rs::meta_oauth_device_login_key_mint_refresh_and_inference](../tests/terminal.rs) |
 | `mistral-http-transport.test.ts` | 10 | RUST | [tests/events.rs::mistral_http_failure_preserves_status_and_truncates_provider_body](../tests/events.rs) |
 | `mistral-raw-stop-reason.test.ts` | 3 | RUST | [tests/events.rs::mistral_hooks_see_stop_errors_and_reparsed_tool_arguments](../tests/events.rs) |
@@ -778,7 +778,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `model-types.test.ts` | 4 | TS-ONLY / N-A | TypeScript type-level model contract; no runtime CLI surface. |
 | `models-entry.test.ts` | 0 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `models-runtime.test.ts` | 40 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
-| `node-http-proxy.test.ts` | 5 | RUST | [src/codex_responses/socket/proxy.rs::failed_connect_returns_http_status_and_keeps_proxy_credentials_out_of_errors](../src/codex_responses/socket/proxy.rs) |
+| `node-http-proxy.test.ts` | 5 | RUST | [src/codex_responses/socket/proxy.rs::failed_connect_returns_http_status_and_keeps_proxy_credentials_out_of_errors](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/codex_responses/socket/proxy.rs) |
 | `oauth-auth.test.ts` | 13 | PARTIAL | [SDK provider callbacks](../tests/reference/package-sdk-provider-callbacks.py) compares ten literal cases, including OpenRouter object identity, token conversion and stored credential resolution. |
 | `oauth-callback-server.test.ts` | 12 | PARTIAL | [tests/terminal.rs::xai_oauth_device_flow_refresh_and_inference](../tests/terminal.rs) |
 | `oauth-device-code.test.ts` | 5 | RUST | [tests/terminal.rs::xai_oauth_device_flow_refresh_and_inference](../tests/terminal.rs) |
@@ -800,7 +800,7 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `openai-completions-tool-choice.test.ts` | 49 | RUST | [tests/events.rs::openai_direct_tool_choice_preserves_tool_definitions](../tests/events.rs) + DIFF: [provider-tool-sampling.py](../tests/reference/provider-tool-sampling.py) |
 | `openai-completions-tool-result-images.test.ts` | 3 | RUST | [tests/events.rs::openai_direct_tool_choice_preserves_tool_definitions](../tests/events.rs) |
 | `openai-completions-vllm-priority.test.ts` | 2 | RUST | [tests/events.rs::chat_completions_sends_configured_vllm_priority](../tests/events.rs) |
-| `openai-responses-cache-affinity-e2e.test.ts` | 1 | RUST | [src/catalog/remote_http.rs::remote_responses_filter_types_and_preserve_the_cache_on_revalidation](../src/catalog/remote_http.rs) |
+| `openai-responses-cache-affinity-e2e.test.ts` | 1 | RUST | [src/catalog/remote_http.rs::remote_responses_filter_types_and_preserve_the_cache_on_revalidation](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/catalog/remote_http.rs) |
 | `openai-responses-chatgpt-sign-in.test.ts` | 2 | RUST | [tests/terminal.rs::chatgpt_sign_in_uses_the_issued_client_and_direct_responses_token](../tests/terminal.rs) |
 | `openai-responses-compat.test.ts` | 15 | PARTIAL | [tests/terminal.rs::chatgpt_sign_in_uses_the_issued_client_and_direct_responses_token](../tests/terminal.rs) |
 | `openai-responses-empty-tool-result.test.ts` | 1 | RUST | [tests/resources.rs::mcp_validates_handshake_and_paginated_tool_responses](../tests/resources.rs) |
@@ -818,8 +818,8 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `openrouter-images.test.ts` | 3 | PARTIAL | [tests/terminal.rs::openrouter_permanent_keys_and_loopback_login](../tests/terminal.rs) |
 | `openrouter-oauth.test.ts` | 13 | PARTIAL | [tests/terminal.rs::xai_oauth_device_flow_refresh_and_inference](../tests/terminal.rs) |
 | `openrouter-reasoning-options.test.ts` | 7 | PARTIAL | [tests/terminal.rs::openrouter_permanent_keys_and_loopback_login](../tests/terminal.rs) |
-| `overflow.test.ts` | 20 | RUST | All 20 original Vitest cases and their corresponding native [detector assertions](../src/compaction.rs) pass in the [paired suite](../tests/reference/upstream-suites/S272681e521.json). |
-| `pi-messages.test.ts` | 9 | PARTIAL | [tests/terminal.rs::renders_streaming_and_saved_tool_and_assistant_messages](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `overflow.test.ts` | 20 | RUST | All 20 original Vitest cases and their corresponding native [detector assertions](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/compaction.rs) pass in the [paired suite](../tests/reference/upstream-suites/S272681e521.json). |
+| `pi-messages.test.ts` | 9 | PARTIAL | [tests/terminal.rs::renders_streaming_and_saved_tool_and_assistant_messages](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `pre-generation-error.test.ts` | 1 | RUST | [tests/rpc.rs::preflight_failure_returns_a_prompt_error_without_starting_generation](../tests/rpc.rs) |
 | `provider-error-body-passthrough.test.ts` | 1 | RUST | [tests/rpc.rs::assistant_start_follows_provider_acceptance_or_final_error](../tests/rpc.rs) |
 | `provider-error-body-regression.test.ts` | 5 | RUST | [tests/rpc.rs::assistant_start_follows_provider_acceptance_or_final_error](../tests/rpc.rs) |
@@ -828,16 +828,16 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `qwen-token-plan-models.test.ts` | 2 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `radius-oauth.test.ts` | 4 | RUST | [tests/terminal.rs::radius_oauth_account_login_and_refresh_on_a_pseudoterminal](../tests/terminal.rs) + DIFF: [credential-lifecycle.py](../tests/reference/credential-lifecycle.py) |
 | `radius-provider.test.ts` | 4 | PARTIAL | [tests/terminal.rs::transport_setting_reaches_next_and_restarted_provider_requests](../tests/terminal.rs) |
-| `reasoning-options.test.ts` | 3 | PARTIAL | [tests/sessions.rs::structured_reasoning_survives_resume_and_is_removed_from_cross_model_requests](../tests/sessions.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
-| `responseid.test.ts` | 6 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
-| `retry.test.ts` | 19 | PARTIAL | [tests/rpc.rs::toggling_auto_retry_during_streaming_persists_for_the_next_process](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
-| `sampling-options.test.ts` | 5 | PARTIAL | [tests/mcp_login.rs::login_validates_options_and_reports_configuration_before_timeout_errors](../tests/mcp_login.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `reasoning-options.test.ts` | 3 | PARTIAL | [tests/sessions.rs::structured_reasoning_survives_resume_and_is_removed_from_cross_model_requests](../tests/sessions.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
+| `responseid.test.ts` | 6 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
+| `retry.test.ts` | 19 | PARTIAL | [tests/rpc.rs::toggling_auto_retry_during_streaming_persists_for_the_next_process](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
+| `sampling-options.test.ts` | 5 | PARTIAL | [tests/mcp_login.rs::login_validates_options_and_reports_configuration_before_timeout_errors](../tests/mcp_login.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `scratch.ts` (non-test) | — | TS-ONLY / N-A | Not a test (scratch file) — excluded from test count in this inventory's file list. |
 | `stream.test.ts` | 189 | PARTIAL | 170 literal cases pass on both SDKs with local provider fixtures. The [paired replay](../tests/reference/upstream-suites/S3a041b9ce4.json) also verifies 37 conditional registrations. Live providers, image interpretation, local Ollama and the upstream Bedrock effort assertion remain separate. |
 | `supports-xhigh.test.ts` | 24 | DIFF | All 42 registrations pass their pinned assertions against native catalog functions and an extension using the shipped compatibility SDK. Includes 24 literal titles and 18 parameterized rows. [Suite results](../tests/reference/upstream-suites/S0ba32c908d.json) |
-| `system-message-replay.test.ts` | 9 | PARTIAL | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
-| `telemetry-options.test.ts` | 3 | PARTIAL | [tests/mcp_login.rs::login_validates_options_and_reports_configuration_before_timeout_errors](../tests/mcp_login.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
-| `text.test.ts` | 4 | PARTIAL | [tests/rpc.rs::rpc_bash_strips_terminal_character_set_escapes_without_eating_text](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `system-message-replay.test.ts` | 9 | PARTIAL | [tests/terminal.rs::fork_selects_a_message_and_opens_an_editable_draft](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
+| `telemetry-options.test.ts` | 3 | PARTIAL | [tests/mcp_login.rs::login_validates_options_and_reports_configuration_before_timeout_errors](../tests/mcp_login.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
+| `text.test.ts` | 4 | PARTIAL | [tests/rpc.rs::rpc_bash_strips_terminal_character_set_escapes_without_eating_text](../tests/rpc.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `together-models.test.ts` | 3 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `tokens.test.ts` | 27 | PARTIAL | Paired loopback streams verify the abort and token assertions for 23 literal titles and four generated cases. Four Xiaomi registrations are skipped upstream. The copied OpenAI model uses its caller-supplied Chat Completions API in both binaries. [Suite results](../tests/reference/upstream-suites/Sb2a177f88c.json) |
 | `tool-call-id-normalization.test.ts` | 0 | RUST | [tests/events.rs::responses_stream_replays_reasoning_and_pairs_tool_outputs_with_call_ids](../tests/events.rs) |
@@ -847,15 +847,15 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `transform-messages-copilot-openai-to-anthropic.test.ts` | 4 | RUST | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `typesafe-system-one.test.ts` | 9 | TS-ONLY / N-A | TypeScript type-safety of System One client API; observable classify behavior mapped under classifier rows. |
 | `unicode-surrogate.test.ts` | 78 | DIFF | All 78 literal cases and 12 conditional cases run through the original Vitest suite and both public SDKs. Both transports receive matching tool-result histories, including emoji, multilingual text and lone surrogates. [Paired results](../tests/reference/upstream-suites/Sc9e29edba6.json) |
-| `uuid.test.ts` | 2 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
-| `validation.test.ts` | 9 | PARTIAL | [tests/arguments.rs::preserves_empty_values_for_main_validation_36](../tests/arguments.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `uuid.test.ts` | 2 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
+| `validation.test.ts` | 9 | PARTIAL | [tests/arguments.rs::preserves_empty_values_for_main_validation_36](../tests/arguments.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `xai-oauth.test.ts` | 9 | RUST | [tests/terminal.rs::xai_oauth_device_flow_refresh_and_inference](../tests/terminal.rs) |
 | `xai-responses.test.ts` | 11 | PARTIAL | [tests/terminal.rs::xai_oauth_device_flow_refresh_and_inference](../tests/terminal.rs) |
-| `xhigh.test.ts` | 3 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `xhigh.test.ts` | 3 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 | `xiaomi-models.test.ts` | 0 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
 | `xiaomi-token-plan-ams-anthropic-empty-signature-smoke.test.ts` | 1 | PARTIAL | [tests/terminal.rs::chatgpt_sign_in_uses_the_issued_client_and_direct_responses_token](../tests/terminal.rs) |
 | `zai-coding-plan-models.test.ts` | 3 | PARTIAL | [tests/terminal.rs::startup_lists_the_loaded_resources_and_scoped_models](../tests/terminal.rs) |
-| `zen.test.ts` | 1 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
+| `zen.test.ts` | 1 | PARTIAL | Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/responses.rs), [src/anthropic.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/anthropic.rs); no 1:1 case mapping asserted |
 
 ### `packages/tui/test`
 
@@ -866,44 +866,44 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `autocomplete.test.ts` | 40 | DIFF | All 40 original assertions run against Pi’s provider and the Rust editor menu, including suggestions, quoting and insertion into the draft. [Comparison](../tests/reference/editor-autocomplete-suite.py) |
 | `bug-regression-isimageline-startswith-bug.test.ts` | 13 | PARTIAL | [tests/terminal.rs::bug_reports_export_consented_session_and_upload_metadata_without_transcript](../tests/terminal.rs) |
 | `chat-simple.ts` (non-test) | — | TS-ONLY / N-A | TUI manual demo script, not a suite. |
-| `colors.test.ts` | 4 | PARTIAL | [tests/sessions.rs::html_exports_resolve_named_custom_theme_files_and_nested_colors](../tests/sessions.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `colors.test.ts` | 4 | PARTIAL | [tests/sessions.rs::html_exports_resolve_named_custom_theme_files_and_nested_colors](../tests/sessions.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `editor-history-keybindings.test.ts` | 1 | RUST | [tests/terminal.rs::extension_custom_editor_factory_preserves_draft_and_native_keybindings](../tests/terminal.rs) |
 | `editor.test.ts` | 195 | PARTIAL | [tests/terminal.rs::shell_hooks_render_and_persist_in_both_editor_modes](../tests/terminal.rs) |
 | `fixtures/clipboard-reader.cjs` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
 | `fixtures/clipboard-worker-test.c` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
 | `fixtures/clipboard-worker-test.cjs` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
 | `fixtures/clipboard-x11-test.c` (non-test) | — | FIXTURE | Fixture/helper for suites in this package; no independent assertion. |
-| `fuzzy.test.ts` | 14 | PARTIAL | [src/edit.rs::fuzzy_edits_preserve_the_correct_original_lines](../src/edit.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `fuzzy.test.ts` | 14 | PARTIAL | [src/edit.rs::fuzzy_edits_preserve_the_correct_original_lines](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/edit.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `image-test.ts` (non-test) | — | TS-ONLY / N-A | Manual terminal image script, not a suite. |
-| `input.test.ts` | 36 | PARTIAL | [tests/terminal.rs::extension_custom_components_render_and_process_terminal_input](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `input.test.ts` | 36 | PARTIAL | [tests/terminal.rs::extension_custom_components_render_and_process_terminal_input](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `key-tester.ts` (non-test) | — | TS-ONLY / N-A | Manual key-inspection script, not a suite. |
 | `keybindings.test.ts` | 7 | PARTIAL | [tests/terminal.rs::extension_custom_editor_factory_preserves_draft_and_native_keybindings](../tests/terminal.rs) |
-| `keys.test.ts` | 60 | PARTIAL | [tests/terminal.rs::openrouter_permanent_keys_and_loopback_login](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `latex.test.ts` | 20 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `layout.test.ts` | 17 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `markdown.test.ts` | 81 | PARTIAL | 80 original assertions pass against the native renderer. The transform-cache case diverges. [Replay and evidence](markdown-parity.md) |
-| `mouse-components.test.ts` | 9 | PARTIAL | [tests/terminal.rs::extension_widgets_follow_the_editor_and_dispose_replaced_components](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `keys.test.ts` | 60 | PARTIAL | [tests/terminal.rs::openrouter_permanent_keys_and_loopback_login](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `latex.test.ts` | 20 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `layout.test.ts` | 17 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `markdown.test.ts` | 81 | PARTIAL | 80 original assertions pass against the native renderer. The transform-cache case diverges. [Replay and evidence](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/markdown-parity.md) |
+| `mouse-components.test.ts` | 9 | PARTIAL | [tests/terminal.rs::extension_widgets_follow_the_editor_and_dispose_replaced_components](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `native-clipboard-linux.test.ts` | 10 | PARTIAL | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) |
 | `native-module-path.test.ts` | 2 | RUST | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) |
-| `native-platform.test.ts` | 4 | PARTIAL | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `native-platform.test.ts` | 4 | PARTIAL | [tests/terminal.rs::native_path_attachments_and_command_arguments_complete_without_extensions](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `overlay-non-capturing.test.ts` | 44 | PARTIAL | [tests/arguments.rs::preserves_custom_session_ids_for_non_persisting_commands_41](../tests/arguments.rs) |
 | `overlay-options.test.ts` | 26 | PARTIAL | Paired terminal checks verified 22 overlay cases. Rust loses styled and OSC 8 base content when a dialog opens. Two tests use the internal stop-then-hide lifecycle. [Suite results](../tests/reference/upstream-suites/S0a457733ca.json) |
 | `overlay-short-content.test.ts` | 1 | PARTIAL | [tests/rpc.rs::extension_user_messages_preserve_source_content_and_streaming_delivery](../tests/rpc.rs) |
 | `regression-overlay-cjk-boundary.test.ts` | 4 | PARTIAL | [tests/sessions.rs::migrates_legacy_session_and_preserves_compaction_boundary](../tests/sessions.rs) |
-| `regression-regional-indicator-width.test.ts` | 5 | PARTIAL | [tests/terminal.rs::working_indicator_updates_in_both_modes_and_yields_to_streams_and_dialogs](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `regression-sigwinch-kill-eacces.test.ts` | 3 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `regression-slice-by-column-ansi-order.test.ts` | 2 | PARTIAL | [tests/sessions.rs::resumes_by_exact_id_prefix_and_recency](../tests/sessions.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `regression-regional-indicator-width.test.ts` | 5 | PARTIAL | [tests/terminal.rs::working_indicator_updates_in_both_modes_and_yields_to_streams_and_dialogs](../tests/terminal.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `regression-sigwinch-kill-eacces.test.ts` | 3 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `regression-slice-by-column-ansi-order.test.ts` | 2 | PARTIAL | [tests/sessions.rs::resumes_by_exact_id_prefix_and_recency](../tests/sessions.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `render-churn-bench.ts` (non-test) | — | TS-ONLY / N-A | Performance benchmark script, not a correctness suite. |
 | `select-list.test.ts` | 5 | PARTIAL | [tests/sessions.rs::list_models_matches_reordered_tokens_and_swapped_numeric_suffixes](../tests/sessions.rs) |
 | `settings-list.test.ts` | 2 | PARTIAL | [tests/sessions.rs::list_models_matches_reordered_tokens_and_swapped_numeric_suffixes](../tests/sessions.rs) |
 | `stdin-buffer.test.ts` | 59 | DIFF | Replayed all 59 original input sequences and timer operations through the production Rust stdin buffer. The paired terminal check also exercises split paste, split UTF-8, extension listener order, resize, typeahead and EOF. [Suite results](../tests/reference/upstream-suites/S5031f6ece9.json) |
-| `tab-width.test.ts` | 4 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `tab-width.test.ts` | 4 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `terminal-colors.test.ts` | 5 | PARTIAL | [tests/terminal.rs::terminal_modes_editing_and_exit_output](../tests/terminal.rs) |
 | `terminal-image.test.ts` | 73 | PARTIAL | [tests/terminal.rs::terminal_modes_editing_and_exit_output](../tests/terminal.rs) |
 | `terminal.test.ts` | 22 | PARTIAL | [tests/terminal.rs::terminal_modes_editing_and_exit_output](../tests/terminal.rs) |
 | `test-themes.ts` (non-test) | — | TS-ONLY / N-A | Shared theme fixtures, not a suite. |
-| `truncate-to-width.test.ts` | 16 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `truncated-text.test.ts` | 9 | PARTIAL | [tests/rpc.rs::truncated_output_retries_after_compaction_and_returns_the_completed_reply](../tests/rpc.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `truncate-to-width.test.ts` | 16 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `truncated-text.test.ts` | 9 | PARTIAL | [tests/rpc.rs::truncated_output_retries_after_compaction_and_returns_the_completed_reply](../tests/rpc.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
 | `tui-alt-screen.test.ts` | 64 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) |
 | `tui-cell-size-input.test.ts` | 2 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) |
 | `tui-overlay-style-leak.test.ts` | 2 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) |
@@ -911,9 +911,9 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `tui-shrink.test.ts` | 1 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) |
 | `viewport-overwrite-repro.ts` (non-test) | — | TS-ONLY / N-A | Manual repro script, not a suite. |
 | `virtual-terminal.ts` (non-test) | — | TS-ONLY / N-A | Shared virtual-terminal harness used by TUI suites, not a suite itself. |
-| `visible-width.test.ts` | 4 | PARTIAL | [tests/rpc.rs::rpc_bash_is_visible_while_agent_settled_extension_waits](../tests/rpc.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `wheel-scroll.test.ts` | 6 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](../src/editor.rs), [src/editor_layout.rs](../src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
-| `word-navigation.test.ts` | 19 | RUST | [src/editor.rs::word_navigation_stops_at_punctuation_and_skips_whitespace](../src/editor.rs) |
+| `visible-width.test.ts` | 4 | PARTIAL | [tests/rpc.rs::rpc_bash_is_visible_while_agent_settled_extension_waits](../tests/rpc.rs) + TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `wheel-scroll.test.ts` | 6 | PARTIAL | TUI exercised via PTY/editor Rust suites: [tests/terminal.rs](../tests/terminal.rs), [src/editor.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs), [src/editor_layout.rs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor_layout.rs); upstream TUI suite also run as oracle (see Representative runs) |
+| `word-navigation.test.ts` | 19 | RUST | [src/editor.rs::word_navigation_stops_at_punctuation_and_skips_whitespace](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/editor.rs) |
 | `wrap-ansi.test.ts` | 19 | DIFF | Original Node assertions cover styled line breaks, background and underline state, CJK text, and OSC 8 hyperlinks through the native renderer. [Suite comparison](../tests/reference/upstream-suites/S4d6e055d89.json) |
 
 ## Re-running this inventory

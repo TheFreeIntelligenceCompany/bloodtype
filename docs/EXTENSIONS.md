@@ -207,7 +207,7 @@ A tool whose `description` is not a string, or whose `parameters` cannot be turn
 | `tool_execution_end` | a call ends | `toolName`, `toolCallId`, `result`, `isError` | none |
 | `user_bash` | the user runs a `!` command | `command`, `cwd`, `excludeFromContext` | `{result: {output, exitCode, cancelled, truncated}}` or `{operations: {exec}}` to run it yourself |
 
-The first handler that blocks a `tool_call` ends it. If a `tool_call` handler throws, the call fails. A command that runs in a shell can arrive as `bash`, `powershell` or `background_shell`.
+The first handler that blocks a `tool_call` ends it. If a `tool_call` handler throws, the call fails. A command that runs in a shell can arrive as `bash` or `background_shell`.
 
 A `tool_result` change that cannot be turned into JSON is ignored and reported, and the tool's own result stands.
 
@@ -500,7 +500,7 @@ Typo writes the session file once the model has replied. Notes saved in a sessio
 - **An extension runs with your rights.** It can read and write any file you can, including Typo's `auth.json` and `secrets.json`, start programs and use the network. It sees Typo's environment variables, and through `ctx.modelRegistry` your provider keys. Permission modes and the credential file guard apply to the agent's tool calls, not to your extension's own code, including `pi.exec`. Read an extension before you load it, and install packages only from sources you trust.
 - **Project extensions load only in trusted folders.** Do not use `-a` on a repository you have not read.
 - **Secrets:** do not write a token into the file. Read it from `process.env` and start Typo with `typo secret run NAME -- typo`, or run the one program that needs it with `pi.exec("typo", ["secret", "run", "NAME", "--", "program"])`.
-- **Which sessions load extensions:** interactive, `-p`, `--mode json` and `--mode rpc` sessions do, unless `-ne` is given. The Rust SDK leaves them off unless you call `.extensions(true)`.
+- **Which sessions load extensions:** interactive, `-p`, `--mode json` and `--mode rpc` sessions do, unless `-ne` is given. The [Blood SDK](RPC_AND_EMBEDDING.md#mode-0-in-process-blood-sdk) leaves them off unless you call `.extensions(true)`.
 - **Subagents do not.** Typo starts them with extensions off, so they have no extension tools and your `tool_call` handlers do not see their calls. To restrict subagents, use [permissions](CONFIGURATION.md#tool-permissions--system-1-auto-approve-permissionsjson) or hooks.
 
 ## Finding faults
@@ -545,7 +545,7 @@ typo remove ./my-extensions
 
 ## Differences from Pi
 
-- The `pi` API, event names and payloads are kept compatible with Pi 1.0.0. The tested areas and the known gaps are in [the API comparison](extension-api-surface.md). The main gap: the `setup` callback of `newSession` gets a read-only session manager.
+- The `pi` API, event names and payloads are kept compatible with Pi 1.0.0. The main known gap: the `setup` callback of `newSession` gets a read-only session manager.
 - Extensions run in a separate Node.js process that Typo starts, so you need Node.js installed.
 - Built-in tools in `ctx.tools` have no `execute`; call them with `ctx.executeTool`.
 - Typo's own folder is `~/.typo/agent`. Project files stay in `.pi/`.

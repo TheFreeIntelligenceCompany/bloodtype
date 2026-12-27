@@ -4,6 +4,24 @@ Typo is a standalone coding-agent CLI and RPC harness written in Blood, original
 
 ## 1. Install or Build
 
+### Download
+
+Needs **`curl`** on `PATH`. For a Mac with Apple silicon (macOS 15 or newer):
+
+```sh
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-aarch64-apple-darwin.tar.gz | tar xz
+./typo-0.1.51-aarch64-apple-darwin/bin/typo
+```
+
+For Linux on x86-64 (glibc 2.35 or newer, such as Ubuntu 22.04, and a processor with AVX2):
+
+```sh
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-x86_64-unknown-linux-gnu.tar.gz | tar xz
+./typo-0.1.51-x86_64-unknown-linux-gnu/bin/typo
+```
+
+### Build from Source
+
 Requires [Blood](https://blood-lang.org/) 0.0.24, **`curl`** on `PATH`, and about 34 GB of free memory for the compiler.
 
 ```sh
@@ -11,7 +29,7 @@ blood pkg fetch
 blood build --release
 ```
 
-The program is `./typo`. Copy it to a folder on your `PATH`. The `find` tool needs a recent `fd`: Ubuntu 22.04 ships 8.3, which is too old, so install a newer release or remove the distro package and let Typo download one.
+The built program is `./typo`; the downloaded one is `bin/typo` in the unpacked folder. Copy it to a folder on your `PATH`. The `find` tool needs a recent `fd`: Ubuntu 22.04 ships 8.3, which is too old, so install a newer release or remove the distro package and let Typo download one.
 
 Verify the install:
 
@@ -145,7 +163,7 @@ Runs one or more prompts to completion, executes tool calls, and prints the fina
 typo -p --no-session "Count the Blood files in src/"
 
 # Attach files directly with @file or pipe stdin
-git diff | typo -p --no-session @Cargo.toml "Review this diff"
+git diff | typo -p --no-session @package.blood "Review this diff"
 ```
 
 `@file` takes text files and PNG, JPEG, GIF, WebP or BMP images. Any other binary file is refused, as is anything over 64 MiB, and a damaged image is reported instead of attached.
@@ -155,7 +173,7 @@ git diff | typo -p --no-session @Cargo.toml "Review this diff"
 Streams newline-delimited JSON events (`session`, `agent_start`, `turn_start`, `message_start`, `message_update`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`, `turn_end`, `agent_end`, `agent_settled`):
 
 ```sh
-typo --mode json --no-session "Inspect Cargo.toml"
+typo --mode json --no-session "Inspect package.blood"
 ```
 
 ### Duplex RPC Mode (`--mode rpc`)
@@ -182,7 +200,7 @@ Inside Typo, use `/preview` with a project file. Quote names that contain spaces
 
 In fullscreen, drag a model to rotate it. From the keyboard, choose one direction, for example `/preview --left part.obj`. The other directions are `--right`, `--up` and `--down`. Run `/preview --play take.wav` to start or stop playback. Use `/preview --stop` to stop any active audio. Run `/preview --open clip.mp4` to watch the full video in your local player. SSH sessions can show previews but cannot launch a viewer or play sound.
 
-Kitty and iTerm2 can display native images. Other truecolor terminals draw colored half blocks. Plain output includes a text summary. For video details, frames and compressed audio waveforms, put FFmpeg and FFprobe on your `PATH`. Typo decodes PCM and floating-point WAV files itself. See [media settings](CONFIGURATION.md#terminal-media-terminal-images) and [terminal rendering](terminal-image.md#local-media-cards).
+Kitty and iTerm2 can display native images. Other truecolor terminals draw colored half blocks. Plain output includes a text summary. For video details, frames and compressed audio waveforms, put FFmpeg and FFprobe on your `PATH`. Typo decodes PCM and floating-point WAV files itself. See [media settings](CONFIGURATION.md#terminal-media-terminal-images).
 
 In a FreePi chat, ask the agent to preview a file or create media. [FreePi in Typo](FREEPI.md#creating-and-inspecting-media) explains what gets saved, what uses an account and how to resume a video job.
 
@@ -198,7 +216,7 @@ typo -c
 typo -c -p
 
 # Create or resume a named session
-typo --session-id refactor-auth "Inspect src/auth_command.rs"
+typo --session-id refactor-auth "Inspect src/auth_command.blood"
 
 # Fork an existing session into a new branch
 typo --fork refactor-auth "Try an alternative design"
@@ -209,7 +227,7 @@ typo --export path/to/session.jsonl report.html
 
 ## 6. Selecting Built-In Tools
 
-Default tools: `read,bash,edit,write` (`powershell` on Windows).
+Default tools: `read,bash,edit,write`.
 
 ```sh
 # Add filesystem search tools (grep, find, ls)
@@ -282,8 +300,6 @@ You can combine them in `.pi/agents/*.md` personas (`harness: claude`, `harness:
 Spawn claude and codex subagents in parallel to do an adversarial review of src/bus.rs and coordinate their findings over typo_bus.
 ```
 
-See [docs/architecture/multi-harness-bus-bridge.md](architecture/multi-harness-bus-bridge.md) for full setup, examples, and Terms of Service compliance boundaries (including why Google Antigravity `agy acp` is intentionally omitted).
-
 ## 8. Refresh Models, Track Goals/Loops, Classify Data & Set Permissions
 
 - **Refresh entitled models live:** `/model refresh` (or `/model refresh chatgpt` / `typo update --models`) syncs your account's actual model list.
@@ -295,17 +311,13 @@ See [docs/architecture/multi-harness-bus-bridge.md](architecture/multi-harness-b
 
 ## 9. Try the Offline Examples
 
-You can test every major mode immediately without any API key using the bundled mock provider:
+From the source folder, after building, you can run every major mode without an API key against the bundled mock provider:
 
 ```sh
 python3 examples/run_all.py
 ```
 
 See [examples/README.md](../examples/README.md) for details on each example.
-
-## 10. Try Typo on Game Boy Color
-
-On an Apple silicon Mac, open the separately built [Typo Chromatic app](../examples/chromatic/README.md). Press **Start** to sign in with your phone. Press **A** to speak or **B** to type. Review the text and press **A** to read the credit notice. **Start** on **Send once** submits the prompt. Chat and dictation require the Mac app.
 
 ## Secrets
 

@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <a href="https://thefreeintelligencecompany.github.io/typo/">Website</a> ·
-  <a href="https://thefreeintelligencecompany.github.io/typo/docs/">Docs</a>
+  <a href="https://thefreeintelligencecompany.github.io/typo-blood/">Website</a> ·
+  <a href="https://thefreeintelligencecompany.github.io/typo-blood/docs/">Docs</a>
 </p>
 
 # Typo
@@ -32,7 +32,7 @@ People often argue that harness speed doesn't matter because LLM latency dominat
 - **v1 (Now):** A complete, fast, low-memory coding agent in Blood, compatible with Pi 1.0.0 — for macOS and Linux, with ~3 ms startup, full-screen themed TUI (`blood` default + `obsidian`, `ember`, `nord`, `paper`, `freepi`, `freepi-day`, `dark`, `light`, `system`), interactive `/provider` setup for API keys, custom endpoints and models, several keys per provider, plus guided key repair, and an **embeddable in-process Blood SDK** (`typo.sdk.AgentBuilder`, `typo.sdk.AgentSession`, `typo.sdk.CustomTool`).
 - **Next on the Roadmap:**
   - **Native peer-to-peer harness messaging:** Transparent harness-to-harness communication across sandbox infrastructure and separate machines so swarms of Typo instances can coordinate large bodies of work directly.
-  - **Cross-language native bindings:** Thin `napi-rs` (Node/Bun/TS), `PyO3` (Python), and C FFI bindings alongside today's `--mode rpc` process embedding.
+  - **Cross-language native bindings:** Node/Bun/TypeScript, Python and C bindings alongside today's `--mode rpc` process embedding.
   - **Lean sandbox builds & native Blood extensions:** Make the Node.js/JS compatibility layer optional and grow a native Blood tool and extension ecosystem.
 
 ---
@@ -41,25 +41,25 @@ People often argue that harness speed doesn't matter because LLM latency dominat
 
 - **Single native binary:** Written in Blood. 31 MB on disk, 2.9 ms from start to exit for `typo --version`, 4.7 MiB of memory.
 - **Five execution modes + MCP server:** Fullscreen & regular interactive TUI, single-shot `-p` print mode, `--mode json` event stream, `--mode rpc` duplex JSONL server, **`typo acp` / `--mode acp`** (inbound Agent Client Protocol JSON-RPC 2.0 server for Zed/JetBrains/Neovim), and **`typo mcp serve`** (general-purpose inbound stdio MCP server).
-- **Multi-provider out of the box:** **FreePi (`free-pi`, `free-pi-defense`, `free-pi-private`)**, OpenAI Responses & Codex WebSocket, OpenAI-compatible Chat Completions, Anthropic Messages, Google Gemini & Vertex AI, Amazon Bedrock ConverseStream, Azure OpenAI Responses, Mistral, OpenRouter, Cloudflare Workers AI, OpenCode, GitHub Copilot, Kimi, xAI, Meta, and Radius. See [docs/FREEPI.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md) for FreePi API auth, credits, ads, server-backed tools, and slash commands.
-- **[Terminal media](docs/GETTING_STARTED.md#in-terminal-media-preview)** lets you compare images, inspect video frames, play audio with a waveform and rotate OBJ or STL models. Run `typo preview` on a project file or use `/preview` in chat. See the [FreePi feature list and parity checks](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI_PARITY.md).
-- [FreePi guides](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#skill-guides) load on demand with `/skill:<id>` or through the model’s `find_skill` tool. Local skills take priority.
-- [FreePi session review](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#reviewing-past-sessions) runs in the background with `/dream`. You can keep working and review suggested instruction and skill updates before saving them.
-- **Built-in coding tools + MCP + Code Mode:** `read`, `write`, `edit` (jsdiff-aligned), `bash`/`powershell`, `grep`/`find`/`ls`, stdio & Streamable HTTP MCP with OAuth and `tool_search`, plus sandboxed QuickJS WASM Code Mode, whose scripts the agent can save and reuse as tools (`/codemode`).
+- **Multi-provider out of the box:** **FreePi (`free-pi`, `free-pi-defense`, `free-pi-private`)**, OpenAI Responses & Codex WebSocket, OpenAI-compatible Chat Completions, Anthropic Messages, Google Gemini & Vertex AI, Amazon Bedrock ConverseStream, Azure OpenAI Responses, Mistral, OpenRouter, Cloudflare Workers AI, OpenCode, GitHub Copilot, Kimi, xAI, Meta, and Radius. See [docs/FREEPI.md](docs/FREEPI.md) for FreePi API auth, credits, ads, server-backed tools, and slash commands.
+- **[Terminal media](docs/GETTING_STARTED.md#in-terminal-media-preview)** lets you compare images, inspect video frames, play audio with a waveform and rotate OBJ or STL models. Run `typo preview` on a project file or use `/preview` in chat.
+- [FreePi guides](docs/FREEPI.md#skill-guides) load on demand with `/skill:<id>` or through the model’s `find_skill` tool. Local skills take priority.
+- [FreePi session review](docs/FREEPI.md#reviewing-past-sessions) runs in the background with `/dream`. You can keep working and review suggested instruction and skill updates before saving them.
+- **Built-in coding tools + MCP + Code Mode:** `read`, `write`, `edit` (jsdiff-aligned), `bash`, `grep`/`find`/`ls`, stdio & Streamable HTTP MCP with OAuth and `tool_search`, plus sandboxed QuickJS WASM Code Mode, whose scripts the agent can save and reuse as tools (`/codemode`).
 - **Response stats & live account model discovery:** Displays tokens/sec (`tok/s`), elapsed duration, and local finish timestamp under completed responses (`showResponseStats`), and queries authenticated provider endpoints via `/model refresh [provider]` or `typo update --models` so your picker reflects exact account entitlements.
 - **Task tracking, verified goals & in-session loops:** Native `todo` tool & `/todo` checklist persisted in Pi v3 sessions, `/goal [--max N] <objective>` autonomous completion + verification loops, and `/loop` + `cron_create`/`cron_list`/`cron_update`/`cron_delete` interval and 5-field cron scheduling.
 - **One control panel:** `/panel`, `Ctrl+R` or `typo panel` shows what needs you, agents, git changes, scheduled prompts, MCP servers, skills, permissions and usage on one screen, with keys or the mouse, also while Typo is answering.
 - **First-class decision models & 3-layer permissions:** Native `classify` tool and `typo classify` batch JSONL CLI powered by System-1 classifiers (`typesafe/jev-latest`, Cloudflare System One, or local `llama-cpp-classify`), plus `/permissions` (`unrestricted`, `ask`, `auto`, `read-only`; a new install asks once which way to start) combining deterministic rules (`permissions.json`), hard safety floors, and fail-closed System-1 auto-approval.
-- [Idle compaction](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/CONFIGURATION.md#idle-compaction) saves a local work log and reduces large terminal sessions before a known prompt cache expiry. It is on by default and can be disabled in `/settings`.
+- [Idle compaction](docs/CONFIGURATION.md#idle-compaction) saves a local work log and reduces large terminal sessions before a known prompt cache expiry. It is on by default and can be disabled in `/settings`.
 - **Tree-structured JSONL sessions:** Persistent branching, `/fork`, `/clone`, `/tree`, automatic & manual context compaction, and self-contained HTML transcript export.
-- **Optional spending limit:** set **Spending limit per session** in `/settings`, or pass `--spend-limit 5`. Typo pauses and asks when a session has spent that much. There is no limit unless you set one ([details](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/CONFIGURATION.md#spending-limit-sessionspendlimit)).
-- **Minimal Freehand mode (`--freehand` / `/freehand`):** Inspired by Microsoft Research's *Freehand* (`arXiv:2612.02442`) — toggles Typo into a minimal harness with a ~160-word runtime-only prompt, a single shell tool (`bash`/`powershell`), self-managed editable `<session>.freehand.json` context with automatic rollback on API rejection, and a one-line per-turn `[harness]` token/cost meter.
+- **Optional spending limit:** set **Spending limit per session** in `/settings`, or pass `--spend-limit 5`. Typo pauses and asks when a session has spent that much. There is no limit unless you set one ([details](docs/CONFIGURATION.md#spending-limit-sessionspendlimit)).
+- **Minimal Freehand mode (`--freehand` / `/freehand`):** Inspired by Microsoft Research's *Freehand* (`arXiv:2612.02442`) — toggles Typo into a minimal harness with a ~160-word runtime-only prompt, a single shell tool (`bash`), self-managed editable `<session>.freehand.json` context with automatic rollback on API rejection, and a one-line per-turn `[harness]` token/cost meter.
 
 ---
 
 ## Quick Start
 
-Typo supports FreePi and personal accounts in one binary. On first launch, choose **Free models with FreePi** (conversations may be used for training) or **My own account or API key**. Use `/login free-pi` for FreePi or `/provider` for a personal account. Selecting a personal model keeps FreePi hosted tools and background refreshes out of that session, except web search: once you have signed in to Freepi with `/login`, [every model can search the web and look up docs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#web-search-with-any-model). Only the query is sent to Freepi. You can leave **Free Mode at startup** on. Change the default in `/settings` or switch the current session with `/free`. See [provider selection](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/CONFIGURATION.md#free-mode-at-startup).
+Typo supports FreePi and personal accounts in one binary. On first launch, choose **Free models with FreePi** (conversations may be used for training) or **My own account or API key**. Use `/login free-pi` for FreePi or `/provider` for a personal account. Selecting a personal model keeps FreePi hosted tools and background refreshes out of that session, except web search: once you have signed in to Freepi with `/login`, [every model can search the web and look up docs](docs/FREEPI.md#web-search-with-any-model). Only the query is sent to Freepi. You can leave **Free Mode at startup** on. Change the default in `/settings` or switch the current session with `/free`. See [provider selection](docs/CONFIGURATION.md#free-mode-at-startup).
 
 ### Download
 
@@ -93,16 +93,16 @@ Run an interactive terminal session or a single-shot prompt:
 export OPENROUTER_API_KEY="your-key"
 
 # Interactive fullscreen TUI
-./target/release/typo
+./typo
 
 # Single-shot print mode
-./target/release/typo -p --provider openrouter --model openai/gpt-4o-mini "Summarize this repository"
+./typo -p --provider openrouter --model openai/gpt-4o-mini "Summarize this repository"
 
 # Streaming JSONL events
-./target/release/typo --mode json --no-session @README.md "List the main CLI modes"
+./typo --mode json --no-session @README.md "List the main CLI modes"
 
 # Duplex RPC mode (for orchestrators / sandboxes)
-./target/release/typo --mode rpc --subagents --peer-bus
+./typo --mode rpc --subagents --peer-bus
 ```
 
 You can also use `OPENAI_API_KEY` (`--model openai/gpt-5.5`), `ANTHROPIC_API_KEY` (`--model anthropic/claude-opus-4-8`), `GEMINI_API_KEY` (`--model google/gemini-3.1-pro-preview`), `MISTRAL_API_KEY`, or configure any custom OpenAI-compatible endpoint in `~/.typo/agent/models.json`.
@@ -117,7 +117,7 @@ Typo ships with a native subagent runtime (`src/subagent.blood`), a cryptographi
 
 - **Built-in orchestration tools** (enabled by default in interactive TUI; opt-in via `--subagents` / `--peer-bus` in headless `--mode rpc`, `--mode json`, `-p`):
   - `subagent` — spawn focused child agents concurrently in parallel (`parallel_tool_batch`) or asynchronously (`background: true`), with real-time `tool_execution_update` & `subagent_update` streaming.
-  - [Delegate a group](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#subagent-delegation) with up to 100 parallel tasks or eight chained ones. For a larger goal, let a planner divide the work and a reviewer check the results. The parent controls permissions and can cancel the group.
+  - [Delegate a group](docs/FREEPI.md#subagent-delegation) with up to 100 parallel tasks or eight chained ones. For a larger goal, let a planner divide the work and a reviewer check the results. The parent controls permissions and can cancel the group.
   - `send_message` — send authenticated messages to another subagent (`handle` / `id`), `"coordinator"`, `"siblings"`, `"tree"`, `"session:<id>"` (same-folder peer session), or `"workspace"`.
   - `list_peers` — inspect active/completed subagents in the tree plus discovered same-folder peer sessions.
   - `wait_subagent` — await, inspect, or abort background subagents.
@@ -134,7 +134,7 @@ Typo ships with a native subagent runtime (`src/subagent.blood`), a cryptographi
   - `/tasks` (alias `/subagents`): one row per agent in start order (number, short task name, `working` / `finished` / `stopped` / `failed`, current step or first line of the answer, time) and the selected agent's task, your messages (`waiting, read after this step`, `read`, or `not read: …` with why: `stopped first`, `it failed first` or `it finished first`), recent steps and answer. `Enter` shows everything, `M` messages, `X` stops one and `Shift+X` (or `S`) stops all working agents, both after a confirmation; `PgUp`/`PgDn` or the mouse wheel scroll it, `i` shows internals, `F` filters and `Esc` goes back one step. A message to a finished agent continues its conversation. Side by side from 100 columns, stacked below that.
   - A live panel above the prompt with one row per agent (five, then `+N more · /panel`, working ones first), using the same counts as the footer. Press `Esc` twice to stop all agents. Stopping all agents also stops a running workflow. Rows lead with the agent's given name or role. Asking to start agents shows one line per task, and a finished group shows one line per agent. It stays for a few seconds after the last agent ends. Inline agent cards remain in the transcript (`Ctrl+O` expand).
   - `/peers [on|off|ui]` to inspect or toggle same-folder peer session discovery.
-  - `/shells [start <cmd>|stop <id|all>]` — `/shells` opens the panel's Now section: running commands with their output (`X` stops one, after asking), and ended ones below. Output that is not valid UTF-8 is shown with replacement characters. A background command keeps its last 2000 lines and at most 1 MiB, and the last 16 KiB of a longer line; the `background_shell` tool returns at most the last 50 KB. Models can also launch background shell jobs directly via `bash`/`powershell` with `background: true` and optional `label`; running shells surface as `· N background commands still running` in turn summaries and in the footer. When one ends while you are at the prompt, the footer updates and Typo prints its status and last line of output. A subagent cannot leave a background command behind: commands still running when it finishes are ended, and its answer lists them.
+  - `/shells [start <cmd>|stop <id|all>]` — `/shells` opens the panel's Now section: running commands with their output (`X` stops one, after asking), and ended ones below. Output that is not valid UTF-8 is shown with replacement characters. A background command keeps its last 2000 lines and at most 1 MiB, and the last 16 KiB of a longer line; the `background_shell` tool returns at most the last 50 KB. Models can also launch background shell jobs directly via `bash` with `background: true` and optional `label`; running shells surface as `· N background commands still running` in turn summaries and in the footer. When one ends while you are at the prompt, the footer updates and Typo prints its status and last line of output. A subagent cannot leave a background command behind: commands still running when it finishes are ended, and its answer lists them.
 - **Provider Fast & Ultrafast Modes (`/fast`, `--fast`, `--service-tier`)**:
   - **OpenAI & Codex (`openai-responses` / `openai-codex-responses`)**: supports `service_tier` values `fast`, `ultrafast`, `priority`, and `flex`, plus `/fast spark` to quick-switch to `gpt-5.3-codex-spark`.
   - **Anthropic (`anthropic-messages`)**: enables Fast Mode (`"speed": "fast"` + `anthropic-beta: fast-mode-2026-02-01`) when set to `fast`/`priority`/`ultrafast`.
@@ -170,14 +170,10 @@ See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
 |---|---|
 | [Getting Started](docs/GETTING_STARTED.md) | Installing, authenticating providers (`/login` & API keys), interactive shortcuts, slash commands, and sessions |
 | [Extensions](docs/EXTENSIONS.md) | Write your own tools, slash commands and tool-call checks in TypeScript: `typo extension new NAME`, the full API, recipes and troubleshooting |
-| [Configuration Reference](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/CONFIGURATION.md) | `TYPO_AGENT_DIR` (`~/.typo/agent`), `settings.json`, `models.json`, `mcp.json`, `keybindings.json`, project trust, context files, prompts, and skills |
-| [RPC & Embedding Guide](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/RPC_AND_EMBEDDING.md) | Driving Typo programmatically via `--mode rpc` and `--mode json` for automation and cloud sandboxes |
-| [Cloud Testing](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/CLOUD_TESTING.md) | The cloud environment and the scheduled tasks that test each release and fuzz one part a week |
-| [Architecture Overview](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/ARCHITECTURE.md) | Rust module layout, tool scheduler, session tree, provider transports, and the current JS extension boundary |
-| [Runnable Examples](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/examples/README.md) | Self-contained offline & live examples covering print mode, tools, JSON streaming, RPC, sessions, HTML export, MCP, and extensions |
-| [Typo Chromatic](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/examples/chromatic/README.md) | Game Boy Color ROM and Apple silicon Mac app with local dictation, editable prompts and FreePi QR sign-in |
-
-For historical Pi 1.0.0 parity tracking and verification evidence, see [HANDOFF.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/HANDOFF.md), [RELEASE_AUDIT.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/RELEASE_AUDIT.md), and [docs/upstream-case-reconciliation.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/upstream-case-reconciliation.md).
+| [Configuration Reference](docs/CONFIGURATION.md) | `TYPO_AGENT_DIR` (`~/.typo/agent`), `settings.json`, `models.json`, `mcp.json`, `keybindings.json`, project trust, context files, prompts, and skills |
+| [RPC & Embedding Guide](docs/RPC_AND_EMBEDDING.md) | Driving Typo programmatically via `--mode rpc` and `--mode json` for automation and cloud sandboxes |
+| [Architecture Overview](docs/ARCHITECTURE.md) | Module map, how a turn runs, concurrency, networking and TLS, embedded files, and testing |
+| [Runnable Examples](examples/README.md) | Self-contained offline & live examples covering print mode, tools, JSON streaming, RPC, sessions, HTML export, MCP, and extensions |
 
 ---
 
