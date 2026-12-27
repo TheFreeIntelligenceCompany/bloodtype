@@ -1,12 +1,654 @@
 namespace typo.search
 
-pub fn ls(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+const MAX_BYTES: u64 = 50 * 1024
 
-pub fn find(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn wait_for_search(child: typo.world.CellRtChild) -> typo.rt.ExitStatus needs { typo.Sys } fails { typo.Error } {
+    while true {
+        let status = child.with { mut c => try c.try_wait() }
+        match move status {
+            .Ok(.Some(status)) => { return status }
+            .Ok(.None) => {}
+            .Err(e) => fail e.clone()
+        }
+        typo.rt.sleep(typo.rt.millis(5))
+    }
+    fail typo.Error.new("wait ended")
+}
 
-pub fn grep(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, deny: Vec<typo.permissions.PermissionRule>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn search_exit_error(tool: str, status: typo.rt.ExitStatus, stderr: Vec<u8>) -> typo.Error {
+    let message = typo.text.trim(typo.rt.lossy(stderr))
+    if !message.is_empty() { return typo.Error.new(message.clone()) }
+    match status.code() {
+        .Some(code) => typo.Error.new("$tool exited with code $code")
+        .None => typo.Error.new("$tool exited with code null")
+    }
+}
+
+/// A search child's two output streams, read together so that neither can fill up and stall it.
+priv struct Pipes {
+    out: Option<typo.rt.File>
+    err: Option<typo.rt.File>
+    errors: Vec<u8> = []
+}
+
+priv fn close_pipe(pipe: Option<typo.rt.File>) needs { typo.Sys } {
+    if pipe is .Some(file) { file.close() }
+}
+
+priv fn Pipes.dispose(mut this: Pipes) needs { typo.Sys } {
+    close_pipe(this.out)
+    close_pipe(this.err)
+    this.out = .None
+    this.err = .None
+}
+
+/// The next bytes of standard output, or `None` at its end. Standard error is kept on the way.
+priv fn Pipes.next(mut this: Pipes) -> Option<Vec<u8>> needs { typo.Sys } fails { typo.Error } {
+    while this.out is .Some(out) {
+        let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 16] }
+        batch.items[0] = std.os.PollFd { fd: out.fd, events: std.os.POLLIN, revents: 0 }
+        if this.err is .Some(err) { batch.items[1] = std.os.PollFd { fd: err.fd, events: std.os.POLLIN, revents: 0 } }
+        match try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1) {
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+                continue
+            }
+        }
+        if this.err is .Some(err) && batch.items[1].revents != 0 {
+            let part = err.read(65536)?
+            if part.is_empty() {
+                err.close()
+                this.err = .None
+            }
+            this.errors.append_move(move part)
+        }
+        if batch.items[0].revents != 0 {
+            let part = out.read(65536)?
+            if !part.is_empty() { return .Some(part) }
+            out.close()
+            this.out = .None
+        }
+    }
+    .None
+}
+
+/// Closes standard output and reads standard error to its end.
+priv fn Pipes.finish(mut this: Pipes) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    close_pipe(this.out)
+    this.out = .None
+    if this.err is .Some(err) {
+        this.errors.append_move(err.read_all()?)
+        err.close()
+        this.err = .None
+    }
+    std.mem.replace(mut this.errors, [])
+}
+
+priv fn resolve_search_path(cwd: str, args: typo.json.Value) -> str needs { typo.Sys } fails { typo.Error } {
+    let name = args.at("path").as_str() ?? ""
+    typo.tools.resolve_path(cwd, if name.is_empty() { "." } else { name.clone() })?
+}
+
+/// What `fs::metadata` says of `path`: links are followed.
+priv fn metadata(path: str) -> Option<std.sys.Stat> needs { typo.Sys } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn directory(cwd: str, args: typo.json.Value) -> str needs { typo.Sys } fails { typo.Error } {
+    let p = resolve_search_path(cwd, args)?
+    let .Some(found) = metadata(p) else { fail typo.Error.new("Path not found: $p") }
+    if found.kind != std.sys.FileKind.Dir { fail typo.Error.new("Not a directory: $p") }
+    p
+}
+
+priv fn text_result(text: str) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", text.clone())
+    let o = typo.json.object()
+    let content: Vec<typo.json.Value> = [move block]
+    o.put("content", typo.json.array(move content))
+    o
+}
+
+/// `str::split_terminator('\n')`.
+priv fn terminated(text: str) -> Vec<str> {
+    let pieces = text.split("\n")
+    if !pieces.is_empty() && pieces[pieces.len() - 1].is_empty() { let _ = try pieces.pop() }
+    pieces
+}
+
+priv fn output(lines: Vec<str>, move details: typo.json.Value, move notices: Vec<str>) -> typo.json.Value {
+    let raw = std.text.join(lines.clone(), "\n")
+    let text = ""
+    if raw.len() > MAX_BYTES {
+        let bytes: u64 = 0
+        let count: u64 = 0
+        let all = terminated(raw)
+        for line in all {
+            let next = bytes + line.len() + (if count > 0 { 1 } else { 0 })
+            if next > MAX_BYTES { break }
+            bytes = next
+            count += 1
+        }
+        let prefix = raw[0..bytes].clone()
+        let truncation = typo.json.object()
+        truncation.put("content", prefix.clone())
+        truncation.put("truncated", true)
+        truncation.put("truncatedBy", "bytes")
+        truncation.put("totalLines", all.len())
+        truncation.put("totalBytes", raw.len())
+        truncation.put("outputLines", count)
+        truncation.put("outputBytes", bytes)
+        truncation.put("lastLinePartial", false)
+        truncation.put("firstLineExceedsLimit", count == 0)
+        truncation.put("maxLines", 9_007_199_254_740_991u64)
+        truncation.put("maxBytes", MAX_BYTES)
+        details.put("truncation", move truncation)
+        notices.push("50.0KB limit reached")
+        text = move prefix
+    } else {
+        text = raw.clone()
+    }
+    if details.at("linesTruncated").as_bool() == .Some(true) {
+        notices.push("Some lines truncated to 500 chars. Use read tool to see full lines")
+    }
+    if !notices.is_empty() { text.push("\n\n[${std.text.join(notices, ". ")}]") }
+    let result = text_result(text)
+    if !details.is_empty() { result.put("details", move details) }
+    result
+}
+
+pub fn ls(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    ls_filtered(cwd, args, cancel, Option.None)?
+}
+
+priv fn aborted(cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+}
+
+priv fn allows(policy: Option<typo.freepi.room_policy.SearchPathPolicy>, path: str) -> bool needs { typo.Sys } {
+    match policy {
+        .Some(policy) => policy.allows(path)
+        .None => true
+    }
+}
+
+priv struct Listed { key: str, name: str, raw: Vec<u8> }
+
+priv fn listed(name: str, move raw: Vec<u8>) -> Listed {
+    // Rust lowercases the capital I with a dot to two scalars.
+    Listed { key: std.text.lower(name.replace("\u{130}", "i\u{307}")), name: name.clone(), raw: move raw }
+}
+
+priv fn ls_filtered(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, policy: Option<typo.freepi.room_policy.SearchPathPolicy>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    aborted(cancel)?
+    let dir = directory(cwd, args)?
+    if !allows(policy, dir) { fail typo.Error.new("Search path is outside the room project or protected") }
+    let limit = args.at("limit").as_f64() ?? 500.0
+    let listing = try { std.sys.Fs.list_lossless(dir)? } catch {
+        std.sys.IoError { kind, path } => {
+            let error = typo.tools.fs_error(typo.rt.io_error(std.sys.IoError { kind, path }), "scandir", .Some(dir.clone()))
+            fail typo.Error.new("Cannot read directory: ${error.message}")
+        }
+    }
+    let entries: Vec<Listed> = []
+    for entry in listing.entries { entries.push(listed(entry.name, std.bytes.of_str(entry.name))) }
+    for raw in listing.invalid { entries.push(listed(typo.rt.lossy(raw), raw.clone())) }
+    aborted(cancel)?
+    entries.sort_by { a, b => typo.crates.unicode.collate(a.key, b.key) }
+    let lines: Vec<str> = []
+    let details = typo.json.object()
+    let notices: Vec<str> = []
+    for entry in entries {
+        aborted(cancel)?
+        if lines.len().to_f64() >= limit {
+            details.put("entryLimitReached", limit)
+            notices.push("${typo.read_tool.number(limit)} entries limit reached. Use limit=${typo.read_tool.number(limit * 2.0)} for more")
+            break
+        }
+        let full: Vec<u8> = std.bytes.of_str(std.path.join(dir, ""))
+        full.append_cloned(entry.raw)
+        let .Ok(meta) = try std.os.stat_bytes(full) else { continue }
+        if !allows(policy, std.path.join(dir, entry.name)) { continue }
+        lines.push("${entry.name}${if is_dir_mode(meta) { "/" } else { "" }}")
+    }
+    aborted(cancel)?
+    if lines.is_empty() { text_result("(empty directory)") } else { output(lines, move details, move notices) }
+}
+
+priv fn is_dir_mode(metadata: std.sys.CStat) -> bool { std.sys.stat_mode(metadata).to_u32() & 0o170000 == 0o040000 }
+
+priv fn find_pattern(glob: str) -> str {
+    if !glob.contains("/") || glob.starts_with("/") || glob.starts_with("**/") { glob.clone() } else { "**/$glob" }
+}
+
+priv fn in_git_repo(dir: str) -> bool needs { typo.Sys } {
+    let at: Option<str> = .Some(dir.clone())
+    while at is .Some(folder) {
+        if metadata(std.path.join(folder, ".git")).is_some() { return true }
+        at = (try std.path.parent(folder)).ok()
+    }
+    false
+}
+
+priv fn trailing_dir(relative: str, is_dir: bool) -> str {
+    let name = relative.clone()
+    if is_dir && !name.ends_with("/") { name.push("/") }
+    name
+}
+
+priv fn fd_find(executable: str, dir: str, glob: str, limit: f64, cancel: typo.provider.Cancellation) -> Vec<str> needs { typo.Sys } fails { typo.Error } {
+    let command = typo.process_env.command(executable.clone())
+    command.args.append_move(["--glob", "--color=never", "--hidden"])
+    if !in_git_repo(dir) { command.args.push("--no-require-git") }
+    if glob.contains("/") { command.args.push("--full-path") }
+    command.args.push("--max-results")
+    command.args.push(typo.read_tool.number(limit))
+    command.args.push("--")
+    command.args.push(find_pattern(glob))
+    command.args.push(dir.clone())
+    command.stdin = .Null
+    command.stdout = .Piped
+    command.stderr = .Piped
+    let child = match try command.spawn() {
+        .Ok(child) => child
+        .Err(error) => fail typo.Error.new("Failed to run fd: ${error.message}")
+    }
+    let pipes = Pipes { out: child.stdout, err: child.stderr }
+    defer pipes.dispose()
+    child.stdout = .None
+    child.stderr = .None
+    let child = typo.world.CellRtChild.new(move child)
+    let .Ok(active) = try cancel.track(child) else { fail typo.Error.new("Operation aborted") }
+    defer active.dispose()
+    let bytes: Vec<u8> = []
+    let read: Result<(), typo.Error> = try {
+        while pipes.next()? is .Some(part) { bytes.append_cloned(part) }
+    }
+    if read is .Err(_) { child.with { mut c => c.kill() } }
+    let stderr = pipes.finish()?
+    let status = wait_for_search(child)?
+    if read is .Err(error) { fail error.clone() }
+    aborted(cancel)?
+    if !status.success() && bytes.is_empty() { fail search_exit_error("fd", status, stderr) }
+    let found: Vec<str> = []
+    for raw in typo.text.lines(typo.rt.lossy(bytes)) {
+        let line = typo.text.trim(raw)
+        if line.is_empty() { continue }
+        let relative = typo.resource_paths.strip_dir(line, dir) ?? line.clone()
+        found.push(trailing_dir(relative, line.ends_with("/")))
+    }
+    found
+}
+
+pub fn find(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    find_filtered(cwd, args, cancel, Option.None)?
+}
+
+priv fn find_filtered(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, policy: Option<typo.freepi.room_policy.SearchPathPolicy>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    aborted(cancel)?
+    let dir = resolve_search_path(cwd, args)?
+    if !allows(policy, dir) { fail typo.Error.new("Search path is outside the room project or protected") }
+    let .Some(glob) = args.at("pattern").as_str() else { fail typo.Error.new("Expected string field pattern") }
+    let limit = args.at("limit").as_f64() ?? 1000.0
+    if limit == 0.0 { limit = 0.0 }
+    let fd = typo.tools_manager.ensure(typo.tools_manager.Tool.Fd) { move _status => }
+    aborted(cancel)?
+    let .Some(fd) = fd else { fail typo.Error.new("fd is not available and could not be downloaded") }
+    let lines = fd_find(fd, dir, glob, limit, cancel)?
+    if policy is .Some(policy) {
+        let kept: Vec<str> = []
+        for line in lines {
+            let end = line.len()
+            while end > 0 && line.byte(end - 1) == '/' { end -= 1 }
+            if policy.allows(std.path.join(dir, line[0..end].clone())) { kept.push(line.clone()) }
+        }
+        lines = move kept
+    }
+    if lines.is_empty() { return text_result("No files found matching pattern") }
+    let details = typo.json.object()
+    let notices: Vec<str> = []
+    if lines.len().to_f64() >= limit {
+        details.put("resultLimitReached", limit)
+        notices.push("${typo.read_tool.number(limit)} results limit reached. Use limit=${typo.read_tool.number(limit * 2.0)} for more, or refine pattern")
+    }
+    output(lines, move details, move notices)
+}
+
+pub fn grep(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, deny: Vec<typo.permissions.PermissionRule>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let agent_dir = (try typo.resources.agent_dir()).ok()
+    grep_filtered(cwd, args, cancel, move agent_dir, Option.None, deny)?
+}
+
+/// The file of a ripgrep `--json` event, as the bytes of its name: one that is not UTF-8
+/// arrives as base64 `bytes`.
+priv fn event_path(data: typo.json.Value) -> Option<Vec<u8>> {
+    if data.at("path").at("text").as_str() is .Some(text) { return .Some(std.bytes.of_str(text)) }
+    let .Some(encoded) = data.at("path").at("bytes").as_str() else { return .None }
+    (try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)).ok()
+}
 
 /// Room-scoped search. Search roots are constrained to the project and every
 /// candidate is filtered before its path or contents are formatted for output.
-pub fn room_search(name: str, cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, deny: Vec<typo.permissions.PermissionRule>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn room_search(name: str, cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, deny: Vec<typo.permissions.PermissionRule>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    aborted(cancel)?
+    let name = std.text.ascii_lower_str(name)
+    if name != "ls" && name != "find" && name != "grep" { fail typo.Error.new("Unsupported room search tool: $name") }
+    let agent_dir = (try typo.resources.agent_dir()).ok()
+    let .Some(policy) = typo.freepi.room_policy.SearchPathPolicy.new(cwd, agent_dir.clone()) else {
+        fail typo.Error.new("Cannot resolve room project directory")
+    }
+    let policy: Option<typo.freepi.room_policy.SearchPathPolicy> = .Some(move policy)
+    match name {
+        "ls" => ls_filtered(cwd, args, cancel, policy)?
+        "find" => find_filtered(cwd, args, cancel, policy)?
+        "grep" => grep_filtered(cwd, args, cancel, move agent_dir, policy, deny)?
+        _ => typo.unreachable()
+    }
+}
 
+priv fn is_utf8(raw: Vec<u8>) -> bool { std.bytes.of_str(typo.rt.lossy(raw)) == raw }
+
+/// A name that is not UTF-8 has no spelling the room policy can check, so it is left out.
+priv fn room_candidate_allowed(policy: Option<typo.freepi.room_policy.SearchPathPolicy>, search_root: str, candidate: Vec<u8>) -> bool needs { typo.Sys } {
+    let .Some(policy) = policy else { return true }
+    if !is_utf8(candidate) { return false }
+    let file = typo.rt.lossy(candidate)
+    policy.allows(if file.starts_with("/") { file.clone() } else { std.path.join(search_root, file) })
+}
+
+/// `search_root.join(file)`, as bytes.
+priv fn joined(search_root: str, file: Vec<u8>) -> Vec<u8> {
+    if !file.is_empty() && file[0] == '/' { return file.clone() }
+    let out: Vec<u8> = std.bytes.of_str(std.path.join(search_root, ""))
+    out.append_cloned(file)
+    out
+}
+
+/// `file_mutation.open_readable` for reading, by the bytes of the name.
+priv fn open_listed(raw: Vec<u8>) -> Option<typo.rt.File> needs { typo.Sys } {
+    if is_utf8(raw) {
+        return match try typo.file_mutation.open_readable(.Read, typo.rt.lossy(raw)) {
+            .Ok(handle) => handle
+            .Err(_) => .None
+        }
+    }
+    let flags = std.sys.open_flags(.Read) | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd = match try std.os.open_bytes(raw, flags, 0o666) {
+        .Ok(fd) => std.os.into_raw(move fd)
+        .Err(_) => return .None
+    }
+    let file = typo.rt.File { fd }
+    let metadata = std.sys.zero_stat()
+    if (try std.os.Libc.fstat(fd, mut metadata)) is .Ok(_) && typo.file_mutation.is_readable_to_end(metadata) {
+        return .Some(file)
+    }
+    file.close()
+    .None
+}
+
+priv fn hidden_from(deny: Vec<typo.permissions.PermissionRule>, raw: Vec<u8>, move agent_dir: Option<str>, cwd: str) -> bool needs { typo.Sys } {
+    let file = typo.rt.lossy(raw)
+    if typo.permissions.is_credential_file(file, agent_dir.clone()) || typo.permissions.hidden_from_search(deny, file, cwd) {
+        return true
+    }
+    // The lossy spelling of such a name leads nowhere, so ask the file itself who it is.
+    if is_utf8(raw) { return false }
+    let .Some(handle) = open_listed(raw) else { return false }
+    defer handle.close()
+    typo.permissions.is_credential_handle(handle, move agent_dir)
+}
+
+priv struct Hit { file: Vec<u8>, line_number: u64, text: Option<str> }
+
+/// What the loop over ripgrep's events keeps.
+priv struct Search {
+    matches: Vec<Hit> = []
+    count: u64 = 0
+    credential_cache: Map<Vec<u8>, bool> = Map.new()
+}
+
+/// One event line. `true` once the limit is reached.
+priv fn Search.event(mut this: Search, line: str, path: str, cwd: str, agent_dir: Option<str>, policy: Option<typo.freepi.room_policy.SearchPathPolicy>, deny: Vec<typo.permissions.PermissionRule>, limit: f64) -> bool needs { typo.Sys } {
+    let .Ok(event) = try typo.json.parse(line) else { return false }
+    if !event.at("type").is("match") { return false }
+    let data = event.at("data").value()
+    // Every filter below sees the real name, so no file slips past them.
+    let .Some(file) = event_path(data) else { return false }
+    if !room_candidate_allowed(policy, path, file) { return false }
+    let hidden = match this.credential_cache.lookup(file) {
+        .Some(hidden) => hidden
+        .None => {
+            let hidden = hidden_from(deny, joined(path, file), agent_dir.clone(), cwd)
+            this.credential_cache.insert(file.clone(), hidden)
+            hidden
+        }
+    }
+    if hidden { return false }
+    this.count += 1
+    if data.at("line_number").as_u64() is .Some(n) {
+        this.matches.push(Hit { file: move file, line_number: n, text: data.at("lines").at("text").as_str() })
+    }
+    this.count.to_f64() >= limit
+}
+
+/// The text ripgrep searched, a line at a time.
+priv fn Search.read(mut this: Search, mut pipes: Pipes, path: str, cwd: str, agent_dir: Option<str>, policy: Option<typo.freepi.room_policy.SearchPathPolicy>, deny: Vec<typo.permissions.PermissionRule>, limit: f64) needs { typo.Sys } fails { typo.Error } {
+    let pending: Vec<u8> = []
+    let ended = false
+    while !ended {
+        match pipes.next()? {
+            .Some(part) => pending.append_move(move part)
+            .None => ended = true
+        }
+        let at: u64 = 0
+        for i in 0..pending.len() {
+            if pending[i] != '\n' { continue }
+            let end = if i > at && pending[i - 1] == '\r' { i - 1 } else { i }
+            let line = typo.rt.utf8(pending[at..end].to_vec())?
+            at = i + 1
+            if this.event(line, path, cwd, agent_dir, policy, deny, limit) { return }
+        }
+        pending = pending[at..pending.len()].to_vec()
+    }
+    if !pending.is_empty() {
+        let line = typo.rt.utf8(pending)?
+        let _ = this.event(line, path, cwd, agent_dir, policy, deny, limit)
+    }
+}
+
+/// The formatted lines of the answer.
+priv struct Formatted {
+    lines: Vec<str> = []
+    clipped: bool = false
+    /// Bytes formatted so far; `output` shows no more than MAX_BYTES of them.
+    size: u64 = 0
+}
+
+priv fn Formatted.add(mut this: Formatted, name: str, n: u64, i: f64, text: str) {
+    let text = text.clone()
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() > 500 {
+        text = std.utf16.utf16_to_utf8_lossy(units[0..500])
+        text.push("... [truncated]")
+        this.clipped = true
+    }
+    let number = typo.read_tool.number(i)
+    let line = if n.to_f64() == i { "$name:$number: $text" } else { "$name-$number- $text" }
+    this.size += line.len()
+    this.lines.push(move line)
+}
+
+/// A matched line as it is shown: without its CRs and its final newline.
+priv fn shown(line: str) -> str {
+    let clean = line.replace("\r", "")
+    typo.text.strip_suffix(clean, "\n") ?? clean.clone()
+}
+
+/// `None`: unreadable or protected. `Some(None)`: too large to hold for context.
+priv fn context_lines(file: Vec<u8>, path: str, agent_dir: Option<str>, policy: Option<typo.freepi.room_policy.SearchPathPolicy>) -> Option<Option<Vec<str>>> needs { typo.Sys } {
+    // Re-check the opened file's identity: the path may have been swapped for a link
+    // to a credential file since ripgrep read it.
+    let .Some(handle) = open_listed(joined(path, file)) else { return .None }
+    defer handle.close()
+    if !room_candidate_allowed(policy, path, file) || typo.permissions.is_credential_handle(handle, agent_dir.clone()) {
+        return .None
+    }
+    let bytes: Vec<u8> = []
+    while bytes.len() <= typo.edit.MAX_BYTES {
+        let .Ok(part) = try handle.read(std.num.min(65536, typo.edit.MAX_BYTES + 1 - bytes.len())) else { return .None }
+        if part.is_empty() { break }
+        bytes.append_move(move part)
+    }
+    if bytes.len() > typo.edit.MAX_BYTES { return .Some(Option.None) }
+    // Count lines as ripgrep does: only `\n` ends one.
+    .Some(.Some([line.replace("\r", "") for line in decoded(bytes).split("\n")]))
+}
+
+priv struct Cached { file: Vec<u8>, content: Option<Option<Vec<str>>> }
+
+priv fn grep_filtered(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, move agent_dir: Option<str>, policy: Option<typo.freepi.room_policy.SearchPathPolicy>, deny: Vec<typo.permissions.PermissionRule>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    aborted(cancel)?
+    let rg = typo.tools_manager.ensure(typo.tools_manager.Tool.Rg) { move _status => }
+    let .Some(rg) = rg else { fail typo.Error.new("ripgrep (rg) is not available and could not be downloaded") }
+    aborted(cancel)?
+    let path = resolve_search_path(cwd, args)?
+    if !allows(policy, path) { fail typo.Error.new("Search path is outside the room project or protected") }
+    let .Ok(meta) = try std.os.stat_bytes(std.bytes.of_str(path)) else { fail typo.Error.new("Path not found: $path") }
+    let is_directory = is_dir_mode(meta)
+    // ripgrep skips pipes and devices inside a folder, but reads one it is given by name.
+    if !is_directory && !typo.file_mutation.is_readable_to_end(meta) {
+        fail typo.Error.new("Cannot search $path: not a regular file (a pipe or device).")
+    }
+    let .Some(pattern) = args.at("pattern").as_str() else { fail typo.Error.new("Expected string field pattern") }
+    let limit = args.at("limit").as_f64() ?? 100.0
+    if limit < 1.0 { limit = 1.0 }
+    let context = args.at("context").as_f64() ?? 0.0
+    if context < 0.0 { context = 0.0 }
+    if context > 1000.0 { context = 1000.0 }
+    let command = typo.process_env.command(rg.clone())
+    command.args.append_move(["--json", "--line-number", "--color=never", "--hidden"])
+    if args.at("ignoreCase").as_bool() == .Some(true) { command.args.push("--ignore-case") }
+    if args.at("literal").as_bool() == .Some(true) { command.args.push("--fixed-strings") }
+    if args.at("glob").as_str() is .Some(glob) && !glob.is_empty() {
+        command.args.push("--glob")
+        command.args.push(glob.clone())
+    }
+    command.args.push("--")
+    command.args.push(pattern.clone())
+    command.args.push(path.clone())
+    command.stdin = .Null
+    command.stdout = .Piped
+    command.stderr = .Piped
+    let child = match try command.spawn() {
+        .Ok(child) => child
+        .Err(error) => fail typo.Error.new("Failed to run ripgrep: ${error.message}")
+    }
+    let pipes = Pipes { out: child.stdout, err: child.stderr }
+    defer pipes.dispose()
+    child.stdout = .None
+    child.stderr = .None
+    let child = typo.world.CellRtChild.new(move child)
+    let .Ok(active) = try cancel.track(child) else { fail typo.Error.new("Operation aborted") }
+    defer active.dispose()
+    let search = Search {}
+    let read: Result<(), typo.Error> = try { search.read(mut pipes, path, cwd, agent_dir, policy, deny, limit)? }
+    let limited = search.count.to_f64() >= limit
+    if limited || read is .Err(_) { child.with { mut c => c.kill() } }
+    let stderr = pipes.finish()?
+    let status = wait_for_search(child)?
+    if read is .Err(error) { fail error.clone() }
+    aborted(cancel)?
+    let failed = !limited && !status.success() && status.code() != .Some(1)
+    // Status 2 is also how ripgrep says one path of many could not be read; its matches stand.
+    if failed && (status.code() != .Some(2) || search.count == 0) { fail search_exit_error("ripgrep", status, stderr) }
+    if search.count == 0 { return text_result("No matches found") }
+    let out = Formatted {}
+    // Only the last file: ripgrep reports the matches of one file together.
+    let cache: Option<Cached> = .None
+    for hit in search.matches {
+        aborted(cancel)?
+        if out.size > MAX_BYTES { break }
+        if !room_candidate_allowed(policy, path, hit.file) { continue }
+        let file = typo.rt.lossy(hit.file)
+        let name = ""
+        let relative = typo.resource_paths.strip_dir(file, path)
+        if relative is .Some(rest) && is_directory && !rest.is_empty() && !rest.starts_with("..") {
+            name = rest.replace("\\", "/")
+        } else {
+            name = match std.path.file_name_view(file) {
+                .Some(leaf) => leaf.to_owned()
+                .None => ""
+            }
+        }
+        let n = hit.line_number
+        if context == 0.0 {
+            if hit.text is .Some(line) {
+                out.add(name, n, n.to_f64(), shown(line))
+                continue
+            }
+        }
+        let same = match cache {
+            .Some(cached) => cached.file == hit.file
+            .None => false
+        }
+        if !same {
+            cache = .Some(Cached { file: hit.file.clone(), content: context_lines(hit.file, path, agent_dir, policy) })
+        }
+        let wrote = false
+        if cache is .Some(cached) {
+            if cached.content is .Some(held) {
+                if held is .Some(content) {
+                    wrote = true
+                    let i = std.f64.max(n.to_f64() - context, 1.0)
+                    let end = std.f64.min(n.to_f64() + context, content.len().to_f64())
+                    while i <= end && out.size <= MAX_BYTES {
+                        let index = i.to_u64()
+                        let text = if index.to_f64() == i { content[index - 1].clone() } else { "" }
+                        out.add(name, n, i, text)
+                        i += 1.0
+                    }
+                } else if hit.text is .Some(line) {
+                    wrote = true
+                    out.add(name, n, n.to_f64(), shown(line))
+                }
+            }
+        }
+        if !wrote { out.add(name, n, n.to_f64(), "(unable to read file)") }
+    }
+    let details = typo.json.object()
+    let notices: Vec<str> = []
+    if failed {
+        let said = typo.text.lines(typo.rt.lossy(stderr))
+        notices.push("Some paths could not be searched: ${if said.is_empty() { "unknown error" } else { said[0].clone() }}")
+    }
+    if limited {
+        details.put("matchLimitReached", limit)
+        notices.push("${typo.read_tool.number(limit)} matches limit reached. Use limit=${typo.read_tool.number(limit * 2.0)} for more, or refine pattern")
+    }
+    if out.clipped { details.put("linesTruncated", true) }
+    output(out.lines, move details, move notices)
+}
+
+priv fn utf16(rest: [u8], little: bool) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1 < rest.len() {
+        let low = if little { rest[i] } else { rest[i + 1] }
+        let high = if little { rest[i + 1] } else { rest[i] }
+        units.push((high.to_u16() << 8) | low.to_u16())
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// The text ripgrep searched: it reads a byte order mark and decodes UTF-16 itself.
+priv fn decoded(bytes: Vec<u8>) -> str {
+    let n = bytes.len()
+    if n >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { return utf16(bytes[2..n], true) }
+    if n >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { return utf16(bytes[2..n], false) }
+    let start: u64 = if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+    typo.rt.lossy(bytes[start..n].to_vec())
+}

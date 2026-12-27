@@ -1,0 +1,303 @@
+namespace typo.search
+
+priv fn temp(name: str) -> str needs { typo.Sys } { std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", name) }
+
+priv fn make_dir(path: str) needs { typo.Sys } {
+    let _ = std.sys.Fs.make_dir_all(path) ?? typo.unreachable()
+}
+
+priv fn write(dir: str, name: str, text: str) needs { typo.Sys } {
+    let _ = std.sys.write_text(std.path.join(dir, name), text) ?? typo.unreachable()
+}
+
+priv fn remove(path: str) needs { typo.Sys } {
+    let _ = try std.os.remove_all(path)
+}
+
+priv fn args(json: str) -> typo.json.Value { typo.json.parse(json) ?? typo.unreachable() }
+
+priv fn first_text(result: typo.json.Value) -> str { result.at("content").idx(0).at("text").as_str() ?? typo.unreachable() }
+
+priv fn error_of(r: Result<typo.json.Value, typo.Error>) -> str {
+    match r {
+        .Ok(_) => typo.unreachable()
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// `grep` that drops every result from the credential files in `agent_dir`, so a search rooted
+/// above the agent folder (or with no `path`) cannot return their contents, in any mode.
+priv fn grep_with(cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation, move agent_dir: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    grep_filtered(cwd, args, cancel, move agent_dir, Option.None, [])?
+}
+
+priv fn run_in(dir: str, script: str) needs { typo.Sys } {
+    let command = typo.rt.Command.new("sh")
+    command.args = ["-c", script.clone()]
+    command.cwd = .Some(dir.clone())
+    let status = command.status() ?? typo.unreachable()
+    assert status.success()
+}
+
+priv fn deny_rules(rule: typo.json.Value) -> Vec<typo.permissions.PermissionRule> needs { typo.Sys } {
+    let .Some(found) = typo.permissions.PermissionRule.from_json(rule) else { return typo.unreachable() }
+    [found.clone()]
+}
+
+test "fd_preserves_relative_paths_and_directory_suffixes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp("pi-fd-${typo.rt.Posix.getpid()}")
+        make_dir(dir)
+        let executable = std.path.join(dir, "fd")
+        write(dir, "fd", r#"#!/bin/sh
+test "$1 $2 $3 $4 $5 $6 $7 $8 $9" = '--glob --color=never --hidden --no-require-git --full-path --max-results 3 -- **/sub/*.txt' || exit 9
+printf '%s/sub/match.txt\n%s/sub/directory.txt/\n' "${10}" "${10}"
+"#)
+        run_in(dir, "chmod 700 fd")
+        let result = try fd_find(executable, dir, "sub/*.txt", 3.0, typo.provider.Cancellation.new())
+        remove(dir)
+        assert result is .Ok(found) && found == ["sub/match.txt", "sub/directory.txt/"]
+    } }
+}
+
+test "ls_collates_names_and_applies_numeric_limits_like_pi" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp("pi-ls-collation-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        make_dir(dir)
+        for name in ["a", "é", "Z", "_log", ".hidden", "Å", "ab", "1"] { write(dir, name, "") }
+        let cancel = typo.provider.Cancellation.new()
+        let all = ls(dir, args("{}"), cancel) ?? typo.unreachable()
+        let limited = ls(dir, args(r#"{"limit":2.5}"#), cancel) ?? typo.unreachable()
+        let empty = ls(dir, args(r#"{"limit":-1}"#), cancel) ?? typo.unreachable()
+        remove(dir)
+        assert first_text(all) == "_log\n.hidden\n1\na\nÅ\nab\né\nZ"
+        assert first_text(limited) == "_log\n.hidden\n1\n\n[2.5 entries limit reached. Use limit=5 for more]"
+        assert limited.at("details").at("entryLimitReached").as_f64() == .Some(2.5)
+        assert first_text(empty) == "(empty directory)"
+    } }
+}
+
+test "ls_checks_cancellation_before_reading_the_path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let cancel = typo.provider.Cancellation.new()
+        cancel.abort()
+        let error = error_of(try ls(".", args(r#"{"path":"file:///%2f"}"#), cancel))
+        assert error == "Operation aborted"
+    } }
+}
+
+test "byte_limit_reports_complete_lines_and_counts_utf8_bytes" {
+    let exact = ""
+    for _i in 0..MAX_BYTES / 2 { exact.push("é") }
+    let lines: Vec<str> = [exact.clone(), "z\nlast"]
+    let result = output(lines, typo.json.object(), [])
+    let truncation = result.at("details").at("truncation")
+    assert truncation.at("totalLines").as_u64() == .Some(3)
+    assert truncation.at("totalBytes").as_u64() == .Some(MAX_BYTES + 7)
+    assert truncation.at("outputLines").as_u64() == .Some(1)
+    assert truncation.at("outputBytes").as_u64() == .Some(MAX_BYTES)
+    assert truncation.at("content").is(exact)
+    assert truncation.at("firstLineExceedsLimit").as_bool() == .Some(false)
+    assert first_text(result) == "$exact\n\n[50.0KB limit reached]"
+    let long = output(["${exact}x"], typo.json.object(), [])
+    assert long.at("details").at("truncation").at("firstLineExceedsLimit").as_bool() == .Some(true)
+    assert long.at("details").at("truncation").at("outputLines").as_u64() == .Some(0)
+    let full = output([exact.clone()], typo.json.object(), [])
+    assert !full.has_key("details")
+}
+
+test "grep_context_reads_utf16_the_way_ripgrep_does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp("typo-grep-utf16-${typo.rt.Posix.getpid()}")
+        make_dir(dir)
+        let text = "one\r\nneedle here\r\nthree\r\n"
+        for (name, little) in [("le", true), ("be", false)] {
+            let units: Vec<u16> = [0xfeff]
+            units.append_move(std.utf16.utf8_to_utf16(text))
+            let bytes: Vec<u8> = []
+            for unit in units {
+                let low = (unit & 255).to_u8()
+                let high = (unit >> 8).to_u8()
+                bytes.push(if little { low } else { high })
+                bytes.push(if little { high } else { low })
+            }
+            let _ = std.sys.Fs.write(std.path.join(dir, name), bytes) ?? typo.unreachable()
+            let query = typo.json.object()
+            query.put("pattern", "needle")
+            query.put("path", name.clone())
+            query.put("context", 1u64)
+            let result = grep_with(dir, query, typo.provider.Cancellation.new(), Option.None) ?? typo.unreachable()
+            assert first_text(result) == "$name-1- one\n$name:2: needle here\n$name-3- three"
+        }
+        remove(dir)
+    } }
+}
+
+test "grep_keeps_its_matches_when_one_folder_cannot_be_read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp("typo-grep-partial-${typo.rt.Posix.getpid()}")
+        make_dir(dir)
+        write(dir, "ok.txt", "needle\n")
+        // A folder whose path is too long to open, which not even root can read.
+        run_in(dir, r#"n=$(printf 'd%.0s' $(seq 200)); for i in $(seq 25); do mkdir $n && cd -P $n || exit 1; done"#)
+        let result = try grep_with(dir, args(r#"{"pattern":"needle"}"#), typo.provider.Cancellation.new(), Option.None)
+        remove(dir)
+        let text = match result {
+            .Ok(found) => first_text(found)
+            .Err(_) => typo.unreachable()
+        }
+        assert text.starts_with("ok.txt:1: needle") && text.contains("Some paths could not be searched")
+    } }
+}
+
+test "grep_never_returns_credential_file_contents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-grep-cred-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        let agent = std.path.join(root, ".typo/agent")
+        make_dir(agent)
+        write(agent, "auth.json", "TOKEN_ABC123\n")
+        write(agent, "secrets.json", "TOKEN_ABC123\n")
+        write(agent, "notes.md", "TOKEN_ABC123\n")
+        write(root, "plain.txt", "TOKEN_ABC123\n")
+        // Pi's folder next to the active one holds credentials too.
+        let pi = std.path.join(root, ".pi/agent")
+        make_dir(pi)
+        write(pi, "auth.json", "TOKEN_ABC123\n")
+        write(pi, "notes.md", "TOKEN_ABC123\n")
+        let cancel = typo.provider.Cancellation.new()
+        for query in [r#"{"pattern":"TOKEN_ABC123"}"#, r#"{"pattern":"TOKEN_ABC123","path":".typo","context":1}"#, r#"{"pattern":"TOKEN_ABC123","path":".pi"}"#] {
+            let result = grep_with(root, args(query), cancel, .Some(agent.clone())) ?? typo.unreachable()
+            let text = first_text(result)
+            assert !text.contains("auth.json") && !text.contains("secrets.json")
+            assert text.contains("notes.md")
+        }
+        remove(root)
+    } }
+}
+
+test "grep_leaves_out_files_a_deny_rule_protects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-grep-deny-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        make_dir(std.path.join(root, "private"))
+        write(root, "private/notes.txt", "needle\n")
+        write(root, "open.txt", "needle\n")
+        let cancel = typo.provider.Cancellation.new()
+        let by_path = typo.json.object()
+        by_path.put("tool", "*")
+        by_path.put("path", std.path.join(root, "private/notes.txt"))
+        for rule in [args(r#"{"tool":"read","path":"private/**"}"#), by_path.clone()] {
+            let deny = deny_rules(rule)
+            let result = grep(root, args(r#"{"pattern":"needle"}"#), cancel, deny) ?? typo.unreachable()
+            let text = first_text(result)
+            assert text.contains("open.txt") && !text.contains("notes.txt")
+        }
+        remove(root)
+    } }
+}
+
+test "room_grep_filters_protected_matches_and_explicit_globs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-room-search-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        make_dir(root)
+        write(root, ".env", "ROOM_SEARCH_SENTINEL=private\n")
+        write(root, "visible.txt", "ROOM_SEARCH_SENTINEL=public\n")
+        let result = try room_search("grep", root, args(r#"{"pattern":"ROOM_SEARCH_SENTINEL","glob":".env"}"#), typo.provider.Cancellation.new(), [])
+        let listed = try room_search("ls", root, args("{}"), typo.provider.Cancellation.new(), [])
+        let found = try room_search("find", root, args(r#"{"pattern":"*"}"#), typo.provider.Cancellation.new(), [])
+        remove(root)
+        let text = match result {
+            .Ok(r) => first_text(r)
+            .Err(_) => typo.unreachable()
+        }
+        assert !text.contains(".env")
+        assert !text.contains("ROOM_SEARCH_SENTINEL=private")
+        let listed = match listed {
+            .Ok(r) => first_text(r)
+            .Err(_) => typo.unreachable()
+        }
+        for line in typo.text.lines(listed) { assert line != ".env" }
+        assert listed.contains("visible.txt")
+        let found = match found {
+            .Ok(r) => first_text(r)
+            .Err(_) => typo.unreachable()
+        }
+        assert !found.contains(".env")
+        assert found.contains("visible.txt")
+    } }
+}
+
+/// The time limit stands for Rust's five second wait on each of the two searches.
+@timeout(ms: 10000)
+test "grep_refuses_a_pipe_instead_of_hanging" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-grep-fifo-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        make_dir(root)
+        run_in(root, "mkfifo pipe")
+        for name in ["pipe", "/dev/zero"] {
+            let query = typo.json.object()
+            query.put("pattern", "x")
+            query.put("path", name.clone())
+            let error = error_of(try grep(root, query, typo.provider.Cancellation.new(), []))
+            assert error.contains("not a regular file")
+        }
+        remove(root)
+    } }
+}
+
+test "grep_context_counts_lines_like_ripgrep_when_there_is_a_lone_cr" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-grep-cr-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        make_dir(root)
+        write(root, "log.txt", "a\rb\rc\nbefore\r\nneedle\nafter\n")
+        let result = grep(root, args(r#"{"pattern":"needle","context":1}"#), typo.provider.Cancellation.new(), []) ?? typo.unreachable()
+        remove(root)
+        assert first_text(result) == "log.txt-2- before\nlog.txt:3: needle\nlog.txt-4- after"
+    } }
+}
+
+test "grep_stops_formatting_context_it_cannot_show" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-grep-context-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        make_dir(root)
+        let many = ""
+        for _i in 0..5000u64 { many.push("needle\n") }
+        write(root, "log.txt", many)
+        let result = grep(root, args(r#"{"pattern":"needle","context":1e9}"#), typo.provider.Cancellation.new(), []) ?? typo.unreachable()
+        remove(root)
+        let total = result.at("details").at("truncation").at("totalLines").as_u64() ?? typo.unreachable()
+        assert total < 5000
+    } }
+}
+
+@target(os: "linux")
+test "grep_shows_and_filters_files_whose_names_are_not_utf8" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp("typo-grep-bytes-${typo.rt.Posix.getpid()}-${typo.session.millis()}")
+        let agent = std.path.join(root, "agent")
+        make_dir(agent)
+        make_dir(std.path.join(root, "private"))
+        write(agent, "auth.json", "needle credential\n")
+        // Another name for the credential file, and a file a deny rule covers.
+        let key: Vec<u8> = std.bytes.of_str(std.path.join(root, "key"))
+        key.push(0xff)
+        let _ = std.sys.Fs.link_os(std.path.OsPath.from_str(std.path.join(agent, "auth.json")), std.path.OsPath.from_bytes(key)) ?? typo.unreachable()
+        let denied: Vec<u8> = std.bytes.of_str(std.path.join(root, "private/no"))
+        denied.push(0xfe)
+        let _ = std.os.save_atomic_bytes(denied, std.bytes.of_str("needle denied\n")) ?? typo.unreachable()
+        let visible: Vec<u8> = std.bytes.of_str(std.path.join(root, "caf"))
+        visible.push(0xe9)
+        visible.append_cloned(std.bytes.of_str(".txt"))
+        let _ = std.os.save_atomic_bytes(visible, std.bytes.of_str("needle visible\n")) ?? typo.unreachable()
+        let deny = deny_rules(args(r#"{"tool":"read","path":"private/**"}"#))
+        for context in [0u64, 1] {
+            let query = typo.json.object()
+            query.put("pattern", "needle")
+            query.put("context", context)
+            let result = grep_filtered(root, query, typo.provider.Cancellation.new(), .Some(agent.clone()), Option.None, deny) ?? typo.unreachable()
+            let text = first_text(result)
+            assert text.starts_with("caf\u{fffd}.txt:1: needle visible")
+            assert !text.contains("credential") && !text.contains("denied")
+        }
+        remove(root)
+    } }
+}
