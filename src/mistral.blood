@@ -1,12 +1,264 @@
+//! Pi's Mistral Conversations adapter uses the native v1/chat/completions wire format.
 namespace typo.mistral
 
-pub fn http_error(status: u16, reason: str, body: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn http_error(status: u16, reason: str, body: str) -> str needs { typo.Sys } {
+    let body = typo.text.trim(body)
+    let detail = if body.is_empty() {
+        if reason.is_empty() { "Request failed with status $status" } else { reason.clone() }
+    } else {
+        typo.provider.truncate_error_body(body)
+    }
+    "Mistral API error ($status): $detail"
+}
 
-pub fn call_id(id: str, attempt: u64) -> str needs { typo.Sys } { typo.todo() }
+priv fn is_alnum(x: u32) -> bool {
+    (x >= 48 && x <= 57) || (x >= 65 && x <= 90) || (x >= 97 && x <= 122)
+}
 
-pub fn request(conn: typo.connection.Connection, msgs: typo.json.Value, definitions: typo.json.Value, opts: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn call_id(id: str, attempt: u64) -> str needs { typo.Sys } {
+    let normalized = ""
+    // Alphanumerics are ASCII, so no byte of a longer character passes.
+    for i in 0..id.len() {
+        if is_alnum(id.byte(i).to_u32()) { normalized.push(id[i..i + 1].clone()) }
+    }
+    if attempt == 0 && normalized.len() == 9 { return normalized }
+    let seed = if normalized.is_empty() { id.clone() } else { normalized.clone() }
+    let hash = if attempt == 0 { typo.tool_history.short_hash(seed) } else { typo.tool_history.short_hash("$seed:$attempt") }
+    typo.text.take_chars(hash, 9)
+}
 
-pub fn wire(mut body: typo.json.Value) needs { typo.Sys } { typo.todo() }
+priv fn text_part(text: str) -> typo.json.Value {
+    let part = typo.json.object()
+    part.put("type", "text")
+    part.put("text", text.clone())
+    part
+}
+
+priv fn role_content(role: str, move content: typo.json.Value) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("role", role.clone())
+    out.put("content", move content)
+    out
+}
+
+priv fn is_blank(s: str) -> bool { typo.text.trim(s).is_empty() }
+
+priv fn message(msg: typo.json.Value, model: typo.json.Value, images: bool) -> Option<typo.json.Value> {
+    let content = msg.at("content").value()
+    let .Some(role) = msg.at("role").as_str() else { return .None }
+    if role == "system" {
+        let .Some(text) = content.as_str() else { return .None }
+        if text.is_empty() { return .None }
+        return .Some(role_content(role, typo.json.Value.Str(text.clone())))
+    }
+    if role == "assistant" {
+        let parts: Vec<typo.json.Value> = []
+        let source = msg.at("_sourceBlocks").value()
+        let same = source.at("provider").value() == model.at("provider").value()
+            && source.at("api").value() == model.at("api").value()
+            && source.at("model").value() == model.at("id").value()
+        if source.at("blocks").is_array() {
+            for block in source.at("blocks").members() {
+                let text = block.at("text").as_str() ?? ""
+                let thinking = block.at("thinking").as_str() ?? ""
+                if !is_blank(text) {
+                    parts.push(text_part(text))
+                } else if !is_blank(thinking) {
+                    if same {
+                        let inner: Vec<typo.json.Value> = [text_part(thinking)]
+                        let part = typo.json.object()
+                        part.put("type", "thinking")
+                        part.put("thinking", typo.json.array(move inner))
+                        parts.push(move part)
+                    } else if block.at("redacted").as_bool() != Option.Some(true) {
+                        parts.push(text_part(thinking))
+                    }
+                }
+            }
+        } else if content.as_str() is .Some(text) && !is_blank(text) {
+            parts.push(text_part(text))
+        }
+        let m = typo.json.object()
+        m.put("role", role.clone())
+        m.put("prefix", false)
+        if !parts.is_empty() { m.put("content", typo.json.array(move parts)) }
+        if !msg.at("tool_calls").is_empty() {
+            let calls = msg.at("tool_calls").value()
+            calls.edit_each { mut call => call.put("index", 0u64) }
+            m.put("toolCalls", move calls)
+        }
+        if m.has_key("toolCalls") || m.has_key("content") { return .Some(m) }
+        return .None
+    }
+    if role == "user" && content.is_string() { return .Some(role_content(role, content.clone())) }
+    let parts: Vec<typo.json.Value> = []
+    let text: Vec<str> = []
+    if content.as_str() is .Some(body) { text.push(body.clone()) }
+    let had_images = false
+    for item in content.members() {
+        if item.at("type").is("image_url") {
+            had_images = true
+            if images {
+                let part = typo.json.object()
+                part.put("type", "image_url")
+                part.put("imageUrl", item.at("image_url").at("url").value())
+                parts.push(move part)
+            }
+        } else if item.at("text").as_str() is .Some(s) {
+            if role == "tool" { text.push(s.clone()) } else { parts.push(text_part(s)) }
+        }
+    }
+    if role == "tool" {
+        let body = typo.text.trim(std.text.join(text, "\n"))
+        if body.is_empty() {
+            body = if had_images && images {
+                "(see attached image)"
+            } else if had_images {
+                "(tool image omitted: model does not support images)"
+            } else {
+                "(no tool output)"
+            }
+        } else if had_images && !images {
+            body.push("\n(tool image omitted: model does not support images)")
+        }
+        if msg.at("is_error").as_bool() == Option.Some(true) { body = "[tool error] $body" }
+        let all: Vec<typo.json.Value> = [text_part(body)]
+        for part in parts { all.push(part.clone()) }
+        let out = typo.json.object()
+        out.put("role", role.clone())
+        out.put("toolCallId", msg.at("tool_call_id").value())
+        out.put("name", msg.at("name").value())
+        out.put("content", typo.json.array(move all))
+        return .Some(out)
+    }
+    if parts.is_empty() && had_images {
+        return .Some(role_content(role, typo.json.Value.Str("(image omitted: model does not support images)")))
+    }
+    if parts.is_empty() { return .None }
+    .Some(role_content(role, typo.json.array(move parts)))
+}
+
+priv fn function_tool(definition: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let (parameters, strict) = typo.tools.strict_schema.tool_parameters(definition, true)?
+    let function = typo.json.object()
+    function.put("name", definition.at("function").at("name").value())
+    function.put("description", definition.at("function").at("description").value())
+    function.put("parameters", parameters.clone())
+    function.put("strict", strict)
+    let out = typo.json.object()
+    out.put("type", "function")
+    out.put("function", move function)
+    out
+}
+
+pub fn request(conn: typo.connection.Connection, msgs: typo.json.Value, definitions: typo.json.Value, opts: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let model = conn.descriptor.clone()
+    let images = false
+    if !opts.block_images {
+        for v in model.at("input").members() { if v.is("image") { images = true } }
+    }
+    let messages: Vec<typo.json.Value> = []
+    for m in msgs.members() {
+        if message(m, model, images) is .Some(converted) { messages.push(converted.clone()) }
+    }
+    let body = typo.json.object()
+    body.put("model", conn.model.clone())
+    body.put("stream", true)
+    body.put("messages", typo.json.array(move messages))
+    body.put("maxTokens", opts.output_limit)
+    if !definitions.is_empty() {
+        let tools: Vec<typo.json.Value> = []
+        for definition in definitions.members() { tools.push(function_tool(definition)?) }
+        body.put("tools", typo.json.array(move tools))
+    }
+    if opts.cache_session() is .Some(session) && !session.is_empty() { body.put("promptCacheKey", session.clone()) }
+    if model.at("reasoning").as_bool() == Option.Some(true) {
+        let levels = model.at("thinkingLevelMap").value()
+        if levels.is_object() {
+            let level = levels.at(conn.thinking).as_str()
+            if level.is_none() && conn.thinking != "off" { level = Option.Some("high") }
+            if level is .Some(level) { body.put("reasoningEffort", level.clone()) }
+        } else if conn.thinking != "off" {
+            body.put("promptMode", "reasoning")
+        }
+    }
+    for (k, v) in model.at("samplingParams").entries() { body.put(k.clone(), v.clone()) }
+    if conn.operation_tool_choice is .Some(choice) {
+        match choice.as_str() ?? "" {
+            "auto" | "none" | "any" | "required" => body.put("toolChoice", choice.clone())
+            _ => if choice.at("type").is("function") {
+                if choice.at("function").at("name").as_str() is .Some(name) {
+                    let function = typo.json.object()
+                    function.put("name", name.clone())
+                    let chosen = typo.json.object()
+                    chosen.put("type", "function")
+                    chosen.put("function", move function)
+                    body.put("toolChoice", move chosen)
+                }
+            }
+        }
+    }
+    body
+}
+
+priv fn rename(mut value: typo.json.Value, from: str, to: str) {
+    if value.has_key(from) {
+        let moved = value.remove(from)
+        value.put(to, move moved)
+    }
+}
+
+priv const TOP_RENAMES: [(str, str); 12] = [
+    ("topP", "top_p"),
+    ("maxTokens", "max_tokens"),
+    ("randomSeed", "random_seed"),
+    ("responseFormat", "response_format"),
+    ("toolChoice", "tool_choice"),
+    ("presencePenalty", "presence_penalty"),
+    ("frequencyPenalty", "frequency_penalty"),
+    ("parallelToolCalls", "parallel_tool_calls"),
+    ("reasoningEffort", "reasoning_effort"),
+    ("promptMode", "prompt_mode"),
+    ("promptCacheKey", "prompt_cache_key"),
+    ("safePrompt", "safe_prompt"),
+]
+
+priv const PART_RENAMES: [(str, str); 6] = [
+    ("imageUrl", "image_url"),
+    ("documentUrl", "document_url"),
+    ("documentName", "document_name"),
+    ("fileId", "file_id"),
+    ("referenceIds", "reference_ids"),
+    ("inputAudio", "input_audio"),
+]
+
+priv fn wire_message(mut m: typo.json.Value) {
+    rename(mut m, "toolCalls", "tool_calls")
+    rename(mut m, "toolCallId", "tool_call_id")
+    if !m.at("content").is_array() { return }
+    m.edit("content") { mut content =>
+        content.edit_each { mut part =>
+            for pair in PART_RENAMES { rename(mut part, pair.0, pair.1) }
+        }
+    }
+}
+
+priv fn wire_format(mut format: typo.json.Value) {
+    rename(mut format, "jsonSchema", "json_schema")
+    if format.at("json_schema").is_object() {
+        format.edit("json_schema") { mut schema => rename(mut schema, "schemaDefinition", "schema") }
+    }
+}
+
+pub fn wire(mut body: typo.json.Value) needs { typo.Sys } {
+    for pair in TOP_RENAMES { rename(mut body, pair.0, pair.1) }
+    body.edit("messages") { mut messages =>
+        if messages.is_array() { messages.edit_each { mut m => wire_message(mut m) } }
+    }
+    if body.at("response_format").is_object() {
+        body.edit("response_format") { mut format => wire_format(mut format) }
+    }
+}
 
 pub struct Response {
     blocks: Vec<typo.json.Value>
@@ -21,16 +273,223 @@ pub struct Response {
     error_message: Option<str>
 }
 
-pub fn Response.event(mut this: typo.mistral.Response, chunk: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Response.default() -> typo.mistral.Response {
+    Response { blocks: [], open: .None, calls: Map.new(), arguments: Map.new(), previewed: Map.new(), id: .None, usage: .None, reason: "", error_message: .None }
+}
 
-pub fn Response.finish(mut this: typo.mistral.Response, model: typo.json.Value, events: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn block_event(type_name: str, index: u64) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", type_name.clone())
+    event.put("contentIndex", index)
+    event
+}
+
+priv fn Response.close(mut this: typo.mistral.Response, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if std.mem.replace(mut this.open, Option.None) is .Some(i) {
+        let kind = this.blocks[i].at("type").as_str() ?? ""
+        let key = if kind == "thinking" { "thinking" } else { "text" }
+        let event = block_event("${kind}_end", i)
+        event.put("content", this.blocks[i].at(key).value())
+        events.update(move event)?
+    }
+}
+
+priv fn push_text(mut value: typo.json.Value, delta: str) {
+    let held = value.take()
+    let text = match move held {
+        .Str(s) => move s
+        _ => ""
+    }
+    text.push(delta)
+    value = typo.json.Value.Str(move text)
+}
+
+priv fn Response.append(mut this: typo.mistral.Response, kind: str, delta: str, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if delta.is_empty() { return }
+    let other = match this.open {
+        .Some(i) => !this.blocks[i].at("type").is(kind)
+        .None => true
+    }
+    if other {
+        this.close(events)?
+        let i = this.blocks.len()
+        this.open = .Some(i)
+        let block = typo.json.object()
+        block.put("type", kind.clone())
+        block.put(kind, "")
+        this.blocks.push(move block)
+        events.update(block_event("${kind}_start", i))?
+    }
+    let i = this.open ?? 0
+    this.blocks[i].edit(kind) { mut value => push_text(mut value, delta) }
+    let event = block_event("${kind}_delta", i)
+    event.put("delta", delta.clone())
+    events.update(move event)?
+}
+
+pub fn Response.event(mut this: typo.mistral.Response, chunk: typo.json.Value, model: typo.json.Value, events: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.id.is_none() {
+        if chunk.at("id").as_str() is .Some(id) && !id.is_empty() { this.id = .Some(id.clone()) }
+    }
+    if chunk.at("error").is_object() {
+        fail typo.Error.new(chunk.at("error").at("message").as_str() ?? "Mistral stream error")
+    }
+    if chunk.at("usage").is_object() {
+        let usage = chunk.at("usage").value()
+        let max = usage.at("prompt_tokens").as_u64() ?? 0
+        let found: Option<u64> = Option.None
+        for pair in [
+            ("promptTokensDetails", "cachedTokens"),
+            ("prompt_tokens_details", "cached_tokens"),
+            ("promptTokenDetails", "cachedTokens"),
+            ("prompt_token_details", "cached_tokens"),
+        ] {
+            found = usage.at(pair.0).at(pair.1).as_u64()
+            if found.is_some() { break }
+        }
+        if found.is_none() { found = usage.at("numCachedTokens").as_u64() }
+        if found.is_none() { found = usage.at("num_cached_tokens").as_u64() }
+        let cached = std.num.min<u64>(found ?? 0, max)
+        let details = typo.json.object()
+        details.put("cached_tokens", cached)
+        let counts = typo.json.object()
+        counts.put("prompt_tokens", max)
+        counts.put("completion_tokens", usage.at("completion_tokens").value())
+        counts.put("prompt_tokens_details", move details)
+        let normalized = typo.session_message.normalized_usage(counts, model)
+        let _ = normalized.remove("reasoning")
+        if usage.at("total_tokens").as_u64() is .Some(total) && total > 0 { normalized.put("totalTokens", total) }
+        events.set_usage(normalized.clone())
+        this.usage = .Some(move normalized)
+    }
+    let choice = chunk.at("choices").idx(0).value()
+    if choice.at("finish_reason").as_str() is .Some(reason) && !reason.is_empty() {
+        this.reason = reason.clone()
+        if this.stop_reason() == "error" { this.error_message = .Some("Provider stopped with: $reason") }
+    }
+    let delta = choice.at("delta").value()
+    if delta.at("content").as_str() is .Some(text) { this.append("text", text, events)? }
+    for item in delta.at("content").members() {
+        if item.at("type").is("thinking") {
+            let s = ""
+            for p in item.at("thinking").members() {
+                if p.at("text").as_str() is .Some(t) { s.push(t) }
+            }
+            this.append("thinking", s, events)?
+        } else {
+            let found = item.as_str()
+            if found.is_none() && item.at("type").is("text") { found = item.at("text").as_str() }
+            if found is .Some(s) { this.append("text", s, events)? }
+        }
+    }
+    for call in delta.at("tool_calls").members() {
+        this.close(events)?
+        let index = call.at("index").as_u64()
+        let given = call.at("id").as_str() ?? ""
+        let id = if !given.is_empty() && given != "null" { given.clone() } else { call_id("toolcall:${index ?? 0}", 0) }
+        let key = match index {
+            .Some(i) => "index:$i"
+            .None => "id:$id"
+        }
+        let i: u64 = match this.calls.lookup(key) {
+            .Some(i) => i
+            .None => {
+                let i = this.blocks.len()
+                let name = call.at("function").at("name").as_str() ?? ""
+                this.calls.insert(key.clone(), i)
+                let block = typo.json.object()
+                block.put("type", "toolCall")
+                block.put("id", id.clone())
+                block.put("name", name.clone())
+                block.put("arguments", typo.json.object())
+                this.blocks.push(move block)
+                let event = block_event("toolcall_start", i)
+                event.put("id", id.clone())
+                event.put("toolName", name.clone())
+                events.update(move event)?
+                i
+            }
+        }
+        let args = call.at("function").at("arguments").value()
+        let fragment = match args.as_str() {
+            .Some(s) => s.clone()
+            .None => if args.is_null() { "{}" } else { args.dump() }
+        }
+        let buffer = this.arguments.lookup(i) ?? ""
+        buffer.push(fragment)
+        let previewed = this.previewed.lookup(i) ?? 0
+        if typo.stream_json.preview_due(mut previewed, buffer.len()) {
+            this.blocks[i].put("arguments", typo.stream_json.parse(buffer))
+        }
+        this.previewed.insert(i, previewed)
+        this.arguments.insert(i, move buffer)
+        let event = block_event("toolcall_delta", i)
+        event.put("delta", fragment.clone())
+        events.update(move event)?
+    }
+}
+
+pub fn Response.finish(mut this: typo.mistral.Response, model: typo.json.Value, events: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    this.close(events)?
+    this.complete_arguments()
+    for i in 0..this.blocks.len() {
+        if !this.blocks[i].at("type").is("toolCall") { continue }
+        let event = block_event("toolcall_end", i)
+        event.put("toolCall", this.blocks[i].clone())
+        events.update(move event)?
+    }
+    let stop = match this.stop_reason() {
+        "pending" => {
+            let error = "Mistral stream ended without a finish reason"
+            this.error_message = .Some(error.clone())
+            fail typo.Error.new(error.clone())
+        }
+        "error" => fail typo.Error.new(this.error_message.clone() ?? "An unknown error occurred")
+        "toolUse" => "tool_calls"
+        "stop" => "stop"
+        _ => "length"
+    }
+    let msg = typo.json.object()
+    msg.put("role", "assistant")
+    msg.put("api", "mistral-conversations")
+    msg.put("model", model.at("id").value())
+    msg.put("provider", model.at("provider").value())
+    msg.put("content", typo.json.array(this.blocks.clone()))
+    let decoded = match move typo.session_message.decode(msg)? {
+        .Some(decoded) => move decoded
+        .None => fail typo.Error.new("Missing Mistral message")
+    }
+    (decoded, stop)
+}
 
 /// Parse every call's whole arguments; the previews may lag.
-pub fn Response.complete_arguments(mut this: typo.mistral.Response) needs { typo.Sys } { typo.todo() }
+pub fn Response.complete_arguments(mut this: typo.mistral.Response) needs { typo.Sys } {
+    for (i, buffer) in this.arguments.entries() {
+        this.blocks[i].put("arguments", typo.stream_json.parse(buffer))
+    }
+}
 
-pub fn Response.cut_off_call(this: typo.mistral.Response) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Response.cut_off_call(this: typo.mistral.Response) -> bool needs { typo.Sys } {
+    for (_, arguments) in this.arguments.entries() {
+        if typo.stream_json.cut_off(arguments) { return true }
+    }
+    false
+}
 
-pub fn Response.stop_reason(this: typo.mistral.Response) -> str { typo.todo() }
+pub fn Response.stop_reason(this: typo.mistral.Response) -> str {
+    match this.reason {
+        "" if this.error_message.is_none() => "pending"
+        "stop" => "stop"
+        "length" | "model_length" => "length"
+        "tool_calls" => "toolUse"
+        _ => "error"
+    }
+}
 
-pub fn Response.apply(move this: typo.mistral.Response, mut msg: typo.json.Value) needs { typo.Sys } { typo.todo() }
-
+pub fn Response.apply(move this: typo.mistral.Response, mut msg: typo.json.Value) needs { typo.Sys } {
+    msg.put("content", typo.json.array(this.blocks.clone()))
+    if this.id is .Some(id) { msg.put("responseId", id.clone()) }
+    if this.usage is .Some(usage) { msg.put("usage", usage.clone()) }
+    if !this.reason.is_empty() { msg.put("rawStopReason", this.reason.clone()) }
+    if this.error_message is .Some(error) { msg.put("errorMessage", error.clone()) }
+}
