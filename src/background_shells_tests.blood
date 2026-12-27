@@ -1,0 +1,316 @@
+namespace typo.background_shells
+
+priv fn private_manager() -> BackgroundShellManager needs { typo.Sys } {
+    BackgroundShellManager { next_id: typo.rt.Counter.new(1), entries: typo.world.CellVecTypoBackgroundShellsShellEntry.new([]) }
+}
+
+priv fn settings(cwd: str, move shell: Option<str>, move session_env: Vec<(str, Option<str>)>) -> typo.shell.Settings {
+    typo.shell.Settings {
+        cwd: cwd.clone(),
+        shell: shell,
+        prefix: Option.None,
+        tool_timeout: Option.None,
+        shared_session: false,
+        deny: [],
+        session_env: session_env,
+    }
+}
+
+priv fn here() -> typo.shell.Settings needs { typo.Sys } { settings(std.sys.Fs.resolve(".") ?? "", Option.None, []) }
+
+/// `crate::shell::internal_env_test_settings`.
+priv fn internal_env_settings() -> typo.shell.Settings needs { typo.Sys } {
+    settings(std.sys.Fs.resolve(".") ?? "", .Some("/bin/bash"), [
+        ("TYPO_BUS_SOCKET", Option.Some("synthetic-socket")),
+        ("TYPO_BUS_TOKEN", Option.Some("synthetic-bus-token")),
+        ("TYPO_SUBAGENT_API_KEY", Option.Some("synthetic-provider-key")),
+        ("TYPO_SUBAGENT_DETACHED", Option.Some("1")),
+        ("TYPO_SUBAGENT_RESULT_FILE", Option.Some("synthetic-result-path")),
+        ("TYPO_TEST_ORDINARY", Option.Some("visible")),
+    ])
+}
+
+/// The new shell's id, or empty when it did not start.
+priv fn id_of(move started: Result<ShellSnapshot, typo.Error>) -> str {
+    match move started {
+        .Ok(s) => s.id.clone()
+        .Err(_) => ""
+    }
+}
+
+priv fn status_of(manager: BackgroundShellManager, id: str) -> ShellStatus needs { typo.Sys } {
+    match manager.get(id) {
+        .Some(s) => s.status.clone()
+        .None => ShellStatus.Failed("no such shell")
+    }
+}
+
+priv fn running(manager: BackgroundShellManager, id: str) -> bool needs { typo.Sys } { status_of(manager, id).is_running() }
+
+priv fn lines_of(manager: BackgroundShellManager, id: str) -> Vec<str> needs { typo.Sys } {
+    match manager.get(id) {
+        .Some(s) => s.output_lines.clone()
+        .None => []
+    }
+}
+
+priv fn wait_finished(manager: BackgroundShellManager, id: str) needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(10))
+    while running(manager, id) && typo.rt.Instant.now() < deadline {
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+}
+
+priv fn alive(pid: str) -> bool needs { typo.Sys } {
+    let ps = typo.rt.Command.new("ps")
+    ps.args = ["-p", pid.clone(), "-o", "stat="]
+    match try ps.output() {
+        .Ok(o) => {
+            let state = typo.text.trim(typo.rt.lossy(o.stdout))
+            !state.is_empty() && !state.starts_with("Z")
+        }
+        .Err(_) => false
+    }
+}
+
+test "a_missing_working_directory_is_named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        let tmp = typo.rt.var("TMPDIR") ?? "/tmp"
+        let gone = std.path.join(tmp, "typo-no-such-folder")
+        let shell = settings(gone.clone(), Option.None, [])
+        match try manager.spawn(false, shell, "true", Option.None) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains(gone)
+        }
+    } }
+}
+
+test "a_shell_killed_by_a_signal_reports_it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        let id = id_of(try manager.spawn(false, here(), "kill -9 $$$$", Option.None))
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(10))
+        while running(manager, id) && typo.rt.Instant.now() < deadline {
+            typo.rt.sleep(typo.rt.millis(10))
+        }
+        assert status_of(manager, id) == ShellStatus.Exited(137)
+    } }
+}
+
+test "strip_control_removes_short_and_string_sequences" {
+    assert strip_control("a\u{1b}(Bb\u{1b}[mc \u{1b}=d \u{1b}7e \u{1b}Pq#data\u{1b}\\f") == "abc d e f"
+}
+
+test "a_long_line_is_cut_between_characters" {
+    // Lengths around the cut, so the front of the line is dropped at every offset.
+    for count in [13333u64, 10923, 16000, 20000] {
+        let text: Vec<u8> = []
+        for _i in 0..count { text.append_copy(std.bytes.of_str("€")) }
+        text.push(10)
+        let lines = split_lines(text)
+        assert lines.len() == 1 && !lines[0].contains("\u{fffd}")
+    }
+}
+
+/// `read_lines` over bytes in memory, in chunks as a `BufReader` gives them.
+priv fn split_lines(bytes: Vec<u8>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    read_lines(
+        { =>
+            let end = if at + 8192 < bytes.len() { at + 8192 } else { bytes.len() }
+            let chunk = bytes[at..end].to_vec()
+            at = end
+            chunk
+        },
+        { line => lines.push(line.clone()) },
+    )
+    lines
+}
+
+test "timeout_reaps_only_its_process_and_keeps_final_output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        let shell = here()
+        let timed = id_of(try manager.spawn_with_timeout(false, shell, "printf 'timeout-marker\\n'; sleep 5", .Some("timeout target"), .Some(0.12)))
+        let sibling = id_of(try manager.spawn(false, shell, "sleep 5", .Some("unrelated job")))
+
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(2))
+        while running(manager, timed) && typo.rt.Instant.now() < deadline {
+            typo.rt.sleep(typo.rt.millis(20))
+        }
+        let timed_status = status_of(manager, timed)
+        let timed_lines = lines_of(manager, timed)
+        let sibling_running = running(manager, sibling)
+        manager.stop_all()
+
+        assert timed_status is .Failed(reason) && reason.contains("timed out")
+        assert timed_lines.contains("timeout-marker")
+        assert sibling_running
+    } }
+}
+
+test "background_shell_hides_internal_env_from_real_shell_processes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        let shell = internal_env_settings()
+        let started = id_of(try manager.spawn(false, shell, typo.shell.INTERNAL_ENV_PROBE_SCRIPT, .Some("environment isolation regression")))
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(2))
+        while running(manager, started) && typo.rt.Instant.now() < deadline {
+            typo.rt.sleep(typo.rt.millis(10))
+        }
+        let status = status_of(manager, started)
+        let lines = lines_of(manager, started)
+        if status.is_running() { let _ = try manager.stop(started) }
+        assert status == ShellStatus.Exited(0)
+        assert lines == ["ordinary=visible"]
+    } }
+}
+
+test "a_finished_shell_is_announced_once_with_its_last_line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let mgr = private_manager()
+        assert mgr.take_finished_notice() == Option.None
+        let shell = here()
+        assert (try mgr.spawn(false, shell, "echo one; echo two; exit 3", .Some("job"))) is .Ok(_)
+        let notice = ""
+        let deadline = typo.rt.Instant.now().plus(typo.rt.secs(10))
+        while notice.is_empty() && typo.rt.Instant.now() < deadline {
+            match mgr.take_finished_notice() {
+                .Some(text) => notice = text.clone()
+                .None => typo.rt.sleep(typo.rt.millis(20))
+            }
+        }
+        assert notice == "Background command 1 (job) finished: exited (3) · two"
+        assert mgr.take_finished_notice() == Option.None
+    } }
+}
+
+test "output_that_is_not_utf8_does_not_end_the_reader_or_the_command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        let script = "printf 'first\\n\\377\\376 bytes\\n'; sleep 0.3; echo second; sleep 0.1; echo last"
+        let started = id_of(try manager.spawn(false, here(), script, Option.None))
+        wait_finished(manager, started)
+        let lines = lines_of(manager, started)
+        assert status_of(manager, started) == ShellStatus.Exited(0)
+        assert lines == ["first", "\u{fffd}\u{fffd} bytes", "second", "last"]
+    } }
+}
+
+test "huge_lines_and_huge_output_are_capped_in_memory_and_in_tool_results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        // One line of 5 MB without a newline, then 200 lines of 20 KB each.
+        let script = "head -c 5000000 /dev/zero | tr '\\0' x; echo END; i=0; while [ $$i -lt 200 ]; do head -c 20000 /dev/zero | tr '\\0' y; echo; i=$$((i+1)); done; echo done"
+        let started = id_of(try manager.spawn(false, here(), script, Option.None))
+        wait_finished(manager, started)
+        assert status_of(manager, started) == ShellStatus.Exited(0)
+        let lines = lines_of(manager, started)
+        assert !lines.is_empty()
+        let longest: u64 = 0
+        let held: u64 = 0
+        for line in lines {
+            if line.len() > longest { longest = line.len() }
+            held += line.len()
+        }
+        assert longest <= 17 * 1024
+        assert held <= 1024 * 1024
+        assert lines[lines.len() - 1] == "done"
+        match manager.get(started) {
+            .None => assert false
+            .Some(snapshot) => {
+                assert snapshot.total_lines == 202
+                let text = format_snapshot_detail(snapshot, 200)
+                assert text.len() < 52 * 1024
+                assert text.contains("[Output cut to the last 50.0KB]")
+                assert typo.text.strip_suffix(text, "y\ndone").is_some()
+            }
+        }
+
+        let one = id_of(try manager.spawn(false, here(), "head -c 100000 /dev/zero | tr '\\0' x; echo END", Option.None))
+        wait_finished(manager, one)
+        let line = lines_of(manager, one).get_cloned(0) ?? ""
+        assert line.starts_with("[… ") && line.contains(" bytes cut] x") && typo.text.strip_suffix(line, "xEND").is_some()
+    } }
+}
+
+test "a_background_command_runs_in_the_same_shell_and_environment_as_a_foreground_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        let script = "printf '%s\\n' \"$$0\" \"$$AI_AGENT\" \"$$PATH\""
+        let settings_here = here()
+        let cancel = typo.provider.Cancellation {
+            v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+            v1: typo.rt.Signal.new(),
+            v2: Option.None,
+        }
+        let foreground = (try typo.shell.run(settings_here, script, Option.None, cancel, { _ => })).ok() ?? typo.json.Value.Null
+        let started = id_of(try manager.spawn(false, settings_here, script, Option.None))
+        wait_finished(manager, started)
+        assert lines_of(manager, started) == typo.text.lines(foreground.at("output").as_str() ?? "")
+
+        // A configured shell is used, and a missing one is named.
+        let custom = settings(std.sys.Fs.resolve(".") ?? "", .Some("/custom/bash"), [])
+        match try manager.spawn(false, custom, "true", Option.None) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "Custom shell path not found: /custom/bash"
+        }
+    } }
+}
+
+test "a_shell_that_exits_leaving_children_stays_running_and_can_be_stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let manager = private_manager()
+        for stop_all in [false, true] {
+            let started = id_of(try manager.spawn(false, here(), "sleep 47 & echo $$!", Option.None))
+            // Well past the shell's own exit.
+            typo.rt.sleep(typo.rt.millis(800))
+            let pid = lines_of(manager, started).get_cloned(0) ?? ""
+            assert !pid.is_empty()
+            let was_running = running(manager, started)
+            let status = status_of(manager, started)
+            if stop_all {
+                manager.stop_all()
+            } else {
+                let _ = try manager.stop(started)
+            }
+            let deadline = typo.rt.Instant.now().plus(typo.rt.secs(3))
+            while alive(pid) && typo.rt.Instant.now() < deadline {
+                typo.rt.sleep(typo.rt.millis(20))
+            }
+            let survived = alive(pid)
+            if survived {
+                let kill = typo.rt.Command.new("kill")
+                kill.args = [pid.clone()]
+                let _ = try kill.status()
+            }
+            assert was_running
+            assert !survived
+            assert status_of(manager, started) == ShellStatus.Stopped
+        }
+
+        // Once the children close the output, the shell's own exit status is reported.
+        let started = id_of(try manager.spawn(false, here(), "(sleep 0.6; echo late) & exit 3", Option.None))
+        typo.rt.sleep(typo.rt.millis(450))
+        assert running(manager, started)
+        wait_finished(manager, started)
+        assert status_of(manager, started) == ShellStatus.Exited(3)
+        assert lines_of(manager, started) == ["late"]
+    } }
+}
+
+test "format_runtime_formats_seconds_minutes_and_hours" {
+    assert format_runtime(typo.rt.secs(10)) == "10s"
+    assert format_runtime(typo.rt.secs(441)) == "7m 21s"
+    assert format_runtime(typo.rt.secs(3840)) == "1h 04m"
+}
+
+test "strip_control_removes_eight_bit_sequences_too" {
+    assert strip_control("a\u{9d}0;title\u{9c}b\u{9b}2Jc\u{90}dcs\u{07}d\u{85}e\u{7f}\tf") == "abcde\tf"
+}
+
+test "strip_control_removes_ansi_csi_and_cr" {
+    assert strip_control("\u{1b}[32mhello\u{1b}[0m\r") == "hello"
+}
