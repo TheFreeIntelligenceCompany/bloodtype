@@ -1,3 +1,4 @@
+/// Estimate the active transcript size using Pi's UTF-16 text heuristic and provider usage.
 namespace typo.context
 
 pub struct Estimate {
@@ -5,23 +6,172 @@ pub struct Estimate {
     latest_timestamp: u64
 }
 
-pub fn message_tokens(message: typo.json.Value) -> u64 needs { typo.Sys } { typo.todo() }
+/// The length in UTF-16 code units.
+priv fn chars(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+priv fn div_ceil(a: u64, b: u64) -> u64 { a / b + if a % b == 0 { 0 } else { 1 } }
+
+priv fn tools_tokens(tools: typo.json.Value) -> u64 {
+    if tools.is_empty() { 0 } else { div_ceil(chars(tools.dump()), 4) }
+}
+
+priv fn text_chars(value: typo.json.Ref) -> u64 { chars(value.as_str() ?? "") }
+
+pub fn message_tokens(message: typo.json.Value) -> u64 needs { typo.Sys } {
+    let role = message.at("role").as_str() ?? ""
+    if role == "branchSummary" || role == "compactionSummary" {
+        return div_ceil(text_chars(message.at("summary")), 4)
+    }
+    if message.at("role").is("bashExecution") {
+        return div_ceil(text_chars(message.at("command")) + text_chars(message.at("output")), 4)
+    }
+    let content = message.at("content")
+    let length: u64 = 0
+    if content.as_str() is .Some(s) {
+        length = chars(s)
+    } else {
+        for part in content.members() {
+            let kind = part.at("type").as_str() ?? ""
+            length += match kind {
+                "image" | "image_url" => 4800,
+                "thinking" => text_chars(part.at("thinking")),
+                "toolCall" => text_chars(part.at("name")) + chars(part.at("arguments").dump()),
+                _ => text_chars(part.at("text")),
+            }
+        }
+    }
+    if message.at("role").is("system") {
+        for (_, v) in message.at("sections").entries() {
+            if v.as_str() is .Some(s) { length += chars(s) }
+        }
+        if message.at("toolsAdded").is_array() { length += chars(message.at("toolsAdded").dump()) }
+    }
+    div_ceil(length, 4)
+}
+
+priv fn usage_tokens(message: typo.json.Value) -> u64 {
+    let usage = message.at("usage")
+    if usage.at("totalTokens").as_u64() is .Some(n) {
+        if n != 0 { return n }
+    }
+    let sum: u64 = 0
+    for k in ["input", "output", "cacheRead", "cacheWrite"] { sum = sum.saturating_add(usage.at(k).as_u64() ?? 0) }
+    sum
+}
+
+/// Pi's `calculateContextTokens`, including its JavaScript arithmetic: a
+/// truthy total wins, otherwise a missing component makes the sum NaN and the
+/// usage is ignored.
+priv fn context_tokens(message: typo.json.Value) -> u64 {
+    let usage = message.at("usage")
+    let total = usage.at("totalTokens").as_f64() ?? 0.0
+    let tokens = total
+    if total == 0.0 {
+        let sum: f64 = 0.0
+        for field in ["input", "output", "cacheRead", "cacheWrite"] {
+            let .Some(value) = usage.at(field).as_f64() else { return 0 }
+            sum += value
+        }
+        tokens = sum
+    }
+    if tokens.is_finite() && tokens > 0.0 { tokens.to_u64() } else { 0 }
+}
+
+priv fn stopped_badly(message: typo.json.Value) -> bool {
+    message.at("stopReason").is("aborted") || message.at("stopReason").is("error")
+}
 
 /// Pi's `estimateContextTokens` over a raw transcript.
+///
 /// The most recent successful assistant usage describes its prefix; only the
 /// messages after it are estimated textually. Without usable usage the whole
 /// transcript is estimated.
-pub fn transcript_tokens(messages: typo.json.Value) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn transcript_tokens(messages: typo.json.Value) -> u64 needs { typo.Sys } {
+    let latest_timestamp = std.f64.NEG_INFINITY
+    let usage: Option<(u64, u64)> = Option.None
+    let index: u64 = 0
+    for message in messages.members() {
+        let timestamp = message.at("timestamp").as_f64() ?? 0.0
+        if message.at("role").is("assistant") {
+            let tokens = context_tokens(message)
+            if timestamp >= latest_timestamp && !stopped_badly(message) && tokens > 0 {
+                usage = .Some((index, tokens))
+            }
+        }
+        latest_timestamp = std.f64.max(latest_timestamp, timestamp)
+        index += 1
+    }
+    let (skip, sum): (u64, u64) = match usage {
+        .Some((at, tokens)) => (at + 1, tokens),
+        .None => (0, 0),
+    }
+    let i: u64 = 0
+    for message in messages.members() {
+        if i >= skip { sum = sum.saturating_add(message_tokens(message)) }
+        i += 1
+    }
+    sum
+}
 
-pub fn model_window(selected: typo.json.Value, move branch: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations) -> Option<u64> needs { typo.Sys } { typo.todo() }
+priv fn messages_of(branch: Vec<typo.json.Value>) -> Vec<typo.json.Value> {
+    let out: Vec<typo.json.Value> = []
+    for entry in branch { out.push(entry.at("message").value()) }
+    out
+}
 
-pub fn model_window_from_messages(selected: typo.json.Value, move newest_first: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations) -> Option<u64> needs { typo.Sys } { typo.todo() }
+pub fn model_window(selected: typo.json.Value, move branch: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations) -> Option<u64> needs { typo.Sys } {
+    model_window_from_messages(selected, messages_of(branch), providers)
+}
 
-pub fn routed_model(selected: typo.json.Value, move branch: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn model_window_from_messages(selected: typo.json.Value, move newest_first: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations) -> Option<u64> needs { typo.Sys } {
+    match routed_model_from_messages(selected, newest_first, providers) {
+        .Some(model) => model.at("contextWindow").as_u64(),
+        .None => selected.at("contextWindow").as_u64(),
+    }
+}
 
-pub fn session_usage(entries: Vec<typo.json.Value>, window: u64) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn routed_model(selected: typo.json.Value, move branch: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations) -> Option<typo.json.Value> needs { typo.Sys } {
+    routed_model_from_messages(selected, messages_of(branch), providers)
+}
 
-pub fn usage_from_projection(branch: Vec<typo.json.Value>, projected: Vec<(typo.json.Value, typo.json.Value)>, window: u64) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+priv fn routed_model_from_messages(selected: typo.json.Value, newest_first: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations) -> Option<typo.json.Value> needs { typo.Sys } {
+    if !selected.at("api").is("pi-virtual") { return Option.None }
+    for message in newest_first {
+        if message.at("role").is("assistant") && !message.at("api").is("pi-virtual") && !stopped_badly(message) {
+            let provider = message.at("provider").as_str()?
+            let model = message.at("model").as_str()?
+            return match try typo.catalog.physical_model(provider, model, providers) {
+                .Ok(found) => found.clone(),
+                .Err(_) => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn session_usage(entries: Vec<typo.json.Value>, window: u64) -> typo.json.Value needs { typo.Sys } {
+    let leaf: Option<str> = if entries.is_empty() { Option.None } else { entries[entries.len() - 1].at("id").as_str() }
+    let branch = typo.session.branch_entries(entries, leaf)
+    branch.reverse()
+    let projected = typo.session_message.project_with_sources(branch.clone())
+    usage_from_projection(branch, projected, window)
+}
+
+pub fn usage_from_projection(branch: Vec<typo.json.Value>, projected: Vec<(typo.json.Value, typo.json.Value)>, window: u64) -> typo.json.Value needs { typo.Sys } {
+    let estimate = projected_usage(branch, projected)
+    let result = typo.json.object()
+    result.put("contextWindow", window)
+    result.put("tokens", typo.json.Value.Null)
+    result.put("percent", typo.json.Value.Null)
+    if estimate.awaiting_usage { return result }
+    result.put("tokens", estimate.tokens)
+    result.put("percent", estimate.tokens.to_f64() / window.to_f64() * 100.0)
+    result
+}
 
 pub struct ProjectedUsage {
     tokens: u64
@@ -29,16 +179,100 @@ pub struct ProjectedUsage {
     retained_stale_usage: bool
 }
 
-pub fn projected_usage(branch: Vec<typo.json.Value>, projected: Vec<(typo.json.Value, typo.json.Value)>) -> typo.context.ProjectedUsage needs { typo.Sys } { typo.todo() }
+pub fn projected_usage(branch: Vec<typo.json.Value>, projected: Vec<(typo.json.Value, typo.json.Value)>) -> typo.context.ProjectedUsage needs { typo.Sys } {
+    // -1 is Rust's `None`, which orders before every position.
+    let invalidation: i64 = -1
+    let compaction: i64 = -1
+    let at: i64 = 0
+    for e in branch {
+        if e.at("type").is("compaction") || e.at("type").is("context_edit") { invalidation = at }
+        if e.at("type").is("compaction") { compaction = at }
+        at += 1
+    }
+    let latest: Option<u64> = Option.None
+    for n in 0..projected.len() {
+        let (_, m) = projected[n]
+        if m.at("role").is("assistant") && !stopped_badly(m) && usage_tokens(m) > 0 { latest = .Some(n) }
+    }
+    // Rust finds the source entry by address. Here entries are copies, and their ids make them unique.
+    let source: i64 = -1
+    if latest is .Some(n) {
+        let i: i64 = 0
+        for e in branch {
+            if e == projected[n].0 {
+                source = i
+                break
+            }
+            i += 1
+        }
+    }
+    let from_usage: Option<u64> = match latest {
+        .Some(n) => if source > invalidation { .Some(n) } else { Option.None },
+        .None => Option.None,
+    }
+    let tokens: u64 = 0
+    if from_usage is .Some(n) {
+        tokens = usage_tokens(projected[n].1)
+        for i in n + 1..projected.len() { tokens = tokens.saturating_add(message_tokens(projected[i].1)) }
+    } else {
+        let messages: Vec<typo.json.Value> = []
+        for pair in projected { messages.push(pair.1.clone()) }
+        if typo.session_message.current_system(messages) is .Some(system) { tokens = message_tokens(system) }
+        for pair in projected {
+            if !pair.1.at("role").is("system") { tokens = tokens.saturating_add(message_tokens(pair.1)) }
+        }
+    }
+    typo.context.ProjectedUsage {
+        tokens,
+        awaiting_usage: compaction >= 0 && source <= compaction,
+        retained_stale_usage: source >= 0 && source <= compaction,
+    }
+}
 
-pub fn Estimate.system(text: str, tools: typo.json.Value) -> typo.context.Estimate needs { typo.Sys } { typo.todo() }
+pub fn Estimate.system(text: str, tools: typo.json.Value) -> typo.context.Estimate needs { typo.Sys } {
+    typo.context.Estimate { tokens: div_ceil(chars(text), 4) + tools_tokens(tools), latest_timestamp: 0 }
+}
 
-pub fn Estimate.replace_system(mut this: typo.context.Estimate, old: str, old_tools: typo.json.Value, new: str, new_tools: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn Estimate.replace_system(mut this: typo.context.Estimate, old: str, old_tools: typo.json.Value, new: str, new_tools: typo.json.Value) needs { typo.Sys } {
+    let previous = typo.context.Estimate.system(old, old_tools).tokens
+    let next = typo.context.Estimate.system(new, new_tools).tokens
+    this.tokens = this.tokens.saturating_add(next.saturating_sub(previous)).saturating_sub(previous.saturating_sub(next))
+}
 
-pub fn Estimate.observe(mut this: typo.context.Estimate, message: typo.json.Value, timestamp: u64) needs { typo.Sys } { typo.todo() }
+pub fn Estimate.observe(mut this: typo.context.Estimate, message: typo.json.Value, timestamp: u64) needs { typo.Sys } {
+    let total = usage_tokens(message)
+    if total > 0 && message.at("role").is("assistant") && timestamp >= this.latest_timestamp && !stopped_badly(message) {
+        this.tokens = total
+    } else {
+        this.tokens = this.tokens.saturating_add(message_tokens(message))
+    }
+    this.latest_timestamp = std.num.max(this.latest_timestamp, timestamp)
+}
 
 /// Model-aware request projection using a resolved `context_budget::ResolvedPolicy`.
-pub fn Estimate.request_with_policy(this: typo.context.Estimate, messages: typo.json.Value, tools: typo.json.Value, model: typo.json.Value, policy: typo.context_budget.ResolvedPolicy, move providers: Option<typo.catalog.ProviderRegistrations>) -> (typo.json.Value, u64, typo.context_budget.FitReport) needs { typo.Sys } { typo.todo() }
+pub fn Estimate.request_with_policy(this: typo.context.Estimate, messages: typo.json.Value, tools: typo.json.Value, model: typo.json.Value, policy: typo.context_budget.ResolvedPolicy, move providers: Option<typo.catalog.ProviderRegistrations>) -> (typo.json.Value, u64, typo.context_budget.FitReport) needs { typo.Sys } {
+    let (projected, limit, report) = typo.context_budget.fit_outbound_request(messages, tools, policy, providers)
+    match projected {
+        .Some(preview) => (preview.clone(), limit, report.clone()),
+        .None => {
+            let effective_limit = if report.mandatory_overflow {
+                limit
+            } else if policy.output_headroom_tokens is .Some(explicit) {
+                std.num.min(this.output_limit(model), std.num.max(explicit, 1))
+            } else {
+                this.output_limit(model)
+            }
+            (messages.clone(), effective_limit, report.clone())
+        },
+    }
+}
 
-pub fn Estimate.output_limit(this: typo.context.Estimate, model: typo.json.Value) -> u64 needs { typo.Sys } { typo.todo() }
-
+pub fn Estimate.output_limit(this: typo.context.Estimate, model: typo.json.Value) -> u64 needs { typo.Sys } {
+    let max = std.num.max(model.at("maxTokens").as_u64() ?? 16384, 1)
+    if model.at("contextWindow").as_u64() is .Some(window) {
+        if window > 0 {
+            return std.num.min(max, std.num.max(window.saturating_sub(this.tokens).saturating_sub(4096), 1))
+        }
+    }
+    max
+}
