@@ -1,4 +1,25 @@
+/// The `/tasks` view (alias `/subagents`): watch and control agents, and the live
+/// agent panel in the chat. Also the `/peers` summary.
+///
+/// - One row per agent in start order: state glyph, number, short task name, state
+///   word, what it is doing (or its answer) and elapsed time.
+/// - The selected agent: task, messages you sent, recent steps, answer or error.
+///   Internals only behind `i`. Side by side from 100 columns, stacked below that.
+/// - `Enter` shows everything, `M` messages, `X` stops one, `Shift+X` stops all;
+///   messaging and stopping use the shared modal box, and `Esc` goes back one step.
+///
+/// Counts and state words come from [`Counts`] and [`state_word`] only, so the view,
+/// the live panel and the footer cannot disagree.
 namespace typo.interactive.tasks
+
+const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// Agents that ran together: a new batch starts with an agent launched after every
+/// earlier one had already been finished for a while.
+const BATCH_GAP: typo.rt.Duration = typo.rt.Duration { ns: 12_000_000_000 }
+
+/// Rows the live panel shows before `+N more`.
+const PANEL_ROWS: u64 = 5
 
 @derive(Copy, Eq, Show) pub enum TaskFilter {
     All
@@ -7,19 +28,301 @@ namespace typo.interactive.tasks
     Peers
 }
 
-pub fn TaskFilter.from_arg(arg: str) -> Option<typo.interactive.tasks.TaskFilter> { typo.todo() }
+pub fn TaskFilter.from_arg(arg: str) -> Option<typo.interactive.tasks.TaskFilter> {
+    match std.text.ascii_lower_str(typo.text.trim(arg)) {
+        "" => .Some(.All)
+        "all" => .Some(.All)
+        "running" => .Some(.Running)
+        "working" => .Some(.Running)
+        "active" => .Some(.Running)
+        "done" => .Some(.Done)
+        "completed" => .Some(.Done)
+        "finished" => .Some(.Done)
+        "peers" => .Some(.Peers)
+        "peer" => .Some(.Peers)
+        _ => .None
+    }
+}
+
+priv fn label(filter: typo.interactive.tasks.TaskFilter) -> str {
+    match filter {
+        .All => "All"
+        .Running => "Working"
+        .Done => "Finished"
+        .Peers => "Peers"
+    }
+}
 
 pub enum BrowserEntry {
     Subagent(typo.subagent.SubagentRecord)
     Peer(typo.bus.PeerInfo)
 }
 
+priv fn entry_key(entry: typo.interactive.tasks.BrowserEntry) -> str {
+    match entry {
+        .Subagent(r) => r.id.clone()
+        .Peer(p) => p.address.session_id.clone()
+    }
+}
+
+/// What the person calls it: `1 · red haiku`.
+priv fn entry_title(entry: typo.interactive.tasks.BrowserEntry) -> str needs { typo.Sys } {
+    match entry {
+        .Subagent(r) => "${number(r.id)} · ${name(r)}"
+        .Peer(p) => "session ${clean(p.address.handle)}"
+    }
+}
+
+priv fn recipient(entry: typo.interactive.tasks.BrowserEntry) -> typo.bus.Recipient {
+    match entry {
+        .Subagent(r) => .Agent(r.id.clone())
+        .Peer(p) => {
+            if p.address.trust_tier == typo.bus.TrustTier.WorkspacePeer {
+                .WorkspaceSession(p.address.session_id.clone())
+            } else {
+                .Agent(p.address.agent_id.clone())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Words, numbers and counts shared by the view, the live panel and the footer
+// ---------------------------------------------------------------------------
+
+priv fn clean(text: str) -> str needs { typo.Sys } {
+    typo.interactive.strip_ansi_and_controls(text, false)
+}
+
+priv fn first_line(text: str) -> str needs { typo.Sys } {
+    for line in typo.text.lines(text) {
+        let line = typo.text.trim(line)
+        if !line.is_empty() { return clean(line) }
+    }
+    clean("")
+}
+
+/// A finished Typo agent continues its conversation when it gets a message.
+priv fn takes_messages(r: typo.subagent.SubagentRecord, snap: typo.subagent.SubagentSnapshot) -> bool needs { typo.Sys } {
+    is_working(r.status)
+        || (r.status == typo.subagent.SubagentStatus.Completed && r.harness == "typo" && snap.resumable.contains(r.id))
+}
+
+priv fn is_working(move status: typo.subagent.SubagentStatus) -> bool needs { typo.Sys } {
+    !status.is_terminal()
+}
+
+/// `sa-3` is agent `3`; `sa-1.2` is `1.2`, the second agent started under agent 1.
+priv fn number(id: str) -> str {
+    typo.text.strip_prefix(id, "sa-") ?? id.clone()
+}
+
+priv fn start_order(id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in number(id).split(".") { out.push((try std.num.parse_u64(n)).ok() ?? std.u64.MAX) }
+    out
+}
+
+priv fn compare_order(a: str, b: str) -> Ordering {
+    let x = start_order(a)
+    let y = start_order(b)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let order = x[i].cmp(y[i])
+        if order != Ordering.Equal { return order }
+    }
+    x.len().cmp(y.len())
+}
+
+priv fn id_like(id: str, s: str) -> bool {
+    s.is_empty() || std.text.eq_ignore_ascii_case(s, id) || s.starts_with("sa-")
+}
+
+/// The name the agent was given, if it was given one.
+priv fn given_name(r: typo.subagent.SubagentRecord) -> Option<str> needs { typo.Sys } {
+    given(r.id, r.handle)
+}
+
+priv fn given(id: str, handle: str) -> Option<str> needs { typo.Sys } {
+    // As it was given: the same word in the call, the question, the panel and the result.
+    let text = typo.text.trim(clean(handle))
+    if !id_like(id, handle) && !text.is_empty() { .Some(text) } else { .None }
+}
+
+/// A title written for this agent, not one of the roles many agents share.
+priv fn own_title(r: typo.subagent.SubagentRecord) -> Option<str> needs { typo.Sys } {
+    title(r.id, r.role)
+}
+
+priv fn title(id: str, role: str) -> Option<str> needs { typo.Sys } {
+    let role = typo.text.trim(clean(role))
+    let shared = ["subagent", "scout", "planner", "worker", "reviewer", "agent", "tester"]
+    if role.is_empty() || id_like(id, role) { return .None }
+    for s in shared { if std.text.eq_ignore_ascii_case(role, s) { return .None } }
+    .Some(role)
+}
+
 /// What the panel calls an agent, for the chat's finished rows to say the same.
-pub fn agent_name(id: str, handle: str, role: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn agent_name(id: str, handle: str, role: str) -> Option<str> needs { typo.Sys } {
+    if given(id, handle) is .Some(name) { return .Some(name.clone()) }
+    title(id, role)
+}
 
-pub fn state_word(move status: typo.subagent.SubagentStatus) -> str needs { typo.Sys } { typo.todo() }
+/// The role goes first, so agents with similar tasks can still be told apart.
+priv fn after_role(r: typo.subagent.SubagentRecord, task: str) -> str needs { typo.Sys } {
+    let role = typo.text.trim(clean(r.role))
+    if id_like(r.id, role) || std.text.eq_ignore_ascii_case(role, "subagent") {
+        task.clone()
+    } else {
+        "$role · $task"
+    }
+}
 
-pub fn clock(ms: u64) -> str needs { typo.Sys } { typo.todo() }
+/// A short name: the given name or title, else the role and the task's first words.
+priv fn name(r: typo.subagent.SubagentRecord) -> str needs { typo.Sys } {
+    if given_name(r) is .Some(given) { return given.clone() }
+    if own_title(r) is .Some(own) { return own.clone() }
+    let task = typo.text.trim(first_line(r.task))
+    after_role(r, if task.is_empty() { "unnamed task" } else { task })
+}
+
+/// Row names. Tasks sent out together often open with the same words, so each of those
+/// starts where it differs from the others.
+priv fn names(records: Vec<typo.subagent.SubagentRecord>) -> Map<str, str> needs { typo.Sys } {
+    let tasks: Vec<u64> = []
+    let words: Vec<Vec<str>> = []
+    for i in 0..records.len() {
+        if given_name(records[i]).is_some() { continue }
+        if own_title(records[i]) is .Some(own) {
+            // A title two agents share does not tell them apart; their tasks do.
+            let twin = false
+            for o in records {
+                if o.id != records[i].id && own_title(o) == Option.Some(own.clone()) { twin = true }
+            }
+            if !twin { continue }
+        }
+        tasks.push(i)
+        words.push(typo.text.words(records[i].task))
+    }
+    let names: Map<str, str> = Map.new()
+    for r in records { names.insert(r.id.clone(), name(r)) }
+    for i in tasks {
+        if own_title(records[i]).is_some() {
+            names.insert(records[i].id.clone(), after_role(records[i], first_line(records[i].task)))
+        }
+    }
+    if tasks.is_empty() { return names }
+    let same: u64 = 0
+    while same < words[0].len() {
+        let all = true
+        for w in words {
+            if same >= w.len() || w[same] != words[0][same] {
+                all = false
+                break
+            }
+        }
+        if !all { break }
+        same += 1
+    }
+    // A role every row shares tells nothing apart and takes the room of the task.
+    let one_role = tasks.len() > 1
+    for i in tasks { if records[i].role != records[tasks[0]].role { one_role = false } }
+    for i in tasks {
+        if one_role && !typo.text.trim(records[i].task).is_empty() {
+            names.insert(records[i].id.clone(), first_line(records[i].task))
+        }
+    }
+    // A short shared opening still reads well; identical tasks have nothing to tell apart.
+    let longer = true
+    for w in words { if w.len() <= same { longer = false } }
+    if tasks.len() > 1 && same >= 3 && longer {
+        for at in 0..tasks.len() {
+            let i = tasks[at]
+            let rest: Vec<str> = []
+            for j in same..words[at].len() { rest.push(words[at][j].clone()) }
+            let task = clean("…${std.text.join(rest, " ")}")
+            let shown = if one_role { task } else { after_role(records[i], task) }
+            names.insert(records[i].id.clone(), shown)
+        }
+    }
+    names
+}
+
+pub fn state_word(move status: typo.subagent.SubagentStatus) -> str needs { typo.Sys } {
+    match status {
+        .Running => "working"
+        .Queued => "queued"
+        .Completed => "finished"
+        .Failed => "failed"
+        .Aborted => "stopped"
+    }
+}
+
+priv fn glyph(move status: typo.subagent.SubagentStatus, tick: u64) -> str {
+    match status {
+        .Running => SPINNER[tick % SPINNER.len()].clone()
+        .Queued => SPINNER[tick % SPINNER.len()].clone()
+        .Completed => "✓"
+        .Failed => "✗"
+        .Aborted => "⊘"
+    }
+}
+
+priv fn paint(move status: typo.subagent.SubagentStatus, text: str) -> str needs { typo.Sys } {
+    match status {
+        .Running => typo.canvas.warning(text)
+        .Queued => typo.canvas.warning(text)
+        .Completed => typo.canvas.success(text)
+        .Failed => typo.canvas.error(text)
+        .Aborted => typo.canvas.muted(text)
+    }
+}
+
+/// Why an agent failed: a provider's answer in the words the chat uses, never raw JSON.
+priv fn failure(r: typo.subagent.SubagentRecord) -> str needs { typo.Sys } {
+    let raw = r.error ?? ""
+    if raw.is_empty() { raw = "No reason given." }
+    typo.interactive.transcript.agent_failure(raw, r.model, r.provider)
+}
+
+/// What it is doing now, or how it ended.
+priv fn activity(r: typo.subagent.SubagentRecord) -> str needs { typo.Sys } {
+    match r.status {
+        .Running => current_activity(r)
+        .Queued => current_activity(r)
+        .Completed => {
+            let answer = r.final_output ?? r.transcript.clone()
+            first_line(answer)
+        }
+        .Failed => {
+            let why = first_line(failure(r))
+            // The full sentence does not fit a row, and the advice is its end.
+            if why.starts_with("This model is not available") {
+                "Model not available. Use another."
+            } else {
+                why
+            }
+        }
+        .Aborted => {
+            if r.error is .Some(e) && e.ends_with(typo.subagent.STOPPED_AT_LIMIT) { return "stopped at the spending limit" }
+            let said = first_line(r.transcript)
+            if said.is_empty() { "no answer" } else { said }
+        }
+    }
+}
+
+priv fn current_activity(r: typo.subagent.SubagentRecord) -> str needs { typo.Sys } {
+    if r.in_line { return "waiting for a free request slot" }
+    let now = ""
+    if r.active_tool is .Some(tool) { now = friendly_active_tool(first_line(tool)) }
+    if now.is_empty() { now = clean(r.latest_snippet()) }
+    if now.is_empty() { "starting" } else { now }
+}
+
+pub fn clock(ms: u64) -> str needs { typo.Sys } {
+    let s = ms / 1000
+    let tens = if s % 60 < 10 { "0" } else { "" }
+    "${s / 60}:$tens${s % 60}"
+}
 
 @derive(Copy, Eq, Show) pub struct Counts {
     working: u64
@@ -30,12 +333,221 @@ pub fn clock(ms: u64) -> str needs { typo.Sys } { typo.todo() }
     failed: u64
 }
 
-pub fn Counts.of(records: Vec<typo.subagent.SubagentRecord>) -> typo.interactive.tasks.Counts { typo.todo() }
+pub fn Counts.of(records: Vec<typo.subagent.SubagentRecord>) -> typo.interactive.tasks.Counts {
+    let c = typo.interactive.tasks.Counts { working: 0, waiting: 0, done: 0, stopped: 0, failed: 0 }
+    for r in records {
+        match r.status {
+            .Running => {
+                c.working += 1
+                if r.in_line { c.waiting += 1 }
+            }
+            .Queued => {
+                c.working += 1
+                if r.in_line { c.waiting += 1 }
+            }
+            .Completed => { c.done += 1 }
+            .Aborted => { c.stopped += 1 }
+            .Failed => { c.failed += 1 }
+        }
+    }
+    c
+}
 
-pub fn latest_batch(records: Vec<typo.subagent.SubagentRecord>) -> Vec<typo.subagent.SubagentRecord> needs { typo.Sys } { typo.todo() }
+/// `2 working · 1 finished · 1 stopped`.
+/// Returns the plain text and the styled text.
+priv fn summary(move c: typo.interactive.tasks.Counts) -> (str, str) needs { typo.Sys } {
+    let plain: Vec<str> = []
+    let styled: Vec<str> = []
+    if c.working - c.waiting > 0 {
+        let text = "${c.working - c.waiting} working"
+        styled.push(typo.canvas.warning(text))
+        plain.push(text)
+    }
+    if c.waiting > 0 {
+        let text = "${c.waiting} waiting"
+        styled.push(typo.canvas.muted(text))
+        plain.push(text)
+    }
+    if c.done > 0 {
+        let text = "${c.done} finished"
+        styled.push(typo.canvas.success(text))
+        plain.push(text)
+    }
+    if c.stopped > 0 {
+        let text = "${c.stopped} stopped"
+        styled.push(typo.canvas.muted(text))
+        plain.push(text)
+    }
+    if c.failed > 0 {
+        let text = "${c.failed} failed"
+        styled.push(typo.canvas.error(text))
+        plain.push(text)
+    }
+    (std.text.join(plain, " · "), std.text.join(styled, " · "))
+}
+
+/// `Agents   2 working · 1 finished   0:54`.
+priv fn heading(records: Vec<typo.subagent.SubagentRecord>) -> (str, str) needs { typo.Sys } {
+    if records.is_empty() {
+        return ("Agents", typo.canvas.bold_accent("Agents"))
+    }
+    let (plain, styled) = summary(typo.interactive.tasks.Counts.of(records))
+    let time = clock(batch_elapsed_ms(latest_batch(records)))
+    (
+        "Agents   $plain   $time",
+        "${typo.canvas.bold_accent("Agents")}   $styled   ${typo.canvas.muted(time)}",
+    )
+}
+
+pub fn latest_batch(records: Vec<typo.subagent.SubagentRecord>) -> Vec<typo.subagent.SubagentRecord> needs { typo.Sys } {
+    let by_start: Vec<u64> = []
+    for i in 0..records.len() { by_start.push(i) }
+    by_start.sort_by_key { i => records[i].started_at }
+    let first: u64 = 0
+    // `None` while something in the batch is still working.
+    let end: Option<typo.rt.Instant> = .None
+    if !by_start.is_empty() { end = records[by_start[0]].finished_at }
+    for i in 1..by_start.len() {
+        let r = by_start[i]
+        if end is .Some(ended) && records[r].started_at.since(ended) > BATCH_GAP {
+            first = i
+            end = records[r].finished_at
+        } else {
+            let next: Option<typo.rt.Instant> = .None
+            if end is .Some(a) && records[r].finished_at is .Some(b) {
+                next = .Some(if b > a { b } else { a })
+            }
+            end = next
+        }
+    }
+    let batch: Vec<typo.subagent.SubagentRecord> = []
+    for i in first..by_start.len() { batch.push(records[by_start[i]].clone()) }
+    batch.sort_by { a, b => compare_order(a.id, b.id) }
+    batch
+}
 
 /// Whether the panel still shows this batch: something works, or it only just ended.
-pub fn batch_is_current(batch: Vec<typo.subagent.SubagentRecord>) -> bool needs { typo.Sys } { typo.todo() }
+pub fn batch_is_current(batch: Vec<typo.subagent.SubagentRecord>) -> bool needs { typo.Sys } {
+    for r in batch {
+        let Option.Some(end) = r.finished_at else { return true }
+        if end.elapsed() < BATCH_GAP { return true }
+    }
+    false
+}
+
+priv fn batch_elapsed_ms(batch: Vec<typo.subagent.SubagentRecord>) -> u64 needs { typo.Sys } {
+    if batch.is_empty() { return 0 }
+    let start = batch[0].started_at
+    for r in batch { if r.started_at < start { start = r.started_at } }
+    let now = typo.rt.Instant.now()
+    let end = batch[0].finished_at ?? now
+    for r in batch {
+        let at = r.finished_at ?? now
+        if at > end { end = at }
+    }
+    end.since(start).as_millis()
+}
+
+priv fn crew_number(r: typo.subagent.SubagentRecord) -> u64 {
+    let sum: u64 = 0
+    for n in start_order(r.id) { sum = std.u64.wrapping_add(sum, n) }
+    sum
+}
+
+priv fn mood(move status: typo.subagent.SubagentStatus) -> typo.crew.Mood {
+    match status {
+        .Running => .Working
+        .Completed => .Done
+        _ => .Asleep
+    }
+}
+
+/// Render-only friendly phrasing for an agent's active tool, preserving its
+/// target path, search pattern, or command while leaving RPC `activeTool` intact.
+priv fn friendly_active_tool(raw: str) -> str {
+    let verbs = [
+        ("read ", "Reading"), ("edit ", "Editing"), ("write ", "Writing"), ("grep ", "Searching"),
+        ("find ", "Finding"), ("ls ", "Listing"), ("bash ", "Running"), ("powershell ", "Running"),
+    ]
+    for (prefix, verb) in verbs {
+        if typo.text.strip_prefix(raw, prefix) is .Some(rest) { return "$verb $rest" }
+    }
+    raw.clone()
+}
+
+/// Live estimated output tokens for a running subagent (`reported + current-turn delta`).
+priv fn live_tokens_badge(r: typo.subagent.SubagentRecord) -> Option<str> needs { typo.Sys } {
+    if !is_working(r.status) { return .None }
+    let tok = std.u64.saturating_add(r.usage.output_tokens, r.stream_chars / 4)
+    if tok >= 16 { .Some("↓${format_tokens(tok)}") } else { .None }
+}
+
+/// One agent on one line. `marker` is the two-column selection cursor.
+priv fn agent_row(r: typo.subagent.SubagentRecord, name: str, marker: str, name_w: u64, width: u64, tick: u64, plain: bool) -> str needs { typo.Sys } {
+    let time = clock(r.elapsed_ms())
+    let tok_badge = live_tokens_badge(r) ?? ""
+    let tok_slot = if tok_badge.is_empty() { "" } else { "$tok_badge " }
+    let theme = typo.canvas.current()
+    let mark = ""
+    if theme.crew {
+        // A selected row is one colour, so the bot hands that colour back.
+        let restore = if plain {
+            "${theme.reset_to_base()}${theme.selected_bg}\u{1b}[1m${theme.accent}"
+        } else {
+            theme.reset_to_base()
+        }
+        mark = typo.crew.mini(crew_number(r), mood(r.status), typo.crew.step(tick), restore)
+    } else {
+        mark = glyph(r.status, tick)
+        if !plain { mark = paint(r.status, mark) }
+    }
+    // "12", and "1.1" for an agent that agent 1 started.
+    let number = pad_or_clip(number(r.id), 3)
+    // Reserve space for tok_slot only when width permits, so long activity never clips it.
+    let tok_w = std.text.str_width(tok_slot)
+    let base_fixed = 2 + typo.width.visible_width(mark) + 1 + 4 + 9 + time.len() + 1
+    let show_tok = !tok_slot.is_empty() && width >= base_fixed + std.num.min<u64>(name_w, 12) + tok_w + 10
+    let fixed = base_fixed + if show_tok { tok_w } else { 0 }
+    let name_w = std.num.max<u64>(std.num.min(name_w, std.u64.saturating_sub(width, fixed)), 4)
+    let room = std.u64.saturating_sub(width, fixed + name_w)
+    let doing = if room >= 12 {
+        "${pad_or_clip(activity(r), room - 1)} "
+    } else {
+        std.text.repeat(" ", room)
+    }
+    let tok_rendered = ""
+    if show_tok { tok_rendered = if plain { tok_slot.clone() } else { typo.canvas.dim(tok_slot) } }
+    let word = pad_or_clip(state_word(r.status), 8)
+    if !plain {
+        word = paint(r.status, word)
+        doing = typo.canvas.muted(doing)
+    }
+    pad_or_clip_styled("$marker$mark $number ${pad_or_clip(name, name_w)} $word $doing$tok_rendered$time ", width)
+}
+
+priv fn pad_or_clip_styled(text: str, width: u64) -> str needs { typo.Sys } {
+    if typo.width.visible_width(text) > width {
+        typo.footer.truncate(text, width, "")
+    } else {
+        let pad = width - typo.width.visible_width(text)
+        "$text${std.text.repeat(" ", pad)}"
+    }
+}
+
+priv fn name_column(names: Map<str, str>, width: u64) -> u64 {
+    let widest: u64 = 0
+    for name in names.values_view() { widest = std.num.max<u64>(widest, std.text.str_width(name)) }
+    // In a narrow list the name says more than a few letters of the latest message,
+    // and a wide one has room for more of it.
+    let most = if width < 60 {
+        std.num.clamp<u64>(std.u64.saturating_sub(width, 22), 12, 30)
+    } else if width < 90 {
+        std.num.clamp<u64>(width / 3, 12, 30)
+    } else {
+        std.num.min<u64>(width * 2 / 5, 48)
+    }
+    std.num.min(widest, most)
+}
 
 /// What a click in the view lands on.
 @derive(Eq, Show) pub enum Click {
@@ -67,28 +579,322 @@ pub fn batch_is_current(batch: Vec<typo.subagent.SubagentRecord>) -> bool needs 
 }
 
 /// Whether the view shows [`EXAMPLE`], which Enter then puts in the prompt.
-pub fn BrowserState.offers_example(this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot) -> bool needs { typo.Sys } { typo.todo() }
+pub fn BrowserState.offers_example(this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot) -> bool needs { typo.Sys } {
+    this.enabled && nothing_yet(snap, this)
+}
 
-pub fn BrowserState.new(move filter: typo.interactive.tasks.TaskFilter) -> typo.interactive.tasks.BrowserState needs { typo.Sys } { typo.todo() }
+pub fn BrowserState.new(move filter: typo.interactive.tasks.TaskFilter) -> typo.interactive.tasks.BrowserState needs { typo.Sys } {
+    typo.interactive.tasks.BrowserState {
+        filter,
+        selected: 0,
+        selected_key: "",
+        full_output: false,
+        scroll: 0,
+        live: false,
+        notice: Option.None,
+        internals: false,
+        dialog: Option.None,
+        enabled: true,
+    }
+}
 
-pub fn visible_entries(snap: typo.subagent.SubagentSnapshot, move filter: typo.interactive.tasks.TaskFilter) -> Vec<typo.interactive.tasks.BrowserEntry> needs { typo.Sys } { typo.todo() }
+priv fn key_at(entries: Vec<typo.interactive.tasks.BrowserEntry>, index: u64) -> str {
+    if index < entries.len() { entry_key(entries[index]) } else { "" }
+}
 
+priv fn select(mut state: typo.interactive.tasks.BrowserState, entries: Vec<typo.interactive.tasks.BrowserEntry>, index: u64) {
+    state.selected = std.num.min(index, std.u64.saturating_sub(entries.len(), 1))
+    state.selected_key = key_at(entries, state.selected)
+    state.notice = .None
+    state.scroll = 0
+}
+
+priv fn working_entry(entry: typo.interactive.tasks.BrowserEntry) -> bool needs { typo.Sys } {
+    match entry {
+        .Subagent(r) => is_working(r.status)
+        .Peer(_) => false
+    }
+}
+
+/// Keep the cursor on the same agent, or on the same line when it left the list.
+/// An open agent that left closes, so another never takes its place unasked.
+priv fn follow(mut state: typo.interactive.tasks.BrowserState, entries: Vec<typo.interactive.tasks.BrowserEntry>) needs { typo.Sys } {
+    let found: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entry_key(entries[i]) == state.selected_key {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(i) {
+        state.selected = i
+        let live = working_entry(entries[i])
+        // The answer moves above the task when an agent finishes, so show it from its start.
+        if state.full_output && state.live && !live { state.scroll = 0 }
+        state.live = live
+    } else {
+        state.selected = std.num.min(state.selected, std.u64.saturating_sub(entries.len(), 1))
+        if !state.selected_key.is_empty() {
+            state.full_output = false
+            state.scroll = 0
+        }
+        state.selected_key = key_at(entries, state.selected)
+    }
+}
+
+priv fn peers(snap: typo.subagent.SubagentSnapshot) -> Vec<typo.interactive.tasks.BrowserEntry> {
+    let out: Vec<typo.interactive.tasks.BrowserEntry> = []
+    for p in snap.peers {
+        if p.address.trust_tier == typo.bus.TrustTier.WorkspacePeer { out.push(.Peer(p.clone())) }
+    }
+    out
+}
+
+pub fn visible_entries(snap: typo.subagent.SubagentSnapshot, move filter: typo.interactive.tasks.TaskFilter) -> Vec<typo.interactive.tasks.BrowserEntry> needs { typo.Sys } {
+    let records: Vec<typo.subagent.SubagentRecord> = []
+    for r in snap.records {
+        let shown = match filter {
+            .All => true
+            .Running => is_working(r.status)
+            // Stopped and failed ones too, so the tabs add up to All.
+            .Done => !is_working(r.status)
+            .Peers => false
+        }
+        if shown { records.push(r.clone()) }
+    }
+    records.sort_by { a, b => compare_order(a.id, b.id) }
+    let entries: Vec<typo.interactive.tasks.BrowserEntry> = []
+    for r in records { entries.push(.Subagent(r.clone())) }
+    if filter == typo.interactive.tasks.TaskFilter.All || filter == typo.interactive.tasks.TaskFilter.Peers {
+        for p in peers(snap) { entries.push(p.clone()) }
+    }
+    entries
+}
+
+/// The filter tabs worth offering; empty when there is nothing to filter.
+priv fn filter_tabs(snap: typo.subagent.SubagentSnapshot, move current: typo.interactive.tasks.TaskFilter) -> Vec<typo.interactive.tasks.TaskFilter> {
+    let counts = typo.interactive.tasks.Counts.of(snap.records)
+    let split = counts.working > 0 && counts.working < snap.records.len()
+    let has_peers = snap.peer_bus_enabled || !peers(snap).is_empty()
+    let tabs: Vec<typo.interactive.tasks.TaskFilter> = [.All]
+    if split || current == typo.interactive.tasks.TaskFilter.Running || current == typo.interactive.tasks.TaskFilter.Done {
+        tabs.push(.Running)
+        tabs.push(.Done)
+    }
+    if has_peers || current == typo.interactive.tasks.TaskFilter.Peers { tabs.push(.Peers) }
+    if tabs.len() == 1 { tabs = [] }
+    tabs
+}
+
+/// The panel's Agents section.
 /// Start on the first working agent, else the newest one.
-pub fn BrowserState.start(mut this: typo.interactive.tasks.BrowserState, subagents: typo.subagent.SubagentManager) needs { typo.Sys } { typo.todo() }
+pub fn BrowserState.start(mut this: typo.interactive.tasks.BrowserState, subagents: typo.subagent.SubagentManager) needs { typo.Sys } {
+    this.enabled = subagents.config().enabled
+    if this.selected_key.is_empty() {
+        let entries = visible_entries(subagents.snapshot(), this.filter)
+        let index = std.u64.saturating_sub(entries.len(), 1)
+        for i in 0..entries.len() {
+            if working_entry(entries[i]) {
+                index = i
+                break
+            }
+        }
+        select(mut this, entries, index)
+    }
+}
 
-pub fn BrowserState.body(mut this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, width: u64, height: u64, tick: u64) -> typo.interactive.panel.r#view.Body needs { typo.Sys } { typo.todo() }
+pub fn BrowserState.body(mut this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, width: u64, height: u64, tick: u64) -> typo.interactive.panel.r#view.Body needs { typo.Sys } {
+    follow(mut this, visible_entries(snap, this.filter))
+    let body = render(snap, this, width, height, tick)
+    if this.scroll != std.u64.MAX { this.scroll = std.num.min(this.scroll, body.max_scroll) }
+    body
+}
 
 /// True closes the panel.
-pub fn BrowserState.key(mut this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, move key: typo.terminal.Key, move size: (u64, u64)) -> bool needs { typo.Sys } { typo.todo() }
+pub fn BrowserState.key(mut this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, move key: typo.terminal.Key, move size: (u64, u64)) -> bool needs { typo.Sys } {
+    handle_key(mut this, snap, visible_entries(snap, this.filter), key, size)
+}
 
-pub fn BrowserState.click(mut this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, move target: typo.interactive.tasks.Click) needs { typo.Sys } { typo.todo() }
+pub fn BrowserState.click(mut this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, move target: typo.interactive.tasks.Click) needs { typo.Sys } {
+    let entries = visible_entries(snap, this.filter)
+    match target {
+        .Entry(i) => {
+            if i == this.selected {
+                let _ = handle_key(mut this, snap, entries, .Enter, (80, 24))
+            } else {
+                select(mut this, entries, i)
+            }
+        }
+        .Filter(filter) => set_filter(mut this, snap, filter)
+    }
+}
+
+priv fn set_filter(mut state: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, move filter: typo.interactive.tasks.TaskFilter) needs { typo.Sys } {
+    state.filter = filter
+    follow(mut state, visible_entries(snap, filter))
+    state.notice = .None
+}
 
 /// A dialog of this view is open.
-pub fn BrowserState.asking(this: typo.interactive.tasks.BrowserState) -> bool { typo.todo() }
+pub fn BrowserState.asking(this: typo.interactive.tasks.BrowserState) -> bool {
+    this.dialog.is_some()
+}
 
-pub fn BrowserState.dialog_box(this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, width: u64) -> Option<typo.modal.Modal> needs { typo.Sys } { typo.todo() }
+pub fn BrowserState.dialog_box(this: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, width: u64) -> Option<typo.modal.Modal> needs { typo.Sys } {
+    modal_for(this, snap, width)
+}
 
-pub fn BrowserState.dialog_key(mut this: typo.interactive.tasks.BrowserState, mut term: typo.terminal.Terminal, subagents: typo.subagent.SubagentManager, snap: typo.subagent.SubagentSnapshot, move key: typo.terminal.Key) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn BrowserState.dialog_key(mut this: typo.interactive.tasks.BrowserState, mut term: typo.terminal.Terminal, subagents: typo.subagent.SubagentManager, snap: typo.subagent.SubagentSnapshot, move key: typo.terminal.Key) needs { typo.Sys } fails { typo.Error } {
+    let held = std.mem.replace(mut this.dialog, Option.None)
+    let .Some(dialog) = move held else { return }
+    let answer = answer_key(mut term, dialog, key)?
+    match move answer {
+        .Keep(dialog) => { this.dialog = .Some(dialog) }
+        .Close => {}
+        .Stop(id) => {
+            let title = id.clone()
+            for r in snap.records {
+                if r.id == id {
+                    title = "${number(r.id)} · ${name(r)}"
+                    break
+                }
+            }
+            this.notice = .Some(if subagents.user_stop(id) {
+                "Stopped $title."
+            } else {
+                "$title had already finished."
+            })
+        }
+        .StopAll => {
+            let working = typo.interactive.tasks.Counts.of(subagents.snapshot().records).working
+            subagents.user_stop_all()
+            this.notice = .Some("Stopped $working ${plural(working)}.")
+        }
+        .Send(to, body) => {
+            // An agent's message shows under Messages with its delivery state.
+            let agent: Option<str> = .None
+            if to is .Agent(id) { agent = .Some(id.clone()) }
+            let listed = agent.is_some()
+            match try subagents.clone().send_message_direct(to.clone(), .Direct, .Some("user"), body) {
+                .Ok(_) => {
+                    if agent is .Some(id) { subagents.note_user(id, "The user sent it: \"$body\"") }
+                    this.notice = if listed { Option.None } else { Option.Some("Message sent.") }
+                }
+                .Err(e) => { this.notice = .Some("Not sent: ${e.display()}") }
+            }
+        }
+    }
+}
+
+priv fn plural(n: u64) -> str { if n == 1 { "agent" } else { "agents" } }
+
+priv fn scroll_to(max_scroll: u64, to: u64) -> u64 { if to >= max_scroll { std.u64.MAX } else { to } }
+
+/// A key on the list or the full view, whose body is `width` by `height`. True closes the view.
+priv fn handle_key(mut state: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, entries: Vec<typo.interactive.tasks.BrowserEntry>, move key: typo.terminal.Key, move size: (u64, u64)) -> bool needs { typo.Sys } {
+    let (width, height) = size
+    let page = std.num.max<u64>(std.u64.saturating_sub(height, 4), 1)
+    let max_scroll = render(snap, state, width, height, 0).max_scroll
+    let at = std.num.min(state.scroll, max_scroll)
+    let back = match key {
+        .Cancel => true
+        .Interrupt => true
+        .Eof => true
+        .Text(c) => c == 'q' || c == 'Q'
+        _ => false
+    }
+    if back {
+        if state.full_output {
+            state.full_output = false
+            state.scroll = 0
+            state.notice = .None
+            return false
+        }
+        return true
+    }
+    let selected = entries.get_cloned(state.selected)
+    let pressed: u32 = if key is .Text(c) { c } else { 0 }
+    let up = key == typo.terminal.Key.Up || pressed == 'k'
+    let down = key == typo.terminal.Key.Down || pressed == 'j'
+    if state.full_output && up {
+        state.scroll = scroll_to(max_scroll, std.u64.saturating_sub(at, 1))
+    } else if state.full_output && down {
+        state.scroll = scroll_to(max_scroll, at + 1)
+    } else if key == typo.terminal.Key.PageUp {
+        // The arrows move through the agents, so these scroll the one shown beside the list.
+        state.scroll = scroll_to(max_scroll, std.u64.saturating_sub(at, page))
+    } else if key == typo.terminal.Key.PageDown {
+        state.scroll = scroll_to(max_scroll, at + page)
+    } else if key is .Mouse(mouse) {
+        if mouse.wheel() is .Some(wheel) {
+            state.scroll = scroll_to(max_scroll, if wheel == -1 { std.u64.saturating_sub(at, 3) } else { at + 3 })
+        }
+    } else if key == typo.terminal.Key.Home {
+        state.scroll = 0
+    } else if key == typo.terminal.Key.End {
+        state.scroll = std.u64.MAX
+    } else if up {
+        let n = std.num.max<u64>(entries.len(), 1)
+        select(mut state, entries, (state.selected + n - 1) % n)
+    } else if down {
+        select(mut state, entries, (state.selected + 1) % std.num.max<u64>(entries.len(), 1))
+    } else if (pressed == 'f' || pressed == 'F') && !state.full_output {
+        let tabs = filter_tabs(snap, state.filter)
+        for i in 0..tabs.len() {
+            if tabs[i] == state.filter {
+                set_filter(mut state, snap, tabs[(i + 1) % tabs.len()])
+                break
+            }
+        }
+    } else if (key == typo.terminal.Key.Enter || pressed == 'o' || pressed == 'O') && !state.full_output && selected.is_some() {
+        state.full_output = true
+        let working = if selected is .Some(entry) { working_entry(entry) } else { false }
+        state.scroll = if working { std.u64.MAX } else { 0 }
+    } else if pressed == 'i' || pressed == 'I' {
+        state.internals = !state.internals
+    } else if pressed == 'x' {
+        if selected is .Some(entry) {
+            match entry {
+                .Subagent(r) => {
+                    if is_working(r.status) {
+                        state.notice = .None
+                        state.dialog = .Some(.Stop { id: r.id.clone(), title: entry_title(entry) })
+                    } else {
+                        state.notice = .Some("Nothing to stop: this agent is already ${state_word(r.status)}.")
+                    }
+                }
+                .Peer(_) => { state.notice = .Some("Another session can't be stopped from here.") }
+            }
+        }
+    } else if pressed == 'X' || pressed == 's' || pressed == 'S' {
+        let count = typo.interactive.tasks.Counts.of(snap.records).working
+        if count > 0 {
+            state.notice = .None
+            state.dialog = .Some(.StopAll { count })
+        } else {
+            state.notice = .Some("Nothing to stop: no agent is working.")
+        }
+    } else if pressed == 'm' || pressed == 'M' {
+        if selected is .Some(entry) {
+            let refused: Option<str> = .None
+            if entry is .Subagent(r) && !takes_messages(r, snap) {
+                refused = .Some("This agent is ${state_word(r.status)}, so it can't receive messages.")
+            }
+            if refused is .Some(why) {
+                state.notice = .Some(why.clone())
+            } else {
+                state.notice = .None
+                state.dialog = .Some(.Message {
+                    to: recipient(entry),
+                    key: entry_key(entry),
+                    title: entry_title(entry),
+                    text: "",
+                })
+            }
+        }
+    }
+    false
+}
 
 pub enum Answer {
     Keep(typo.interactive.tasks.Dialog)
@@ -98,18 +904,628 @@ pub enum Answer {
     Send(typo.bus.Recipient, str)
 }
 
+priv fn answer_key(mut term: typo.terminal.Terminal, move dialog: typo.interactive.tasks.Dialog, move key: typo.terminal.Key) -> typo.interactive.tasks.Answer needs { typo.Sys } fails { typo.Error } {
+    if key == typo.terminal.Key.Cancel || key == typo.terminal.Key.Interrupt || key == typo.terminal.Key.Eof {
+        return .Close
+    }
+    let pressed: u32 = if key is .Text(c) { c } else { 0 }
+    let enter = key == typo.terminal.Key.Enter
+    match move dialog {
+        .Stop { id, title } => {
+            if enter || pressed == 'y' || pressed == 'Y' || pressed == 'x' {
+                .Stop(id)
+            } else if pressed == 'n' || pressed == 'N' || pressed == 'q' {
+                .Close
+            } else {
+                .Keep(.Stop { id, title })
+            }
+        }
+        .StopAll { count } => {
+            if enter || pressed == 'y' || pressed == 'Y' || pressed == 'X' || pressed == 's' || pressed == 'S' {
+                .StopAll
+            } else if pressed == 'n' || pressed == 'N' || pressed == 'q' {
+                .Close
+            } else {
+                .Keep(.StopAll { count })
+            }
+        }
+        .Message { to, key: id, title, text } => {
+            if enter && !typo.text.trim(text).is_empty() {
+                return .Send(to, typo.text.trim(text))
+            }
+            typo.interactive.panel.type_into(mut text, mut term, key)?
+            .Keep(.Message { to, key: id, title, text })
+        }
+    }
+}
+
+priv fn caution(move title: str, body: str, confirm: str, width: u64) -> typo.modal.Modal needs { typo.Sys } {
+    let modal = typo.modal.Modal.new(title)
+    modal.rows = typo.modal.text(body, width) { s => s.clone() }
+    modal.hint = "Enter $confirm   Esc cancel"
+    modal.tone = .Caution
+    modal
+}
+
+priv fn modal_for(state: typo.interactive.tasks.BrowserState, snap: typo.subagent.SubagentSnapshot, width: u64) -> Option<typo.modal.Modal> needs { typo.Sys } {
+    let .Some(dialog) = state.dialog else { return .None }
+    .Some(match dialog {
+        .Stop { title, .. } => caution(
+            "Stop $title?",
+            "Its work so far stays here. It can't be restarted.",
+            "stop",
+            width,
+        )
+        .StopAll { count } => caution(
+            "Stop all $count working ${plural(count)}?",
+            "Their work so far stays here. They can't be restarted.",
+            "stop all",
+            width,
+        )
+        .Message { title, text, key, .. } => {
+            let typed = "> $text\u{2588}"
+            let rows = typo.modal.text(typed, width) { s => s.clone() }
+            while rows.len() > 4 { let _ = try rows.remove(0) }
+            for r in snap.records {
+                if r.id == key && !takes_messages(r, snap) {
+                    rows.push(typo.canvas.warning("It is now ${state_word(r.status)}; a message can't reach it."))
+                    break
+                }
+            }
+            let modal = typo.modal.Modal.new("Message to $title")
+            modal.rows = rows
+            modal.min_rows = 2
+            modal.hint = "Enter send   Esc cancel"
+            modal
+        }
+    })
+}
+
 /// Format `/peers` summary text or handle `/peers on` / `/peers off`.
-pub fn peers_command(agent: typo.agent.Agent, arg: str, fullscreen: bool) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn peers_command(agent: typo.agent.Agent, arg: str, fullscreen: bool) -> bool needs { typo.Sys } fails { typo.Error } {
+    let trimmed = typo.text.trim(arg)
+    let model: Option<str> = .None
+    if agent.connection is .Some(c) { model = .Some("${c.provider}/${c.model}") }
+    if std.text.eq_ignore_ascii_case(trimmed, "on") || std.text.eq_ignore_ascii_case(trimmed, "enable") {
+        let _ = agent.subagents.clone().set_peer_bus_enabled(true, model)?
+        let hash = agent.subagents.workspace_hash() ?? "unknown"
+        typo.interactive.emit_notice(
+            fullscreen,
+            typo.canvas.success("Workspace peer bus enabled (ws-$hash, 0700/0600 UDS + HMAC-SHA256). Run /peers or /panel agents to inspect."),
+        )
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "off") || std.text.eq_ignore_ascii_case(trimmed, "disable") {
+        let _ = agent.subagents.clone().set_peer_bus_enabled(false, Option.None)?
+        typo.interactive.emit_notice(fullscreen, typo.canvas.muted("Workspace peer bus disabled."))
+        return false
+    }
+    if !trimmed.is_empty() {
+        typo.interactive.emit_notice(fullscreen, typo.canvas.warning("Usage: /peers [on|off|ui]"))
+        return false
+    }
+    // Print concise status summary of tree + workspace peers.
+    let snap = agent.subagents.snapshot()
+    let lines: Vec<str> = []
+    let ws_status = if snap.peer_bus_enabled {
+        "enabled (ws-${snap.workspace_hash ?? "local"})"
+    } else {
+        "disabled (run `/peers on` or pass `--peer-bus` to discover same-folder sessions)"
+    }
+    lines.push("${typo.canvas.bold_accent("Peers & Messaging Bus")}  ${typo.canvas.muted("depth ${snap.self_address.depth}/${snap.max_depth}")}")
+    lines.push("  Workspace peer bus: $ws_status")
+    let ws_peers = peers(snap)
+    if ws_peers.is_empty() {
+        lines.push("  Same-folder sessions: none discovered")
+    } else {
+        lines.push("  Same-folder sessions (${ws_peers.len()}):")
+        for entry in ws_peers {
+            let .Peer(p) = entry else { continue }
+            let pid = if p.pid is .Some(n) { "$n" } else { "?" }
+            lines.push("    ● session:${p.address.session_id} (${p.address.handle}) · pid=$pid · ${p.model ?? "unknown"}")
+        }
+    }
+    let running: u64 = 0
+    for r in snap.records { if is_working(r.status) { running += 1 } }
+    lines.push("  Agents: ${snap.records.len()} total ($running working) · run /tasks to see them")
+    typo.interactive.emit_notice(fullscreen, std.text.join(lines, "\n"))
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Pure screen renderer
+// ---------------------------------------------------------------------------
 
 /// Key hints that fit: whole entries are dropped, never shortened. `rank` 0 stays longest.
-pub fn hints(entries: Vec<(str, u8)>, width: u64) -> str needs { typo.Sys } { typo.todo() }
+pub fn hints(entries: Vec<(str, u8)>, width: u64) -> str needs { typo.Sys } {
+    let kept = entries.clone()
+    loop {
+        let texts: Vec<str> = []
+        for (text, _) in kept { texts.push(text.clone()) }
+        let line = std.text.join(texts, "   ")
+        if std.text.str_width(line) <= width || kept.len() <= 1 { return line }
+        // The last of the highest ranks, as `max_by_key` picks.
+        let worst: u64 = 0
+        for i in 0..kept.len() { if kept[i].1 >= kept[worst].1 { worst = i } }
+        let _ = try kept.remove(worst)
+    }
+    ""
+}
+
+priv fn wrap(text: str, indent: str, width: u64) -> Vec<str> needs { typo.Sys } {
+    let out: Vec<str> = []
+    for line in typo.text.lines(typo.interactive.strip_ansi_and_controls(text, true)) {
+        if typo.text.trim(line).is_empty() {
+            out.push("")
+        } else {
+            for row in typo.session_picker.wrap_with_hang(line, indent, indent, std.num.max<u64>(width, 8)) {
+                out.push(row.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn delivery(r: typo.subagent.SubagentRecord, m: typo.subagent.BusMessageRecord) -> str needs { typo.Sys } {
+    // Only a direct typo child reports when it takes a message in.
+    if m.read {
+        "read"
+    } else if r.depth > 1 || r.harness != "typo" {
+        "sent"
+    } else if is_working(r.status) {
+        "waiting, read after this step"
+    } else {
+        match r.status {
+            .Aborted => "not read: stopped first"
+            .Failed => "not read: it failed first"
+            _ => "not read: it finished first"
+        }
+    }
+}
+
+priv fn message_lines(r: typo.subagent.SubagentRecord, messages: Vec<typo.subagent.BusMessageRecord>, width: u64) -> Vec<str> needs { typo.Sys } {
+    let lines: Vec<str> = []
+    for m in messages {
+        let topic = m.topic ?? ""
+        if topic == "abort" { continue }
+        if m.to_label == r.id || std.text.eq_ignore_ascii_case(m.to_label, r.handle) {
+            let line = if topic == "user" {
+                "You: ${m.text} (${delivery(r, m)})"
+            } else {
+                "Main agent: ${m.text}"
+            }
+            for row in wrap(line, "  ", width) { lines.push(row.clone()) }
+        } else if m.from_id == r.id {
+            for row in wrap("It wrote: ${m.text}", "  ", width) { lines.push(row.clone()) }
+        }
+    }
+    lines
+}
+
+priv fn section(mut out: Vec<str>, title: str, body: Vec<str>) needs { typo.Sys } {
+    if body.is_empty() { return }
+    if !out.is_empty() { out.push("") }
+    out.push(typo.canvas.bold_accent(title))
+    for line in body { out.push(line.clone()) }
+}
+
+/// Everything about one entry. `full` shows every step and all output.
+priv fn detail_lines(entry: typo.interactive.tasks.BrowserEntry, snap: typo.subagent.SubagentSnapshot, internals: bool, full: bool, width: u64) -> Vec<str> needs { typo.Sys } {
+    match entry {
+        .Subagent(r) => agent_lines(r, snap, internals, full, width)
+        .Peer(p) => {
+            let out: Vec<str> = [typo.canvas.bold_accent("Another typo session in this folder")]
+            let pid = if p.pid is .Some(n) { "$n" } else { "?" }
+            for row in wrap("Status ${p.status} · model ${p.model ?? "unknown"} · pid $pid", "  ", width) { out.push(row.clone()) }
+            for m in snap.messages {
+                if m.from_id == p.address.agent_id || m.to_label == p.address.session_id {
+                    for row in wrap("${m.from_handle}: ${m.text}", "  ", width) { out.push(row.clone()) }
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn agent_lines(r: typo.subagent.SubagentRecord, snap: typo.subagent.SubagentSnapshot, internals: bool, full: bool, width: u64) -> Vec<str> needs { typo.Sys } {
+    let out: Vec<str> = []
+    if internals {
+        let tools = if r.allowed_tools.is_empty() { "none" } else { std.text.join(r.allowed_tools, ", ") }
+        let parent = if r.parent_id == "coordinator" { "main agent" } else { r.parent_id.clone() }
+        let calls = r.tool_calls.len()
+        let lines: Vec<str> = [
+            "Id ${r.id} · handle ${r.handle}",
+            "Depth ${r.depth}/${r.max_depth} · parent $parent",
+            "Harness ${r.harness} (${r.transport}) · model ${r.provider}/${r.model}",
+            "Mode ${r.mode} · tools $tools",
+            "${format_tokens(r.usage.total_tokens)} tokens · $calls tool call${if calls == 1 { "" } else { "s" }}",
+        ]
+        for line in lines {
+            for row in wrap(line, "", width) { out.push(typo.canvas.muted(row)) }
+        }
+    }
+    let skip = if full { 0 } else { std.u64.saturating_sub(r.tool_calls.len(), 3) }
+    let steps: Vec<str> = []
+    for i in skip..r.tool_calls.len() {
+        let t = r.tool_calls[i]
+        let mark = if t.status == "ok" { "✓" }
+            else if t.status == "error" { "✗" }
+            else if is_working(r.status) { "…" }
+            // Cut off when the agent stopped.
+            else { "✗" }
+        // The name is whatever the child's model or harness sent.
+        let line = "  $mark ${first_line(t.name)} ${first_line(t.summary)}"
+        steps.push(typo.footer.truncate(typo.text.trim_end(line), width, "…"))
+    }
+    let steps_title = if full { "Steps" } else { "Recent steps" }
+    let task = wrap(r.task, "  ", width)
+    let messages = message_lines(r, snap.messages, width)
+    // People open an agent to see what it is doing or found, not what it was told. The open
+    // view of a working agent follows its newest output, so there the output comes last.
+    let following = full && is_working(r.status)
+    if following {
+        section(mut out, "Task", task)
+        section(mut out, "Messages", messages)
+        section(mut out, steps_title, steps)
+    }
+
+    if r.status == typo.subagent.SubagentStatus.Failed {
+        section(mut out, "Error", wrap(failure(r), "  ", width))
+    }
+    // The transcript keeps what was said between tool calls; the final output may add to it.
+    let transcript = typo.text.trim_end(r.transcript)
+    let last = typo.text.trim(r.final_output ?? "")
+    let said = if typo.text.trim(transcript).is_empty() {
+        last.clone()
+    } else if !full && r.status == typo.subagent.SubagentStatus.Completed && !last.is_empty() {
+        last.clone()
+    } else if !last.is_empty() && !transcript.contains(last) {
+        "$transcript\n$last"
+    } else {
+        transcript.clone()
+    }
+    let body = wrap(said, "  ", width)
+    let title = match r.status {
+        .Completed => "Answer"
+        .Running => "Output so far"
+        .Queued => "Output so far"
+        _ => "Output before it ended"
+    }
+    if title == "Output so far" && !full {
+        while body.len() > 5 { let _ = try body.remove(0) }
+    }
+    section(mut out, title, body)
+    if !following {
+        section(mut out, steps_title, steps)
+        section(mut out, "Messages", messages)
+        section(mut out, "Task", task)
+    }
+    out
+}
+
+priv fn entry_line(entry: typo.interactive.tasks.BrowserEntry, names: Map<str, str>, is_sel: bool, name_w: u64, width: u64, tick: u64) -> str needs { typo.Sys } {
+    let marker = if is_sel { "→ " } else { "  " }
+    let line = match entry {
+        .Subagent(r) => agent_row(r, names.lookup(r.id) ?? "", marker, name_w, width, tick, is_sel)
+        .Peer(p) => pad_or_clip("$marker● ${entry_title(entry)}  ${p.model ?? ""}", width)
+    }
+    if is_sel { typo.canvas.selected_row(line) } else { line }
+}
+
+priv fn list_lines(snap: typo.subagent.SubagentSnapshot, entries: Vec<typo.interactive.tasks.BrowserEntry>, state: typo.interactive.tasks.BrowserState, width: u64, rows: u64, tick: u64) -> Vec<(str, Option<u64>)> needs { typo.Sys } {
+    let lines: Vec<(str, Option<u64>)> = []
+    if entries.is_empty() {
+        let none = match state.filter {
+            .Running => "No agent is working."
+            .Done => "No agent has finished yet."
+            .Peers => "No other typo session in this folder. /peers on finds them."
+            .All => "No agents yet."
+        }
+        for row in wrap(none, "  ", width) { lines.push((row.clone(), Option.None)) }
+        return lines
+    }
+    let names = names(snap.records)
+    let name_w = name_column(names, width)
+    let start = std.num.min(std.u64.saturating_sub(state.selected, rows / 2), std.u64.saturating_sub(entries.len(), rows))
+    let shown = std.num.min(rows, entries.len() - start)
+    // Say what is off screen rather than letting the list look complete.
+    let overflow = entries.len() > rows && rows > 1
+    if overflow {
+        shown = rows - 1
+        start = std.num.min(std.u64.saturating_sub(state.selected, shown / 2), entries.len() - shown)
+    }
+    for i in start..start + shown {
+        lines.push((entry_line(entries[i], names, i == state.selected, name_w, width, tick), Option.Some(i)))
+    }
+    if overflow {
+        lines.push((typo.canvas.muted("    ${entries.len() - shown} more (↑↓)"), Option.None))
+    }
+    lines
+}
 
 /// What Enter puts in the prompt when there are no agents.
 pub const EXAMPLE: str = "Use 3 agents in parallel: each writes a haiku about a different color."
 
-pub fn format_tokens(n: u64) -> str { typo.todo() }
+/// No agents at all, rather than none under the open filter.
+priv fn nothing_yet(snap: typo.subagent.SubagentSnapshot, state: typo.interactive.tasks.BrowserState) -> bool needs { typo.Sys } {
+    snap.records.is_empty() && state.filter == typo.interactive.tasks.TaskFilter.All && visible_entries(snap, state.filter).is_empty()
+}
+
+/// Shown instead of the list while there are no agents, in the middle of the view.
+priv fn empty_lines(enabled: bool, earlier: bool, width: u64, room: u64) -> Vec<str> needs { typo.Sys } {
+    let title = ""
+    let about = ""
+    if !enabled {
+        title = "Agents are turned off."
+        about = "--tools, --no-tools, --no-builtin-tools, --no-subagents and the subagents or defaultTools settings do that.\n\nTo use them, restart typo with --subagents, and without --no-tools or --no-subagents."
+    } else if earlier {
+        title = "No agents since this session was opened again."
+        about = "What the earlier ones answered is in the conversation. New agents appear here while they work."
+    } else {
+        title = "No agents yet."
+        about = "Ask for work to be split up. Agents appear here while they work, so you can watch, message or stop them."
+    }
+    // Wide enough for the example on one line.
+    let column = std.num.min<u64>(width, 72)
+    let lines: Vec<str> = []
+    for l in wrap(title, "", column) { lines.push(typo.canvas.bold_accent(l)) }
+    lines.push("")
+    for l in wrap(about, "", column) { lines.push(typo.canvas.muted(l)) }
+    if enabled {
+        let example = wrap(EXAMPLE, "", column)
+        // A short window keeps the example, which its key refers to, over the explanation.
+        if lines.len() + 1 + example.len() > room { lines.truncate(1) }
+        if lines.len() + 1 + example.len() < room { lines.push("") }
+        for l in example { lines.push(l.clone()) }
+        // The keys are also at the bottom, so this goes when it does not fit whole.
+        let keys = wrap("Press Enter to put this in your prompt, or N to ask for something else.", "", column)
+        if lines.len() + 1 + keys.len() <= room {
+            lines.push("")
+            for l in keys { lines.push(typo.canvas.muted(l)) }
+        }
+        let (w, h) = typo.crew.PORTRAIT
+        if typo.crew.enabled() && width >= w * 3 + 4 && room > lines.len() + h {
+            let one = typo.crew.portrait(1, .Done, 0)
+            let two = typo.crew.portrait(2, .Done, 0)
+            let three = typo.crew.portrait(3, .Done, 0)
+            let art: Vec<str> = []
+            for y in 0..h { art.push("${one[y]}  ${two[y]}  ${three[y]}") }
+            art.push("")
+            for l in lines { art.push(l.clone()) }
+            lines = art
+        }
+    }
+    // A little above the middle, where the eye lands first.
+    let top = std.u64.saturating_sub(room, lines.len()) / 3
+    let out: Vec<str> = []
+    for _ in 0..top { out.push("") }
+    for l in lines {
+        let left = std.u64.saturating_sub(width, typo.width.visible_width(l)) / 2
+        out.push(if l.is_empty() { l.clone() } else { "${std.text.repeat(" ", left)}$l" })
+    }
+    out
+}
+
+priv fn detail_title(selected: Option<typo.interactive.tasks.BrowserEntry>, width: u64) -> str needs { typo.Sys } {
+    let .Some(entry) = selected else { return "" }
+    match entry {
+        .Subagent(r) => {
+            let name = typo.footer.truncate(entry_title(entry), std.u64.saturating_sub(width, 18), "…")
+            "${typo.canvas.bold_accent(name)}   ${paint(r.status, state_word(r.status))} ${typo.canvas.muted(clock(r.elapsed_ms()))}"
+        }
+        .Peer(_) => typo.canvas.bold_accent(entry_title(entry))
+    }
+}
+
+/// Cut the detail to its box, and say where the rest is.
+priv fn boxed(move lines: Vec<str>, height: u64, scroll: u64, mut max_scroll: u64) -> Vec<str> needs { typo.Sys } {
+    if lines.len() <= height || height < 2 {
+        lines.truncate(height)
+        return lines
+    }
+    let room = height - 1
+    max_scroll = lines.len() - room
+    let top = std.num.min(scroll, max_scroll)
+    let below = lines.len() - top - room
+    let out: Vec<str> = []
+    for i in top..top + room { out.push(lines[i].clone()) }
+    out.push(typo.canvas.muted(if below > 0 { "↓ $below more · PgDn" } else { "End · PgUp" }))
+    out
+}
+
+/// The whole view as rows, with what can be clicked and the keys that work now.
+priv fn render(snap: typo.subagent.SubagentSnapshot, state: typo.interactive.tasks.BrowserState, width: u64, height: u64, tick: u64) -> typo.interactive.panel.r#view.Body needs { typo.Sys } {
+    let inner = std.num.max<u64>(width, 22)
+    let body_h = std.num.max<u64>(height, 5)
+    let hits: Vec<typo.interactive.panel.r#view.Hit> = []
+    let entries = visible_entries(snap, state.filter)
+    let selected = entries.get_cloned(state.selected)
+    let working = if selected is .Some(entry) { working_entry(entry) } else { false }
+    let many = typo.interactive.tasks.Counts.of(snap.records).working > 1
+    let notice: Option<str> = .None
+    if state.notice is .Some(n) { notice = .Some(typo.canvas.warning(clean(n))) }
+
+    let rows: Vec<str> = []
+    let max_scroll: u64 = 0
+    let keys: Vec<(str, u8)> = []
+
+    if state.full_output && selected.is_some() {
+        rows.push(detail_title(selected.clone(), inner))
+        rows.push(notice ?? "")
+        if selected is .Some(entry) {
+            let lines = detail_lines(entry, snap, state.internals, true, inner)
+            let room = std.u64.saturating_sub(body_h, rows.len())
+            max_scroll = std.u64.saturating_sub(lines.len(), room)
+            let from = std.num.min(state.scroll, max_scroll)
+            for i in from..std.num.min(lines.len(), from + room) { rows.push(lines[i].clone()) }
+        }
+        if max_scroll > 0 { keys.push(("↑↓ scroll", 2)) }
+    } else {
+        rows.push(heading(snap.records).1.clone())
+        let tabs = filter_tabs(snap, state.filter)
+        if !tabs.is_empty() {
+            let x: u64 = 0
+            let line: Vec<str> = []
+            for t in tabs {
+                let text = "${label(t)} ${visible_entries(snap, t).len()}"
+                let w = text.len() + 2
+                hits.push(typo.interactive.panel.r#view.Hit { y: 1, x: (x, x + w), target: .Agent(.Filter(t)) })
+                x += w + 1
+                line.push(if t == state.filter {
+                    typo.canvas.selected_row("[$text]")
+                } else {
+                    typo.canvas.muted(" $text ")
+                })
+            }
+            rows.push(std.text.join(line, " "))
+        }
+        rows.push("")
+        let room = std.u64.saturating_sub(body_h, rows.len())
+        if nothing_yet(snap, state) {
+            let lines = empty_lines(state.enabled, snap.earlier, inner, room)
+            for i in 0..std.num.min(lines.len(), room) { rows.push(lines[i].clone()) }
+            if state.offers_example(snap) { keys.push(("Enter try the example", 1)) }
+        } else if selected.is_none() {
+            for (line, _) in list_lines(snap, entries, state, inner, room, tick) { rows.push(line.clone()) }
+        } else if inner >= 98 {
+            let left = std.num.min<u64>(inner * 45 / 100, 70)
+            let right = inner - left - 3
+            let list = list_lines(snap, entries, state, left, room, tick)
+            for hit in entry_hits(list, rows.len(), left) { hits.push(hit.clone()) }
+            let side: Vec<str> = [detail_title(selected.clone(), right)]
+            if typo.crew.enabled() && room >= 18 && right >= 44 {
+                if selected is .Some(entry) && entry is .Subagent(r) {
+                    // The title stands beside the bot.
+                    let title = side[0].clone()
+                    side = typo.crew.portrait(crew_number(r), mood(r.status), typo.crew.step(tick))
+                    let w = right - typo.crew.PORTRAIT.0 - 3
+                    side[3].push("   ${typo.footer.truncate(title, w, "…")}")
+                    side.push("")
+                }
+            }
+            if notice is .Some(n) { side.push(n.clone()) }
+            if selected is .Some(entry) {
+                let detail = detail_lines(entry, snap, state.internals, false, right)
+                for line in boxed(detail, std.u64.saturating_sub(room, side.len()), state.scroll, mut max_scroll) { side.push(line.clone()) }
+            }
+            let bar = typo.canvas.muted("│")
+            for i in 0..room {
+                let l = pad_or_clip_styled(if i < list.len() { list[i].0.clone() } else { "" }, left)
+                rows.push("$l $bar ${if i < side.len() { side[i].clone() } else { "" }}")
+            }
+        } else {
+            let list_h = std.num.min(entries.len(), std.num.max<u64>(room * 2 / 5, 3))
+            let list = list_lines(snap, entries, state, inner, list_h, tick)
+            for hit in entry_hits(list, rows.len(), inner) { hits.push(hit.clone()) }
+            for (line, _) in list { rows.push(line.clone()) }
+            rows.push(typo.canvas.muted(std.text.repeat("─", inner)))
+            rows.push(detail_title(selected.clone(), inner))
+            if notice is .Some(n) { rows.push(n.clone()) }
+            if selected is .Some(entry) {
+                let lines = detail_lines(entry, snap, state.internals, false, inner)
+                for line in boxed(lines, std.u64.saturating_sub(body_h, rows.len()), state.scroll, mut max_scroll) { rows.push(line.clone()) }
+            }
+        }
+        if selected.is_some() {
+            keys.push(("↑↓ move", 3))
+            keys.push(("Enter open", 1))
+            if max_scroll > 0 { keys.push(("PgUp/PgDn scroll", 2)) }
+        }
+        if !tabs.is_empty() { keys.push(("F filter", 5)) }
+    }
+    let can_message = if selected is .Some(entry) {
+        match entry {
+            .Peer(_) => true
+            .Subagent(r) => takes_messages(r, snap)
+        }
+    } else {
+        false
+    }
+    if can_message { keys.push(("M message", 2)) }
+    // Outlasts the other keys: a narrow terminal must still say how to stop.
+    if working { keys.push(("X stop", 1)) }
+    if many { keys.push(("Shift+X stop all", 4)) }
+    if selected is .Some(entry) && entry is .Subagent(_) { keys.push(("I details", 6)) }
+    if !state.full_output { keys.push(("1-8 section", 7)) }
+    keys.push((if state.full_output { "Esc back" } else { "Esc close" }, 0))
+
+    rows.truncate(body_h)
+    typo.interactive.panel.r#view.Body { rows, hits, keys, max_scroll }
+}
+
+priv fn entry_hits(list: Vec<(str, Option<u64>)>, top: u64, width: u64) -> Vec<typo.interactive.panel.r#view.Hit> {
+    let out: Vec<typo.interactive.panel.r#view.Hit> = []
+    for y in 0..list.len() {
+        if list[y].1 is .Some(i) {
+            out.push(typo.interactive.panel.r#view.Hit { y: top + y, x: (0, width), target: .Agent(.Entry(i)) })
+        }
+    }
+    out
+}
+
+priv fn pad_or_clip(text: str, width: u64) -> str needs { typo.Sys } {
+    let clipped = typo.session_picker.clipped_ellipsis(text, width)
+    let vis = std.text.str_width(clipped)
+    if vis < width {
+        "$clipped${std.text.repeat(" ", width - vis)}"
+    } else {
+        clipped
+    }
+}
+
+pub fn format_tokens(n: u64) -> str {
+    typo.usage.format_tokens(n)
+}
+
+priv fn edge(box_w: u64, left: str, plain: str, styled: str, right: str) -> str needs { typo.Sys } {
+    let text_w = std.text.str_width(plain)
+    let room = std.u64.saturating_sub(box_w, 5)
+    let text = ""
+    let used: u64 = 0
+    if text_w > room {
+        text = pad_or_clip(plain, room)
+        used = room
+    } else {
+        text = styled.clone()
+        used = text_w
+    }
+    let tail = std.text.repeat("─", std.u64.saturating_sub(box_w, used + 5))
+    " ${typo.canvas.border_accent("$left─")} $text ${typo.canvas.border_accent("$tail$right")} "
+}
 
 /// The live agent panel above the prompt: one row per agent of the current batch,
 /// so its height only changes when another agent starts.
-pub fn render_live_panel(batch: Vec<typo.subagent.SubagentRecord>, width: u64, idle: bool) -> Vec<str> needs { typo.Sys } { typo.todo() }
-
+pub fn render_live_panel(batch: Vec<typo.subagent.SubagentRecord>, width: u64, idle: bool) -> Vec<str> needs { typo.Sys } {
+    if batch.is_empty() || width < 28 { return [] }
+    let box_w = width - 2
+    let inner_w = box_w - 2
+    let tick = typo.bus.now_ms() / 120
+    let (plain, styled) = heading(batch)
+    let rows: Vec<str> = [edge(box_w, "╭", plain, styled, "╮")]
+    let bar = typo.canvas.border_accent("│")
+    let names = names(batch)
+    let name_w = name_column(names, inner_w)
+    // Too many for the panel: the working ones matter most. Order stays start order.
+    let shown: Vec<u64> = []
+    for i in 0..batch.len() { shown.push(i) }
+    shown.sort_by_key { i => if is_working(batch[i].status) { 0u8 } else { 1u8 } }
+    shown.truncate(PANEL_ROWS)
+    shown.sort()
+    for i in shown {
+        rows.push(" $bar${agent_row(batch[i], names.lookup(batch[i].id) ?? "", " ", name_w, inner_w, tick, false)}$bar ")
+    }
+    if batch.len() > PANEL_ROWS {
+        let more = " +${batch.len() - PANEL_ROWS} more · /panel"
+        rows.push(" $bar${typo.canvas.muted(pad_or_clip(more, inner_w))}$bar ")
+    }
+    let hint = if typo.interactive.tasks.Counts.of(batch).working == 0 {
+        "/panel for details"
+    } else if idle {
+        "/panel to watch or stop"
+    } else {
+        "/panel to watch or stop · Esc twice stops all"
+    }
+    if std.text.str_width(hint) > std.u64.saturating_sub(box_w, 5) { hint = "/panel" }
+    rows.push(edge(box_w, "╰", hint, typo.canvas.muted(hint), "╯"))
+    rows
+}

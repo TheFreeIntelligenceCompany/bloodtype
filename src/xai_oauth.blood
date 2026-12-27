@@ -1,6 +1,158 @@
+/// Native xAI subscription device authorization.
 namespace typo.xai_oauth
 
-pub fn refresh(stored: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const CLIENT: str = "b1a00492-073a-47ea-816f-4c329264a828"
+priv const TOKEN: str = "https://auth.x.ai/oauth2/token"
 
-pub fn login() -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn request(url: str, fields: Vec<(str, str)>, cancel: () -> bool from { cancel }) -> (u16, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let form = fields.clone()
+    form.push(("client_id", CLIENT))
+    let parsed = match try std.url.parse(url) {
+        .Ok(u) => u
+        .Err(_) => fail typo.Error.new("invalid URL")
+    }
+    let (status, raw) = typo.oauth_http.form_response(parsed, form, cancel, 30)?
+    let body = match try typo.json.parse(raw) {
+        .Ok(v) => v.clone()
+        .Err(_) => fail typo.Error.new("xAI OAuth returned invalid JSON (HTTP $status)")
+    }
+    (status, body)
+}
 
+priv fn failure(action: str, status: u16, body: typo.json.Value) -> typo.Error {
+    let parts: Vec<str> = []
+    for key in ["error", "error_description"] {
+        if body.at(key).as_str() is .Some(s) && !s.is_empty() { parts.push(s.clone()) }
+    }
+    let detail = std.text.join(parts, ": ")
+    let message = "xAI OAuth $action failed (HTTP $status)"
+    if !detail.is_empty() {
+        message.push(": ")
+        message.push(detail)
+    }
+    typo.Error.new(move message)
+}
+
+priv fn field(body: typo.json.Value, key: str) -> str fails { typo.Error } {
+    match body.at(key).as_str() {
+        .Some(s) if !s.is_empty() => s.clone()
+        _ => fail typo.Error.new("Invalid xAI OAuth response field: $key")
+    }
+}
+
+priv fn seconds(body: typo.json.Value, key: str) -> f64 fails { typo.Error } {
+    match body.at(key).as_f64() {
+        .Some(v) if std.f64.is_finite(v) && v > 0.0 => v
+        _ => fail typo.Error.new("Invalid xAI OAuth response field: $key")
+    }
+}
+
+/// A positive float as `u64`, saturating like Rust's `as`.
+priv fn as_u64(v: f64) -> u64 {
+    if v >= 18446744073709551615.0 { std.u64.MAX } else { v.to_u64() }
+}
+
+/// `Duration::from_millis`, saturating at what nanoseconds in a `u64` hold.
+priv fn duration_ms(ms: u64) -> typo.rt.Duration { typo.rt.Duration { ns: std.u64.saturating_mul(ms, 1_000_000) } }
+
+priv fn credential(body: typo.json.Value, move previous: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let access = field(body, "access_token")?
+    let refresh = match move previous {
+        .Some(old) if !body.has_key("refresh_token") => old
+        _ => field(body, "refresh_token")?
+    }
+    let lifetime = if body.has_key("expires_in") { seconds(body, "expires_in")? } else { 3600.0 }
+    let expires = std.u64.saturating_sub(std.u64.saturating_add(typo.session.millis(), as_u64(lifetime * 1000.0)), 300_000)
+    let out = typo.json.object()
+    out.put("type", "oauth")
+    out.put("access", access)
+    out.put("refresh", refresh)
+    out.put("expires", expires)
+    out
+}
+
+pub fn refresh(stored: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let refresh = field(stored, "refresh")?
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]
+    let (status, body) = request(TOKEN, fields) { cancel.aborted() }?
+    if status < 200 || status >= 300 { fail failure("token refresh", status, body) }
+    credential(body, .Some(refresh.clone()))?
+}
+
+priv fn verification(raw: str) -> std.url.Url fails { typo.Error } {
+    match try std.url.parse(raw) {
+        .Ok(u) if u.scheme == "https" => u
+        _ => fail typo.Error.new("Untrusted verification URI in xAI OAuth response")
+    }
+}
+
+priv fn cancelled(mut term: typo.terminal.Terminal) -> bool needs { typo.Sys } {
+    match try term.poll_key() {
+        .Ok(.Some(key)) => key is .Cancel || key is .Interrupt || key is .Eof
+        .Ok(.None) => false
+        .Err(_) => true
+    }
+}
+
+priv fn interval_of(body: typo.json.Value) -> Option<typo.rt.Duration> {
+    match try seconds(body, "interval") {
+        .Ok(n) => .Some(duration_ms(std.num.max(as_u64(n * 1000.0), 1000)))
+        .Err(_) => .None
+    }
+}
+
+priv fn flow(mut term: typo.terminal.Terminal) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let fields: Vec<(str, str)> = [
+        ("scope", "openid profile email offline_access grok-cli:access api:access"),
+        ("referrer", "pi"),
+    ]
+    let (status, device) = request("https://auth.x.ai/oauth2/device/code", fields) { cancelled(mut term) }?
+    if status < 200 || status >= 300 { fail failure("device authorization", status, device) }
+    let id = field(device, "device_code")?
+    let code = ""
+    for c in field(device, "user_code")?.chars() {
+        if !is_control(c) { code.push_char(c) }
+    }
+    let uri = verification(field(device, "verification_uri")?)?
+    if device.at("verification_uri_complete").as_str() is .Some(full) && !full.is_empty() {
+        uri = verification(full)?
+    }
+    let lifetime = duration_ms(as_u64(seconds(device, "expires_in")? * 1000.0))
+    let interval = interval_of(device) ?? typo.rt.secs(5)
+    let slowed = false
+    let start = typo.rt.Instant.now()
+    let prompt = typo.interactive.sign_in.Prompt.device(mut term, "xAI", uri, code)?
+    while true {
+        typo.oauth_http.wait(std.num.min(interval, lifetime.minus(start.elapsed()))) { prompt.cancelled(mut term) }?
+        if start.elapsed() >= lifetime { fail typo.oauth_http.device_timeout("xAI", slowed) }
+        let poll: Vec<(str, str)> = [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", id.clone()),
+        ]
+        let (status, body) = request(TOKEN, poll) { prompt.cancelled(mut term) }?
+        if status >= 200 && status < 300 { return credential(body, .None)? }
+        match body.at("error").as_str() ?? "" {
+            "authorization_pending" => {}
+            "slow_down" => {
+                slowed = true
+                interval = interval_of(body) ?? typo.rt.Duration { ns: std.u64.saturating_add(interval.ns, 5_000_000_000) }
+            }
+            "authorization_denied" | "access_denied" => fail typo.Error.new("xAI device authorization was denied")
+            "expired_token" => fail typo.oauth_http.device_timeout("xAI", slowed)
+            _ => fail failure("device token polling", status, body)
+        }
+    }
+    typo.unreachable<typo.json.Value>()
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+pub fn login() -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let term = typo.terminal.Terminal.open(typo.terminal.Mode.DialogInput)?
+    defer term.dispose()
+    match try flow(mut term) {
+        .Ok(value) => .Some(value.clone())
+        .Err(e) if e.message == "Login cancelled" => .None
+        .Err(e) => fail e
+    }
+}

@@ -1,11 +1,275 @@
+/// Package filters use minimatch-style path globs. Brace expansion and negative
+/// lookahead have explicit budgets so a package manifest cannot exhaust the stack.
 namespace typo.package_glob
 
-pub fn expand(pattern: str) -> Vec<str> needs { typo.Sys } { typo.todo() }
+const MAX_EXPANSIONS: u64 = 1024
+const MAX_DEPTH: u64 = 32
+const MAX_PATTERN: u64 = 4096
+
+/// Rust's `str::parse::<i64>`: an optional sign and ASCII digits.
+priv fn parse_i64(text: str) -> Option<i64> {
+    let first: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    if first >= text.len() { return Option.None }
+    for i in first..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+    }
+    let digits = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    (try std.text.parse_i64(digits)).ok()
+}
+
+priv fn ascii_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// `s.trim_start_matches('-')` has more than one byte and starts with a zero.
+priv fn zero_padded(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) == '-' { at += 1 }
+    s.len() - at > 1 && s.byte(at) == '0'
+}
+
+priv fn range_options(text: str) -> Option<Vec<str>> {
+    let fields = std.text.split(text, "..")
+    if fields.len() < 2 || fields.len() > 3 { return Option.None }
+    let first = fields[0].clone()
+    let last = fields[1].clone()
+    let step: u64 = 1
+    if fields.len() == 3 {
+        match parse_i64(fields[2]) {
+            .Some(n) => step = n.unsigned_abs()
+            .None => return Option.None
+        }
+    }
+    if step == 0 { step = 1 }
+    let start: i64 = 0
+    let end: i64 = 0
+    let integers = false
+    match (parse_i64(first), parse_i64(last)) {
+        (.Some(a), .Some(b)) => {
+            start = a
+            end = b
+            integers = true
+        }
+        _ => {
+            if first.len() != 1 || last.len() != 1 || !ascii_letter(first.byte(0)) || !ascii_letter(last.byte(0)) {
+                return Option.None
+            }
+            start = first.byte(0).to_i64()
+            end = last.byte(0).to_i64()
+        }
+    }
+    // Endpoints of opposite sign can be further apart than an i64 holds.
+    let distance: u64 = if (start < 0) != (end < 0) {
+        start.unsigned_abs() + end.unsigned_abs()
+    } else if end < start {
+        (start - end).unsigned_abs()
+    } else {
+        (end - start).unsigned_abs()
+    }
+    let count = distance / step
+    let out: Vec<str> = []
+    if count >= MAX_EXPANSIONS { return .Some(out) }
+    let padded = zero_padded(first) || zero_padded(last)
+    let width = std.num.max(first.len(), last.len())
+    // Only `i64::MIN.unsigned_abs()` does not fit, and wrapping by it works in both directions.
+    let stride: i64 = if step > 9223372036854775807u64 { -9223372036854775807 - 1 } else { step.to_i64() }
+    let v = start
+    for index in 0..count + 1 {
+        if index > 0 {
+            v = if end < start { std.i64.wrapping_sub(v, stride) } else { std.i64.wrapping_add(v, stride) }
+        }
+        if !integers {
+            let value = ""
+            if v != 92 { std.text.push_scalar(mut value, v.to_u32()) }
+            out.push(value)
+        } else if padded {
+            // `{v:0width$}`: the sign counts towards the width and the zeros follow it.
+            let sign = if v < 0 { "-" } else { "" }
+            let magnitude = v.unsigned_abs()
+            let digits = "$magnitude"
+            let used = sign.len() + digits.len()
+            let zeros = if width > used { std.text.repeat("0", width - used) } else { "" }
+            out.push("$sign$zeros$digits")
+        } else {
+            out.push("$v")
+        }
+    }
+    .Some(out)
+}
+
+/// A brace pair: its byte offsets and those of the commas directly inside it.
+priv struct Braces {
+    open: u64
+    close: u64
+    commas: Vec<u64>
+}
+
+priv struct OpenBrace {
+    at: u64
+    commas: Vec<u64>
+}
+
+priv fn visit(text: str, depth: u64, mut out: Vec<str>, mut remaining: u64) -> bool {
+    if depth > MAX_DEPTH || out.len() >= MAX_EXPANSIONS || text.len() > MAX_PATTERN || remaining == 0 {
+        return false
+    }
+    remaining -= 1
+    let stack: Vec<OpenBrace> = []
+    let groups: Vec<Braces> = []
+    let escaped = false
+    // Every delimiter is ASCII, so scanning bytes finds the same positions as scanning characters.
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if c == '\\' {
+            escaped = true
+        } else if c == '{' {
+            if stack.len() >= MAX_DEPTH { return false }
+            stack.push(OpenBrace { at: i, commas: [] })
+        } else if c == ',' {
+            if stack.len() > 0 {
+                let top = stack.len() - 1
+                stack[top].commas.push(i)
+            }
+        } else if c == '}' {
+            if (try stack.pop()) is .Ok(brace) {
+                groups.push(Braces { open: brace.at, close: i, commas: brace.commas.clone() })
+            }
+        }
+    }
+    std.Vec.sort_by_key(mut groups) { g => g.open }
+    for g in 0..groups.len() {
+        let open = groups[g].open
+        let close = groups[g].close
+        if open > 0 && text.byte(open - 1) == '$' { continue }
+        let alternatives: Vec<str> = []
+        if groups[g].commas.is_empty() {
+            match range_options(text[open + 1..close].clone()) {
+                .None => continue
+                .Some(range) => {
+                    if range.is_empty() { return false }
+                    alternatives = range.clone()
+                }
+            }
+        } else {
+            let start = open + 1
+            for k in 0..groups[g].commas.len() {
+                let end = groups[g].commas[k]
+                alternatives.push(text[start..end].clone())
+                start = end + 1
+            }
+            alternatives.push(text[start..close].clone())
+        }
+        let head = text[0..open].clone()
+        let tail = text[close + 1..text.len()].clone()
+        for replacement in alternatives {
+            let next = "$head$replacement$tail"
+            if !visit(next, depth + 1, mut out, mut remaining) { return false }
+        }
+        return true
+    }
+    out.push(text.clone())
+    true
+}
+
+pub fn expand(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !pattern.contains("{") {
+        if pattern.len() <= MAX_PATTERN { out.push(pattern.clone()) }
+        return out
+    }
+    let remaining: u64 = MAX_EXPANSIONS * 4
+    if !visit(pattern, 0, mut out, mut remaining) { out.clear() }
+    out
+}
 
 pub struct Class {
-    glob: Option<typo.rt.Opaque>
+    glob: Option<typo.crates.glob.Pattern>
     named: Vec<str>
     negated: bool
+}
+
+priv fn Class.new(text: str) -> Option<typo.package_glob.Class> {
+    let inner = text[1..text.len() - 1].clone()
+    let negated = inner.starts_with("!") || inner.starts_with("^")
+    let skip: u64 = if negated { 1 } else { 0 }
+    let raw = inner[skip..inner.len()].clone()
+    let named: Vec<str> = []
+    loop {
+        let start = match typo.text.find(raw, "[:") {
+            .Some(n) => n
+            .None => break
+        }
+        let end = match typo.text.find(raw[start + 2..raw.len()].clone(), ":]") {
+            .Some(n) => n + start + 2
+            .None => return Option.None
+        }
+        named.push(raw[start + 2..end].clone())
+        let head = raw[0..start].clone()
+        let tail = raw[end + 2..raw.len()].clone()
+        raw = "$head$tail"
+    }
+    let glob: Option<typo.crates.glob.Pattern> = Option.None
+    if !raw.is_empty() {
+        match (try typo.crates.glob.Pattern.new("[$raw]")) {
+            .Ok(p) => glob = .Some(p)
+            .Err(_) => return Option.None
+        }
+    }
+    .Some(typo.package_glob.Class { glob, named, negated })
+}
+
+priv fn named_matches(name: str, c: u32) -> bool {
+    let category = typo.crates.unicode.general_category(c)
+    let (letter, separator, other, punctuation, decimal) = match category {
+        .UppercaseLetter | .LowercaseLetter | .TitlecaseLetter | .ModifierLetter | .OtherLetter => (true, false, false, false, false)
+        .LetterNumber => (false, false, false, false, false)
+        .SpaceSeparator | .LineSeparator | .ParagraphSeparator => (false, true, false, false, false)
+        .Control | .Format | .Unassigned | .PrivateUse | .Surrogate => (false, false, true, false, false)
+        .DashPunctuation | .OpenPunctuation | .ClosePunctuation | .ConnectorPunctuation | .InitialPunctuation | .FinalPunctuation | .OtherPunctuation => (false, false, false, true, false)
+        .DecimalNumber => (false, false, false, false, true)
+        _ => (false, false, false, false, false)
+    }
+    let letter = letter || category == typo.crates.unicode.GeneralCategory.LetterNumber
+    let ascii_digit = c >= '0' && c <= '9'
+    match name {
+        "alnum" => letter || decimal
+        "alpha" => letter
+        "ascii" => c < 128
+        "blank" => category == typo.crates.unicode.GeneralCategory.SpaceSeparator || c == '\t'
+        "cntrl" => category == typo.crates.unicode.GeneralCategory.Control
+        "digit" => decimal
+        "graph" => !separator && !other
+        "lower" => category == typo.crates.unicode.GeneralCategory.LowercaseLetter
+        "upper" => category == typo.crates.unicode.GeneralCategory.UppercaseLetter
+        // minimatch 10.2.6 translates [:print:] to Unicode category C.
+        "print" => other
+        "punct" => punctuation
+        "space" => separator || c == '\t' || c == '\r' || c == '\n' || c == 0x0B || c == 0x0C
+        "word" => letter || decimal || category == typo.crates.unicode.GeneralCategory.ConnectorPunctuation
+        "xdigit" => ascii_digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        _ => false
+    }
+}
+
+priv fn Class.matches(this: typo.package_glob.Class, c: u32) -> bool {
+    let one = ""
+    std.text.push_scalar(mut one, c)
+    let hit = match this.glob {
+        .Some(g) => g.matches(one)
+        .None => false
+    }
+    if !hit {
+        for name in this.named {
+            if named_matches(name, c) {
+                hit = true
+                break
+            }
+        }
+    }
+    hit != this.negated
 }
 
 pub enum Piece {
@@ -14,6 +278,105 @@ pub enum Piece {
     Star
     Class(typo.package_glob.Class, bool)
     Group(u32, Vec<Vec<typo.package_glob.Piece>>)
+}
+
+priv fn parse(chars: Vec<u32>, mut pos: u64, nested: bool, depth: u64, mut budget: u64) -> Option<Vec<typo.package_glob.Piece>> {
+    if depth > MAX_DEPTH { return Option.None }
+    let result: Vec<typo.package_glob.Piece> = []
+    while pos < chars.len() {
+        let c = chars[pos]
+        if budget == 0 { return Option.None }
+        budget -= 1
+        if nested && (c == '|' || c == ')') { break }
+        pos += 1
+        if (c == '@' || c == '+' || c == '?' || c == '*' || c == '!') && pos < chars.len() && chars[pos] == '(' {
+            let saved = pos
+            pos += 1
+            let alternatives: Vec<Vec<typo.package_glob.Piece>> = []
+            loop {
+                match parse(chars, mut pos, true, depth + 1, mut budget) {
+                    .Some(alternative) => alternatives.push(alternative)
+                    .None => return Option.None
+                }
+                if pos < chars.len() && chars[pos] == '|' {
+                    pos += 1
+                } else if pos < chars.len() && chars[pos] == ')' {
+                    pos += 1
+                    break
+                } else {
+                    pos = saved
+                    break
+                }
+            }
+            if pos != saved {
+                let kept: Vec<Vec<typo.package_glob.Piece>> = []
+                let nested_group = false
+                for alternative in alternatives {
+                    if !alternative.is_empty() {
+                        for p in alternative {
+                            if p is .Group(_, _) { nested_group = true }
+                        }
+                        kept.push(alternative.clone())
+                    }
+                }
+                if c == '!' && (kept.is_empty() || nested_group) {
+                    result.push(typo.package_glob.Piece.Any)
+                    result.push(typo.package_glob.Piece.Star)
+                } else if kept.is_empty() {
+                    for k in saved - 1..pos { result.push(typo.package_glob.Piece.Literal(chars[k])) }
+                } else {
+                    result.push(typo.package_glob.Piece.Group(c, kept))
+                }
+                continue
+            }
+        }
+        let piece = if c == '*' {
+            typo.package_glob.Piece.Star
+        } else if c == '?' {
+            typo.package_glob.Piece.Any
+        } else if c == '\\' {
+            let escaped: u32 = if pos < chars.len() { chars[pos] } else { '\\' }
+            if pos < chars.len() { pos += 1 }
+            typo.package_glob.Piece.Literal(escaped)
+        } else if c == '[' {
+            let end = pos
+            if end < chars.len() && (chars[end] == '!' || chars[end] == '^') { end += 1 }
+            if end < chars.len() && chars[end] == ']' { end += 1 }
+            while end < chars.len() && chars[end] != ']' {
+                let skipped = false
+                if chars[end] == '[' && end + 1 < chars.len() && chars[end + 1] == ':' {
+                    let k = end + 2
+                    while k + 1 < chars.len() {
+                        if chars[k] == ':' && chars[k + 1] == ']' {
+                            end = k + 2
+                            skipped = true
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                if !skipped { end += 1 }
+            }
+            let class_piece = typo.package_glob.Piece.Literal(c)
+            if end < chars.len() {
+                let pattern = ""
+                for k in pos - 1..end + 1 { std.text.push_scalar(mut pattern, chars[k]) }
+                if pattern.starts_with("[^") {
+                    let tail = pattern[2..pattern.len()].clone()
+                    pattern = "[!$tail"
+                }
+                if typo.package_glob.Class.new(pattern) is .Some(class) {
+                    pos = end + 1
+                    class_piece = typo.package_glob.Piece.Class(class.clone(), pattern == "[.]")
+                }
+            }
+            class_piece
+        } else {
+            typo.package_glob.Piece.Literal(c)
+        }
+        result.push(piece)
+    }
+    .Some(result)
 }
 
 pub enum Op {
@@ -30,6 +393,59 @@ pub struct Program {
     v0: Vec<typo.package_glob.Op>
 }
 
+priv fn Program.push(mut this: typo.package_glob.Program, move op: typo.package_glob.Op) -> u64 {
+    this.v0.push(op)
+    this.v0.len() - 1
+}
+
+priv fn Program.compile(mut this: typo.package_glob.Program, seq: Vec<typo.package_glob.Piece>, next_op: u64, start: bool, loops: Vec<(u64, u64)>) -> u64 {
+    let next = next_op
+    for step in 0..seq.len() {
+        let index = seq.len() - 1 - step
+        let leading = start && index == 0
+        next = match seq[index] {
+            .Literal(c) => this.push(typo.package_glob.Op.Literal(c, next))
+            .Any => this.push(typo.package_glob.Op.Any(leading, next))
+            .Star => this.push(typo.package_glob.Op.Star(leading, next))
+            .Class(g, dot) => this.push(typo.package_glob.Op.Class(g.clone(), leading && !dot, next))
+            .Group(op, alts) => {
+                // Repetition uses a split node with a back edge. The interpreter
+                // visits any (instruction, input offset) pair once per search.
+                let repeat = op == '+' || op == '*'
+                let back = next
+                if repeat { back = this.push(typo.package_glob.Op.Split([])) }
+                let context = loops.clone()
+                if repeat { context.push((back, next)) }
+                let last_star = index + 2 == seq.len() && seq[index + 1] is .Star
+                let branch_end = back
+                if op == '!' && last_star && this.v0[next] is .Star(_, 0) {
+                    branch_end = this.push(typo.package_glob.Op.Any(false, next))
+                }
+                let starts: Vec<u64> = []
+                for k in 0..alts.len() {
+                    starts.push(this.compile(alts[k], branch_end, leading, context))
+                }
+                if repeat {
+                    let branches = starts.clone()
+                    branches.push(next)
+                    this.v0[back] = typo.package_glob.Op.Split(branches)
+                }
+                let start_group = this.push(typo.package_glob.Op.Split(starts))
+                if op == '@' || op == '+' {
+                    start_group
+                } else if op == '*' {
+                    back
+                } else if op == '?' {
+                    this.push(typo.package_glob.Op.Split([start_group, next]))
+                } else {
+                    this.push(typo.package_glob.Op.Neg(start_group, next, leading, loops.clone()))
+                }
+            }
+        }
+    }
+    next
+}
+
 pub struct Matcher {
     program: typo.package_glob.Program
     text: Vec<u32>
@@ -38,8 +454,173 @@ pub struct Matcher {
     active: Set<(u64, u64)>
 }
 
-pub fn segment(name: str, pattern: str) -> bool needs { typo.Sys } { typo.todo() }
+/// A negative lookahead waiting on the answer of its forbidden branch.
+priv struct Lookahead {
+    forbidden: u64
+    next: u64
+    blocked: bool
+    loops: Vec<(u64, u64)>
+}
+
+priv fn Matcher.accepts(mut this: typo.package_glob.Matcher, pc: u64, offset: u64, depth: u64, skip: Vec<(u64, u64)>) -> bool {
+    if depth > MAX_DEPTH || this.budget == 0 { return false }
+    if (try this.memo.get((pc, offset))) is .Ok(value) { return value }
+    if !this.active.insert((pc, offset)) { return false }
+    let queue: Vec<(u64, u64)> = [(pc, offset)]
+    let visited: Set<(u64, u64)> = Set.new()
+    let accepted = false
+    while (try queue.pop()) is .Ok(state) {
+        let i = state.0
+        let pos = state.1
+        if this.budget == 0 { break }
+        this.budget -= 1
+        if !visited.insert((i, pos)) { continue }
+        let skip_to: Option<u64> = Option.None
+        for k in 0..skip.len() {
+            if skip[k].0 == i {
+                skip_to = .Some(skip[k].1)
+                break
+            }
+        }
+        if skip_to is .Some(end) {
+            queue.push((end, pos))
+            continue
+        }
+        let more = pos < this.text.len()
+        let c: u32 = if more { this.text[pos] } else { 0 }
+        let dot = pos == 0 && more && c == '.'
+        let lookahead: Option<Lookahead> = Option.None
+        match this.program.v0[i] {
+            .End => {
+                if pos == this.text.len() {
+                    accepted = true
+                    break
+                }
+            }
+            .Literal(w, next) => {
+                if more && c == w { queue.push((next, pos + 1)) }
+            }
+            .Any(leading, next) => {
+                if more && !(leading && dot) { queue.push((next, pos + 1)) }
+            }
+            .Class(g, leading, next) => {
+                if more && !(leading && dot) && g.matches(c) { queue.push((next, pos + 1)) }
+            }
+            .Star(leading, next) => {
+                if !(leading && dot) {
+                    if more { queue.push((i, pos + 1)) }
+                    queue.push((next, pos))
+                }
+            }
+            .Split(branches) => {
+                if this.budget < branches.len() {
+                    this.budget = 0
+                    break
+                }
+                this.budget -= branches.len()
+                for next in branches { queue.push((next, pos)) }
+            }
+            .Neg(forbidden, next, leading, lexical_loops) => {
+                lookahead = .Some(Lookahead { forbidden, next, blocked: leading && dot, loops: lexical_loops.clone() })
+            }
+        }
+        if lookahead is .Some(look) {
+            if !(look.blocked || this.accepts(look.forbidden, pos, depth + 1, look.loops)) {
+                let end = pos
+                while end <= this.text.len() {
+                    if this.budget == 0 { break }
+                    this.budget -= 1
+                    queue.push((look.next, end))
+                    end += 1
+                }
+            }
+        }
+    }
+    this.active.remove((pc, offset))
+    this.memo.insert((pc, offset), accepted)
+    accepted && this.budget > 0
+}
+
+pub fn segment(name: str, pattern: str) -> bool {
+    if name.len() > MAX_PATTERN || pattern.len() > MAX_PATTERN { return false }
+    let has_paren = pattern.contains("(")
+    let has_slash = pattern.contains("\\")
+    let has_bracket = pattern.contains("[")
+    if !(pattern.contains("*") || pattern.contains("?") || has_bracket || has_paren || has_slash) {
+        return name == pattern
+    }
+    if !pattern.is_empty() {
+        let stars = true
+        for i in 0..pattern.len() {
+            if pattern.byte(i) != '*' { stars = false }
+        }
+        if stars { return !name.is_empty() && !name.starts_with(".") }
+    }
+    if !(has_paren || has_slash || has_bracket) && !pattern.contains("**") {
+        if name.starts_with(".") && !pattern.starts_with(".") { return false }
+        return match (try typo.crates.glob.Pattern.new(pattern)) {
+            .Ok(p) => p.matches(name)
+            .Err(_) => false
+        }
+    }
+    let chars: Vec<u32> = []
+    for c in pattern.chars() {
+        let x: u32 = c
+        chars.push(x)
+    }
+    let pos: u64 = 0
+    let budget: u64 = MAX_PATTERN * 4
+    let seq = match parse(chars, mut pos, false, 0, mut budget) {
+        .Some(seq) => seq
+        .None => return false
+    }
+    let program = typo.package_glob.Program { v0: [typo.package_glob.Op.End] }
+    let start = program.compile(seq, 0, true, [])
+    let text: Vec<u32> = []
+    for c in name.chars() {
+        let x: u32 = c
+        text.push(x)
+    }
+    let matcher = typo.package_glob.Matcher { program, text, budget: 262144, memo: Map.new(), active: Set.new() }
+    matcher.accepts(start, 0, 0, [])
+}
+
+priv fn slash_parts(path: str) -> Vec<str> {
+    if path.is_empty() { return [""] }
+    let parts: Vec<str> = []
+    if path.starts_with("/") { parts.push("") }
+    for part in std.text.split(path, "/") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    if path.ends_with("/") { parts.push("") }
+    parts
+}
 
 /// Match one already brace-expanded POSIX path against its filter pattern.
-pub fn path(name: str, pattern: str) -> bool needs { typo.Sys } { typo.todo() }
-
+pub fn path(name: str, pattern: str) -> bool {
+    if name.len() > MAX_PATTERN || pattern.len() > MAX_PATTERN || pattern.starts_with("#") { return false }
+    let count: u64 = 0
+    while count < pattern.len() && pattern.byte(count) == '!' { count += 1 }
+    let pattern = pattern[count..pattern.len()].clone()
+    let parts = slash_parts(name)
+    let globs = slash_parts(pattern)
+    if parts.len().saturating_mul(globs.len()) > 65536 { return false }
+    let reachable: Vec<bool> = Vec.filled(parts.len() + 1, false)
+    reachable[0] = true
+    for index in 0..globs.len() {
+        let next: Vec<bool> = Vec.filled(parts.len() + 1, false)
+        if globs[index] == "**" {
+            for n in 0..parts.len() + 1 {
+                if reachable[n] && (n < parts.len() || index + 1 < globs.len() || index == 0) { next[n] = true }
+                if n > 0 && next[n - 1] && !parts[n - 1].starts_with(".") { next[n] = true }
+            }
+        } else {
+            for n in 0..parts.len() {
+                if reachable[n] && segment(parts[n], globs[index]) { next[n + 1] = true }
+            }
+        }
+        reachable = next.clone()
+    }
+    let matched = reachable[parts.len()] || (parts.len() > 1 && parts[parts.len() - 1].is_empty() && reachable[parts.len() - 1])
+    matched != (count % 2 == 1)
+}

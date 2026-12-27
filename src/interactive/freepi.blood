@@ -1,39 +1,794 @@
 namespace typo.interactive.freepi
 
-pub fn byo_enabled() -> bool needs { typo.Sys } { typo.todo() }
+priv fn remote_prompt_pages(text: str, columns: u64, rows: u64) -> Option<Vec<str>> needs { typo.Sys } {
+    if columns < 24 || rows < 12 || typo.text.trim(text).is_empty() { return .None }
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    if count > 8192 { return .None }
+    let visible = typo.interactive.strip_ansi_and_controls(text, true)
+    if visible != text { return .None }
+    let width = columns - 2
+    let rows_per_page = std.num.max(rows - 11, 1)
+    let wrapped: Vec<str> = []
+    for line in text.split("\n") {
+        wrapped.append_move(wrap_remote_prompt_line(line, width))
+    }
+    let pages: Vec<str> = []
+    loop (at: u64 = 0) {
+        if at >= wrapped.len() { break }
+        let end = std.num.min(at + rows_per_page, wrapped.len())
+        let page: Vec<str> = [wrapped[i].clone() for i in at..end]
+        pages.push(std.text.join(page, "\n"))
+        continue(end)
+    }
+    .Some(move pages)
+}
 
-pub fn room_command(agent: typo.agent.Agent, name: str, arg: str, offline: bool, fullscreen: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn graphemes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        out.push(text[at..next].clone())
+        at = next
+    }
+    out
+}
+
+/// The width `unicode_width` gives, which this wrapping measures with.
+priv fn cells(text: str) -> u64 { typo.interactive.markdown.latex.visible_width(text) }
+
+priv struct Group {
+    whitespace: bool
+    text: str
+    width: u64
+}
+
+priv fn wrap_remote_prompt_line(line: str, width: u64) -> Vec<str> {
+    let groups: Vec<typo.interactive.freepi.Group> = []
+    for grapheme in graphemes(line) {
+        let whitespace = false
+        for c in grapheme.chars() {
+            whitespace = std.text.is_whitespace(c)
+            break
+        }
+        let last = groups.len()
+        if last > 0 && groups[last - 1].whitespace == whitespace {
+            groups[last - 1].text.push(grapheme)
+            groups[last - 1].width += cells(grapheme)
+        } else {
+            groups.push(typo.interactive.freepi.Group { whitespace, text: grapheme.clone(), width: cells(grapheme) })
+        }
+    }
+
+    let lines: Vec<str> = []
+    let current = ""
+    let current_width: u64 = 0
+    for group in groups {
+        if current_width > 0 && current_width + group.width > width {
+            lines.push(std.mem.replace(mut current, ""))
+            current_width = 0
+        }
+
+        for grapheme in graphemes(group.text) {
+            let grapheme_width = cells(grapheme)
+            if current_width > 0 && current_width + grapheme_width > width {
+                lines.push(std.mem.replace(mut current, ""))
+                current_width = 0
+            }
+            current.push(grapheme)
+            current_width += grapheme_width
+        }
+    }
+    lines.push(current.clone())
+    lines
+}
+
+priv fn remote_prompt_page_options(index: u64, count: u64) -> Vec<str> {
+    if count == 0 || index >= count { return ["Cancel"] }
+    let options: Vec<str> = ["Cancel"]
+    if index > 0 { options.push("Previous page") }
+    options.push(if index + 1 == count { "Send" } else { "Next page" })
+    options
+}
+
+priv fn confirm_remote_prompt(source: str, text: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    let last_dimensions = typo.interactive.terminal_dimensions()
+    let index: u64 = 0
+    while true {
+        let dimensions = typo.interactive.terminal_dimensions()
+        if dimensions != last_dimensions {
+            index = 0
+            last_dimensions = dimensions
+        }
+        let Some(pages) = remote_prompt_pages(text, dimensions.0, dimensions.1) else { return false }
+        if pages.is_empty() { return false }
+        index = std.num.min(index, pages.len() - 1)
+        let title = "Review $source prompt ${index + 1}/${pages.len()}"
+        let options = remote_prompt_page_options(index, pages.len())
+        let selected = typo.session_picker.select_dialog_with_message(title, .Some(pages[index].clone()), options, Option.None, false)?
+        let after_dialog = typo.interactive.terminal_dimensions()
+        if after_dialog != dimensions {
+            index = 0
+            last_dimensions = after_dialog
+            continue
+        }
+        if selected == Option.Some("Next page") {
+            index += 1
+        } else if selected == Option.Some("Previous page") {
+            index = std.u64.saturating_sub(index, 1)
+        } else {
+            return selected == Option.Some("Send") && index + 1 == pages.len()
+        }
+    }
+    false
+}
+
+priv fn origin(agent: typo.agent.Agent) -> typo.freepi.rooms.CommandOrigin {
+    if agent.interactive_prompt_available { .Interactive } else { .NonInteractive }
+}
+
+pub fn byo_enabled() -> bool needs { typo.Sys } {
+    typo.rt.var("FREEPI_BYO") is .Some(value) && typo.text.trim(value) == "1"
+}
+
+pub fn room_command(agent: typo.agent.Agent, name: str, arg: str, offline: bool, fullscreen: bool) needs { typo.Sys } fails { typo.Error } {
+    if !agent.interactive_prompt_available {
+        fail typo.Error.new("Use a local interactive terminal to manage this session.")
+    }
+    let starting = typo.text.trim(arg).is_empty()
+    let jwt = ""
+    if starting {
+        if !active(agent) || typo.resources.offline(offline) {
+            fail typo.Error.new("Connect to FreePi to share a session.")
+        }
+        if !agent.prompt_resources.trusted || !saved_session(agent) {
+            fail typo.Error.new("Use a saved session in a trusted project to share it.")
+        }
+        let token = typo.freepi.tools.active_jwt()?
+        let (title, detail) = if name == "/hive" {
+            (
+                "Start a Hive room?",
+                "Guests can see new prompts, replies and tool activity. You decide who can suggest prompts. Use /hive end to stop sharing.",
+            )
+        } else {
+            (
+                "Link this session to Telegram?",
+                "Telegram can receive replies and tool status, and send prompt requests. Use /remote off to disconnect.",
+            )
+        }
+        if !confirm_room(title, detail, "Connect")? { return }
+        jwt = token.clone()
+    }
+    let title = folder_name(agent.settings.shell.cwd) ?? "Typo"
+    let base = typo.freepi.base_url()
+    let session_id = id(agent)?
+    let shown = typo.interactive.strip_ansi_and_controls(title, false)
+    let notices = match try typo.freepi.rooms.command(name, arg, origin(agent), base, jwt, session_id, shown) {
+        .Ok(list) => list.clone()
+        .Err(error) => fail typo.Error.new(error.display())
+    }
+    for notice in notices {
+        if notice is .Info(message) {
+            typo.interactive.emit_notice(fullscreen, typo.interactive.strip_ansi_and_controls(message, false))
+        }
+    }
+}
+
+priv fn saved_session(agent: typo.agent.Agent) -> bool {
+    agent.session is .Some(s) && !s.path.is_empty()
+}
+
+/// `Path::file_name`: the last component, none for a root or `..`.
+priv fn folder_name(path: str) -> Option<str> {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i].clone()
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return .None }
+        return .Some(part)
+    }
+    .None
+}
+
+priv fn confirm_room(title: str, detail: str, accept: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    let selected = typo.session_picker.select_dialog_with_message(title, .Some(detail.clone()), ["Cancel", accept.clone()], Option.None, false)?
+    selected == Option.Some(accept.clone())
+}
 
 /// Only the idle, local editor can accept inbound text. Chat and tool output
 /// are display-only. Persist provenance before acknowledging a proposal.
-pub fn room_activity(mut agent: typo.agent.Agent, mut editor: typo.editor.Editor, idle: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn room_activity(mut agent: typo.agent.Agent, mut editor: typo.editor.Editor, idle: bool) needs { typo.Sys } fails { typo.Error } {
+    if !active(agent) || !agent.interactive_prompt_available || !agent.prompt_resources.trusted {
+        typo.freepi.rooms.stop()
+        editor.room_notices.clear()
+        return
+    }
+    let session_id = id(agent)?
+    let notices: Vec<typo.freepi.rooms.Notice> = std.mem.replace(mut editor.room_notices, [])
+    for notice in notices {
+        let message = ""
+        match notice {
+            .StopTurn => continue
+            .Info(text) => message = text.clone()
+            .Warning(text) => message = text.clone()
+            .Chat { handle, text } => message = "Hive · $handle: $text"
+            .Linked(linked) => {
+                message = if linked { "Telegram connected. Use /remote off to disconnect." } else { "Waiting for a Telegram link." }
+            }
+            .Members(members) => {
+                let handles: Vec<str> = [handle.clone() for (_, handle) in members]
+                let joined = if handles.is_empty() { "none" } else { std.text.join(handles, ", ") }
+                message = "Hive guests: $joined"
+            }
+            .ControlRequest { id, revision, handle, .. } => {
+                let detail = "${typo.interactive.strip_ansi_and_controls(handle, false)} wants to suggest prompts. You can take control back with /hive take."
+                let grant = editor.room_prompt.is_none()
+                    && typo.freepi.rooms.bound_to(session_id)
+                    && confirm_room("Allow Hive control?", detail, "Allow")?
+                if (try typo.freepi.rooms.decide_control(id, revision, grant, origin(agent))) is .Err(error) {
+                    editor.show_status(error.display())
+                }
+                continue
+            }
+            .PromptProposal { id, text, revision } => {
+                let source = "Telegram"
+                let trust: typo.freepi.room_policy.RoomTrust = .Remote
+                if revision is .Some(_) {
+                    source = "Hive"
+                    trust = .Hive
+                }
+                let approve = idle
+                    && editor.room_prompt.is_none()
+                    && typo.freepi.rooms.bound_to(session_id)
+                    && confirm_remote_prompt(source, text)?
+                if !approve {
+                    let _ = try typo.freepi.rooms.deny_prompt(id, session_id, origin(agent))
+                    continue
+                }
+                let taken = std.mem.replace(mut agent.session, Option.None)
+                let Some(session) = move taken else { fail typo.Error.new("Session ended.") }
+                let marked = try typo.freepi.room_policy.mark_tainted(mut session, trust)
+                agent.session = .Some(move session)
+                if marked is .Err(error) {
+                    let _ = try typo.freepi.rooms.deny_prompt(id, session_id, origin(agent))
+                    fail error.clone()
+                }
+                let prompt = match try typo.freepi.rooms.accept_prompt(id, session_id, true, origin(agent)) {
+                    .Ok(accepted) => accepted.clone()
+                    .Err(e) => fail typo.Error.new(e.display())
+                }
+                let start = typo.text.trim_start(prompt)
+                if prompt != text || start.starts_with("/") || start.starts_with("!") || start.starts_with("@") {
+                    typo.freepi.rooms.busy(true)
+                    fail typo.Error.new("The shared prompt changed. Request a new prompt.")
+                }
+                editor.room_prompt = .Some(prompt.clone())
+                continue
+            }
+        }
+        editor.show_status(typo.interactive.strip_ansi_and_controls(message, false))
+    }
+}
 
-pub fn active(agent: typo.agent.Agent) -> bool needs { typo.Sys } { typo.todo() }
+pub fn active(agent: typo.agent.Agent) -> bool needs { typo.Sys } {
+    agent.connection is .Some(connection) && typo.freepi.is_freepi_provider(connection.provider)
+}
 
-pub fn id(agent: typo.agent.Agent) -> str fails { typo.Error } { typo.todo() }
+pub fn id(agent: typo.agent.Agent) -> str fails { typo.Error } {
+    if agent.session is .Some(s) {
+        if s.header.at("id").as_str() is .Some(found) { return found.clone() }
+    }
+    fail typo.Error.new("Missing session ID.")
+}
 
-pub fn shield_command(arg: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn shield_command(arg: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let wanted = typo.text.trim(arg)
+    let next = false
+    if wanted == "" || wanted == "toggle" {
+        next = !typo.freepi.shield.enabled()
+    } else if wanted == "enable" || wanted == "on" {
+        next = true
+    } else if wanted == "disable" || wanted == "off" {
+        next = false
+    } else if wanted == "status" {
+        let (on, count) = typo.freepi.shield.status()
+        return "Secret Shield is ${if on { "on" } else { "off" }} · $count local placeholders."
+    } else if wanted == "reset" || wanted == "clear" {
+        typo.freepi.shield.clear_all()
+        return "Cleared local Secret Shield placeholders."
+    } else {
+        fail typo.Error.new("Usage: /secret-shield [on|off|status|clear]")
+    }
+    let _ = typo.resources.update_global_settings() { mut config => config.put("freepiSecretShield", next) }?
+    typo.freepi.shield.set_enabled(next)
+    typo.freepi.bump_ui_revision()
+    if next {
+        "Secret Shield is on. Typo masks recognized secrets before sending messages to FreePi."
+    } else {
+        "Secret Shield is off for new messages."
+    }
+}
 
+/// Everything /undo still needs here, said at once, so no fix leads to a second refusal.
+/// `place` is what the folder itself lacks.
+priv fn undo_needs(move place: Option<str>, trusted: bool, writable: bool) -> Option<str> {
+    let missing: Vec<str> = []
+    if !trusted { missing.push("your trust in this folder (run /trust)") }
+    if !writable { missing.push("write access (run /permissions)") }
+    if missing.is_empty() { return place }
+    let needs = "Undo needs ${std.text.join(missing, " and ")}."
+    if place is .Some(place) { .Some("$place $needs") } else { .Some(needs) }
+}
+
+/// The folder `/trust` trusted during this run. It turns undo on at once; what the
+/// project would load still waits for a restart.
 pub const TRUSTED_FOR_UNDO: typo.world.CellOptionStr = typo.world.INTERACTIVE_FREEPI_TRUSTED_FOR_UNDO
 
+priv fn trusted_for_undo(agent: typo.agent.Agent) -> bool needs { typo.Sys } {
+    agent.prompt_resources.trusted || TRUSTED_FOR_UNDO.get() == Option.Some(agent.settings.shell.cwd.clone())
+}
+
 /// Records what `/trust` just saved and returns what to say about it.
-pub fn trust_saved(agent: typo.agent.Agent, trusted: bool) -> str needs { typo.Sys } { typo.todo() }
+pub fn trust_saved(agent: typo.agent.Agent, trusted: bool) -> str needs { typo.Sys } {
+    let was = trusted_for_undo(agent)
+    TRUSTED_FOR_UNDO.set(if trusted { Option.Some(agent.settings.shell.cwd.clone()) } else { Option.None })
+    let saved = "Saved trust decision: ${if trusted { "trusted" } else { "untrusted" }}."
+    if !was && trusted && missing_for_undo(agent).is_none() {
+        "$saved Undo is on from your next message. Restart typo to load what is in this folder."
+    } else {
+        "$saved Restart typo for this to take effect."
+    }
+}
+
+priv fn folder_gone(agent: typo.agent.Agent) -> Option<str> needs { typo.Sys } {
+    let cwd = agent.settings.shell.cwd.clone()
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd))) is .Ok(stat) && stat.kind == std.sys.FileKind.Dir {
+        return .None
+    }
+    .Some("This session's folder is gone: $cwd. It was renamed or deleted.")
+}
+
+priv fn writable(agent: typo.agent.Agent) -> bool {
+    agent.permissions.mode != typo.permissions.PermissionMode.ReadOnly
+}
+
+priv fn missing_for_undo(agent: typo.agent.Agent) -> Option<str> needs { typo.Sys } {
+    let place = typo.freepi.checkpoints.unavailable(agent.settings.shell.cwd)
+    undo_needs(move place, trusted_for_undo(agent), writable(agent))
+}
+
 
 pub const SAID: typo.rt.Flag = typo.world.INTERACTIVE_FREEPI_SAID
 
 /// After a turn that wrote files where /undo cannot work: say so once, before it is needed.
-pub fn tell_no_undo(agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } { typo.todo() }
+pub fn tell_no_undo(agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } {
+    // The approval's line covers only the folder; trust and access are said here.
+    let allowed = trusted_for_undo(agent) && writable(agent)
+    let Some(needs) = missing_for_undo(agent) else { return }
+    if !wrote(agent) { return }
+    if typo.permissions.UNDO_TOLD.swap(true) && allowed { return }
+    if SAID.swap(true) { return }
+    let later = if typo.freepi.checkpoints.unavailable(agent.settings.shell.cwd).is_none() {
+        " Only later changes are saved."
+    } else {
+        ""
+    }
+    typo.interactive.emit_notice(fullscreen, "/undo can't take these changes back. $needs$later")
+}
 
-pub fn capture(agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } { typo.todo() }
+/// Whether an edit or write of this branch succeeded.
+priv fn wrote(agent: typo.agent.Agent) -> bool needs { typo.Sys } {
+    let Some(session) = agent.session else { return false }
+    for e in session.branch_entries() {
+        let message = e.at("message")
+        if message.at("role").is("toolResult")
+            && message.at("isError").as_bool() != Option.Some(true)
+            && (message.at("toolName").is("edit") || message.at("toolName").is("write"))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn checkpoint_session(agent: typo.agent.Agent) -> str needs { typo.Sys } fails { typo.Error } {
+    if missing_for_undo(agent) is .Some(needs) {
+        fail typo.Error.new("Can't undo: earlier changes were not saved. $needs")
+    }
+    if !saved_session(agent) {
+        fail typo.Error.new("Undo needs a saved session. Start Typo without --no-session.")
+    }
+    id(agent)?
+}
+
+pub fn capture(agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } {
+    let .Ok(session) = try checkpoint_session(agent) else { return }
+    if folder_gone(agent) is .Some(gone) {
+        tell_skipped(agent, fullscreen, .Err(typo.Error.new(gone.clone())))
+        return
+    }
+    typo.freepi.checkpoints.begin(agent.settings.shell.cwd, session)
+    // An extension may change files before the first tool runs.
+    if agent.has_extensions() { typo.freepi.checkpoints.settle() }
+}
 
 /// After a turn: say when its checkpoint could not be made.
-pub fn tell_checkpoint(agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } { typo.todo() }
+pub fn tell_checkpoint(agent: typo.agent.Agent, fullscreen: bool) needs { typo.Sys } {
+    typo.freepi.checkpoints.settle()
+    if typo.freepi.checkpoints.take_ended() is .Some(ended) {
+        tell_skipped(agent, fullscreen, ended.clone())
+    }
+}
 
+priv fn tell_skipped(agent: typo.agent.Agent, fullscreen: bool, move result: Result<(), typo.Error>) needs { typo.Sys } {
+    // Say why once, not before every message, as in a project too large to save.
+    let e = match result {
+        .Ok(_) => {
+            SKIPPED.set("")
+            return
+        }
+        .Err(error) => typo.interactive.strip_ansi_and_controls(error.message, false)
+    }
+    let too_big = e.contains("limit") || e.contains("timed out")
+    let said = if too_big && typo.freepi.checkpoints.outside_git(agent.settings.shell.cwd) {
+        let why = if e.contains("file count") {
+            "It has more than 10,000 files."
+        } else if e.contains("512 MiB") {
+            "Its files add up to more than 512 MiB."
+        } else if typo.text.split_once(e, "size limit: ") is .Some((_, file)) {
+            "$file is over 256 MiB."
+        } else {
+            "Saving it takes more than 2 seconds."
+        }
+        "Undo is not available here: this folder is too big to save. $why"
+    } else {
+        "Checkpoint skipped. $e"
+    }
+    if SKIPPED.get() != said {
+        typo.interactive.emit_notice(fullscreen, said.clone())
+        SKIPPED.set(said.clone())
+    }
+}
+
+/// Why the last checkpoint could not be made, empty once one was.
 pub const SKIPPED: typo.world.CellStr = typo.world.INTERACTIVE_FREEPI_SKIPPED
 
-pub fn undo(mut agent: typo.agent.Agent, arg: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn undo(mut agent: typo.agent.Agent, arg: str) -> str needs { typo.Sys } fails { typo.Error } {
+    typo.freepi.checkpoints.settle()
+    // One message, not two: the note after a change stays quiet once /undo has answered.
+    if missing_for_undo(agent).is_some() {
+        SAID.store(true)
+        // Nothing has been said or done yet, and only trust is missing: no earlier change was lost.
+        if nothing_said(agent)
+            && !trusted_for_undo(agent)
+            && writable(agent)
+            && typo.freepi.checkpoints.unavailable(agent.settings.shell.cwd).is_none()
+        {
+            return "Nothing to undo yet. Run /trust so later changes can be undone."
+        }
+    }
+    let session = checkpoint_session(agent)?
+    if folder_gone(agent) is .Some(gone) { return gone.clone() }
+    let cwd = agent.settings.shell.cwd.clone()
+    let entries = typo.freepi.checkpoints.list(cwd, session)?
+    if entries.is_empty() {
+        let skipped = SKIPPED.get()
+        if !skipped.is_empty() { return skipped }
+        return "Nothing to undo yet. Typo saves a checkpoint before each message you send."
+    }
+    let last_undo = typo.freepi.checkpoints.BEFORE_LAST_UNDO
+    // Newest first, with what the last undo replaced above them and what earlier ones did below.
+    let shown: Vec<typo.freepi.checkpoints.Checkpoint> = [entries[entries.len() - 1 - i].clone() for i in 0..entries.len()]
+    let earlier = typo.freepi.checkpoints.recoveries(cwd, session)?
+    if !earlier.is_empty() {
+        let _ = try shown.insert(0, earlier[0].clone())
+    }
+    for i in 1..earlier.len() { shown.push(earlier[i].clone()) }
+    let submodules = typo.freepi.checkpoints.submodules(cwd)
+    let counts = typo.freepi.checkpoints.change_counts(cwd, shown)
+    let labels: Vec<str> = []
+    for i in 0..std.num.min(shown.len(), counts.len()) {
+        let changes = match counts[i] {
+            .Some(n) => if n == 0 && !submodules.is_empty() {
+                "  no changes outside submodules"
+            } else if n == 0 {
+                "  no changes"
+            } else if n == 1 {
+                "  1 file"
+            } else {
+                "  $n files"
+            }
+            .None => ""
+        }
+        let seq = shown[i].seq
+        let created = shown[i].created_at
+        let millis = std.u64.saturating_mul(if created > 0 { created.to_u64() } else { 0 }, 1000)
+        let time = typo.session.local_datetime(millis)
+        if seq == last_undo {
+            labels.push("Before the last undo  $time$changes")
+        } else if seq > last_undo {
+            labels.push("Before undo (back ${seq - last_undo + 1})  $time$changes")
+        } else if sent_after(agent, created) is .Some(message) {
+            labels.push("#$seq  $time$changes  before \"$message\"")
+        } else {
+            labels.push("#$seq  $time$changes")
+        }
+    }
+    let uncovered: Option<str> = if submodules.is_empty() {
+        .None
+    } else {
+        .Some("Not covered by undo (submodules): ${std.text.join(cleaned(submodules), ", ")}")
+    }
+    let wanted = typo.text.trim(arg)
+    let back: Option<u32> = if typo.text.strip_prefix(wanted, "back") is .Some(rest) {
+        let count = typo.text.trim(rest)
+        if count.is_empty() {
+            Option.Some(1u32)
+        } else if number(count) is .Some(n) && n > 0 {
+            Option.Some(n)
+        } else {
+            Option.None
+        }
+    } else {
+        .None
+    }
+    let seq: u32 = 0
+    if wanted == "list" {
+        let note = if uncovered is .Some(line) { "$line\n" } else { "" }
+        return "File checkpoints\n${std.text.join(labels, "\n")}\n${note}Use /undo N to review a restore, /undo back to take the last one back."
+    } else if wanted == "" {
+        // Said here once; the next screen calls it a checkpoint.
+        let about = "A checkpoint is how your files were before a message."
+        if uncovered is .Some(line) { about = "$about\n$line" }
+        let selected = typo.session_picker.select_dialog_with_message("Go back to a checkpoint", .Some(about), labels, Option.None, false)?
+        let Some(selected) = selected else { return "Undo cancelled." }
+        let found: Option<u64> = .None
+        for i in 0..labels.len() {
+            if labels[i] == selected {
+                found = .Some(i)
+                break
+            }
+        }
+        let Some(index) = found else { fail typo.Error.new("Unknown checkpoint.") }
+        seq = shown[index].seq
+    } else if back is .Some(steps) {
+        seq = std.u32.saturating_add(last_undo, steps - 1)
+        let known = false
+        for entry in shown {
+            if entry.seq == seq { known = true }
+        }
+        if !known { return "There is no undo to take back. /undo lists the checkpoints." }
+    } else if number(wanted) is .Some(n) && n < last_undo {
+        seq = n
+    } else {
+        fail typo.Error.new("Usage: /undo [list|back [N]|N]")
+    }
+    let Some(confirmation) = typo.freepi.checkpoints.preview(cwd, session, seq)? else {
+        let names = cleaned(submodules)
+        if names.is_empty() { return "Project files already match that checkpoint." }
+        return "Project files already match that checkpoint. Not covered by undo, left as they are: ${std.text.join(names, ", ")}"
+    }
+    // Nothing can be put back: a restore would only save a needless step for /undo back.
+    if confirmation.files.is_empty() {
+        return "Nothing was restored. ${typo.interactive.strip_ansi_and_controls(confirmation.summary, true)}"
+    }
+    let message = "${typo.interactive.strip_ansi_and_controls(confirmation.summary, true)}\nThis also replaces your own edits to these files. /undo back brings them back."
+    // With a few files, one can be put back alone, so an edit of the user's own survives.
+    let names = cleaned(confirmation.files)
+    let choices: Vec<str> = ["Cancel", "Restore files"]
+    if names.len() >= 2 && names.len() <= 6 {
+        for name in names { choices.push("Restore only $name") }
+    }
+    let at = confirmation.checkpoint.seq
+    let question = if at == last_undo {
+        "Take back the last undo?"
+    } else if at > last_undo {
+        "Take back an earlier undo?"
+    } else {
+        "Restore project files to checkpoint #$at?"
+    }
+    let chosen = typo.session_picker.select_dialog_with_message(question, .Some(message), choices, Option.None, false)?
+    let Some(choice) = chosen else { return "Undo cancelled." }
+    let only: Option<str> = .None
+    if choice != "Restore files" {
+        for i in 0..names.len() {
+            if typo.text.strip_prefix(choice, "Restore only ") == Option.Some(names[i].clone()) {
+                only = .Some(confirmation.files[i].clone())
+                break
+            }
+        }
+        if only.is_none() { return "Undo cancelled." }
+    }
+    let result = typo.freepi.checkpoints.restore(cwd, session, seq, confirmation.current_tree_sha, only.clone())?
+    let done = ""
+    if only is .Some(path) {
+        let restored = typo.interactive.strip_ansi_and_controls(path, false)
+        let count = result.removed.len()
+        let also = if count == 0 {
+            ""
+        } else if count == 1 {
+            " Removed 1 file that was in the way."
+        } else {
+            " Removed $count files that were in the way."
+        }
+        done = "Restored only $restored.$also /undo back brings back what this replaced."
+    } else {
+        let now = result.restored.seq
+        let what = if now == last_undo {
+            "Took back the last undo."
+        } else if now > last_undo {
+            "Took back an earlier undo."
+        } else {
+            "Restored checkpoint #$now."
+        }
+        let count = result.removed.len()
+        let also = if count == 0 {
+            ""
+        } else if count == 1 {
+            " Removed 1 added file."
+        } else {
+            " Removed $count added files."
+        }
+        done = "$what$also /undo back brings back what this replaced."
+    }
+    // Without this the model goes on believing its changes are still on disk.
+    let details = typo.json.object()
+    details.put("said", done.clone())
+    let note = typo.json.object()
+    note.put("customType", "undo")
+    note.put("display", false)
+    note.put("content", undo_note(seq >= last_undo, result.written, result.removed))
+    note.put("details", details)
+    match try agent.receive_custom_message(move note, typo.json.object(), false) {
+        .Ok(_) => done
+        .Err(error) => "$done The model was not told: ${error.message}"
+    }
+}
+
+priv fn nothing_said(agent: typo.agent.Agent) -> bool needs { typo.Sys } {
+    let Some(session) = agent.session else { return false }
+    for e in session.branch_entries() {
+        if e.at("type").is("message") { return false }
+    }
+    true
+}
+
+priv fn cleaned(names: Vec<str>) -> Vec<str> needs { typo.Sys } {
+    [typo.interactive.strip_ansi_and_controls(name, false) for name in names]
+}
+
+/// Rust's `str::parse::<u32>`: digits with an optional `+`.
+priv fn number(text: str) -> Option<u32> {
+    let digits = typo.text.strip_prefix(text, "+") ?? text.clone()
+    if digits.is_empty() { return .None }
+    for c in digits.chars() {
+        if c < '0' || c > '9' { return .None }
+    }
+    (try std.num.parse_u32(digits)).ok()
+}
+
+priv fn undo_note(back: bool, written: Vec<str>, removed: Vec<str>) -> str needs { typo.Sys } {
+    let shown: u64 = 20
+    let did = if back {
+        "/undo back, which took back an earlier /undo: the files it names are again as they were before that undo"
+    } else {
+        "/undo, which changed files on disk"
+    }
+    let note = "The user ran $did. What you read or wrote in them earlier may no longer be there: read them again before relying on it."
+    add_paths(mut note, "Restored", written, shown)
+    add_paths(mut note, "Removed", removed, shown)
+    note
+}
+
+priv fn add_paths(mut note: str, what: str, paths: Vec<str>, shown: u64) needs { typo.Sys } {
+    if paths.is_empty() { return }
+    let named: Vec<str> = []
+    for i in 0..std.num.min(paths.len(), shown) { named.push(typo.interactive.strip_ansi_and_controls(paths[i], false)) }
+    note.push("\n$what: ${std.text.join(named, ", ")}")
+    if paths.len() > shown { note.push(", and ${paths.len() - shown} more") }
+}
+
+/// The start of the first message sent at or after `seconds`, which names a checkpoint
+/// better than its hash.
+priv fn sent_after(agent: typo.agent.Agent, seconds: i64) -> Option<str> needs { typo.Sys } {
+    let Some(session) = agent.session else { return .None }
+    let first: Option<(i64, typo.json.Value)> = .None
+    for e in session.branch_entries() {
+        let message = e.at("message")
+        if !message.at("role").is("user") { continue }
+        let Some(ms) = message.at("timestamp").as_i64() else { continue }
+        if ms / 1000 < seconds { continue }
+        let earlier = if first is .Some((best, _)) { ms < best } else { true }
+        if earlier { first = .Some((ms, message.value())) }
+    }
+    let Some((_, message)) = first else { return .None }
+    let content = message.at("content")
+    let text: Option<str> = content.as_str()
+    if text.is_none() {
+        for part in content.members() {
+            if part.at("text").as_str() is .Some(found) {
+                text = .Some(found.clone())
+                break
+            }
+        }
+    }
+    let Some(text) = text else { return .None }
+    let Some(typed) = first_typed_line(text) else { return .None }
+    let line = typo.interactive.strip_ansi_and_controls(typed, false)
+    // The row's marker, number, time and quotes take about 36 columns of the dialog.
+    let room = std.num.max(std.u64.saturating_sub(typo.modal.Layout.text_width(typo.interactive.terminal_width()), 36), 20)
+    .Some(typo.session_picker.clipped_ellipsis(typo.text.trim(line), room))
+}
+
+/// The first line of what the user typed: a `/plan` or skill message is saved expanded.
+priv fn first_typed_line(message: str) -> Option<str> needs { typo.Sys } {
+    let typed = typo.tasks_loop.goal_label(message) ?? message.clone()
+    for line in typo.text.lines(typed) {
+        if !typo.text.trim(line).is_empty() { return .Some(line.clone()) }
+    }
+    .None
+}
 
 /// Leave a declined prompt in the editor. Never send it after a failed
 /// confirmation, compaction or session switch.
-pub fn before_send(mut agent: typo.agent.Agent, args: typo.Args, move line: Option<str>, sink: typo.events.Events, fullscreen: bool, mut decisions: Map<str, bool>) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn before_send(mut agent: typo.agent.Agent, args: typo.Args, mut line: Option<str>, sink: typo.events.Events, fullscreen: bool, mut decisions: Map<str, bool>) -> bool needs { typo.Sys } fails { typo.Error } {
+    if !active(agent) {
+        // Checkpoints are local Git refs, so /undo works with every provider.
+        capture(agent, fullscreen)
+        return true
+    }
+    let action: typo.freepi.spending.Action = .Send
+    if !typo.resources.offline(args.offline) {
+        let Some(prompt) = std.mem.replace(mut line, Option.None) else {
+            fail typo.Error.new("The prepared FreePi prompt is missing.")
+        }
+        let text: str = prompt.clone()
+        let checked = try typo.freepi.spending.check(mut agent, mut text, sink)
+        line = .Some(move text)
+        action = checked?.clone()
+    }
+    match action {
+        .Send => {}
+        .SendWithNotice(message) => typo.interactive.emit_notice(fullscreen, message.clone())
+        .Edit => return false
+        .Fresh => {
+            let _ = typo.interactive.command("/new", mut agent, args, mut decisions, fullscreen, sink)?
+            return false
+        }
+        .Compact => {
+            compact_on_free_model(mut agent, sink, fullscreen)?
+            return false
+        }
+    }
+    capture(agent, fullscreen)
+    true
+}
 
+priv fn compact_on_free_model(mut agent: typo.agent.Agent, sink: typo.events.Events, fullscreen: bool) needs { typo.Sys } fails { typo.Error } {
+    let current = agent.selected()?
+    let models: Vec<typo.freepi.api.CatalogModel> = typo.freepi.state().with { mut state =>
+        if state.latest_client_version is .Some(v) { v.models.clone() } else { [] }
+    }
+    let Some((provider, name)) = typo.freepi.spending.compact_free_model(models, current.model) else {
+        fail typo.Error.new("No free model is available to compact this session.")
+    }
+    let found: Option<typo.json.Value> = .None
+    for m in typo.catalog.available(agent.prompt_resources.providers)? {
+        if m.at("provider").is(provider) && m.at("id").is(name) {
+            found = .Some(m.clone())
+            break
+        }
+    }
+    let Some(descriptor) = found else { fail typo.Error.new("The free compaction model is no longer available.") }
+    let connection = typo.connection.Connection.catalog_model(descriptor, agent.prompt_resources.providers)?
+    let original = std.mem.replace(mut agent.connection, Option.Some(move connection))
+    let compacted = try agent.compact(Option.None, sink)
+    agent.connection = move original
+    let result = match move compacted {
+        .Ok(value) => value.clone()
+        .Err(failure) => fail typo.Error.new(failure.message.clone())
+    }
+    agent.show_compaction_cost(result, sink)?
+    typo.interactive.emit_notice(fullscreen, "Compacted with $name. Review your prompt before sending.")
+}

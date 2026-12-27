@@ -1,3 +1,4 @@
+/// Project-scoped Google Vertex requests authenticated with Application Default Credentials.
 namespace typo.vertex_auth
 
 pub struct Token {
@@ -12,7 +13,137 @@ pub struct Credentials {
     cached: typo.world.CellOptionTypoRtInstantTypoVertexAuthToken
 }
 
-pub fn Credentials.discover(vars: typo.json.Value) -> Option<typo.vertex_auth.Credentials> needs { typo.Sys } { typo.todo() }
+priv fn setting(vars: typo.json.Value, name: str) -> Option<str> needs { typo.Sys } {
+    let value = vars.at(name).as_str()
+    if value.is_none() { value = typo.rt.var(name) }
+    match value {
+        .Some(s) => if s.is_empty() { Option.None } else { Option.Some(s.clone()) }
+        .None => Option.None
+    }
+}
 
-pub fn Credentials.token(this: typo.vertex_auth.Credentials) -> typo.vertex_auth.Token needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Credentials.discover(vars: typo.json.Value) -> Option<typo.vertex_auth.Credentials> needs { typo.Sys } {
+    let project: str = match setting(vars, "GOOGLE_CLOUD_PROJECT") {
+        .Some(project) => project.clone()
+        .None => setting(vars, "GCLOUD_PROJECT")?
+    }
+    let location = setting(vars, "GOOGLE_CLOUD_LOCATION")?
+    let file: str = match setting(vars, "GOOGLE_APPLICATION_CREDENTIALS") {
+        .Some(path) => (try typo.path_input.normalize(path)).ok()?
+        .None => std.path.join(typo.path_input.home_dir()?, ".config/gcloud/application_default_credentials.json")
+    }
+    let is_file = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) {
+        .Ok(stat) => stat.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+    if !is_file { return Option.None }
+    .Some(typo.vertex_auth.Credentials { project, location, file, cached: typo.world.CellOptionTypoRtInstantTypoVertexAuthToken.new(Option.None) })
+}
 
+priv fn broken(file: str, error: str) -> typo.Error {
+    typo.Error.new("Could not read the Google credentials file $file: $error. Run gcloud auth application-default login, or fix GOOGLE_APPLICATION_CREDENTIALS.")
+}
+
+priv fn read_credentials(file: str) -> str needs { typo.Sys } fails { typo.Error } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, path } => fail broken(file, typo.rt.io_error(std.sys.IoError { kind, path }).message)
+        std.Malformed => fail broken(file, "stream did not contain valid UTF-8")
+    }
+}
+
+pub fn Credentials.token(this: typo.vertex_auth.Credentials) -> typo.vertex_auth.Token needs { typo.Sys } fails { typo.Error } {
+    this.cached.with { mut cached =>
+        if cached is .Some(entry) {
+            if typo.rt.Instant.now().ns < entry.0.ns { return entry.1.clone() }
+        }
+        let text = read_credentials(this.file)?
+        let document = match try typo.json.parse(text) {
+            .Ok(document) => document.clone()
+            .Err(error) => fail broken(this.file, error.message)
+        }
+        let value = ""
+        let lifetime: u64 = 0
+        if document.at("type").is("authorized_user") {
+            let (token, expires) = refresh_user_token(document)?
+            value = token.clone()
+            lifetime = expires
+        } else {
+            let command = typo.process_env.command("gcloud")
+            for arg in ["auth", "application-default", "print-access-token", "--quiet"] { command.args.push(arg.clone()) }
+            command.env.push(("GOOGLE_APPLICATION_CREDENTIALS", Option.Some(this.file.clone())))
+            // gcloud emits only the token. Its expiry is unknown.
+            value = match try typo.connection.bounded_command(move command, typo.rt.secs(30)) {
+                .Ok(token) => token.clone()
+                .Err(e) => fail typo.Error.new("Could not resolve Vertex credentials with gcloud: ${e.message}. Run gcloud auth application-default login.")
+            }
+        }
+        let bad = value.is_empty()
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            // ASCII whitespace or control.
+            if b <= 32 || b == 127 { bad = true }
+        }
+        if bad { fail typo.Error.new("Invalid Vertex access token") }
+        let quota: Option<str> = match typo.rt.var("GOOGLE_CLOUD_QUOTA_PROJECT") {
+            .Some(s) => if s.is_empty() { Option.None } else { Option.Some(s.clone()) }
+            .None => Option.None
+        }
+        if quota.is_none() { quota = document.at("quota_project_id").as_str() }
+        let token = typo.vertex_auth.Token { value, quota_project: quota }
+        let secs = if lifetime > 60 { lifetime - 60 } else { 0 }
+        // `Instant::checked_add`: a lifetime past the clock's range is not cached.
+        let now = typo.rt.Instant.now()
+        if secs <= (std.u64.MAX - now.ns) / 1_000_000_000 {
+            cached = .Some((now.plus(typo.rt.secs(secs)), token.clone()))
+        }
+        token
+    }?
+}
+
+priv fn refresh_user_token(credential: typo.json.Value) -> (str, u64) needs { typo.Sys } fails { typo.Error } {
+    let form = "grant_type=refresh_token"
+    for name in ["client_id", "client_secret", "refresh_token"] {
+        let value: str = match credential.at(name).as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        if value.is_empty() { fail typo.Error.new("Vertex credentials missing $name") }
+        form.push("&$name=")
+        std.url.encode_form(mut form, value)
+    }
+    let command = typo.process_env.command("curl")
+    for arg in ["--disable", "--silent", "--max-time", "30", "--data-binary", "@-", "https://oauth2.googleapis.com/token"] {
+        command.args.push(arg.clone())
+    }
+    command.stdin = .Piped
+    command.stdout = .Piped
+    command.stderr = .Null
+    let child = command.spawn()?
+    let sent: Option<typo.Error> = Option.None
+    if std.mem.replace(mut child.stdin, Option.None) is .Some(pipe) {
+        if (try pipe.write_str(form)) is .Err(error) { sent = .Some(error.clone()) }
+        pipe.close()
+    }
+    let response = child.wait_with_output()?
+    if sent is .Some(error) { fail error.clone() }
+    if !response.status.success() {
+        fail typo.Error.new("Could not reach Google (oauth2.googleapis.com) to renew the Vertex sign-in. Check your connection, then try again.")
+    }
+    let reply = token_reply(typo.rt.utf8(response.stdout.clone())?)?
+    (reply.at("access_token").as_str() ?? "", reply.at("expires_in").as_u64() ?? 0)
+}
+
+/// The token in Google's reply, or what its refusal means for the user.
+priv fn token_reply(body: str) -> typo.json.Value fails { typo.Error } {
+    let reply = match try typo.json.parse(body) {
+        .Ok(reply) => reply.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+    if reply.at("access_token").is_string() { return reply }
+    if reply.at("error").as_str() is .Some(reason) {
+        if reason != "internal_failure" && reason != "server_error" && reason != "temporarily_unavailable" {
+            fail typo.Error.new("Google refused the saved Vertex sign-in ($reason). Run gcloud auth application-default login.")
+        }
+    }
+    fail typo.Error.new("Google could not renew the Vertex sign-in. Try again.")
+}
