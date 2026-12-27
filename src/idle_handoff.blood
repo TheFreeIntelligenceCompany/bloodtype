@@ -1,9 +1,255 @@
+/// Local, deterministic handoff formatting for idle cache compaction.
+///
+/// This module does not call a model. It turns the projected transcript into
+/// a bounded note for the next request and a longer Markdown record for the
+/// user. Only message text, tool names, selected file paths, and tool outcome
+/// indicators are included; provider metadata and arbitrary tool arguments are
+/// intentionally left out.
 namespace typo.idle_handoff
+
+priv const SUMMARY_LIMIT: u64 = 6000
+priv const DOCUMENT_LIMIT: u64 = 40000
+priv const MESSAGE_LIMIT: u64 = 4000
+priv const SUMMARY_HEADING: str = "Carry-forward summary of earlier work:\n"
 
 /// Build a bounded model handoff and a detailed local work document.
 /// `removed` and `retained` are the source entry and projected message rows in
 /// transcript order. The projected message is used for display; source entries
 /// are consulted only for stable IDs and native entry fields such as shell
 /// execution outcomes.
-pub fn build(move previous: Option<str>, removed: Vec<(typo.json.Value, typo.json.Value)>, retained: Vec<(typo.json.Value, typo.json.Value)>) -> (str, str) needs { typo.Sys } { typo.todo() }
+pub fn build(move previous: Option<str>, removed: Vec<(typo.json.Value, typo.json.Value)>, retained: Vec<(typo.json.Value, typo.json.Value)>) -> (str, str) needs { typo.Sys } {
+    let summary: str = SUMMARY_HEADING.clone()
+    let document = "# Work so far\n\n"
+    let has_previous = previous is .Some(_)
 
+    if previous is .Some(text) && !typo.text.trim(text).is_empty() {
+        // A checkpoint is Markdown already: escaped again it would double each time and push
+        // the history out. Its own headings go, so that they do not pile up either.
+        let rest = typo.text.trim_start(text)
+        rest = typo.text.trim_start(typo.text.strip_prefix(rest, "Carry-forward summary of earlier work:") ?? rest.clone())
+        rest = typo.text.trim(typo.text.strip_prefix(rest, "## Previous checkpoint") ?? rest.clone())
+        let cleaned = clean_text(rest, MESSAGE_LIMIT)
+        push_section(mut summary, "Previous checkpoint", cleaned)
+        push_section(mut document, "Previous checkpoint", cleaned)
+    }
+
+    if removed.is_empty() && retained.is_empty() {
+        summary.push("No earlier conversation is available.\n")
+        document.push("No earlier conversation is available.\n")
+        return (bounded(move summary, SUMMARY_LIMIT), bounded(move document, DOCUMENT_LIMIT))
+    }
+
+    append_rows(mut summary, "Earlier conversation", removed, true)
+    append_rows(mut document, "Earlier conversation", removed, false)
+    append_rows(mut document, "Recent retained messages", retained, false)
+
+    if removed.is_empty() && !has_previous {
+        let at = SUMMARY_HEADING.len()
+        summary = "${summary[..at]}No messages were removed during this compaction.\n${summary[at..]}"
+    }
+    if removed.is_empty() && !has_previous {
+        document.push("\nNo messages were removed during this compaction.\n")
+    }
+
+    (bounded(move summary, SUMMARY_LIMIT), bounded(move document, DOCUMENT_LIMIT))
+}
+
+priv fn append_rows(mut out: str, heading: str, rows: Vec<(typo.json.Value, typo.json.Value)>, concise: bool) needs { typo.Sys } {
+    if rows.is_empty() { return }
+    out.push("\n## ")
+    out.push(heading)
+    out.push("\n")
+    for row in rows {
+        for line in describe_row(row.0, row.1, concise) {
+            out.push("- ")
+            out.push(line)
+            out.push("\n")
+        }
+    }
+}
+
+priv fn describe_row(source: typo.json.Value, message: typo.json.Value, concise: bool) -> Vec<str> needs { typo.Sys } {
+    let role = message.at("role").as_str() ?? ""
+    let lines: Vec<str> = []
+    let max = if concise { std.num.min<u64>(MESSAGE_LIMIT, 1800) } else { MESSAGE_LIMIT }
+
+    if role == "bashExecution" {
+        if !(message.at("excludeFromContext").as_bool() ?? false) {
+            lines.push(shell_execution(message))
+        }
+    } else if role == "user" {
+        add_text_line(mut lines, "User", content_text(message.at("content").value()), max)
+    } else if role == "assistant" {
+        let content = message.at("content").value()
+        add_text_line(mut lines, "Assistant", content_text(content), max)
+        for call in content.members() {
+            if !call.at("type").is("toolCall") { continue }
+            let name = safe_label(call.at("name").as_str() ?? "tool")
+            let path = tool_path(call.at("arguments").value())
+            let call_line = "Assistant attempted tool $name"
+            if path is .Some(p) {
+                call_line.push(" for ")
+                call_line.push(p)
+            }
+            lines.push(call_line)
+        }
+        if message.at("stopReason").is("error") || message.at("stopReason").is("aborted") {
+            let reason = message.at("stopReason").as_str() ?? "unknown"
+            lines.push("Assistant turn ended with $reason")
+        }
+    } else if role == "toolResult" {
+        let name = safe_label(message.at("toolName").as_str() ?? "tool")
+        let state = if message.at("isError").as_bool() ?? false { "reported an error" } else { "returned a result" }
+        lines.push("Tool $name $state")
+    } else if role == "compactionSummary" {
+        add_text_line(mut lines, "Earlier checkpoint", message.at("summary").as_str() ?? "", max)
+    } else if role == "branchSummary" {
+        add_text_line(mut lines, "Branch summary", message.at("summary").as_str() ?? "", max)
+    } else if role == "custom" {
+        add_text_line(mut lines, "Session note", content_text(message.at("content").value()), max)
+    }
+
+    if lines.is_empty() { return lines }
+    if source.at("id").as_str() is .Some(id) && !id.is_empty() {
+        let safe_id = safe_label(id)
+        let first = "[$safe_id] ${lines[0]}"
+        lines[0] = first
+    }
+    lines
+}
+
+priv fn add_text_line(mut lines: Vec<str>, label: str, text: str, limit: u64) needs { typo.Sys } {
+    let text = clean_text(text, limit)
+    if !typo.text.trim(text).is_empty() {
+        let safe = markdown_safe(text)
+        lines.push("$label: $safe")
+    }
+}
+
+priv fn content_text(content: typo.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text.clone() }
+    let parts: Vec<str> = []
+    for part in content.members() {
+        if !part.at("type").is("text") { continue }
+        if part.at("text").as_str() is .Some(t) { parts.push(t.clone()) }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn shell_execution(source: typo.json.Value) -> str needs { typo.Sys } {
+    let line = "Shell command ran"
+    if source.at("cancelled").as_bool() ?? false {
+        line.push(" and was cancelled")
+    } else if source.at("exitCode").as_i64() is .Some(code) {
+        if code == 0 {
+            line.push(" and succeeded")
+        } else {
+            line.push(" and exited with code $code")
+        }
+    }
+    if source.at("truncated").as_bool() ?? false { line.push(". Output was truncated") }
+    if source.at("fullOutputPath").as_str() is .Some(full) {
+        let path = clean_text(full, 500)
+        line.push(". Full output saved at ")
+        line.push(markdown_safe(path))
+    }
+    line
+}
+
+priv fn tool_path(arguments: typo.json.Value) -> Option<str> needs { typo.Sys } {
+    for key in ["path", "filePath", "file_path", "filename"] {
+        if arguments.at(key).as_str() is .Some(path) {
+            let safe = markdown_safe(clean_text(path, 500))
+            return if safe.is_empty() { Option.None } else { Option.Some(safe) }
+        }
+    }
+    .None
+}
+
+priv fn safe_label(value: str) -> str needs { typo.Sys } {
+    let cleaned = clean_text(value, 120)
+    markdown_safe(typo.text.trim(cleaned))
+}
+
+priv fn push_section(mut out: str, heading: str, text: str) {
+    out.push("\n## ")
+    out.push(heading)
+    out.push("\n")
+    out.push(text)
+    out.push("\n")
+}
+
+/// Remove terminal control sequences and redact complete lines that appear to
+/// contain credentials. This deliberately prefers omission over guessing at
+/// credential boundaries in arbitrary user or tool text.
+priv fn clean_text(input: str, limit: u64) -> str needs { typo.Sys } {
+    let plain = typo.interactive.strip_ansi_and_controls(input, true)
+    let safe = ""
+    let index: u64 = 0
+    for line in typo.text.lines(plain) {
+        if index > 0 { safe.push("\n") }
+        if looks_sensitive(line) {
+            safe.push("[Sensitive line omitted]")
+        } else {
+            safe.push(typo.text.trim(line))
+        }
+        index += 1
+    }
+    bounded(move safe, limit)
+}
+
+priv fn looks_sensitive(line: str) -> bool {
+    let lower = std.text.ascii_lower_str(line)
+    for marker in [
+        "api_key",
+        "api-key",
+        "apikey",
+        "password",
+        "client_secret",
+        "client-secret",
+        "access_token",
+        "refresh_token",
+        "authorization:",
+        "bearer ",
+        "ghp_",
+        "github_pat_",
+        "sk-proj-",
+        "sk-ant-",
+        "sk_live_",
+        "sk_test_",
+        "sk-or-",
+        "xoxb-",
+    ] {
+        if lower.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn markdown_safe(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        if ch == '\n' {
+            out.push(" ↵ ")
+            continue
+        }
+        if ch == '\\' || ch == '`' || ch == '*' || ch == '_' || ch == '[' || ch == ']' || ch == '<' || ch == '>' || ch == '|' {
+            out.push("\\")
+        }
+        out.push_scalar(ch)
+    }
+    out
+}
+
+priv fn bounded(move text: str, limit: u64) -> str {
+    if text.len() <= limit { return text }
+    let notice = "\n[Middle details omitted to keep this handoff bounded.]\n"
+    let remaining = std.u64.saturating_sub(limit, notice.len())
+    let head_end = remaining / 2
+    while !text.is_char_boundary(head_end) { head_end -= 1 }
+    let tail_start = std.u64.saturating_sub(text.len(), remaining - head_end)
+    while !text.is_char_boundary(tail_start) { tail_start += 1 }
+    let result: str = text[..head_end].clone()
+    result.push(notice)
+    result.push(text[tail_start..])
+    result
+}
