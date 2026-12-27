@@ -1,4 +1,350 @@
 namespace typo.bug_report.metadata
 
-pub fn collect(agent: typo.agent.Agent, id: str, move hint: Option<str>, include_session: bool, include_summary: bool) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn collect(agent: typo.agent.Agent, id: str, move hint: Option<str>, include_session: bool, include_summary: bool) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = agent.session else { fail typo.Error.new("Missing session") }
+    let dir = typo.resources.agent_dir()?
+    let cwd = match try std.sys.Fs.resolve(".") {
+        .Ok(cwd) => cwd.clone()
+        .Err(e) => fail typo.rt.io_error(std.sys.IoError { kind: e.kind, path: e.path.clone() })
+    }
+    let info = typo.json.object()
+    info.put("id", session.header.at("id").value())
+    info.put("included", include_session)
+    info.put("summaryIncluded", include_summary)
+    info.put("messageCount", agent.message_count())
+    if include_session { info.put("cwd", cwd.clone()) }
+    let model = typo.json.Value.Null
+    let provider = typo.json.Value.Null
+    if agent.connection is .Some(conn) {
+        let descriptor = conn.descriptor.clone()
+        model = typo.json.object()
+        model.put("provider", conn.provider.clone())
+        model.put("id", conn.model.clone())
+        model.put("name", descriptor.at("name").as_str() ?? conn.model.clone())
+        model.put("headerNames", typo.json.array(conn.configured_header_names()))
+        let keys: Vec<str> = [
+            "api", "baseUrl", "reasoning", "input", "contextWindow", "maxTokens", "samplingParams", "compat",
+            "thinkingLevelMap",
+        ]
+        for key in keys { model.put(key, redact(descriptor.at(key).value())) }
+        let (cfg, registered) = agent.prompt_resources.providers.describe_provider(dir, conn.provider)?
+        let auth = typo.resources.usable_auth_config(dir)?
+        let record = auth.at(conn.provider).value()
+        let auth_types: Vec<str> = []
+        if conn.provider != "openai-codex"
+            && (typo.catalog.env_name(conn.provider) is .Some(_)
+                || cfg.at("apiKey").is_string()
+                || !cfg.at("oauth").is_object())
+        {
+            auth_types.push("api_key")
+        }
+        if typo.extensions.oauth.supported(conn.provider, cfg) { auth_types.push("oauth") }
+        let configured = typo.catalog.has_credentials(conn.provider, cfg, record, true)
+        let status = typo.json.object()
+        if conn.runtime_key_supplied() {
+            status.put("configured", true)
+            status.put("source", "runtime")
+        } else if record.is_object() {
+            status.put("configured", true)
+            status.put("source", "stored")
+        } else if cfg.at("apiKey").is_string() && configured {
+            status.put("configured", true)
+            status.put("source", "config")
+        } else if configured {
+            status.put("configured", true)
+            status.put("source", "environment")
+            status.put("label", optional(typo.catalog.env_name(conn.provider)))
+        } else {
+            status.put("configured", false)
+        }
+        provider = typo.json.object()
+        provider.put("id", conn.provider.clone())
+        provider.put("name", cfg.at("name").as_str() ?? typo.provider_names.display_name(conn.provider))
+        provider.put("baseUrl", redact(cfg.at("baseUrl").value()))
+        provider.put("headerNames", typo.json.array(header_names(cfg.at("headers").value())))
+        provider.put("authTypes", typo.json.array(move auth_types))
+        provider.put("authStatus", move status)
+        provider.put("usingOAuth", conn.native_or_extension_oauth_active())
+        provider.put("registeredByExtension", registered)
+    }
+    let registration = agent.extension_commands().report_extensions()?
+    let extensions: Vec<typo.json.Value> = []
+    for e in registration.at("extensions").members() {
+        let row = typo.json.object()
+        row.put("path", e.at("path").value())
+        row.put("source", redact(e.at("source").value()))
+        row.put("scope", e.at("scope").value())
+        row.put("origin", e.at("origin").value())
+        row.put("hidden", e.at("hidden").as_bool() ?? false)
+        extensions.push(move row)
+    }
+    let project = if agent.prompt_resources.trusted {
+        typo.resources.config(std.path.join(cwd, ".pi"), "settings.json")?
+    } else {
+        typo.json.object()
+    }
+    let meta = typo.json.object()
+    meta.put("schemaVersion", 1u64)
+    meta.put("id", id.clone())
+    meta.put("createdAt", typo.session.timestamp(typo.session.millis()))
+    let trimmed = typo.text.trim(hint ?? "")
+    meta.put("hint", if trimmed.is_empty() { typo.json.Value.Null } else { typo.json.Value.Str(trimmed) })
+    meta.put("environment", environment())
+    meta.put("session", move info)
+    meta.put("model", move model)
+    meta.put("provider", move provider)
+    meta.put("thinkingLevel", agent.thinking())
+    meta.put("extensions", typo.json.array(move extensions))
+    meta.put("extensionErrors", registration.at("errors").value())
+    let both = typo.json.object()
+    both.put("global", settings(typo.resources.config(dir, "settings.json")?))
+    both.put("project", settings(move project))
+    meta.put("settings", move both)
+    let report = diagnostics(session.header.at("id").value(), session.transcript, read_crashes(dir))
+    (move meta, move report)
+}
 
+priv const REDACTED: str = "<redacted>"
+/// `CARGO_PKG_VERSION` of the program this is a port of.
+priv const VERSION: str = "0.1.51"
+
+priv fn optional(value: Option<str>) -> typo.json.Value {
+    if value is .Some(text) { return typo.json.Value.Str(text.clone()) }
+    typo.json.Value.Null
+}
+
+/// Rust's pattern `(?i)(?:^|[-_])(api[-_]?key|secret|...)(?:$|[-_])`: one of these words between
+/// separators, after camel case is split with `_`.
+priv fn sensitive(key: str) -> bool {
+    let normalized = ""
+    let previous_lower = false
+    for c in std.text.chars(key) {
+        let code: u32 = c
+        if previous_lower && code >= 'A' && code <= 'Z' { normalized.push("_") }
+        std.text.push_char(mut normalized, c)
+        previous_lower = (code >= 'a' && code <= 'z') || (code >= '0' && code <= '9')
+    }
+    // The long s is the one letter the case-blind match folds that lowercasing does not.
+    let lower = std.text.lower(normalized).replace("\u{17f}", "s")
+    let bounded = "_${lower.replace("-", "_")}_"
+    let words: Vec<str> = [
+        "apikey", "api_key", "secret", "token", "password", "passwd", "credential", "authorization", "cookie",
+    ]
+    for word in words {
+        if bounded.contains("_${word}_") { return true }
+    }
+    false
+}
+
+priv fn scheme_like(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-') {
+            return false
+        }
+    }
+    !text.is_empty()
+}
+
+/// `application/x-www-form-urlencoded` decoding, as `Url::query_pairs` does it.
+priv fn form_decode(text: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '+' {
+            out.push(32)
+        } else if b == '%' && i + 2 < text.len() {
+            match (std.enc.hex_nibble(text.byte(i + 1)), std.enc.hex_nibble(text.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push((hi << 4) | lo)
+                    i += 2
+                }
+                _ => out.push(b)
+            }
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    typo.rt.lossy(out)
+}
+
+priv fn redact_url(raw: str) -> str {
+    // Package sources may wrap a URL in another scheme, e.g. git:https://...
+    if typo.text.split_once(raw, ":") is .Some((scheme, inner))
+        && typo.text.split_once(inner, "://") is .Some((nested, _))
+        && scheme_like(scheme) && scheme_like(nested)
+    {
+        return "$scheme:${redact_url(inner)}"
+    }
+    let .Ok(url) = try std.url.parse(raw) else { return raw.clone() }
+    let userinfo = !url.userinfo.is_empty() && url.userinfo != ":"
+    let changed = false
+    let query = ""
+    let seen: Vec<str> = []
+    for piece in (url.query ?? "").split("&") {
+        if piece.is_empty() { continue }
+        let (key, value) = match typo.text.split_once(piece, "=") {
+            .Some((k, v)) => (form_decode(k), form_decode(v))
+            .None => (form_decode(piece.clone()), "")
+        }
+        let shown = value.clone()
+        if sensitive(key) {
+            changed = true
+            if seen.contains(key) { continue }
+            shown = REDACTED.clone()
+        }
+        seen.push(key.clone())
+        if !query.is_empty() { query.push("&") }
+        std.url.encode_form(mut query, key)
+        query.push("=")
+        std.url.encode_form(mut query, shown)
+    }
+    if !changed && !userinfo { return raw.clone() }
+    let text = url.text.clone()
+    if userinfo {
+        let at = url.scheme.len() + 3
+        text = "${text[0..at]}${text[at + url.userinfo.len() + 1..]}"
+    }
+    if changed {
+        // A serialized URL has its first `?` where the query starts.
+        if typo.text.split_once(text, "?") is .Some((head, _)) {
+            text = "$head?$query"
+            if url.fragment is .Some(fragment) { text = "$text#$fragment" }
+        }
+    }
+    text
+}
+
+priv fn redact(v: typo.json.Value) -> typo.json.Value {
+    if v.as_str() is .Some(text) { return typo.json.Value.Str(redact_url(text)) }
+    if v.is_array() {
+        let items: Vec<typo.json.Value> = [redact(item) for item in v.members()]
+        return typo.json.array(move items)
+    }
+    if v.is_object() {
+        let out = typo.json.object()
+        for (k, item) in v.entries() {
+            out.put(k.clone(), if !item.is_null() && sensitive(k) { typo.json.Value.Str(REDACTED.clone()) } else { redact(item) })
+        }
+        return out
+    }
+    v.clone()
+}
+
+priv fn settings(move v: typo.json.Value) -> typo.json.Value {
+    let cleaned = move v
+    let _ = cleaned.remove("trackingId")
+    let _ = cleaned.remove("deviceId")
+    redact(cleaned)
+}
+
+priv fn set_var(name: str) -> Option<str> needs { typo.Sys } {
+    let .Some(value) = typo.rt.var(name) else { return .None }
+    if value.is_empty() { return .None }
+    .Some(value.clone())
+}
+
+priv fn uname(opt: str) -> Option<str> needs { typo.Sys } {
+    let command = typo.rt.Command.new("/usr/bin/uname")
+    command.args.push(opt.clone())
+    let .Ok(output) = try command.output() else { return .None }
+    if !output.status.success() { return .None }
+    let .Ok(text) = try typo.rt.utf8(output.stdout.clone()) else { return .None }
+    .Some(typo.text.trim(text))
+}
+
+priv fn environment() -> typo.json.Value needs { typo.Sys } {
+    let names: Vec<str> = [k.clone() for (k, _) in typo.rt.vars() if k.starts_with("PI_")]
+    names.sort()
+    let shell: Option<str> = .None
+    if set_var("SHELL") is .Some(path) {
+        let start: u64 = 0
+        for i in 0..path.len() {
+            if path.byte(i) == '/' || path.byte(i) == '\\' { start = i + 1 }
+        }
+        if start < path.len() { shell = .Some("${path[start..]}") }
+    }
+    let ssh_names: Vec<str> = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+    let ssh = false
+    for name in ssh_names {
+        if set_var(name) is .Some(_) { ssh = true }
+    }
+    let terminal = typo.json.object()
+    terminal.put("term", optional(set_var("TERM")))
+    terminal.put("program", optional(set_var("TERM_PROGRAM")))
+    terminal.put("programVersion", optional(set_var("TERM_PROGRAM_VERSION")))
+    terminal.put("colorterm", optional(set_var("COLORTERM")))
+    terminal.put("tmux", set_var("TMUX") is .Some(_))
+    terminal.put("ssh", ssh)
+    terminal.put("ci", set_var("CI") is .Some(_))
+    let o = typo.json.object()
+    o.put("version", VERSION.clone())
+    o.put("userAgent", "typo/$VERSION")
+    o.put("runtime", "rust")
+    o.put("platform", if std.os.linux() { "linux" } else { "darwin" })
+    o.put("arch", if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" })
+    o.put("osRelease", optional(uname("-r")))
+    o.put("osVersion", optional(uname("-v")))
+    o.put("shell", optional(shell))
+    o.put("terminal", move terminal)
+    o.put("piEnvironmentVariables", typo.json.array(move names))
+    o
+}
+
+priv fn header_names(v: typo.json.Value) -> Vec<str> {
+    let names = v.keys()
+    names.sort()
+    names
+}
+
+priv fn diagnostics(session_id: typo.json.Value, entries: Vec<typo.json.Value>, crashes: typo.json.Value) -> typo.json.Value {
+    let assistant: Vec<typo.json.Value> = []
+    let count: u64 = 0
+    for e in entries {
+        let m = e.at("message").value()
+        if !e.at("type").is("message") || !m.at("role").is("assistant") { continue }
+        count += 1
+        let stop = m.at("stopReason").as_str() ?? ""
+        if m.at("diagnostics").is_empty() && !(stop == "error" || stop == "aborted")
+            && (m.at("errorMessage").as_str() ?? "").is_empty()
+        {
+            continue
+        }
+        let row = typo.json.object()
+        row.put("entryId", e.at("id").value())
+        row.put("timestamp", e.at("timestamp").value())
+        let found = m.at("diagnostics").value()
+        row.put("diagnostics", if found.is_array() { move found } else { typo.json.array(Vec.new<typo.json.Value>()) })
+        let keys: Vec<str> = ["provider", "model", "api", "stopReason", "rawStopReason", "errorMessage"]
+        for key in keys {
+            if m.has_key(key) { row.put(key, m.at(key).value()) }
+        }
+        assistant.push(move row)
+    }
+    let kept: Vec<typo.json.Value> = []
+    for r in crashes.members() {
+        if !r.at("timestamp").is_string() || !r.at("message").is_string() { continue }
+        let row = r.to_owned()
+        let _ = row.remove("notified")
+        kept.push(move row)
+    }
+    let o = typo.json.object()
+    o.put("schemaVersion", 1u64)
+    o.put("sessionId", session_id.clone())
+    o.put("entryCount", entries.len())
+    o.put("assistantMessageCount", count)
+    o.put("assistant", typo.json.array(move assistant))
+    o.put("crashes", typo.json.array(move kept))
+    o
+}
+
+priv fn read_crashes(dir: str) -> typo.json.Value needs { typo.Sys } {
+    let .Ok(bytes) = try std.sys.Fs.read(std.path.join(dir, "crashes.json")) else { return typo.json.Value.Null }
+    let .Ok(text) = try typo.rt.utf8(bytes.clone()) else { return typo.json.Value.Null }
+    match try typo.json.parse(text) {
+        .Ok(v) => v.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
