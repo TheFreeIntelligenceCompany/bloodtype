@@ -95,8 +95,20 @@ Each test provides the system in its own body, because Blood wants it there:
 
     test "name" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() { ... } } }
 
-A test of pure code needs none of that. Built-in files are constants in `typo.assets`; shared statics are
-constants such as `typo.x.STATE`, whose first values `typo.world.statics` pushes.
+A test of pure code needs none of that. Built-in files are constants in `typo.assets`; the binary ones are
+base64, which `typo.assets.bytes` decodes.
+
+## Shared state
+
+`src/world.blood` is written by `tools/world.py`. Never edit it. A new shared type is one line in
+`tools/cells.txt` (`CellMyThing | typo.x.MyThing`, or `ChanMyThing | ...`). A new Rust `static` is one line in
+`tools/statics.txt` (`x.y.NAME | CellMyThing | <first value>`, handle `Flag`, `Counter` or `Signal` for those), then
+run `python3 tools/world.py` and write `pub const NAME: typo.world.CellMyThing = typo.world.X_Y_NAME` in the module.
+Where the first value needs the system, use an `Option` cell that starts as `Option.None` and fill it on first use.
+A `static` regex needs no cell: call `typo.rx.cached("...")` where it is used, and delete its TODO line.
+`thread_local!` values are plain cells too; say so in the handoff if two threads really used them separately.
+
+A thread body is a case of `typo.jobs.Job` (src/jobs.blood): add one case and one arm.
 
 ## Traps
 
