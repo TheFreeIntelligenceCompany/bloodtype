@@ -1,4 +1,9 @@
+/// Background inference state for `/dream`. Workers only call the selected
+/// provider and validate a proposal; the editor thread owns every prompt and
+/// every filesystem write.
 namespace typo.freepi.dream.background
+
+priv const MAX_JOBS: u64 = 4
 
 @derive(Eq) pub struct Binding {
     cwd: str
@@ -8,6 +13,8 @@ namespace typo.freepi.dream.background
     base: str
     credential_fingerprint: Option<[u8; 32]>
 }
+
+fn Binding.key(this: typo.freepi.dream.background.Binding) -> str { this.cwd.clone() }
 
 pub struct Task {
     binding: typo.freepi.dream.background.Binding
@@ -28,21 +35,63 @@ pub struct PendingProposal {
     session_count: u64
 }
 
-pub fn PendingProposal.review(this: typo.freepi.dream.background.PendingProposal) -> str { typo.todo() }
+pub fn PendingProposal.review(this: typo.freepi.dream.background.PendingProposal) -> str needs { typo.Sys } {
+    this.plan.review()
+}
 
-pub fn PendingProposal.unchanged(this: typo.freepi.dream.background.PendingProposal) -> bool { typo.todo() }
+pub fn PendingProposal.unchanged(this: typo.freepi.dream.background.PendingProposal) -> bool {
+    this.plan.unchanged()
+}
 
-pub fn PendingProposal.apply(move this: typo.freepi.dream.background.PendingProposal) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn PendingProposal.apply(move this: typo.freepi.dream.background.PendingProposal) -> str needs { typo.Sys } fails { typo.Error } {
+    let agent_dir = this.agent_dir.clone()
+    let cwd = this.binding.cwd.clone()
+    let result = this.plan.apply()?
+    if (try typo.freepi.dream.history.complete(agent_dir, cwd)) is .Err(_) {
+        return "$result\nCould not save the review date. The next /dream may include these sessions."
+    }
+    result
+}
 
 pub enum Completion {
     Proposed(typo.freepi.dream.background.PendingProposal)
     Failed(str)
 }
 
+/// The thread bodies of this module.
+pub enum DreamJob {
+    Review(typo.freepi.dream.background.Task, typo.provider.Cancellation, typo.world.ChanFreepiDreamCompletion)
+    /// Used by the tests: hands over the proposal once something arrives on the first channel.
+    Held(typo.world.Chan, typo.freepi.dream.background.PendingProposal, typo.world.ChanFreepiDreamCompletion)
+    /// Used by the tests: reports that it started, then whether it saw the cancellation.
+    Watch(typo.provider.Cancellation, typo.world.Chan, typo.world.ChanBool, typo.world.ChanFreepiDreamCompletion)
+}
+
+pub fn run_job(move job: typo.freepi.dream.background.DreamJob) needs { typo.Sys } {
+    match move job {
+        .Review(task, cancel, done) => {
+            let _ = done.send(run_task(move task, move cancel))
+        }
+        .Held(release, proposal, done) => {
+            let _ = release.recv()
+            let _ = done.send(Completion.Proposed(move proposal))
+        }
+        .Watch(cancel, started, observed, done) => {
+            let _ = started.send(())
+            let deadline = typo.rt.Instant.now().plus(typo.rt.secs(2))
+            while !cancel.aborted() && typo.rt.Instant.now() < deadline { typo.rt.sleep(typo.rt.millis(1)) }
+            let _ = observed.send(cancel.aborted())
+            let _ = done.send(Completion.Failed("cancelled"))
+        }
+    }
+}
+
 pub struct Job {
     binding: typo.freepi.dream.background.Binding
     cancel: typo.provider.Cancellation
     handle: typo.rt.JoinHandle
+    /// What the thread returned.
+    done: typo.world.ChanFreepiDreamCompletion
 }
 
 pub struct State {
@@ -54,27 +103,253 @@ pub const STATE: typo.world.CellOptionTypoWorldCellFreepiDreamBackgroundState = 
 
 pub const STOP_GATE: typo.world.CellOptionTypoWorldCell = typo.world.FREEPI_DREAM_BACKGROUND_STOP_GATE
 
-pub fn start(move task: typo.freepi.dream.background.Task) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn state() -> typo.world.CellFreepiDreamBackgroundState needs { typo.Sys } {
+    STATE.with { mut slot =>
+        if slot is .Some(cell) {
+            cell
+        } else {
+            let cell = typo.world.CellFreepiDreamBackgroundState.new(State { jobs: Map.new(), pending: Map.new() })
+            slot = .Some(cell)
+            cell
+        }
+    }
+}
 
-pub fn active() -> bool needs { typo.Sys } { typo.todo() }
+priv fn stop_gate() -> typo.world.Cell needs { typo.Sys } {
+    STOP_GATE.with { mut slot =>
+        if slot is .Some(cell) {
+            cell
+        } else {
+            let cell = typo.world.Cell.new(())
+            slot = .Some(cell)
+            cell
+        }
+    }
+}
 
-pub fn ready() -> bool needs { typo.Sys } { typo.todo() }
+pub fn start(move task: typo.freepi.dream.background.Task) needs { typo.Sys } fails { typo.Error } {
+    let key = task.binding.key()
+    let held: Option<Task> = .Some(move task)
+    let refused: Option<typo.Error> = state().with { mut st =>
+        match try can_start(st, key) {
+            .Err(error) => .Some(error.clone())
+            .Ok(_) => {
+                if std.mem.replace(mut held, Option.None) is .Some(found) {
+                    let task = found
+                    let cancel = new_cancellation()
+                    let worker_cancel = cancel.clone()
+                    let binding = task.binding.clone()
+                    let done = typo.world.ChanFreepiDreamCompletion.new()
+                    let handle = typo.rt.spawn(typo.jobs.Job.FreepiDream(DreamJob.Review(move task, move worker_cancel, done)))
+                    st.jobs.insert(key.clone(), Job { binding, cancel, handle, done })
+                }
+                Option.None
+            }
+        }
+    }
+    if refused is .Some(error) { fail error.clone() }
+}
 
-pub fn status(binding: typo.freepi.dream.background.Binding) -> Option<str> needs { typo.Sys } { typo.todo() }
+priv fn new_cancellation() -> typo.provider.Cancellation needs { typo.Sys } {
+    let request = typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }
+    typo.provider.Cancellation { v0: typo.world.CellProviderActiveRequest.new(move request), v1: typo.rt.Signal.new(), v2: .None }
+}
 
-pub fn invalidate_stale(binding: typo.freepi.dream.background.Binding) needs { typo.Sys } { typo.todo() }
+priv fn can_start(state: typo.freepi.dream.background.State, key: str) fails { typo.Error } {
+    if state.jobs.contains(key) || state.pending.contains(key) {
+        fail typo.Error.new("A /dream review is already running or waiting in this folder.")
+    }
+    if state.jobs.len() >= MAX_JOBS {
+        fail typo.Error.new("Too many /dream reviews are running. Wait for one to finish.")
+    }
+}
 
-pub fn take_completed(binding: typo.freepi.dream.background.Binding) -> Option<Result<typo.freepi.dream.background.PendingProposal, typo.Error>> needs { typo.Sys } { typo.todo() }
+priv fn run_task(move task: typo.freepi.dream.background.Task, move cancel: typo.provider.Cancellation) -> typo.freepi.dream.background.Completion needs { typo.Sys } {
+    // Blood has no `catch_unwind`: a trap ends the program instead of becoming a failed review.
+    match try review_task(move task, move cancel) {
+        .Ok(proposal) => Completion.Proposed(move proposal)
+        .Err(error) => Completion.Failed(safe_error(error.message))
+    }
+}
 
-pub fn hold(move proposal: typo.freepi.dream.background.PendingProposal) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn review_task(move task: typo.freepi.dream.background.Task, move cancel: typo.provider.Cancellation) -> typo.freepi.dream.background.PendingProposal needs { typo.Sys } fails { typo.Error } {
+    let options = typo.provider.RequestOptions {
+        message_start: .None,
+        observer: .None,
+        output_limit: task.output_limit,
+        block_images: true,
+        cache_retention: .Some("none"),
+        cache_session: .None,
+        sdk_hooks: .None,
+        request_metadata: .None,
+    }
+    let sink = typo.events.Events.new(false)
+    sink.cancel = move cancel
+    let definitions: Vec<typo.json.Value> = []
+    let stream = typo.stream.Stream.default()
+    let (response, reason) = typo.provider.complete(
+        task.connection,
+        task.messages,
+        typo.json.array(move definitions),
+        options,
+        mut stream,
+        sink,
+    )?
+    if !(reason == "stop" || reason == "end") || !response.at("tool_calls").is_empty() {
+        fail typo.Error.new("FreePi did not finish the review. No files changed.")
+    }
+    match try task.snapshot.propose(response.at("content").as_str() ?? "") {
+        .Ok(plan) => PendingProposal {
+            binding: task.binding.clone(),
+            plan: move plan,
+            agent_dir: task.agent_dir.clone(),
+            dry_run: task.dry_run,
+            session_count: task.session_count,
+        }
+        .Err(_) => fail typo.Error.new("The proposal failed validation. No files changed. Run /dream again to request another review; it will ask before using credits.")
+    }
+}
 
-pub fn take_pending(binding: typo.freepi.dream.background.Binding) -> Option<typo.freepi.dream.background.PendingProposal> needs { typo.Sys } { typo.todo() }
+priv fn safe_error(error: str) -> str needs { typo.Sys } {
+    let text = typo.interactive.strip_ansi_and_controls(error, false)
+    let text = typo.freepi.import.redact(text)
+    let text = typo.secret_command.redact(text) ?? text.clone()
+    typo.text.take_chars(text, 600)
+}
 
-pub fn discard(binding: typo.freepi.dream.background.Binding) -> bool needs { typo.Sys } { typo.todo() }
+pub fn active() -> bool needs { typo.Sys } {
+    state().with { mut st => st.jobs.len() > 0 }
+}
 
-pub fn cancel(binding: typo.freepi.dream.background.Binding) -> bool needs { typo.Sys } { typo.todo() }
+pub fn ready() -> bool needs { typo.Sys } {
+    state().with { mut st =>
+        let finished = false
+        for (_, job) in st.jobs.entries() {
+            if job.handle.is_finished() { finished = true }
+        }
+        finished
+    }
+}
+
+pub fn status(binding: typo.freepi.dream.background.Binding) -> Option<str> needs { typo.Sys } {
+    let key = binding.key()
+    state().with { mut st =>
+        if st.jobs.get_view(key) is .Some(job) {
+            if job.binding != binding {
+                Option.None
+            } else {
+                .Some(if job.handle.is_finished() { "ready" } else { "running" })
+            }
+        } else if st.pending.get_view(key) is .Some(proposal) && proposal.binding == binding {
+            .Some("pending")
+        } else {
+            Option.None
+        }
+    }
+}
+
+priv fn stale_pending(state: typo.freepi.dream.background.State, key: str, binding: typo.freepi.dream.background.Binding) -> bool {
+    state.pending.get_view(key) is .Some(proposal) && proposal.binding != binding
+}
+
+priv fn matching_pending(state: typo.freepi.dream.background.State, key: str, binding: typo.freepi.dream.background.Binding) -> bool {
+    state.pending.get_view(key) is .Some(proposal) && proposal.binding == binding
+}
+
+pub fn invalidate_stale(binding: typo.freepi.dream.background.Binding) needs { typo.Sys } {
+    let key = binding.key()
+    let stale: Option<Job> = state().with { mut st =>
+        if stale_pending(st, key, binding) { let _ = st.pending.remove(key) }
+        if st.jobs.get_view(key) is .Some(job) && job.binding != binding {
+            st.jobs.remove(key)
+        } else {
+            Option.None
+        }
+    }
+    if stale is .Some(job) {
+        job.cancel.abort()
+        job.handle.join()
+    }
+}
+
+pub fn take_completed(binding: typo.freepi.dream.background.Binding) -> Option<Result<typo.freepi.dream.background.PendingProposal, typo.Error>> needs { typo.Sys } {
+    let key = binding.key()
+    let detached: Option<(bool, Job)> = state().with { mut st =>
+        let stale = false
+        let finished = false
+        if st.jobs.get_view(key) is .Some(job) {
+            stale = job.binding != binding
+            finished = job.handle.is_finished()
+        }
+        if stale || finished {
+            if st.jobs.remove(key) is .Some(job) { .Some((stale, move job)) } else { Option.None }
+        } else {
+            Option.None
+        }
+    }
+    let .Some((stale, job)) = move detached else { return .None }
+    if stale {
+        job.cancel.abort()
+        job.handle.join()
+        return .None
+    }
+    job.handle.join()
+    let .Ok(completion) = job.done.try_recv() else { return .None }
+    match move completion {
+        .Proposed(proposal) => .Some(.Ok(move proposal))
+        .Failed(error) => .Some(.Err(typo.Error.new(move error)))
+    }
+}
+
+pub fn hold(move proposal: typo.freepi.dream.background.PendingProposal) needs { typo.Sys } fails { typo.Error } {
+    let key = proposal.binding.key()
+    let held: Option<PendingProposal> = .Some(move proposal)
+    let taken = state().with { mut st =>
+        if st.pending.contains(key) || st.jobs.contains(key) {
+            true
+        } else {
+            if std.mem.replace(mut held, Option.None) is .Some(found) { st.pending.insert(key.clone(), move found) }
+            false
+        }
+    }
+    if taken { fail typo.Error.new("A /dream proposal is already waiting in this folder.") }
+}
+
+pub fn take_pending(binding: typo.freepi.dream.background.Binding) -> Option<typo.freepi.dream.background.PendingProposal> needs { typo.Sys } {
+    let key = binding.key()
+    state().with { mut st =>
+        if matching_pending(st, key, binding) { st.pending.remove(key) } else { Option.None }
+    }
+}
+
+pub fn discard(binding: typo.freepi.dream.background.Binding) -> bool needs { typo.Sys } {
+    let key = binding.key()
+    state().with { mut st =>
+        let found = matching_pending(st, key, binding)
+        if found { let _ = st.pending.remove(key) }
+        found
+    }
+}
+
+pub fn cancel(binding: typo.freepi.dream.background.Binding) -> bool needs { typo.Sys } {
+    let key = binding.key()
+    let found: Option<Job> = state().with { mut st => st.jobs.remove(key) }
+    let .Some(job) = move found else { return false }
+    job.cancel.abort()
+    job.handle.join()
+    true
+}
 
 /// Cancel workers and clear staged or pending results. Called on account and
 /// session changes as well as process shutdown.
-pub fn stop() needs { typo.Sys } { typo.todo() }
-
+pub fn stop() needs { typo.Sys } {
+    stop_gate().with { mut _gate =>
+        let jobs: Map<str, Job> = state().with { mut st =>
+            st.pending = Map.new()
+            std.mem.replace(mut st.jobs, Map.new())
+        }
+        for (_, job) in jobs.entries() { job.cancel.abort() }
+        // No worker calls `stop`, so none of these is the current thread.
+        for (_, job) in jobs.entries() { job.handle.join() }
+    }
+}
