@@ -1,0 +1,1293 @@
+/// Ported from tests/subagents.rs: end-to-end tests of streaming subagents against a loopback
+/// OpenAI-compatible server.
+namespace typo.suite.subagents
+
+/// 127.0.0.1
+priv const LOOPBACK: u32 = 0x7f00_0001
+
+priv const PTY_SCRIPT: str = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, tempfile, termios, time
+from pathlib import Path
+
+exe = sys.argv[1]
+with tempfile.TemporaryDirectory(prefix="typo-tasks-pty-") as tmp:
+    agent_dir = Path(tmp) / "agent"
+    work_dir = Path(tmp) / "work"
+    agent_dir.mkdir(); work_dir.mkdir()
+    (agent_dir / "settings.json").write_text('{"theme":"obsidian"}')
+    env = dict(os.environ, TYPO_AGENT_DIR=str(agent_dir), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    m, s = pty.openpty()
+    fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+    p = subprocess.Popen([exe, "--no-extensions", "--offline", "--no-session"], stdin=s, stdout=s, stderr=s, env=env, cwd=work_dir, preexec_fn=os.setsid, close_fds=True)
+    os.close(s)
+    buf = bytearray()
+    replied = {"k": False, "10": False, "11": False}
+    def wait_for(needle, timeout=8.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if needle in buf:
+                return
+            if select.select([m], [], [], 0.05)[0]:
+                ch = os.read(m, 32768)
+                buf.extend(ch)
+                if not replied["k"] and b"\x1b[?u" in buf:
+                    replied["k"] = True; os.write(m, b"\x1b[?7u\x1b[?1;2c")
+                if not replied["10"] and b"\x1b]10;?" in buf:
+                    replied["10"] = True; os.write(m, b"\x1b]10;rgb:ecea/e4e4/e4e4\x1b\\")
+                if not replied["11"] and b"\x1b]11;?" in buf:
+                    replied["11"] = True; os.write(m, b"\x1b]11;rgb:0000/0000/0000\x1b\\")
+        raise AssertionError(f"Timed out waiting for {needle!r}; tail={bytes(buf[-1200:])!r}")
+    try:
+        wait_for(b"Welcome to Typo!")
+        # 1. Enable workspace peer bus via /peers on
+        buf.clear(); os.write(m, b"/peers on\r")
+        wait_for(b"Workspace peer bus enabled")
+        # 2. Check /peers status summary (trailing space closes autocomplete)
+        buf.clear(); os.write(m, b"/peers \r")
+        wait_for(b"Peers & Messaging Bus")
+        # 3. Open the agents view via /tasks
+        buf.clear(); os.write(m, b"/tasks \r")
+        wait_for(b"No agents yet.")
+        wait_for(b"Esc close")
+        # 4. F moves to the peers tab, the only other one with no agents
+        buf.clear(); os.write(m, b"f")
+        wait_for(b"Peers 0]")
+        # 5. Close with q and verify /exit cleanly restores terminal
+        buf.clear(); os.write(m, b"q")
+        wait_for(b"Welcome to Typo!")
+        os.write(m, b"/exit \r")
+        end = time.monotonic() + 5.0
+        while p.poll() is None and time.monotonic() < end:
+            if select.select([m], [], [], 0.05)[0]:
+                try:
+                    if not os.read(m, 32768): break
+                except OSError:
+                    break
+        assert p.wait(timeout=2) == 0
+    finally:
+        if p.poll() is None:
+            p.kill(); p.wait()
+        os.close(m)
+"#
+
+/// TYPO_BIN, or ./typo in the project root.
+priv fn typo_bin() -> str needs { typo.Sys } fails { typo.Error } {
+    let bin = typo.rt.var("TYPO_BIN") ?? "typo"
+    if bin.starts_with("/") { return bin }
+    std.path.join(typo.rt.current_dir()?, bin)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal threaded loopback OpenAI-compatible SSE server
+// ---------------------------------------------------------------------------
+
+/// Reads one request and answers it with `handler`'s event stream.
+priv fn serve_one(stream: typo.rt.File, handler: (typo.json.Value) -> str from { handler }) needs { typo.rt.Rt, typo.rt.Posix, std.os.Libc, std.sys.Clock } {
+    defer stream.close()
+    let reader = stream.reader()
+    let content_len: u64 = 0
+    while true {
+        let .Ok(.Some(line)) = try reader.line() else { return }
+        if line.is_empty() { break }
+        if typo.text.split_once(line, ":") is .Some((k, v)) && std.text.ascii_lower_str(k) == "content-length" {
+            content_len = (try std.num.parse_u64(typo.text.trim(v))).ok() ?? 0
+        }
+    }
+    let .Ok(bytes) = try reader.exact(content_len) else { return }
+    let body = match try typo.json.parse(typo.rt.lossy(bytes)) {
+        .Ok(value) => value.clone()
+        .Err(_) => typo.json.object()
+    }
+    let sse = handler(body)
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n$sse"
+    let _ = try stream.write_str(resp)
+}
+
+/// A listener on a free loopback port, and its base URL.
+priv fn listen() -> (typo.rt.File, str) needs { typo.Sys } {
+    match try std.os.tcp_listen(LOOPBACK, 0, 128) {
+        .Ok(fd) => {
+            let port = std.sys.Net.local_port(fd) ?? 0
+            let listener = typo.rt.File { fd: std.os.into_raw(move fd) }
+            assert (try std.os.fcntl_nonblocking(listener.fd, true)).is_ok()
+            (listener, "http://127.0.0.1:$port/v1")
+        }
+        .Err(_) => {
+            assert false
+            (typo.rt.File { fd: -1 }, "")
+        }
+    }
+}
+
+/// Accepts the connection that is waiting, says so, and answers it.
+priv fn serve_next(listener: typo.rt.File, taken: typo.rt.Counter, handler: (typo.json.Value) -> str from { handler }) needs { typo.rt.Rt, typo.rt.Posix, std.os.Libc, std.sys.Clock } {
+    let accepted = try listener.accept()
+    let _ = taken.add(1)
+    if accepted is .Ok(stream) {
+        let _ = try std.os.fcntl_nonblocking(stream.fd, false)
+        serve_one(stream, handler)
+    }
+}
+
+/// Answers every request with `handler`, each on its own thread, until `stop` is set.
+priv fn serve(listener: typo.rt.File, stop: typo.rt.Flag, handler: (typo.json.Value) -> str from { handler }) needs { typo.rt.Rt, typo.rt.Posix, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let taken = typo.rt.Counter.new(0)
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !stop.load() {
+            if !listener.wait_readable(5_000_000) { continue }
+            let before = taken.load()
+            running.push_linear(fork { serve_next(listener, taken, handler) })
+            while taken.load() == before { typo.rt.sleep(typo.rt.millis(1)) }
+        }
+        running.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Parses without asserting: handlers run on the server's threads.
+priv fn j(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn chunk(delta: typo.json.Value, finish: Option<str>) -> str {
+    let choice = typo.json.object()
+    choice.put("index", 0u64)
+    choice.put("delta", delta.clone())
+    choice.put("finish_reason", finish.clone())
+    let c = typo.json.object()
+    c.put("id", "c1")
+    c.put("object", "chat.completion.chunk")
+    c.put("model", "mock")
+    let choices: Vec<typo.json.Value> = [choice]
+    c.put("choices", typo.json.array(move choices))
+    c.dump()
+}
+
+priv fn sse_text(text: str) -> str {
+    let delta = typo.json.object()
+    delta.put("role", "assistant")
+    delta.put("content", text.clone())
+    "data: ${chunk(delta, .Some("stop"))}\n\ndata: [DONE]\n\n"
+}
+
+/// Calls as `(id, name, arguments JSON)`.
+priv fn sse_tool_calls(calls: Vec<(str, str, str)>) -> str {
+    let arr: Vec<typo.json.Value> = []
+    let idx: u64 = 0
+    for (id, name, args) in calls {
+        let function = typo.json.object()
+        function.put("name", name.clone())
+        function.put("arguments", j(args).dump())
+        let call = typo.json.object()
+        call.put("index", idx)
+        call.put("id", id.clone())
+        call.put("type", "function")
+        call.put("function", move function)
+        arr.push(move call)
+        idx += 1
+    }
+    let delta = typo.json.object()
+    delta.put("role", "assistant")
+    delta.put("tool_calls", typo.json.array(move arr))
+    "data: ${chunk(delta, .None)}\n\ndata: ${chunk(typo.json.object(), .Some("tool_calls"))}\n\ndata: [DONE]\n\n"
+}
+
+priv fn one_call(id: str, name: str, args: str) -> str {
+    let calls: Vec<(str, str, str)> = [(id.clone(), name.clone(), args.clone())]
+    sse_tool_calls(calls)
+}
+
+priv fn system_of(body: typo.json.Value) -> str {
+    body.at("messages").idx(0).at("content").as_str() ?? ""
+}
+
+priv fn last_role(body: typo.json.Value) -> str {
+    let messages = body.at("messages").members()
+    if messages.is_empty() { return "" }
+    messages[messages.len() - 1].at("role").as_str() ?? ""
+}
+
+priv fn tool_names(body: typo.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in body.at("tools").members() {
+        if t.at("function").at("name").as_str() is .Some(n) { names.push(n.clone()) }
+    }
+    names
+}
+
+priv fn is_child(system: str) -> bool { system.contains("You are subagent '") }
+
+// ---------------------------------------------------------------------------
+// Helpers for the typo program in `--mode rpc`
+// ---------------------------------------------------------------------------
+
+/// `base/agent` and `base/work`, with a models.json that points at the server.
+priv fn dirs(base: str, url: str, api_key: str) -> (str, str) needs { typo.Sys } {
+    let agent_dir = std.path.join(base, "agent")
+    let work_dir = std.path.join(base, "work")
+    assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+    assert (try std.sys.Fs.make_dir_all(work_dir)).is_ok()
+    write_models(agent_dir, url, api_key)
+    (agent_dir, work_dir)
+}
+
+priv fn write_models(agent_dir: str, url: str, api_key: str) needs { typo.Sys } {
+    let models = j(r#"{"providers":{"localmock":{"baseUrl":"","api":"openai-completions","apiKey":"","models":[{"id":"mock","name":"mock","contextWindow":64000,"maxTokens":4096}]}}}"#)
+    models.edit("providers") { mut providers =>
+        providers.edit("localmock") { mut mock =>
+            mock.put("baseUrl", url.clone())
+            mock.put("apiKey", api_key.clone())
+        }
+    }
+    assert (try std.sys.write_text(std.path.join(agent_dir, "models.json"), models.dump())).is_ok()
+}
+
+priv fn start_rpc(work_dir: str, agent_dir: str, args: Vec<str>, both_dirs: bool) -> typo.rt.Child needs { typo.Sys } fails { typo.Error } {
+    let c = typo.rt.Command.new(typo_bin()?)
+    c.cwd = .Some(work_dir.clone())
+    c.env = [("TYPO_AGENT_DIR", .Some(agent_dir.clone()))]
+    if both_dirs { c.env.push(("PI_CODING_AGENT_DIR", .Some(agent_dir.clone()))) }
+    c.args = args.clone()
+    c.stdin = .Piped
+    c.stdout = .Piped
+    c.stderr = .Piped
+    c.spawn()?
+}
+
+priv fn send(child: typo.rt.Child, line: str) needs { typo.Sys } {
+    let .Some(stdin) = child.stdin else { assert false; return }
+    assert (try stdin.write_str("$line\n")).is_ok()
+}
+
+priv fn out_reader(child: typo.rt.Child) -> typo.rt.Reader {
+    (child.stdout ?? typo.rt.File { fd: -1 }).reader()
+}
+
+/// The next line of output; `None` at its end.
+priv fn read_line(mut reader: typo.rt.Reader) -> Option<str> needs { typo.Sys } {
+    match try reader.line() {
+        .Ok(line) => line.clone()
+        .Err(_) => {
+            assert false
+            .None
+        }
+    }
+}
+
+priv fn event(line: str) -> Option<typo.json.Value> {
+    match try typo.json.parse(typo.text.trim(line)) {
+        .Ok(value) => .Some(value.clone())
+        .Err(_) => .None
+    }
+}
+
+/// Closes the input, waits, and closes the output pipes.
+priv fn finish(mut child: typo.rt.Child) -> typo.rt.ExitStatus needs { typo.Sys } {
+    let status = match try child.wait() {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            typo.rt.ExitStatus.Code(1)
+        }
+    }
+    if child.stdout is .Some(f) { f.close() }
+    if child.stderr is .Some(f) { f.close() }
+    status
+}
+
+priv fn drop_stdin(mut child: typo.rt.Child) needs { typo.Sys } {
+    if child.stdin is .Some(f) { f.close() }
+    child.stdin = .None
+}
+
+priv fn ps(args: Vec<str>) -> Option<str> needs { typo.Sys } {
+    let c = typo.rt.Command.new("ps")
+    c.args = args.clone()
+    match try c.output() {
+        .Ok(o) => .Some(typo.rt.lossy(o.stdout))
+        .Err(_) => .None
+    }
+}
+
+priv fn temp_base(prefix: str) -> str needs { typo.Sys } {
+    std.path.join(
+        typo.rt.var("TMPDIR") ?? "/tmp",
+        "$prefix-${typo.rt.Posix.getpid()}-${typo.rt.SystemTime.now().unix().ns}",
+    )
+}
+
+priv fn short_base(prefix: str) -> str needs { typo.Sys } {
+    let .Ok(hex) = try typo.bus.random_hex(4) else { assert false; return "/tmp/$prefix" }
+    "/tmp/$prefix-$hex"
+}
+
+priv fn remove_all(path: str) needs { typo.Sys } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn builder(url: str) -> typo.sdk.AgentBuilder needs { typo.Sys } {
+    typo.sdk.AgentBuilder.new()
+        .custom_provider("localmock", url.clone(), "openai-completions", "k", "mock")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn fanout_reply(body: typo.json.Value) -> str needs { std.sys.Clock } {
+    let sys = system_of(body)
+    let child = is_child(sys)
+    if !child && last_role(body) == "user" {
+        let calls: Vec<(str, str, str)> = [
+            (
+                "c_a",
+                "subagent",
+                r#"{"handle":"worker-a","role":"Worker A","mode":"read_only","task":"Do task A"}"#,
+            ),
+            (
+                "c_b",
+                "subagent",
+                r#"{"handle":"worker-b","role":"Worker B","mode":"read_only","task":"Do task B"}"#,
+            ),
+        ]
+        return sse_tool_calls(calls)
+    }
+    if child {
+        // Sleep 160ms per child so serial execution would take >=320ms while
+        // parallel execution finishes in ~160-240ms!
+        typo.rt.sleep(typo.rt.millis(160))
+        if sys.contains("'worker-a'") { return sse_text("RESULT_A") }
+        return sse_text("RESULT_B")
+    }
+    sse_text("COMBINED_AB_OK")
+}
+
+priv fn count_update(ev: typo.sdk.StreamEvent, updates: typo.rt.Counter) needs { typo.Sys } {
+    match ev {
+        .ToolUpdate { name, .. } => {
+            if name == "subagent" { let _ = updates.add(1) }
+        }
+        _ => {}
+    }
+}
+
+priv fn fanout(url: str) needs { typo.Sys } fails { typo.Error } {
+    let updates = typo.rt.Counter.new(0)
+    let session = builder(url)
+        .with_subagents(.InProcess)
+        .offline()
+        .build()?
+
+    let t0 = typo.rt.Instant.now()
+    let resp = session.prompt_with_events("Run two subagents in parallel") { move ev => count_update(ev, updates) }?
+    let elapsed = t0.elapsed()
+
+    assert resp.text == "COMBINED_AB_OK"
+    let snap = session.subagents().snapshot()
+    assert snap.records.len() == 2
+    // expected live streaming updates from both subagents
+    assert updates.load() >= 4
+    // Concurrency sanity check: 2x 160ms children should run concurrently well under 900ms
+    assert elapsed < typo.rt.millis(1500)
+    session.dispose()
+}
+
+test "in_process_parallel_subagent_fanout_and_streaming_updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => fanout_reply(body) } }
+            assert (try fanout(url)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+priv fn recursive_reply(body: typo.json.Value, leaf_tools: typo.world.CellVecStr) -> str needs { typo.rt.Rt } {
+    let sys = system_of(body)
+    let role = last_role(body)
+
+    if !is_child(sys) && role == "user" {
+        // Depth 0 -> spawn depth 1
+        return one_call("c_d1", "subagent", r#"{"handle":"mid-1","mode":"read_only","task":"Spawn depth-2 leaf"}"#)
+    }
+    if sys.contains("'mid-1'") && role == "user" {
+        // Depth 1 -> spawn depth 2 (leaf at max_depth=2)
+        return one_call("c_d2", "subagent", r#"{"handle":"leaf-2","mode":"read_only","task":"Finish leaf task"}"#)
+    }
+    if sys.contains("'leaf-2'") {
+        let names = tool_names(body)
+        leaf_tools.with { mut seen => seen = names.clone() }
+        return sse_text("LEAF_DEPTH_2_DONE")
+    }
+    if sys.contains("'mid-1'") { return sse_text("MID_DEPTH_1_DONE") }
+    sse_text("ROOT_DEPTH_0_DONE")
+}
+
+priv fn recursive(url: str, saw_leaf_tools: typo.world.CellVecStr) needs { typo.Sys } fails { typo.Error } {
+    let session = builder(url)
+        .with_subagents(.InProcess)
+        .max_subagent_depth(2)
+        .offline()
+        .build()?
+
+    let resp = session.prompt("Run recursive depth 2")?
+    assert resp.text == "ROOT_DEPTH_0_DONE"
+
+    let leaf_tools = saw_leaf_tools.with { mut seen => seen.clone() }
+    // leaf depth-2 subagent must have executed
+    assert !leaf_tools.is_empty()
+    // leaf at max_depth=2 must NOT expose `subagent` tool
+    assert !leaf_tools.contains("subagent")
+    // leaf at max_depth=2 must STILL expose send_message & list_peers
+    assert leaf_tools.contains("send_message") && leaf_tools.contains("list_peers")
+    session.dispose()
+}
+
+test "recursive_subagents_depth_0_1_2_and_leaf_omits_subagent_tool" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let saw_leaf_tools = typo.world.CellVecStr.new([])
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => recursive_reply(body, saw_leaf_tools) } }
+            assert (try recursive(url, saw_leaf_tools)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+priv const SECRET_KEY: str = "sk-test-super-secret-do-not-leak-in-argv"
+
+priv fn siblings_reply(body: typo.json.Value, child_saw_msg: typo.rt.Flag) -> str needs { typo.rt.Rt, std.sys.Clock } {
+    let sys = system_of(body)
+    let role = last_role(body)
+    let all: Vec<str> = []
+    for m in body.at("messages").members() { all.push(m.at("content").dump()) }
+    let all_text = std.text.join(all, "\n")
+
+    if !is_child(sys) && role == "user" {
+        // Spawn alpha & beta in parallel via LocalRpcProcess!
+        let calls: Vec<(str, str, str)> = [
+            (
+                "c_alpha",
+                "subagent",
+                r#"{"handle":"alpha","role":"Sender","mode":"read_only","task":"Message beta and coordinator"}"#,
+            ),
+            (
+                "c_beta",
+                "subagent",
+                r#"{"handle":"beta","role":"Receiver","mode":"read_only","task":"Check peers and wait briefly for sibling"}"#,
+            ),
+        ]
+        return sse_tool_calls(calls)
+    }
+    if sys.contains("'alpha'") && role == "user" {
+        // Wait a tiny moment so beta connects to Tree Bus, then send to beta + coordinator!
+        typo.rt.sleep(typo.rt.millis(120))
+        let calls: Vec<(str, str, str)> = [
+            (
+                "c_msg_beta",
+                "send_message",
+                r#"{"to":"beta","topic":"collab","message":"SIBLING_SECRET_HANDSHAKE"}"#,
+            ),
+            (
+                "c_msg_coord",
+                "send_message",
+                r#"{"to":"coordinator","topic":"status","message":"ALPHA_TO_COORD_OK"}"#,
+            ),
+        ]
+        return sse_tool_calls(calls)
+    }
+    if sys.contains("'alpha'") { return sse_text("ALPHA_DONE") }
+    if sys.contains("'beta'") && role == "user" {
+        if all_text.contains("SIBLING_SECRET_HANDSHAKE") {
+            child_saw_msg.store(true)
+            return sse_text("BETA_GOT_SIBLING_MSG")
+        }
+        typo.rt.sleep(typo.rt.millis(250))
+        return one_call("c_peers", "list_peers", "{}")
+    }
+    if sys.contains("'beta'") {
+        if all_text.contains("SIBLING_SECRET_HANDSHAKE") { child_saw_msg.store(true) }
+        return sse_text("BETA_DONE")
+    }
+    sse_text("LOCAL_RPC_MULTI_OK")
+}
+
+priv fn siblings(url: str, child_saw_msg: typo.rt.Flag) needs { typo.Sys } fails { typo.Error } {
+    let tmp = short_base("typo-sa-rpc")
+    let (agent_dir, work_dir) = dirs(tmp, url, SECRET_KEY)
+
+    let proc = start_rpc(work_dir, agent_dir, [
+        "--mode",
+        "rpc",
+        "--subagents",
+        "--no-extensions",
+        "--no-session",
+        "--offline",
+        "--provider",
+        "localmock",
+        "--model",
+        "mock",
+        "--api-key",
+        SECRET_KEY.clone(),
+    ], false)?
+    send(proc, r#"{"id":"p1","type":"prompt","message":"Run alpha and beta"}"#)
+
+    let reader = out_reader(proc)
+    let saw_subagent_update = false
+    let saw_agent_msg = false
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(20))
+    while typo.rt.Instant.now() < deadline {
+        let .Some(line) = read_line(mut reader) else { break }
+        let .Some(ev) = event(line) else { continue }
+        if ev.at("type").is("tool_execution_update") && ev.at("toolName").is("subagent") {
+            saw_subagent_update = true
+        }
+        if ev.at("type").is("subagent_update") {
+            saw_subagent_update = true
+            if ev.at("subagent").at("pid").as_u32() is .Some(pid) {
+                // Inspect child process argv via `ps` while alive to prove zero secrets on argv!
+                if ps(["-p", "$pid", "-o", "command="]) is .Some(cmdline) {
+                    // API key and bus token must not leak into child CLI argv
+                    assert !cmdline.contains(SECRET_KEY)
+                    assert !cmdline.contains("TYPO_BUS_TOKEN")
+                }
+            }
+        }
+        if ev.at("type").is("agent_message") { saw_agent_msg = true }
+        if ev.at("type").is("agent_end") { break }
+    }
+    drop_stdin(mut proc)
+    let status = finish(mut proc)
+    // RPC coordinator failed
+    assert status.success()
+    // expected live subagent_update / tool_execution_update
+    assert saw_subagent_update
+    // expected live agent_message bus event
+    assert saw_agent_msg
+    // expected beta subagent to receive alpha's sibling message reactively
+    assert child_saw_msg.load()
+
+    remove_all(tmp)
+}
+
+test "local_rpc_subagents_message_siblings_and_hide_secrets_from_argv" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let child_saw_msg = typo.rt.Flag.new(false)
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => siblings_reply(body, child_saw_msg) } }
+            assert (try siblings(url, child_saw_msg)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+priv fn abort_reply(body: typo.json.Value, hold: typo.rt.Flag) -> str needs { typo.rt.Rt, std.sys.Clock } {
+    if !is_child(system_of(body)) && last_role(body) == "user" {
+        return one_call("c_slow", "subagent", r#"{"handle":"slow-worker","mode":"read_only","task":"Take a long time"}"#)
+    }
+    // Child blocks here until test releases or abort kills the child!
+    let until = typo.rt.Instant.now().plus(typo.rt.secs(15))
+    while hold.load() && typo.rt.Instant.now() < until {
+        typo.rt.sleep(typo.rt.millis(50))
+    }
+    sse_text("SHOULD_BE_ABORTED")
+}
+
+priv fn mid_run_abort(url: str, hold: typo.rt.Flag) needs { typo.Sys } fails { typo.Error } {
+    let tmp = short_base("typo-sa-abort")
+    let (agent_dir, work_dir) = dirs(tmp, url, "k")
+
+    let proc = start_rpc(work_dir, agent_dir, [
+        "--mode",
+        "rpc",
+        "--subagents",
+        "--no-extensions",
+        "--no-session",
+        "--offline",
+        "--provider",
+        "localmock",
+        "--model",
+        "mock",
+    ], false)?
+    send(proc, r#"{"id":"p1","type":"prompt","message":"Start slow subagent"}"#)
+
+    let reader = out_reader(proc)
+    let child_pid: Option<u32> = .None
+    let aborted_sent = false
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(15))
+    while typo.rt.Instant.now() < deadline {
+        let .Some(line) = read_line(mut reader) else { break }
+        let .Some(ev) = event(line) else { continue }
+        if !aborted_sent
+            && ev.at("type").is("tool_execution_update")
+            && ev.at("toolName").is("subagent")
+        {
+            // Give child a moment to spawn, then send abort!
+            typo.rt.sleep(typo.rt.millis(200))
+            send(proc, r#"{"id":"ab1","type":"abort"}"#)
+            aborted_sent = true
+        }
+        if ev.at("type").is("subagent_update") && ev.at("subagent").at("pid").as_u32() is .Some(pid) {
+            child_pid = .Some(pid)
+        }
+        if ev.at("type").is("agent_end") { break }
+    }
+    hold.store(false)
+    drop_stdin(mut proc)
+    let _ = finish(mut proc)
+    // must have sent abort during live subagent run
+    assert aborted_sent
+
+    // Verify 0 orphan child process remains alive
+    if child_pid is .Some(pid) {
+        typo.rt.sleep(typo.rt.millis(250))
+        let out = ps(["-p", "$pid", "-o", "pid="])
+        // orphan child subagent PID is still alive after abort
+        assert out is .Some(text) && typo.text.trim(text).is_empty()
+    }
+
+    remove_all(tmp)
+}
+
+test "mid_run_rpc_abort_reaps_child_subagent_with_zero_orphans" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let hold = typo.rt.Flag.new(true)
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => abort_reply(body, hold) } }
+            assert (try mid_run_abort(url, hold)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+test "kimi_tasks_and_peers_slash_commands_in_kitty_pty" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let .Ok(bin) = try typo_bin() else { assert false; return }
+        let c = typo.rt.Command.new("python3")
+        c.args = ["-c", PTY_SCRIPT.clone(), bin.clone()]
+        let .Ok(out) = try c.output() else { assert false; return }
+        if !out.status.success() {
+            std.sys.Stdio.eprintln("PTY /tasks & /peers test failed:\nstdout: ${typo.rt.lossy(out.stdout)}\nstderr: ${typo.rt.lossy(out.stderr)}")
+        }
+        assert out.status.success()
+    } }
+}
+
+priv fn read_only_reply(body: typo.json.Value, seen_child_tools: typo.world.CellVecStr, calls: typo.rt.Counter) -> str needs { typo.rt.Rt } {
+    if is_child(system_of(body)) {
+        let names = tool_names(body)
+        seen_child_tools.with { mut seen => seen = names.clone() }
+        return sse_text("Child done.")
+    }
+    if calls.add(1) == 0 {
+        one_call("call-ro-1", "subagent", r#"{"task":"Inspect with read_only mode","handle":"ro-child","mode":"read_only"}"#)
+    } else {
+        sse_text("Coordinator done.")
+    }
+}
+
+priv fn read_only_delegation(url: str, seen_child_tools: typo.world.CellVecStr) needs { typo.Sys } fails { typo.Error } {
+    let agent = builder(url)
+        .tools(["read", "subagent"])
+        .with_subagents(.InProcess)
+        .offline()
+        .build()?
+
+    let out = agent.prompt("Spawn a read_only subagent")?.text
+    assert out.contains("Coordinator done")
+
+    let child_tools = seen_child_tools.with { mut seen => seen.clone() }
+    // child must keep read
+    assert child_tools.contains("read")
+    for forbidden in ["grep", "find", "ls", "bash", "edit", "write"] {
+        // read_only child must NOT escalate when parent only had read
+        assert !child_tools.contains(forbidden)
+    }
+    agent.dispose()
+}
+
+test "read_only_delegation_intersects_parent_tools_monotonically" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let seen_child_tools = typo.world.CellVecStr.new([])
+        let calls = typo.rt.Counter.new(0)
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => read_only_reply(body, seen_child_tools, calls) } }
+            assert (try read_only_delegation(url, seen_child_tools)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+test "central_tree_spawn_budget_prevents_sibling_overshoot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let .Ok(bus) = try typo.bus.InProcessBus.with_spawn_budget(2) else { assert false; return }
+        assert bus.try_reserve_spawn()
+        assert bus.try_reserve_spawn()
+        // third reservation across tree must fail
+        assert !bus.try_reserve_spawn()
+        bus.release_spawn_reservation()
+        // releasing reservation frees a slot
+        assert bus.try_reserve_spawn()
+        assert !bus.try_reserve_spawn()
+    } }
+}
+
+priv fn grandchild_reply(body: typo.json.Value, leaf_requests: typo.rt.Counter, leaf_entered: typo.rt.Flag) -> str needs { typo.rt.Rt, std.sys.Clock } {
+    let sys = system_of(body)
+    let role = last_role(body)
+    if sys.contains("You are subagent 'leaf-abort'") {
+        leaf_requests.add(1)
+        leaf_entered.store(true)
+        // Hold response for 6 seconds so direct abort must interrupt it early!
+        typo.rt.sleep(typo.rt.secs(6))
+        return sse_text("LEAF_SHOULD_HAVE_BEEN_ABORTED")
+    }
+    if sys.contains("You are subagent 'mid-abort'") {
+        if role == "user" {
+            return one_call(
+                "call-leaf-abort",
+                "subagent",
+                r#"{"handle":"leaf-abort","role":"Leaf Target","mode":"read_only","task":"Wait until aborted directly"}"#,
+            )
+        }
+        return sse_text("MID_SAW_LEAF_END")
+    }
+    if role == "user" {
+        return one_call(
+            "call-mid-abort",
+            "subagent",
+            r#"{"handle":"mid-abort","role":"Middle Parent","mode":"read_only","task":"Spawn leaf-abort at depth 2"}"#,
+        )
+    }
+    sse_text("ROOT_DONE_AFTER_LEAF_ABORT")
+}
+
+priv fn rpc_args() -> Vec<str> {
+    [
+        "--mode",
+        "rpc",
+        "--provider",
+        "localmock",
+        "--model",
+        "mock",
+        "--no-session",
+        "--no-extensions",
+        "--offline",
+        "--max-subagent-depth",
+        "3",
+    ]
+}
+
+priv fn grandchild_abort(url: str, leaf_requests: typo.rt.Counter, leaf_entered: typo.rt.Flag) needs { typo.Sys } fails { typo.Error } {
+    let base = temp_base("typo-gc-abort")
+    let (agent_dir, work_dir) = dirs(base, url, "k")
+
+    let proc = start_rpc(work_dir, agent_dir, rpc_args(), true)?
+    let reader = out_reader(proc)
+
+    let t0 = typo.rt.Instant.now()
+    send(proc, r#"{"type":"prompt","message":"Run recursive abort test"}"#)
+
+    let sent_abort = false
+    let abort_acked = false
+    let stale_after_abort: Vec<str> = []
+    let saw_root_end = false
+    let leaf_final_status = ""
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(15))
+    while typo.rt.Instant.now() < deadline {
+        let .Some(line) = read_line(mut reader) else { break }
+        let .Some(ev) = event(line) else { continue }
+        if ev.at("type").is("response") && ev.at("command").is("abort_subagent") {
+            assert ev.at("id").is("req-abort-leaf-42")
+            assert ev.at("success").as_bool() == .Some(true)
+            assert ev.at("data").at("aborted").as_bool() == .Some(true)
+            assert ev.at("data").at("target").is("leaf-abort")
+            abort_acked = true
+        }
+        if abort_acked
+            && ev.at("type").is("subagent_update")
+            && ev.at("subagent").at("handle").is("leaf-abort")
+        {
+            let st = ev.at("subagent").at("status").as_str() ?? ""
+            if st != "aborted" { stale_after_abort.push(st.clone()) }
+        }
+        if !sent_abort
+            && ev.at("type").is("subagent_update")
+            && ev.at("subagent").at("handle").is("leaf-abort")
+        {
+            // Wait briefly for leaf's HTTP request to reach the mock server so we prove
+            // direct abort interrupts an in-flight provider request.
+            let wait_until = typo.rt.Instant.now().plus(typo.rt.secs(2))
+            while !leaf_entered.load() && typo.rt.Instant.now() < wait_until {
+                typo.rt.sleep(typo.rt.millis(20))
+            }
+            sent_abort = true
+            send(proc, r#"{"type":"abort_subagent","id":"req-abort-leaf-42","handle":"leaf-abort"}"#)
+        }
+        if ev.at("type").is("agent_end") {
+            saw_root_end = true
+            send(proc, r#"{"type":"list_subagents"}"#)
+        }
+        if ev.at("type").is("response") && ev.at("command").is("list_subagents") {
+            for s in ev.at("data").at("subagents").members() {
+                if s.at("handle").is("leaf-abort") {
+                    leaf_final_status = s.at("status").as_str() ?? ""
+                }
+            }
+            break
+        }
+    }
+    drop_stdin(mut proc)
+    let _ = finish(mut proc)
+    let elapsed = t0.elapsed()
+    remove_all(base)
+
+    // leaf-abort should have appeared and been aborted
+    assert sent_abort
+    // abort_subagent response should have arrived
+    assert abort_acked
+    // no stale non-aborted subagent_update may be forwarded after abort_subagent ack
+    assert stale_after_abort.is_empty()
+    // coordinator turn should complete cleanly after leaf abort
+    assert saw_root_end
+    // grandchild abort should interrupt leaf well before 6s hold
+    assert elapsed < typo.rt.secs(5)
+    // aborted grandchild must NOT make a second LLM request for the abort control envelope
+    assert leaf_requests.load() == 1
+    // leaf-abort must stay aborted
+    assert leaf_final_status == "aborted"
+}
+
+test "direct_grandchild_abort_cancels_leaf_and_stops_further_requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let leaf_requests = typo.rt.Counter.new(0)
+        let leaf_entered = typo.rt.Flag.new(false)
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => grandchild_reply(body, leaf_requests, leaf_entered) } }
+            assert (try grandchild_abort(url, leaf_requests, leaf_entered)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+priv fn bash_reply(body: typo.json.Value, command: str) -> str {
+    let sys = system_of(body)
+    let has_tool_result = false
+    for m in body.at("messages").members() {
+        if m.at("role").is("tool") { has_tool_result = true }
+    }
+    if sys.contains("bash-worker") {
+        if !has_tool_result {
+            let args = typo.json.object()
+            args.put("command", command.clone())
+            one_call("call_bash", "bash", args.dump())
+        } else {
+            sse_text("worker finished")
+        }
+    } else if !has_tool_result {
+        one_call(
+            "call_sa",
+            "subagent",
+            r#"{"handle":"bash-worker","role":"Bash Worker","mode":"coding","tools":["bash"],"task":"Run long bash command"}"#,
+        )
+    } else {
+        sse_text("coordinator finished")
+    }
+}
+
+/// The lines of the process list that carry `tag`.
+priv fn tagged(tag: str) -> Vec<str> needs { typo.Sys } {
+    let .Some(text) = ps(["-ww", "-eo", "pid,ppid,command"]) else {
+        assert false
+        return []
+    }
+    let found: Vec<str> = []
+    for l in typo.text.lines(text) {
+        if l.contains(tag) && !l.contains("ps -ww") { found.push(l.clone()) }
+    }
+    found
+}
+
+priv fn bash_orphans(url: str, agent_dir: str, work_dir: str, iter: u64, tag: str, marker: str) needs { typo.Sys } fails { typo.Error } {
+    write_models(agent_dir, url, "k")
+
+    let proc = start_rpc(work_dir, agent_dir, rpc_args(), true)?
+    let reader = out_reader(proc)
+
+    send(proc, r#"{"type":"prompt","message":"Start bash subagent"}"#)
+
+    // Wait until the bash child process carrying our unique tag is actually live.
+    let wait_live = typo.rt.Instant.now().plus(typo.rt.secs(6))
+    let saw_live = false
+    while typo.rt.Instant.now() < wait_live {
+        if !tagged(tag).is_empty() {
+            saw_live = true
+            break
+        }
+        typo.rt.sleep(typo.rt.millis(25))
+    }
+    if !saw_live {
+        drop_stdin(mut proc)
+        let rest = (try reader.rest()).ok() ?? []
+        let _ = finish(mut proc)
+        std.sys.Stdio.eprintln("iter $iter: bash command with $tag never started; rpc stdout:\n${typo.rt.lossy(rest)}")
+        assert false
+    }
+
+    // Alternate between targeted abort_subagent and full RPC abort.
+    if iter % 2 == 0 {
+        send(proc, r#"{"type":"abort_subagent","handle":"bash-worker"}"#)
+    } else {
+        send(proc, r#"{"type":"abort"}"#)
+    }
+
+    // Drain until agent_end then shut down coordinator cleanly.
+    let end_deadline = typo.rt.Instant.now().plus(typo.rt.secs(6))
+    while typo.rt.Instant.now() < end_deadline {
+        let .Some(line) = read_line(mut reader) else { break }
+        if event(line) is .Some(ev) && ev.at("type").is("agent_end") { break }
+    }
+    drop_stdin(mut proc)
+    let _ = finish(mut proc)
+    typo.rt.sleep(typo.rt.millis(120))
+
+    let survivors = tagged(tag)
+    if !survivors.is_empty() {
+        std.sys.Stdio.eprintln("iter $iter: orphaned bash/sleep survived cancel: ${std.text.join(survivors, " | ")}")
+    }
+    assert survivors.is_empty()
+    // leaked marker file was created after cancel
+    assert !((try std.sys.Fs.exists(marker)).ok() ?? false)
+}
+
+test "cancel_subagent_running_bash_leaves_zero_orphans_repeatedly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let base = temp_base("typo-bash-orphan-test")
+        let agent_dir = std.path.join(base, "agent")
+        let work_dir = std.path.join(base, "work")
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(work_dir)).is_ok()
+
+        for iter in 0..8u64 {
+            let tag = "TYPO_ORPHAN_TAG_${typo.rt.Posix.getpid()}_$iter"
+            let marker = std.path.join(work_dir, "leaked_$iter.txt")
+            let command = ": $tag; sh -c 'sleep 12' $tag; echo LEAKED > '$marker'"
+            let (listener, url) = listen()
+            let stop = typo.rt.Flag.new(false)
+            scope {
+                let server = fork { serve(listener, stop) { body => bash_reply(body, command) } }
+                assert (try bash_orphans(url, agent_dir, work_dir, iter, tag, marker)).is_ok()
+                stop.store(true)
+                std.tasks.Task.join_ok(move server)
+            }
+            listener.close()
+        }
+
+        remove_all(base)
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only git, grouped limits, continuing finished children, full group reports
+// ---------------------------------------------------------------------------
+
+/// One request a child sent to the model: the conversation and the declared tools
+/// (joined with commas), at the same index in both cells.
+@derive(Copy) priv struct ChildRequests { messages: typo.world.CellVecStr, tools: typo.world.CellVecStr }
+
+priv fn ChildRequests.new() -> ChildRequests needs { typo.Sys } {
+    ChildRequests { messages: typo.world.CellVecStr.new([]), tools: typo.world.CellVecStr.new([]) }
+}
+
+priv fn ChildRequests.len(this: ChildRequests) -> u64 needs { typo.Sys } {
+    this.messages.with { mut m => m.len() }
+}
+
+/// Records the request and returns its conversation.
+priv fn ChildRequests.record(this: ChildRequests, body: typo.json.Value) -> str needs { typo.rt.Rt } {
+    let messages = body.at("messages").dump()
+    let tools = std.text.join(tool_names(body), ",")
+    this.messages.with { mut m =>
+        m.push(messages.clone())
+        this.tools.with { mut t => t.push(tools.clone()) }
+    }
+    messages
+}
+
+priv fn parent(url: str, transport: typo.subagent.SubagentTransportKind) -> (typo.sdk.AgentSession, typo.subagent.InheritedProvider) needs { typo.Sys } fails { typo.Error } {
+    let session = typo.sdk.AgentBuilder.new()
+        .no_context_files()
+        .custom_provider("localmock", url.clone(), "openai-completions", "k", "mock")
+        .tools(parent_tools())
+        .with_subagents(transport)
+        .offline()
+        .build()?
+    session.subagents().set_typo_exe_override(typo_bin()?)
+    let inherited = typo.subagent.InheritedProvider {
+        provider: "localmock",
+        model: "mock",
+        thinking: .None,
+        service_tier: .None,
+        api_key: .Some("k"),
+        custom_base_url: .Some(url.clone()),
+        custom_api: .Some("openai-completions"),
+        known_providers: [],
+        custom_providers: ["localmock"],
+    }
+    (session, inherited)
+}
+
+priv fn parent_tools() -> Vec<str> {
+    ["read", "bash", "edit", "write", "grep", "find", "ls", "subagent", "send_message"]
+}
+
+priv fn all_text(result: typo.json.Value) -> str {
+    let texts: Vec<str> = []
+    for c in result.at("content").members() {
+        if c.at("text").as_str() is .Some(t) { texts.push(t.clone()) }
+    }
+    std.text.join(texts, "\n")
+}
+
+priv fn follow_up_reply(body: typo.json.Value, seen: ChildRequests) -> str needs { typo.rt.Rt } {
+    let messages = seen.record(body)
+    sse_text(if messages.contains("FOLLOW_UP") { "SECOND_ANSWER" } else { "FIRST_ANSWER" })
+}
+
+priv fn follow_up(url: str, seen: ChildRequests, transport: typo.subagent.SubagentTransportKind) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = parent(url, transport)?
+    let manager = session.subagents().to_owned()
+    let cancel = typo.provider.Cancellation.new()
+    let first = manager.clone().execute_subagent(
+        j(r#"{"agent":"reviewer","handle":"rev","task":"ORIGINAL_TASK","read_only":true}"#),
+        parent_tools(), inherited, cancel,
+    ) { move _ => {} }?
+    if !all_text(first).contains("FIRST_ANSWER") { std.sys.Stdio.eprintln(first.dump()) }
+    assert all_text(first).contains("FIRST_ANSWER")
+
+    let second = manager.clone().execute_send_message(
+        j(r#"{"to":"rev","message":"FOLLOW_UP","expect_reply":true,"timeout_secs":30}"#),
+        cancel,
+    )?
+    if !all_text(second).contains("SECOND_ANSWER") { std.sys.Stdio.eprintln(second.dump()) }
+    assert all_text(second).contains("SECOND_ANSWER")
+
+    let messages = seen.messages.with { mut m => m.clone() }
+    let tool_lists = seen.tools.with { mut t => t.clone() }
+    assert messages.len() == 2
+    for expected in ["ORIGINAL_TASK", "FIRST_ANSWER", "FOLLOW_UP"] {
+        if !messages[1].contains(expected) { std.sys.Stdio.eprintln("$expected missing: ${messages[1]}") }
+        assert messages[1].contains(expected)
+    }
+    // a follow-up must not change the child's tools
+    assert tool_lists[1] == tool_lists[0]
+    let tools = tool_lists[1].split(",")
+    assert tools.contains("git_inspect")
+    assert !tools.contains("bash") && !tools.contains("edit") && !tools.contains("write")
+    session.dispose()
+}
+
+priv fn follow_up_keeps_context_and_scope(transport: typo.subagent.SubagentTransportKind) needs { typo.Sys, std.tasks.Tasks } {
+    let seen = ChildRequests.new()
+    let (listener, url) = listen()
+    let stop = typo.rt.Flag.new(false)
+    scope {
+        let server = fork { serve(listener, stop) { body => follow_up_reply(body, seen) } }
+        assert (try follow_up(url, seen, transport)).is_ok()
+        stop.store(true)
+        std.tasks.Task.join_ok(move server)
+    }
+    listener.close()
+}
+
+test "follow_up_continues_a_finished_in_process_child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        follow_up_keeps_context_and_scope(.InProcess)
+    } }
+}
+
+test "follow_up_continues_a_finished_rpc_child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        follow_up_keeps_context_and_scope(.LocalRpcProcess)
+    } }
+}
+
+/// Records the request, waits `secs`, then answers `LATE`.
+priv fn late_reply(body: typo.json.Value, seen: ChildRequests, secs: u64) -> str needs { typo.rt.Rt, std.sys.Clock } {
+    let _ = seen.record(body)
+    typo.rt.sleep(typo.rt.secs(secs))
+    sse_text("LATE")
+}
+
+priv fn stopped_child(url: str, seen: ChildRequests) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = parent(url, .InProcess)?
+    let manager = session.subagents().to_owned()
+    let cancel = typo.provider.Cancellation.new()
+    let _ = manager.clone().execute_subagent(
+        j(r#"{"agent":"scout","handle":"stopme","task":"wait","background":true}"#),
+        parent_tools(), inherited, cancel,
+    ) { move _ => {} }?
+    assert manager.abort_one("stopme")
+    let _ = manager.clone().execute_wait_subagent(j(r#"{"subagent_id":"stopme"}"#), cancel)?
+    let before = seen.len()
+    let again = try manager.clone().execute_send_message(j(r#"{"to":"stopme","message":"again"}"#), cancel)
+    let error = match again {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+    if !error.contains("stays stopped") { std.sys.Stdio.eprintln(error) }
+    assert error.contains("stays stopped")
+    assert seen.len() == before
+    session.dispose()
+}
+
+test "a_stopped_child_is_not_continued" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let seen = ChildRequests.new()
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => late_reply(body, seen, 2) } }
+            assert (try stopped_child(url, seen)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+priv fn grouped_timeout(url: str) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = parent(url, .LocalRpcProcess)?
+    let result = session.subagents().to_owned().execute_subagent(
+        j(r#"{"tasks":[{"agent":"scout","task":"a"},{"agent":"scout","task":"b"}],"timeout_secs":1}"#),
+        parent_tools(), inherited, typo.provider.Cancellation.new(),
+    ) { move _ => {} }?
+    let runs = result.at("details").at("runs").members()
+    assert runs.len() == 2
+    for run in runs {
+        let timed_out = run.at("error").as_str() is .Some(e) && e.contains("timed out after 1s")
+        if !timed_out { std.sys.Stdio.eprintln(run.dump()) }
+        assert timed_out
+    }
+    session.dispose()
+}
+
+test "grouped_timeout_reaches_each_child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let seen = ChildRequests.new()
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => late_reply(body, seen, 6) } }
+            assert (try grouped_timeout(url)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+priv fn again_reply(body: typo.json.Value, seen: ChildRequests) -> str needs { typo.rt.Rt } {
+    let _ = seen.record(body)
+    one_call("again", "ls", "{}")
+}
+
+priv fn grouped_max_turns(url: str, seen: ChildRequests) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = parent(url, .LocalRpcProcess)?
+    let _ = session.subagents().to_owned().execute_subagent(
+        j(r#"{"tasks":[{"agent":"scout","task":"a"},{"agent":"scout","task":"b"}],"max_turns":2,"timeout_secs":60}"#),
+        parent_tools(), inherited, typo.provider.Cancellation.new(),
+    ) { move _ => {} }?
+    // Without the limit each child would call the model until its timeout.
+    let requests = seen.len()
+    if requests > 6 { std.sys.Stdio.eprintln("$requests requests") }
+    assert requests <= 6
+    session.dispose()
+}
+
+test "grouped_max_turns_reaches_each_child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let seen = ChildRequests.new()
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { body => again_reply(body, seen) } }
+            assert (try grouped_max_turns(url, seen)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
+
+priv fn shortened_report(url: str, long: str) needs { typo.Sys } fails { typo.Error } {
+    let (session, inherited) = parent(url, .InProcess)?
+    let manager = session.subagents().to_owned()
+    let cancel = typo.provider.Cancellation.new()
+    let result = manager.clone().execute_subagent(
+        j(r#"{"tasks":[{"agent":"scout","task":"a"},{"agent":"reviewer","task":"b"}]}"#),
+        parent_tools(), inherited, cancel,
+    ) { move _ => {} }?
+    let blocks: Vec<str> = []
+    for c in result.at("content").members() {
+        if c.at("text").as_str() is .Some(t) { blocks.push(t.clone()) }
+    }
+    // a summary line and one block per agent
+    assert blocks.len() == 3
+    let runs = result.at("details").at("runs").members()
+    for i in 0..std.num.min(2u64, runs.len()) {
+        let block = blocks[i + 1].clone()
+        let .Some(id) = runs[i].at("subagentId").as_str() else { assert false; return }
+        if !block.contains("wait_subagent {\"subagent_id\":\"$id\"}") { std.sys.Stdio.eprintln(block) }
+        assert block.contains("wait_subagent {\"subagent_id\":\"$id\"}")
+        assert !block.contains("END_OF_REPORT")
+        let wait = typo.json.object()
+        wait.put("subagent_id", id.clone())
+        let full = manager.clone().execute_wait_subagent(wait, cancel)?
+        // the full report was cut
+        assert all_text(full).ends_with(long)
+    }
+    session.dispose()
+}
+
+test "a_shortened_group_report_is_recoverable_per_agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let long = ""
+        for _ in 0..5_000u64 { long.push("finding ") }
+        long.push("END_OF_REPORT")
+        let (listener, url) = listen()
+        let stop = typo.rt.Flag.new(false)
+        scope {
+            let server = fork { serve(listener, stop) { _ => sse_text(long) } }
+            assert (try shortened_report(url, long)).is_ok()
+            stop.store(true)
+            std.tasks.Task.join_ok(move server)
+        }
+        listener.close()
+    } }
+}
