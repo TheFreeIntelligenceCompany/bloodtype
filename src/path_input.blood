@@ -1,10 +1,213 @@
+/// Local path input conventions from Pi, shared by tools and session commands.
 namespace typo.path_input
 
-pub fn home_dir() -> Option<str> needs { typo.Sys } { typo.todo() }
+priv fn resolve_home(move explicit: Option<str>, move fallback: Option<str>) -> Option<str> {
+    if explicit is .Some(home) && !home.is_empty() { return .Some(home.clone()) }
+    fallback
+}
 
-pub fn expand_home(input: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn home_dir() -> Option<str> needs { typo.Sys } {
+    let home = typo.rt.var("HOME")
+    // Rust's `env::home_dir` answers `HOME` itself when it is set, even when empty.
+    // ponytail: with `HOME` unset Rust asks the password database; that needs a `getpwuid` binding.
+    let fallback = home.clone()
+    resolve_home(home, fallback)
+}
 
-pub fn normalize(input: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `Path::strip_prefix("~")` of `~` or `~/...`: what is left without the empty and `.` parts at
+/// either end.
+priv fn after_tilde(input: str) -> str {
+    let rest = input[1..input.len()].clone()
+    loop {
+        if rest.starts_with("/") { rest = rest[1..rest.len()].clone() }
+        else if rest.starts_with("./") { rest = rest[2..rest.len()].clone() }
+        else if rest == "." { rest = "" }
+        else { break }
+    }
+    loop {
+        if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+        else if rest.ends_with("/.") { rest = rest[0..rest.len() - 2].clone() }
+        else { break }
+    }
+    rest
+}
 
-pub fn resolve(cwd: str, path: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `Path::join`.
+priv fn join(base: str, path: str) -> str {
+    if path.starts_with("/") || base.is_empty() { return path.clone() }
+    if base.ends_with("/") { "$base$path" } else { "$base/$path" }
+}
 
+pub fn expand_home(input: str) -> Option<str> needs { typo.Sys } {
+    if (input == "~" || input.starts_with("~/")) && home_dir() is .Some(home) {
+        return .Some(join(home, after_tilde(input)))
+    }
+    .None
+}
+
+pub fn normalize(input: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if expand_home(input) is .Some(path) { return path.clone() }
+    if input.starts_with("file://") { return file_url_path(input)? }
+    input.clone()
+}
+
+/// What `url::Url::parse` answers for a `file://` URL: whether the host is this machine, the host,
+/// and the path.
+priv fn parse_file_url(input: str) -> (bool, str, str) fails { typo.Error } {
+    // Leading and trailing controls and spaces go, and so does every tab and newline.
+    let end = input.len()
+    while end > 0 && input.byte(end - 1) <= ' ' { end -= 1 }
+    let url = input[0..end].clone().replace("\t", "").replace("\n", "").replace("\r", "")
+    // Backslashes are slashes, and the query and fragment are not part of the path.
+    let rest = url[7..url.len()].clone()
+    let stop = rest.len()
+    if (try rest.find("?")) is .Ok(i) { stop = std.num.min(stop, i) }
+    if (try rest.find("#")) is .Ok(i) { stop = std.num.min(stop, i) }
+    let parts = rest[0..stop].clone().replace("\\", "/").split("/")
+
+    let host = parts[0].clone()
+    let drive_host = is_drive_letter(host)
+    let path = "/"
+    let first: u64 = 1
+    if drive_host {
+        // `file://C:/x`: the drive letter is the first part of the path.
+        let letter = host[0..1].clone()
+        path.push("$letter:")
+        if parts.len() > 1 { path.push("/") }
+    }
+    loop (i: u64 = first) {
+        if i >= parts.len() { break }
+        add_segment(mut path, parts[i], i + 1 < parts.len())
+        continue(i + 1)
+    }
+    // A file path keeps one leading slash.
+    let lead: u64 = 0
+    while lead < path.len() && path.byte(lead) == '/' { lead += 1 }
+    let path = "/${path[lead..path.len()].clone()}"
+
+    let local = drive_host || check_host(host)?
+    (local, if drive_host { "" } else { host }, path)
+}
+
+/// The escape check of `normalize`, then `to_file_path`.
+priv fn file_url_path(input: str) -> str fails { typo.Error } {
+    let (local, _, path) = parse_file_url(input)?
+    let bytes = std.bytes.of_str(path)
+    for offset in 0..bytes.len() {
+        if bytes[offset] == '%' {
+            if offset + 3 > bytes.len() { fail typo.Error.new("URI malformed") }
+            let (a, b) = (bytes[offset + 1], bytes[offset + 2])
+            if !(std.text.is_ascii_hexdigit(a) && std.text.is_ascii_hexdigit(b)) { fail typo.Error.new("URI malformed") }
+            if a == '2' && (b == 'f' || b == 'F') {
+                fail typo.Error.new("File URL path contains an encoded path separator")
+            }
+        }
+    }
+    if !local { fail typo.Error.new("Invalid file URL path or host") }
+    let decoded = percent_decode(bytes)
+    // A drive letter must end with a slash.
+    let n = decoded.len()
+    if n > 2 && std.text.is_ascii_alpha(decoded[n - 2]) && (decoded[n - 1] == ':' || decoded[n - 1] == '|') {
+        decoded.push('/')
+    }
+    try { typo.rt.utf8(decoded)? } catch { typo.Error { message, kind } => fail typo.Error.new("URI malformed") }
+}
+
+priv fn is_drive_letter(s: str) -> bool {
+    s.len() == 2 && std.text.is_ascii_alpha(s.byte(0)) && (s.byte(1) == ':' || s.byte(1) == '|')
+}
+
+/// One segment of the URL path, with `.` and `..` (plain or percent encoded) applied.
+priv fn add_segment(mut path: str, segment: str, slash: bool) {
+    let dots = segment.replace("%2e", ".").replace("%2E", ".")
+    if dots == ".." {
+        if path.ends_with("/") && can_remove_last_slash(path) { path = path[0..path.len() - 1].clone() }
+        pop_segment(mut path)
+        if slash && !path.ends_with("/") { path.push("/") }
+        return
+    }
+    if dots == "." {
+        if !path.ends_with("/") { path.push("/") }
+        return
+    }
+    path.push(segment)
+    if slash { path.push("/") }
+}
+
+priv fn starts_with_drive_letter(s: str) -> bool {
+    s.len() >= 2 && is_drive_letter(s[0..s.floor_char_boundary(2)].clone()) && (s.len() == 2 || s.byte(2) == '/')
+}
+
+priv fn can_remove_last_slash(path: str) -> bool {
+    let last = path.len() - 1
+    if last == 0 { return false }
+    let i = last
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return !starts_with_drive_letter(path[i + 1..path.len()].clone()) }
+    }
+    false
+}
+
+priv fn pop_segment(mut path: str) {
+    if path.is_empty() { return }
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    // A drive letter is never popped.
+    let segment = path[start..path.len()].clone()
+    if !(segment.len() == 2 && is_drive_letter(segment) && segment.byte(1) == ':') { path = path[0..start].clone() }
+}
+
+/// Whether the URL's host names this machine: none, or `localhost`.
+priv fn check_host(host: str) -> bool fails { typo.Error } {
+    let name = typo.rt.lossy(percent_decode(std.bytes.of_str(host)))
+    let low = ""
+    for c in name.chars() { low.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    if low.is_empty() || low == "localhost" { return true }
+    if !(low.starts_with("[") && low.ends_with("]")) {
+        for c in low.chars() {
+            if c <= 32 || c == 127 || c == '%' || c == ':' || c == '<' || c == '>' || c == '@' || c == '[' || c == ']' || c == '^' || c == '|' {
+                fail typo.Error.new("invalid international domain name")
+            }
+        }
+    }
+    false
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b <= '9' { b - '0' } else if b <= 'F' { b - 'A' + 10 } else { b - 'a' + 10 }
+}
+
+priv fn percent_decode(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() && std.text.is_ascii_hexdigit(bytes[i + 1]) && std.text.is_ascii_hexdigit(bytes[i + 2]) {
+            out.push(hex_digit(bytes[i + 1]) * 16 + hex_digit(bytes[i + 2]))
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    out
+}
+
+// Pi uses node:path.resolve, which collapses ".." before touching the filesystem.
+pub fn resolve(cwd: str, path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let joined = join(cwd, path)
+    if joined.is_empty() { fail typo.Error.new("cannot make an empty path absolute") }
+    if !joined.starts_with("/") {
+        let current = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+        joined = join(current, joined)
+    }
+    let parts: Vec<str> = []
+    for part in joined.split("/") {
+        if part == ".." {
+            let _ = try parts.pop()
+        } else if part != "." && !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    "/${std.text.join(parts, "/")}"
+}

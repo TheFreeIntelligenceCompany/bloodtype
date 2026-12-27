@@ -1,5 +1,11 @@
 namespace typo.status_line
 
+const MAX_LINES: u64 = 3
+const TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 3_000_000_000 }
+/// A burst of events (a streaming reply updates totals constantly) runs the command at most this often.
+const MIN_GAP: typo.rt.Duration = typo.rt.Duration { ns: 300_000_000 }
+const VERSION: str = "0.1.51"
+
 pub struct State {
     lines: Vec<str>
     last_input: str
@@ -14,12 +20,141 @@ pub struct StatusLine {
 }
 
 /// `"statusLine": "cmd"` or `{ "type": "command", "command": "cmd", "refreshInterval": 30 }`.
-pub fn StatusLine.from_settings(setting: typo.json.Value) -> Option<typo.status_line.StatusLine> needs { typo.Sys } { typo.todo() }
+pub fn StatusLine.from_settings(setting: typo.json.Value) -> Option<typo.status_line.StatusLine> needs { typo.Sys } {
+    let command = ""
+    let refresh: Option<typo.rt.Duration> = .None
+    if setting.as_str() is .Some(text) {
+        command = text.clone()
+    } else if setting.is_object() && (setting.at("type").as_str() ?? "command") == "command" {
+        command = setting.at("command").as_str()?
+        if setting.at("refreshInterval").as_f64() is .Some(s) && s >= 1.0 { refresh = typo.proc.timeout_from_seconds(s) }
+    } else {
+        return .None
+    }
+    let command = typo.fsutil.trim_unicode(command)
+    if command.is_empty() { return .None }
+    let state = typo.world.CellStatusLineState.new(typo.status_line.State { lines: [], last_input: "", last_run: .None, busy: false })
+    .Some(typo.status_line.StatusLine { command, refresh, state })
+}
 
-pub fn StatusLine.lines(this: typo.status_line.StatusLine) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn StatusLine.lines(this: typo.status_line.StatusLine) -> Vec<str> needs { typo.Sys } { this.state.with { mut s => s.lines.clone() } }
 
 /// Run the command in the background if `input` changed or a refresh is due.
-pub fn StatusLine.update(move this: typo.status_line.StatusLine, input: typo.json.Value, cwd: str) needs { typo.Sys } { typo.todo() }
+pub fn StatusLine.update(move this: typo.status_line.StatusLine, input: typo.json.Value, cwd: str) needs { typo.Sys } {
+    let text = input.dump()
+    let refresh = this.refresh
+    let start = this.state.with { mut state => claim(mut state, text, refresh) }
+    if !start { return }
+    let _ = typo.rt.spawn(typo.jobs.Job.StatusLine(this, text, cwd.clone()))
+}
+
+/// Takes the next run, if one is wanted now.
+priv fn claim(mut state: typo.status_line.State, text: str, refresh: Option<typo.rt.Duration>) -> bool needs { typo.Sys } {
+    let changed = state.last_input != text
+    let due = false
+    if refresh is .Some(every) {
+        due = match state.last_run {
+            .Some(at) => at.elapsed() >= every
+            .None => true
+        }
+    }
+    let spaced = match state.last_run {
+        .Some(at) => at.elapsed() >= MIN_GAP
+        .None => true
+    }
+    if state.busy || !(changed || due) || !spaced { return false }
+    state.busy = true
+    state.last_input = text.clone()
+    state.last_run = .Some(typo.rt.Instant.now())
+    true
+}
+
+/// The body of the background thread (`typo.jobs.Job.StatusLine`).
+pub fn run_background(status: typo.status_line.StatusLine, input: str, cwd: str) needs { typo.Sys } {
+    let lines = run(status.command, input, cwd)
+    let now = typo.rt.Instant.now()
+    status.state.with { mut state =>
+        if lines is .Some(lines) { state.lines = lines.clone() }
+        state.busy = false
+        state.last_run = .Some(now)
+    }
+}
+
+/// `None` keeps the previous lines: a command that fails or times out should not blank the line.
+priv fn run(command: str, input: str, cwd: str) -> Option<Vec<str>> needs { typo.Sys } {
+    let cmd = typo.proc.shell(command)
+    cmd.cwd = .Some(cwd.clone())
+    let got = (try typo.proc.capture(cmd, input, TIMEOUT, 64 * 1024)).ok()?
+    if got.code == .Some(0i32) { .Some(clean(got.stdout)) } else { .None }
+}
+
+/// The first few non-empty lines, with every control sequence except colors removed.
+priv fn clean(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in output.lines() {
+        let line = typo.fsutil.trim_unicode_end(colors_only(line))
+        if typo.fsutil.trim_unicode(line).is_empty() { continue }
+        out.push(line)
+        if out.len() == MAX_LINES { break }
+    }
+    out
+}
+
+/// Keep text and color (SGR) sequences; drop every other escape sequence and control character,
+/// so a status line cannot retitle the window, move the cursor or write to the clipboard.
+priv fn colors_only(line: str) -> str {
+    let out = ""
+    let chars: Vec<u32> = []
+    for c in line.chars() {
+        let scalar: u32 = c
+        chars.push(scalar)
+    }
+    let n = chars.len()
+    let i: u64 = 0
+    while i < n {
+        let c = chars[i]
+        i += 1
+        if c != 0x1b {
+            if c == '\t' || !(c < 32 || (c >= 127 && c <= 159)) { out.push_scalar(c) }
+            continue
+        }
+        if i >= n { break }
+        let kind = chars[i]
+        i += 1
+        if kind == '[' {
+            let body = ""
+            let end: Option<u32> = .None
+            while i < n {
+                let next = chars[i]
+                i += 1
+                if next >= '@' && next <= '~' {
+                    end = .Some(next)
+                    break
+                }
+                body.push_scalar(next)
+            }
+            if end == .Some('m') && sgr_body(body) { out.push("\u{1b}[${body}m") }
+        } else if kind == ']' || kind == 'P' || kind == '_' || kind == '^' || kind == 'X' {
+            // A string sequence runs to BEL or ESC \.
+            while i < n {
+                let next = chars[i]
+                i += 1
+                if next == 7 || (next == 0x1b && i < n && chars[i] == '\\') {
+                    if next == 0x1b { i += 1 }
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sgr_body(body: str) -> bool {
+    for b in body.chars() {
+        if !((b >= '0' && b <= '9') || b == ';' || b == ':') { return false }
+    }
+    true
+}
 
 /// What the command receives on standard input.
 pub struct Info {
@@ -39,5 +174,38 @@ pub struct Info {
     permission_mode: str
 }
 
-pub fn Info.to_json(this: typo.status_line.Info) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Info.to_json(this: typo.status_line.Info) -> typo.json.Value needs { typo.Sys } {
+    let value = typo.json.object()
+    value.put("session_id", this.session_id.clone())
+    value.put("cwd", this.cwd.clone())
+    value.put("version", VERSION.clone())
+    let model = typo.json.object()
+    model.put("id", this.model.clone() ?? "")
+    model.put("provider", this.provider.clone() ?? "")
+    model.put("display_name", this.model.clone() ?? "")
+    value.put("model", model)
+    let workspace = typo.json.object()
+    workspace.put("current_dir", this.cwd.clone())
+    workspace.put("project_dir", typo.hooks.project_dir(this.cwd))
+    value.put("workspace", workspace)
+    let git = typo.json.object()
+    git.put("branch", this.branch.clone())
+    value.put("git", git)
+    let tokens = typo.json.object()
+    tokens.put("input", this.input_tokens)
+    tokens.put("output", this.output_tokens)
+    tokens.put("cache_read", this.cache_read_tokens)
+    tokens.put("cache_write", this.cache_write_tokens)
+    value.put("tokens", tokens)
+    let cost = typo.json.object()
+    cost.put("total_cost_usd", std.f64.round(this.cost_usd * 1e6) / 1e6)
+    value.put("cost", cost)
+    let context = typo.json.object()
+    context.put("window", this.context_window)
+    context.put("used_percentage", this.context_percent)
+    value.put("context", context)
+    value.put("permission_mode", this.permission_mode.clone())
+    if this.transcript_path is .Some(path) { value.put("transcript_path", path.clone()) }
+    value
+}
 
