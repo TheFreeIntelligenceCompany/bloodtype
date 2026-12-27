@@ -121,6 +121,9 @@ Use it instead of writing these again.
 
 ## Traps
 
+- `std::env::current_exe` is `typo.rt.current_exe()`.
+- `std.sys.Fs.stat` and `Fs.exists` do not follow links. Rust's `metadata`, `is_dir`, `is_file` and `exists` do: use
+  `std.sys.Fs.stat_follow_os`.
 - `pub const`s hold no heap state. Zero-argument trailing closures are called `f() { ... }`.
 - A failing call takes a fallback directly: `call() ?? value`, not `(try call()) ?? value`.
 - Blood cannot edit an enum's content in place: `std.mem.replace` it out, change it, put it back.
