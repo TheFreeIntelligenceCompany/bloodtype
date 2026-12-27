@@ -78,7 +78,7 @@ A body that is not ported yet is `{ typo.todo() }`, which traps. Port by replaci
 | `jsonschema` | `typo.crates.schema` |
 | `yaml_rust` | `typo.crates.yaml` |
 | `pulldown_cmark` | `typo.crates.cmark` |
-| `similar` | `typo.edit` and its `diff`; package `diff` where the output is the same |
+| `similar` | `typo.edit.diff` |
 | `node_semver` | package `semver` |
 | `image` (`image_codec`) | package `image` |
 | `miniz_oxide`, `zstd` | `std.compress.deflate`, `std.compress.zstd` |
