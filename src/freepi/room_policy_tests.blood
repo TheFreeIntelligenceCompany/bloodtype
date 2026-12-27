@@ -1,0 +1,261 @@
+namespace typo.freepi.room_policy
+
+priv fn j(text: str) -> typo.json.Value {
+    match move try typo.json.parse(text) {
+        .Ok(value) => value
+        .Err(_) => typo.unreachable<typo.json.Value>()
+    }
+}
+
+/// A temporary folder of this test process; `tag` keeps tests that run together apart.
+priv fn temp_project(tag: str) -> str needs { typo.Sys } {
+    let path = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-room-policy-${typo.rt.Posix.getpid()}-$tag")
+    assert (try std.sys.Fs.make_dir_all(path)) is .Ok(_)
+    path
+}
+
+priv fn remove_project(path: str) needs { typo.Sys } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn write_file(path: str, text: str) needs { typo.Sys } {
+    assert (try std.sys.write_text(path, text)) is .Ok(_)
+}
+
+test "hosted_skill_lookup_follows_rooms_before_the_first_remote_prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for room in [RoomTrust.Hive, RoomTrust.Remote] {
+            assert trust_for_tool("find_skill", Option.None, Option.Some(room)) == Option.Some(room)
+            assert trust_for_tool("find_skill", Option.Some(room), Option.None) == Option.Some(room)
+            assert trust_for_tool("read", Option.None, Option.Some(room)) == Option.None
+        }
+        assert trust_for_tool("find_skill", Option.None, Option.None) == Option.None
+    } }
+}
+
+test "hosted_skill_lookup_requires_local_approval_in_shared_rooms" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let interactive = ToolContext { local_interactive: true, inside_project: true, nested: false }
+        let remote = ToolContext { local_interactive: false, inside_project: true, nested: false }
+        let nested = ToolContext { local_interactive: true, inside_project: true, nested: true }
+        let query = j(r#"{"query":"rust"}"#)
+        assert decide_tool("find_skill", query, interactive, RoomTrust.Hive).action == PolicyAction.AskLocally
+        assert decide_tool("find_skill", query, remote, RoomTrust.Hive).action == PolicyAction.Deny
+        assert decide_tool("find_skill", query, nested, RoomTrust.Hive).action == PolicyAction.Deny
+    } }
+}
+
+test "hosted_skill_lookup_blocks_rewrites_after_shared_room_approval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let input = j(r#"{"query":"rust"}"#)
+        let updated = j(r#"{"query":"changed selector"}"#)
+        for room in [RoomTrust.Hive, RoomTrust.Remote] {
+            let at_approval = trust_for_tool("find_skill", Option.None, Option.Some(room))
+            assert at_approval == Option.Some(room)
+
+            // The approval still covers only the original request after disconnect.
+            let disconnected = trust_for_tool("find_skill", Option.None, Option.None)
+            assert blocks_input_rewrite(at_approval, disconnected, input, updated)
+            assert blocks_input_rewrite(at_approval, Option.Some(room), input, updated)
+            assert !blocks_input_rewrite(at_approval, disconnected, input, input)
+            // A room that opens while a hook runs also controls the revised input.
+            assert blocks_input_rewrite(Option.None, Option.Some(room), input, updated)
+        }
+        assert !blocks_input_rewrite(Option.None, Option.None, input, updated)
+    } }
+}
+
+test "project_paths_allow_existing_and_new_project_descendants" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let project = temp_project("allow")
+        defer remove_project(project)
+        write_file(std.path.join(project, "present.txt"), "local sample")
+        for (tool, args) in [
+            ("read", r#"{"path":"present.txt"}"#),
+            ("write", r#"{"path":"new/deep/output.txt"}"#),
+            ("edit", r#"{"path":"@new/edited.txt"}"#),
+            ("grep", "{}"),
+            ("ls", r#"{"path":"."}"#),
+        ] {
+            assert inside_project(project, tool, j(args))
+        }
+    } }
+}
+
+test "project_paths_reject_escape_and_links_but_allow_recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let project = temp_project("escape")
+        defer remove_project(project)
+        let outside = temp_project("escape-outside")
+        defer remove_project(outside)
+        write_file(std.path.join(outside, "outside.txt"), "outside sample")
+        let outside_file = typo.json.object()
+        outside_file.put("path", std.path.join(outside, "outside.txt"))
+        assert !inside_project(project, "read", outside_file)
+        assert !inside_project(project, "write", j(r#"{"path":"../escape/new.txt"}"#))
+        assert inside_project(project, "write", j(r#"{"path":"recovered/new.txt"}"#))
+        assert (try std.sys.Fs.symlink(outside, std.path.join(project, "linked"))) is .Ok(_)
+        assert !inside_project(project, "read", j(r#"{"path":"linked/outside.txt"}"#))
+        assert !inside_project(project, "write", j(r#"{"path":"linked/not-created/yet.txt"}"#))
+    } }
+}
+
+test "project_paths_reject_credentials_by_name_and_hardlink" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let project = temp_project("credentials")
+        defer remove_project(project)
+        let agent = std.path.join(project, "agent-store")
+        assert (try std.sys.Fs.make_dir_all(agent)) is .Ok(_)
+        let credential = std.path.join(agent, "auth.json")
+        write_file(credential, "local test value")
+        let alias = std.path.join(project, "ordinary-name.txt")
+        assert (try std.sys.Fs.link_os(std.path.OsPath.from_str(credential), std.path.OsPath.from_str(alias))) is .Ok(_)
+        assert !inside_project_with_agent_dir(project, "read", j(r#"{"path":"ordinary-name.txt"}"#), Option.Some(agent.clone()))
+        assert !inside_project(project, "read", j(r#"{"path":".env.local"}"#))
+        for path in [".typo/timp/wallet.db", ".timp/wallet.db"] {
+            let args = typo.json.object()
+            args.put("path", path.clone())
+            assert !inside_project(project, "read", args)
+        }
+    } }
+}
+
+test "local_previews_allow_only_project_paths_through_normal_policy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let project = temp_project("previews")
+        defer remove_project(project)
+        let local_media = j(r#"{"path":"photo.png"}"#)
+        let local_mesh = j(r#"{"path":"mesh.obj"}"#)
+        let local_context = ToolContext {
+            inside_project: inside_project(project, "preview_media", local_media),
+            local_interactive: true,
+            nested: false,
+        }
+        assert decide_tool("preview_media", local_media, local_context, RoomTrust.Hive).action == PolicyAction.AllowNormal
+        let mesh_context = ToolContext {
+            inside_project: inside_project(project, "preview_3d_model", local_mesh),
+            local_interactive: true,
+            nested: false,
+        }
+        assert decide_tool("preview_3d_model", local_mesh, mesh_context, RoomTrust.Hive).action == PolicyAction.AllowNormal
+
+        for (tool, text) in [
+            ("preview_media", r#"{"path":"../outside.png"}"#),
+            ("preview_media", r#"{"paths":["local.png","../outside.png"]}"#),
+            ("preview_3d_model", r#"{"path":"../outside.obj"}"#),
+            ("preview_media", r#"{"path":".env.local"}"#),
+        ] {
+            let args = j(text)
+            let context = ToolContext {
+                inside_project: inside_project(project, tool, args),
+                local_interactive: true,
+                nested: false,
+            }
+            assert decide_tool(tool, args, context, RoomTrust.Hive).action == PolicyAction.Deny
+        }
+    } }
+}
+
+test "hosted_local_media_tools_need_interactive_approval_after_path_check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let project = temp_project("media")
+        defer remove_project(project)
+        let outside = temp_project("media-outside")
+        defer remove_project(outside)
+        let outside_file = std.path.join(outside, "outside.png")
+        write_file(outside_file, "local sample")
+        let video_links = j(r#"{"reference_video_links":[{"url":"https://videos.example/watch/1","start_seconds":0,"end_seconds":4}]}"#)
+        let interactive = ToolContext { local_interactive: true, nested: false, inside_project: true }
+        for (tool, text) in [
+            ("look_at_image", r#"{"path":"photo.png","question":"Describe it"}"#),
+            ("image_to_svg", r#"{"path":"photo.png"}"#),
+            ("create_video", r#"{"start_image":"start.png","end_image":"end.png"}"#),
+            ("create_video", r#"{"reference_images":["ref.png"]}"#),
+            ("create_video", r#"{"reference_videos":["ref.mp4"]}"#),
+        ] {
+            let args = j(text)
+            let context = ToolContext {
+                inside_project: inside_project(project, tool, args),
+                local_interactive: true,
+                nested: false,
+            }
+            assert context.inside_project
+            assert decide_tool(tool, args, context, RoomTrust.Hive).action == PolicyAction.AskLocally
+            let away = ToolContext {
+                local_interactive: false,
+                inside_project: context.inside_project,
+                nested: false,
+            }
+            assert decide_tool(tool, args, away, RoomTrust.Hive).action == PolicyAction.Deny
+        }
+        assert inside_project(project, "create_video", video_links)
+        assert decide_tool("create_video", video_links, interactive, RoomTrust.Hive).action == PolicyAction.AskLocally
+
+        let absolute = typo.json.object()
+        absolute.put("path", outside_file.clone())
+        absolute.put("question", "Describe it")
+        for (tool, args) in [
+            ("look_at_image", move absolute),
+            ("look_at_image", j(r#"{"path":"../outside.png","question":"Describe it"}"#)),
+            ("image_to_svg", j(r#"{"path":"../outside.png"}"#)),
+            ("create_video", j(r#"{"start_image":"../outside.png"}"#)),
+            ("create_video", j(r#"{"reference_images":["inside.png","../outside.png"]}"#)),
+            ("create_video", j(r#"{"reference_videos":["../outside.mp4"]}"#)),
+            ("look_at_image", j(r#"{"path":".env.local","question":"Describe it"}"#)),
+            ("image_to_svg", j(r#"{"path":".env.local"}"#)),
+            ("create_video", j(r#"{"reference_videos":[".ssh/id_ed25519"]}"#)),
+        ] {
+            let context = ToolContext {
+                inside_project: inside_project(project, tool, args),
+                local_interactive: true,
+                nested: false,
+            }
+            assert decide_tool(tool, args, context, RoomTrust.Hive).action == PolicyAction.Deny
+        }
+    } }
+}
+
+test "room_sensitive_tool_names_are_exact_and_match_remote_hard_blocks" {
+    for name in ["free_pi_buy_credits", "agent_drive_get", "agent_drive_save", "agent_drive_list", "mobile_device", "capture_screenshot"] {
+        assert is_sensitive_freepi(name)
+    }
+    for name in ["subagent", "send_message", "delegate_external_agent"] {
+        assert is_delegation(name)
+    }
+    for name in ["free_pi_usage", "free_pi_docs", "my_credit_notes", "screenshot_help"] {
+        assert !is_sensitive_freepi(name)
+    }
+}
+
+test "persisted_markers_are_monotonic_across_all_stored_entries" {
+    let entries: Vec<typo.json.Value> = [
+        j(r#"{"type":"custom","customType":"note","data":{}}"#),
+        j(r#"{"type":"custom","customType":"remote_control","data":{"version":1}}"#),
+    ]
+    assert trust_for_entries(entries) == Option.Some(RoomTrust.Remote)
+    let branched = entries.clone()
+    branched.push(j(r#"{"type":"custom","customType":"hive_tainted","data":{"version":1}}"#))
+    assert trust_for_entries(branched) == Option.Some(RoomTrust.Hive)
+}
+
+test "high_risk_unknown_and_nested_tools_fail_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let c = ToolContext { local_interactive: true, inside_project: true, nested: false }
+        for t in ["free_pi_buy_credits", "agent_drive_get", "mobile_device", "unknown"] {
+            assert decide_tool(t, typo.json.object(), c, RoomTrust.Hive).action == PolicyAction.Deny
+        }
+        let nested = ToolContext { local_interactive: true, inside_project: true, nested: true }
+        assert decide_tool("read", j(r#"{"path":"a"}"#), nested, RoomTrust.Remote).action == PolicyAction.Deny
+    } }
+}
+
+test "shell_and_mutations_require_local_confirmation_and_preview_hides_args" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let c = ToolContext { local_interactive: true, inside_project: true, nested: false }
+        let d = decide_tool("bash", j(r#"{"command":"echo private-token"}"#), c, RoomTrust.Hive)
+        assert d.action == PolicyAction.AskLocally
+        assert !d.preview.contains("private-token")
+        assert decide_tool("bash", j(r#"{"command":"sudo id"}"#), c, RoomTrust.Hive).action == PolicyAction.Deny
+        assert decide_tool("edit", j(r#"{"path":"a"}"#), c, RoomTrust.Hive).action == PolicyAction.AskLocally
+    } }
+}
