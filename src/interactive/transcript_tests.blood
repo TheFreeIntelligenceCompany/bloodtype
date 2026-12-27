@@ -1,0 +1,948 @@
+namespace typo.interactive.transcript
+
+priv fn j(text: str) -> typo.json.Value { typo.json.parse(text) ?? typo.json.Value.Null }
+
+priv fn image_result() -> typo.json.Value {
+    j(r#"{"content":[{"type":"text","text":"PROBE RESULT"},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAAHklEQVR4nGP4z8Dwn5qYYdTAUQNHDRw1cNTAkWogAPbLHQ6m4Q56AAAAAElFTkSuQmCC","mimeType":"image/png"}]}"#)
+}
+
+/// The screen after the rewrites in `output`, without colours.
+priv fn shown_screen(text: str) -> str needs { typo.Sys } {
+    let up = typo.rx.cached_lite(r"^\r\x1b\[(\d+)A\x1b\[J")
+    let sgr = typo.rx.cached_lite(r"^\x1b\[[0-9;]*m")
+    let rows: Vec<str> = [""]
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..text.len()].clone()
+        if typo.rx.captures(up, rest) is .Some(m) {
+            let count = std.num.parse_u64(m.at(1)) ?? 0
+            rows = rows.slice(0, rows.len() - 1 - count)
+            rows.push("")
+            at += m.at(0).len()
+        } else if typo.rx.find(sgr, rest) is .Some(m) {
+            at += m.hi
+        } else {
+            let c = std.text.decode_char(text, at)
+            if c.c == '\n' {
+                rows.push("")
+            } else {
+                let last = rows.len() - 1
+                let row = rows[last].clone()
+                row.push(text[at..at + c.len])
+                rows[last] = row
+            }
+            at += c.len
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// The byte where the last `part` starts.
+priv fn last_index(text: str, part: str) -> u64 {
+    let pieces = text.split(part)
+    assert pieces.len() > 1
+    text.len() - pieces[pieces.len() - 1].len() - part.len()
+}
+
+priv fn send(mut live: Live, mut output: typo.rt.Writer, fullscreen: bool, event: typo.json.Value) -> str needs { typo.Sys } {
+    assert (try live.render(event, fullscreen, true, display_default(), mut output)) is .Ok(_)
+    shown_screen(output.text())
+}
+
+priv fn start(id: str, name: str, args: str) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", "tool_execution_start")
+    event.put("toolName", name.clone())
+    event.put("toolCallId", id.clone())
+    event.put("args", j(args))
+    event
+}
+
+priv fn end(id: str, name: str, text: str, error: bool) -> typo.json.Value {
+    let part = typo.json.object()
+    part.put("type", "text")
+    part.put("text", text.clone())
+    let content: Vec<typo.json.Value> = [part]
+    let result = typo.json.object()
+    result.put("content", typo.json.array(content))
+    let event = typo.json.object()
+    event.put("type", "tool_execution_end")
+    event.put("toolName", name.clone())
+    event.put("toolCallId", id.clone())
+    event.put("isError", error)
+    event.put("result", result)
+    event
+}
+
+priv fn ended(event: str) -> str needs { typo.Sys } {
+    let out = typo.rt.Writer.memory()
+    let live = live_default()
+    assert (try live.render(j(event), false, false, display_default(), mut out)) is .Ok(_)
+    shown_screen(out.text())
+}
+
+priv fn random(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    (seed / 256) % n
+}
+
+priv fn paint_into(mut stream: StreamText, markdown: typo.interactive.markdown.Markdown, mut pending: Vec<u8>, streaming: bool) needs { typo.Sys } {
+    let out = typo.rt.Writer.memory()
+    assert (try stream.paint(markdown, mut out, streaming)) is .Ok(_)
+    for b in std.bytes.of_str(out.text()) { pending.push(b) }
+}
+
+priv fn drain(mut pending: Vec<u8>, mut rows: Vec<str>, all: bool) needs { typo.Sys } {
+    let rewind = typo.turn_input.apply_progress_rewrites(mut pending)
+    rows = rows.slice(0, rows.len() - rewind)
+    let end = pending.len()
+    if !all {
+        while end > 0 && pending[end - 1] != '\n' { end -= 1 }
+    }
+    let done = pending.slice(0, end)
+    pending = pending.slice(end, pending.len())
+    for line in typo.text.lines(typo.rt.lossy(done)) { rows.push(line.clone()) }
+}
+
+priv fn repaint(viewport: bool, rows: u64) -> str needs { typo.Sys } {
+    VIEWPORT_ACTIVE.store(viewport)
+    let stream = stream_text()
+    // One-cell lines cannot wrap at any width.
+    let source: Vec<str> = []
+    for _ in 0..rows { source.push("a") }
+    stream.source = std.text.join(source, "\n\n")
+    stream.displayed = std.text.repeat("z\n", rows)
+    let output = typo.rt.Writer.memory()
+    assert (try stream.paint(typo.interactive.markdown.Markdown.default(), mut output, false)) is .Ok(_)
+    VIEWPORT_ACTIVE.store(false)
+    output.text()
+}
+
+test "a_header_drops_text_direction_overrides_from_arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let header = generic_header(typo.json.Value.Str("mcp__docs__open"), j(r#"{"title":"a\u202eb\u061cc"}"#))
+        assert header.contains("title=abc")
+    } }
+}
+
+test "listed_peers_are_named_by_their_handle" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let address = typo.bus.AgentAddress.local_coordinator("s")
+        address.handle = "sa-1"
+        let peer = typo.bus.PeerInfo {
+            address: move address,
+            role: "README writer", status: "aborted", active_tool: .None, model: .None, pid: .None,
+            transport: "local", started_ms: 0,
+        }
+        let items: Vec<typo.json.Value> = [peer.to_json()]
+        let details = typo.json.object()
+        details.put("peers", typo.json.array(items))
+        let cases: Vec<(bool, str)> = [(false, "sa-1 [aborted]"), (true, "sa-1 (aborted · coordinator)")]
+        for (expanded, expected) in cases {
+            let shown = render_bus_tool_result("list_peers", details, false, "", expanded, 100) ?? ""
+            let shown = typo.interactive.strip_ansi_and_controls(shown, true)
+            assert shown.contains(expected)
+        }
+    } }
+}
+
+test "a_summary_is_collapsed_until_expanded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let markdown = typo.interactive.markdown.Markdown.default()
+        let compaction = j(r#"{"type":"compaction","summary":"Kept ZEBRA","tokensBefore":21231}"#)
+        let collapsed = summary_entry(compaction, false, markdown) ?? ""
+        assert collapsed.contains("[compaction]") && collapsed.contains("Compacted from 21231 tokens")
+        assert !collapsed.contains("ZEBRA")
+        assert (summary_entry(compaction, true, markdown) ?? "").contains("ZEBRA")
+        let branch = j(r#"{"type":"branch_summary","summary":"Other path"}"#)
+        assert (summary_entry(branch, false, markdown) ?? "").contains("Branch summary")
+        assert (summary_entry(branch, true, markdown) ?? "").contains("Other path")
+        assert summary_entry(j(r#"{"type":"branch_summary","summary":""}"#), false, markdown) is .None
+        assert summary_entry(j(r#"{"type":"message"}"#), false, markdown) is .None
+    } }
+}
+
+test "media_preview_tool_replays_with_only_local_pixels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if (try typo.rt.current_dir()) is .Ok(dir) {
+            let cancel = typo.provider.Cancellation.new()
+            let ctx = typo.freepi.tools.Context {
+                call_id: .None,
+                session_id: .None,
+                cwd: dir.clone(),
+                model: typo.json.Value.Null,
+                resize: false,
+                cancel: cancel.clone(),
+                interactive: false,
+            }
+            let args = j(r#"{"path":"docs/brand/icon-512.png"}"#)
+            assert (try typo.freepi.tools.execute_for("personal", "preview_media", args, ctx)) is .Err(_)
+            let first = try typo.freepi.tools.execute_for(typo.freepi.PROVIDER_ID, "preview_media", args, ctx)
+            assert first is .Ok(_)
+            if move first is .Ok(result) {
+                assert result.at("details").at("ok").as_bool() == .Some(true)
+                assert result.at("details").at("path").as_str() == args.at("path").as_str()
+                assert !result.dump().contains("base64")
+                result.put("role", "toolResult")
+                result.put("toolName", "preview_media")
+                result.put("toolCallId", typo.freepi.new_uuid())
+                let replay = j(result.dump())
+                let display = display_default()
+                display.freepi = true
+                let saved_one = saved_with_tool_mode(replay, false, display, typo.json.Value.Null,
+                    typo.interactive.markdown.Markdown.default(), Images.default(), true, .None,
+                    typo.freepi.tool_view.Mode.Hidden)
+                assert saved_one is .Some(_)
+                if saved_one is .Some((_, text)) {
+                    assert text.contains("icon-512.png") && text.contains("512 × 512")
+                    assert !text.contains("\u{1b}_G") && !text.contains("\u{1b}]1337;")
+                }
+                cancel.abort()
+                assert (try typo.freepi.tools.execute_for(typo.freepi.PROVIDER_ID, "preview_media", args, ctx)) is .Err(_)
+            }
+        }
+    } }
+}
+
+test "tool_results_show_a_fallback_only_when_images_are_hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = image_result()
+        let cases: Vec<(Images, str)> = [
+            (Images { show: false, width_cells: 4, protocol: .Some(typo.terminal_image.ImageProtocol.Kitty) }, "show_images=false"),
+            (Images { show: true, width_cells: 4, protocol: .None }, "no protocol"),
+        ]
+        for (images, label) in cases {
+            let output = tool_result(result, false, false, images, false, 80)
+            assert output.ends_with("PROBE RESULT\n[Image: [image/png] 20x20]")
+            assert !output.contains("\u{1b}_G")
+            assert !output.contains("\u{1b}]1337;File=")
+        }
+    } }
+}
+
+test "kitty_reserves_one_empty_row_per_image_row" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let images = Images { show: true, width_cells: 4, protocol: .Some(typo.terminal_image.ImageProtocol.Kitty) }
+        let output = tool_result(image_result(), false, false, images, false, 80)
+        let lines = output.split("\n")
+        assert lines.len() == 4
+        assert lines[0] == "PROBE RESULT"
+        assert lines[1] == ""
+        assert lines[2].starts_with("\u{1b}_Ga=T,f=100,q=2,C=1,c=4,r=2,i=")
+        assert lines[2].ends_with(";iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAAHklEQVR4nGP4z8Dwn5qYYdTAUQNHDRw1cNTAkWogAPbLHQ6m4Q56AAAAAElFTkSuQmCC\u{1b}\\")
+        assert lines[3] == ""
+        assert !output.contains("[Image:")
+    } }
+}
+
+test "iterm2_uses_the_last_reserved_row_and_is_hidden_in_fullscreen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let images = Images { show: true, width_cells: 4, protocol: .Some(typo.terminal_image.ImageProtocol.Iterm2) }
+        let regular = tool_result(image_result(), false, false, images, false, 80)
+        let lines = regular.split("\n")
+        assert lines.len() == 5
+        assert lines[0] == "PROBE RESULT" && lines[1] == "" && lines[2] == ""
+        assert lines[3].starts_with("\u{1b}[1A\u{1b}]1337;File=inline=1;size=87;width=4;height=auto:")
+        assert lines[3].ends_with("\u{7}")
+        assert lines[4] == ""
+        assert !regular.contains("\u{1b}[1B")
+
+        let fullscreen = tool_result(image_result(), false, false, images, true, 80)
+        assert fullscreen == "PROBE RESULT\n[Image: [image/png] 20x20]"
+        assert !fullscreen.contains("\u{1b}]1337;File=")
+    } }
+}
+
+test "fullscreen_replaces_tool_renderer_rows_as_progress_arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let live = live_default()
+        let output = typo.rt.Writer.memory()
+        let cases: Vec<(str, str)> = [
+            ("tool_execution_start", ""),
+            ("tool_execution_update", "first\nsecond"),
+            ("tool_execution_update", "next"),
+            ("tool_execution_end", "done"),
+        ]
+        for (kind, body) in cases {
+            let rendered = typo.json.object()
+            rendered.put("renderCall", "Example")
+            rendered.put("renderResult", body.clone())
+            let event = typo.json.object()
+            event.put("type", kind.clone())
+            event.put("toolName", "example")
+            event.put("toolCallId", "call")
+            event.put("rendered", rendered)
+            assert (try live.render(event, true, false, display_default(), mut output)) is .Ok(_)
+        }
+        assert output.text() == "Example\r\u{1b}[2KExample\nfirst\nsecond\r\u{1b}[2A\u{1b}[JExample\nnext\r\u{1b}[1A\u{1b}[JExample\ndone\n"
+    } }
+}
+
+test "repeated_calls_count_up_in_one_row_and_hidden_thinking_prints_nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let modes: Vec<bool> = [true, false]
+        for fullscreen in modes {
+            let live = live_default()
+            let output = typo.rt.Writer.memory()
+            for i in 1..=3 {
+                send(mut live, mut output, fullscreen, j(r#"{"type":"message_start","message":{"role":"assistant"}}"#))
+                send(mut live, mut output, fullscreen, j(r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"hm"}}"#))
+                send(mut live, mut output, fullscreen, j(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"}]}}"#))
+                let id = "r$i"
+                send(mut live, mut output, fullscreen, start(id, "read", "{\"path\":\"src/$i.rs\"}"))
+                send(mut live, mut output, fullscreen, end(id, "read", "a\nb", false))
+            }
+            // Parallel calls of two tools finish out of order.
+            send(mut live, mut output, fullscreen, start("b1", "bash", r#"{"command":"ls"}"#))
+            let running = send(mut live, mut output, fullscreen, j(r#"{"type":"tool_execution_update","toolName":"bash","toolCallId":"b1","partialResult":{"content":[{"type":"text","text":"step 1\nstep 2"}]}}"#))
+            assert running.ends_with(" ● Bash ls\n   step 2\n")
+            send(mut live, mut output, fullscreen, start("r4", "read", r#"{"path":"src/4.rs"}"#))
+            send(mut live, mut output, fullscreen, end("r4", "read", "a", false))
+            let screen = send(mut live, mut output, fullscreen, end("b1", "bash", "no such file\nCommand exited with code 1", true))
+            assert screen == " ● Read 4 times · src/4.rs\n ● Bash ls · failed\n   ✗ Command exited with code 1 · Ctrl+O to open\n"
+            // Text ends the run; the next call starts a new row below it.
+            send(mut live, mut output, fullscreen, j(r#"{"type":"message_start","message":{"role":"assistant"}}"#))
+            send(mut live, mut output, fullscreen, j(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Found it."}}"#))
+            send(mut live, mut output, fullscreen, j(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Found it."}]}}"#))
+            send(mut live, mut output, fullscreen, start("r5", "read", r#"{"path":"src/5.rs"}"#))
+            let screen = send(mut live, mut output, fullscreen, end("r5", "read", "a\nb", false))
+            assert screen.contains("Read 4 times")
+            assert screen.ends_with("Found it.\n\n ● Read src/5.rs · 2 lines · Ctrl+O to open\n")
+            // A notice printed by the editor is never erased by a later count.
+            typo.interactive.tool_rows.interrupt()
+            let screen = send(mut live, mut output, fullscreen, start("r6", "read", r#"{"path":"src/6.rs"}"#))
+            assert screen.contains("src/5.rs · 2 lines") && screen.ends_with(" ● Read src/6.rs\n")
+        }
+    } }
+}
+
+test "an_expanded_result_wraps_under_its_header" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let part = typo.json.object()
+        part.put("type", "text")
+        part.put("text", std.text.repeat("word ", 40))
+        let content: Vec<typo.json.Value> = [part]
+        let result = typo.json.object()
+        result.put("content", typo.json.array(content))
+        let shown = generic_result(result, false, true, Images.default(), false, 40)
+        let shown = typo.interactive.strip_ansi_and_controls(shown, true)
+        let rows = typo.text.lines(shown)
+        assert rows.len() > 1
+        for row in rows { assert row.starts_with("     ") }
+    } }
+}
+
+test "a_denied_write_says_so_on_its_header" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let start_write = j(r#"{"type":"tool_execution_start","toolCallId":"w","toolName":"write","args":{"path":"b.txt","content":"x"}}"#)
+        let other = j(r#"{"type":"tool_execution_start","toolCallId":"b","toolName":"bash","args":{"command":"ls"}}"#)
+        let finish = j(r#"{"type":"tool_execution_end","toolCallId":"w","toolName":"write","isError":true,"result":{"content":[{"type":"text","text":"The user denied this `write` call, so it did not run."}]}}"#)
+        let modes: Vec<bool> = [false, true]
+        for fullscreen in modes {
+            for between in modes {
+                let live = live_default()
+                let out = typo.rt.Writer.memory()
+                let events: Vec<typo.json.Value> = [start_write.clone()]
+                if between { events.push(other.clone()) }
+                events.push(finish.clone())
+                for event in events {
+                    assert (try live.render(event, fullscreen, false, display_default(), mut out)) is .Ok(_)
+                }
+                let screen = shown_screen(out.text())
+                let said = typo.text.find(screen, "You denied this")
+                assert said is .Some(_)
+                let before = screen[0..(said ?? 0)].clone()
+                let dot = last_index(before, "●")
+                assert screen[dot..screen.len()].starts_with("● Write b.txt · denied")
+                // The preview is there once, so it does not read as a second write.
+                assert count(screen, "     x") == 1
+                assert count(screen, "● Write") == (if between { 2 } else { 1 })
+            }
+        }
+    } }
+}
+
+test "a_narrower_window_wraps_reasoning_behind_its_bar" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let text = " │ Thinking\n │ one two three four five six seven\n plain"
+        assert rewrap_barred(text, 80) is .None
+        let narrow = typo.interactive.strip_ansi_and_controls(rewrap_barred(text, 20) ?? "", true)
+        let lines = typo.text.lines(narrow)
+        assert lines.len() > 3
+        for i in 0..lines.len() - 1 { assert lines[i].starts_with(" │ ") && lines[i].len() <= 24 }
+        // A table row has more than one bar and is left alone.
+        assert rewrap_barred(" │ a long cell indeed │ another long cell │", 20) is .None
+    } }
+}
+
+test "automatic_compaction_says_how_it_ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done = ended(r#"{"type":"compaction_end","reason":"threshold","aborted":false,"result":{"tokensBefore":21000,"estimatedTokensAfter":9000}}"#)
+        assert done.contains("Compacted 21000 tokens to approximately 9000")
+        let stopped = ended(r#"{"type":"compaction_end","reason":"threshold","aborted":true}"#)
+        assert stopped.contains("Compaction cancelled.")
+        let failed = ended(r#"{"type":"compaction_end","reason":"threshold","aborted":false,"errorMessage":"Auto-compaction failed: no"}"#)
+        assert failed.contains("Auto-compaction failed: no")
+    } }
+}
+
+test "a_result_never_lands_under_another_call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let modes: Vec<bool> = [false, true]
+        for fullscreen in modes {
+            let live = live_default()
+            let out = typo.rt.Writer.memory()
+            let events: Vec<typo.json.Value> = [
+                j(r#"{"type":"tool_execution_start","toolCallId":"w","toolName":"write","args":{"path":"a.txt","content":"x"}}"#),
+                j(r#"{"type":"tool_execution_start","toolCallId":"b","toolName":"bash","args":{"command":"ls"}}"#),
+                j(r#"{"type":"tool_execution_end","toolCallId":"w","toolName":"write","result":{"content":[{"type":"text","text":"Successfully wrote to a.txt"}]},"isError":false}"#),
+            ]
+            for event in events {
+                assert (try live.render(event, fullscreen, false, display_default(), mut out)) is .Ok(_)
+            }
+            let shown = typo.interactive.strip_ansi_and_controls(out.text(), true)
+            let found = typo.text.find(shown, "Successfully wrote")
+            assert found is .Some(_)
+            let result = found ?? 0
+            let header = last_index(shown[0..result].clone(), "●")
+            assert shown[header..result].contains("a.txt · result")
+            // The preview belongs to the call, not to its result.
+            assert count(shown, "     x") == 1
+        }
+    } }
+}
+
+test "text_held_by_the_repaint_limit_appears_without_another_delta" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let live = live_default()
+        let output = typo.rt.Writer.memory()
+        let deltas: Vec<str> = ["first", " second"]
+        for delta in deltas {
+            let update = typo.json.object()
+            update.put("type", "text_delta")
+            update.put("contentIndex", 0u64)
+            update.put("delta", delta.clone())
+            let event = typo.json.object()
+            event.put("type", "message_update")
+            event.put("assistantMessageEvent", update)
+            assert (try live.render(event, false, false, display_default(), mut output)) is .Ok(_)
+        }
+        typo.rt.sleep(typo.rt.Duration { ns: 40000000 })
+        assert (try live.flush_held(mut output)) is .Ok(_)
+        assert output.text().contains("second")
+    } }
+}
+
+test "streamed_rows_always_keep_their_margin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let text = "End-to-end works: server boots, persists to JSON, balances/settlements are correct (Bob owes Ana $$15.00), static files serve, traversal blocked, no leftover temp files. Let me clean up the smoke-test data dir and now run the reviewer subagent as requested."
+        let markdown = typo.interactive.markdown.Markdown.with_styles(true)
+        let widths: Vec<u64> = [60, 80, 100, 119, 120, 121]
+        for width in widths {
+            for end in 1..=text.len() {
+                let rows = markdown.render(text[0..end].clone(), width, "assistant", end < text.len())
+                for row in typo.text.lines(typo.interactive.strip_ansi_and_controls(rows, true)) {
+                    assert row.starts_with(" ")
+                }
+            }
+        }
+    } }
+}
+
+test "a_closing_delimiter_repaints_only_the_changed_streamed_row" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let modes: Vec<bool> = [true, false]
+        for fullscreen in modes {
+            let live = live_default()
+            let display = display_default()
+            let output = typo.rt.Writer.memory()
+            let text = "first row\n\n**bold**"
+            let deltas: Vec<str> = ["first row\n\n**bo", "ld**"]
+            for delta in deltas {
+                let update = typo.json.object()
+                update.put("type", "text_delta")
+                update.put("contentIndex", 0u64)
+                update.put("delta", delta.clone())
+                let event = typo.json.object()
+                event.put("type", "message_update")
+                event.put("assistantMessageEvent", update)
+                assert (try live.render(event, fullscreen, false, display, mut output)) is .Ok(_)
+            }
+            let part = typo.json.object()
+            part.put("type", "text")
+            part.put("text", text.clone())
+            let content: Vec<typo.json.Value> = [part]
+            let message = typo.json.object()
+            message.put("role", "assistant")
+            message.put("content", typo.json.array(content))
+            let event = typo.json.object()
+            event.put("type", "message_end")
+            event.put("message", message)
+            assert (try live.render(event, fullscreen, false, display, mut output)) is .Ok(_)
+            let final_row = live.markdown.render("**bold**", typo.interactive.terminal_width(), "assistant", false)
+            assert output.text() == " first row\n\n **bo\r\u{1b}[J$final_row\n"
+        }
+    } }
+}
+
+test "a_failed_retry_prints_the_provider_error_without_control_characters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let markdown = typo.interactive.markdown.Markdown.with_styles(false)
+        // Raw text, and an escape that only appears once the JSON body is decoded.
+        let errors: Vec<str> = [
+            "boom \u{1b}]0;pwned\u{7}\u{9b}2J",
+            r#"503: {"error":{"message":"boom \u001b]0;pwned\u0007\u009b2J"}}"#,
+        ]
+        for error in errors {
+            let live = live_default()
+            live.markdown = markdown.clone()
+            let output = typo.rt.Writer.memory()
+            let event = typo.json.object()
+            event.put("type", "auto_retry_end")
+            event.put("success", false)
+            event.put("attempt", 3u64)
+            event.put("finalError", error.clone())
+            assert (try live.render(event, true, false, display_default(), mut output)) is .Ok(_)
+            let output = output.text()
+            assert output.contains("boom")
+            for c in output.chars() { assert !is_control(c) || c == '\n' }
+        }
+    } }
+}
+
+test "thinking_runs_match_in_replay_streams_and_buffered_responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let content: Vec<(str, str)> = [
+            ("thinking", "first thought"),
+            ("thinking", "second thought"),
+            ("text", "answer"),
+            ("thinking", "third thought"),
+        ]
+        let blocks: Vec<typo.json.Value> = []
+        for (kind, value) in content {
+            let block = typo.json.object()
+            block.put("type", kind.clone())
+            block.put(kind, value.clone())
+            blocks.push(block)
+        }
+        let message = typo.json.object()
+        message.put("role", "assistant")
+        message.put("content", typo.json.array(blocks))
+        let display = display_default()
+        display.hidden_label = .Some("Working notes")
+        let sgr = typo.rx.cached_lite(r"\x1b\[[0-9;]*m")
+        let modes: Vec<bool> = [false, true]
+        for styled in modes {
+            let markdown = typo.interactive.markdown.Markdown.with_styles(styled)
+            let cases: Vec<(bool, str)> = [
+                (true, " Working notes\n\n answer\n Working notes"),
+                (false, " │ Thinking\n │ first thought\n\n │ second thought\n\n answer\n │ Thinking\n │ third thought"),
+            ]
+            for (hidden, expected) in cases {
+                let replayed = saved(message, hidden, display, typo.json.Value.Null, markdown, Images.default(), false, .None)
+                assert replayed is .Some(_)
+                let replay = if replayed is .Some((_, text)) { text.clone() } else { "" }
+                assert typo.rx.replace_all(sgr, replay, "") == expected
+                assert sgr.is_match(replay) == (styled && !hidden)
+                let counts: Vec<u64> = [0, 1, content.len()]
+                for streamed in counts {
+                    let live = live_default()
+                    live.markdown = markdown.clone()
+                    let output = typo.rt.Writer.memory()
+                    for index in 0..streamed {
+                        let (kind, delta) = content[index].clone()
+                        let update = typo.json.object()
+                        update.put("type", "${kind}_delta")
+                        update.put("contentIndex", index)
+                        update.put("delta", delta)
+                        let event = typo.json.object()
+                        event.put("type", "message_update")
+                        event.put("assistantMessageEvent", update)
+                        assert (try live.render(event, true, hidden, display, mut output)) is .Ok(_)
+                    }
+                    let event = typo.json.object()
+                    event.put("type", "message_end")
+                    event.put("message", message.clone())
+                    assert (try live.render(event, true, hidden, display, mut output)) is .Ok(_)
+                    assert output.text() == "$replay\n"
+                }
+            }
+        }
+    } }
+}
+
+test "streamed_markdown_normalizes_tabs_and_thai_lao_am" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let stream = stream_text()
+        stream.source = "OUT\tA ຳ"
+        let output = typo.rt.Writer.memory()
+        assert (try stream.paint(typo.interactive.markdown.Markdown.default(), mut output, false)) is .Ok(_)
+        let output = output.text()
+        assert output.contains("OUT   A ໍາ")
+    } }
+}
+
+test "streamed_pieces_end_as_the_final_render" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let text = "End-to-end works: server boots, persists to `JSON`, balances/settlements are correct (Bob owes Ana $$15.00), static files serve, **traversal blocked**, no leftover temp files. Let me clean up the smoke-test data dir and now run the reviewer subagent as requested."
+        VIEWPORT_ACTIVE.store(true)
+        let seed: u64 = 7
+        for round in 0..200 {
+            let markdown = typo.interactive.markdown.Markdown.with_styles(true)
+            let stream = stream_text()
+            let pending: Vec<u8> = []
+            let rows: Vec<str> = ["", "", ""]
+            let at: u64 = 0
+            while at < text.len() {
+                let next = std.num.min(at + 1 + random(mut seed, 40), text.len())
+                stream.source.push(text[at..next])
+                at = next
+                paint_into(mut stream, markdown, mut pending, true)
+                if random(mut seed, 3) == 0 { drain(mut pending, mut rows, false) }
+            }
+            paint_into(mut stream, markdown, mut pending, false)
+            pending.push('\n')
+            drain(mut pending, mut rows, true)
+            let width = typo.interactive.terminal_width()
+            let expected = typo.text.lines(markdown.render(text, width, "assistant", false))
+            assert rows.slice(3, rows.len()) == expected
+        }
+        VIEWPORT_ACTIVE.store(false)
+    } }
+}
+
+test "viewport_rewrite_is_not_capped_at_the_terminal_height" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (_, height) = typo.interactive.terminal_dimensions()
+        let rows = height + 20
+        let up = "\u{1b}[${rows}A"
+        assert repaint(true, rows).contains(up)
+        assert !repaint(false, rows).contains(up)
+    } }
+}
+
+test "preserves_complete_terminal_sequences_and_strips_other_controls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert renderer_text("\u{1b}[31mred\u{1b}[0m\u{7}") == "\u{1b}[31mred\u{1b}[0m"
+        let osc = "\u{1b}]8;;https://example.test/a\tb\u{7}LINK\u{1b}]8;;\u{7}"
+        assert renderer_text(osc) == osc
+        let apc = "\u{1b}_payload\tdata\u{1b}\\APC"
+        assert renderer_text(apc) == apc
+        assert renderer_text("a\u{1b}]52;c;QQ==\u{7}b\u{1b}]0;title\u{7}c\u{1b}[2Jd\u{1b}[1;1He") == "abcde"
+        // An incomplete ESC introducer is dropped like any other control.
+        assert renderer_text("a\u{1b}_rest") == "a_rest"
+    } }
+}
+
+test "a_sequence_hidden_inside_another_is_not_passed_on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let hiddens: Vec<str> = ["\u{1b}]0;pwned\u{7}", "\u{1b}]52;c;QQ==\u{7}", "\u{1b}[2J"]
+        for hidden in hiddens {
+            let texts: Vec<str> = ["\u{1b}[${hidden}m", "\u{1b}]8;;$hidden\u{1b}\\"]
+            for text in texts {
+                let shown = renderer_text(text)
+                assert !shown.contains(hidden)
+            }
+        }
+    } }
+}
+
+test "a_failed_subagent_card_shows_no_escapes_from_the_provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let details = j(r##"{"status":"failed","error":"500: {\"error\":{\"message\":\"boom \\u001b]0;PWNED\\u0007\\u001b[2J end\"}}"}"##)
+        let modes: Vec<bool> = [false, true]
+        for expanded in modes {
+            let card = render_subagent_card(details, expanded, r#"{"x":1}"#, true, 100)
+            assert !card.contains("\u{1b}]0;") && !card.contains("\u{1b}[2J")
+        }
+    } }
+}
+
+test "denied_and_grouped_cards_show_no_text_meant_for_the_model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let denied = typo.interactive.strip_ansi_and_controls(render_subagent_card(typo.json.Value.Null, true,
+            "The user denied this `subagent` call, so it did not run. Do not retry it.", false, 100), true)
+        assert denied.contains("You denied this, so it did not run.")
+        assert !denied.contains("Do not retry") && !denied.contains("0.0s")
+        let group = j(r#"{"handle":"Parallel tasks","role":"1/2 completed","elapsedMs":12024,"runs":[
+            {"agent":"worker","name":"sa-1","subagentId":"sa-1","status":"completed","elapsedMs":6274,"modelId":"m/x","preview":"alpha\nmore"},
+            {"agent":"worker","name":"sa-2","subagentId":"sa-2","status":"failed","elapsedMs":0,"error":"boom"}
+        ]}"#)
+        let card = typo.interactive.strip_ansi_and_controls(render_subagent_card(group, false, "Parallel tasks - sa-1 (worker", false, 100), true)
+        assert card.contains("✓ Agent 1 · 0:06 · alpha") && card.contains("✗ Agent 2 · boom")
+        assert !card.contains("sa-1") && !card.contains("m/x") && !card.contains(" ms")
+    } }
+}
+
+test "subagent_card_has_exact_box_geometry_and_persists_in_saved_replay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let details = j(r#"{"kind":"subagent","handle":"alpha","role":"Code Auditor","depth":1,"elapsedMs":2400,"status":"completed","task":"Audit \u001b[31mred\u001b[0m output","messagesCount":1,"usage":{"totalTokens":1500},"toolCalls":[{"name":"read","summary":"src/main.rs","status":"ok"}]}"#)
+        let result_text = "[Subagent alpha (Code Auditor, depth 1/3, completed · 2.4s · 1500 tokens)]\n\u{1b}[31mMALICIOUS\u{1b}[0m \u{9b}31mC1\u{9b}0m clean line"
+        let modes: Vec<bool> = [false, true]
+        let widths: Vec<u64> = [40, 56, 80, 120]
+        for expanded in modes {
+            for w in widths {
+                let card = render_subagent_card(details, false, result_text, expanded, w)
+                let expected_w = 1 + std.num.max(std.u64.saturating_sub(w, 2), 36)
+                assert !card.contains("[31m")
+                assert !card.contains("31m")
+                if !expanded {
+                    assert card.contains("MALICIOUS C1")
+                    assert !card.contains("[Subagent ")
+                }
+                for line in typo.text.lines(card) {
+                    assert line.starts_with(" ")
+                    assert typo.width.visible_width(line) == expected_w
+                }
+            }
+        }
+
+        // Saved transcript replay renders the rounded Kimi card, not raw JSON.
+        let part = typo.json.object()
+        part.put("type", "text")
+        part.put("text", result_text.clone())
+        let content: Vec<typo.json.Value> = [part]
+        let message = j(r#"{"role":"toolResult","toolName":"subagent","toolCallId":"tc-1","isError":false}"#)
+        message.put("content", typo.json.array(content))
+        message.put("details", details.clone())
+        let replay = saved(message, false, display_default(), typo.json.Value.Null,
+            typo.interactive.markdown.Markdown.default(), Images.default(), true, .None)
+        assert replay is .Some(_)
+        if replay is .Some((_, replayed)) {
+            assert replayed.contains("╭") && replayed.contains("╰")
+            assert replayed.contains("alpha")
+            // The panel's words: its name for the agent, its clock and its command.
+            assert replayed.contains("alpha · 0:02") && replayed.contains("/panel")
+            assert !replayed.contains("[31m")
+        }
+    } }
+}
+
+test "wait_subagent_and_bus_tools_render_clean_kimi_output_instead_of_raw_json" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let call = render_bus_tool_call("wait_subagent", j(r#"{"timeout_secs":120}"#), 100) ?? ""
+        assert call.contains("Wait")
+        assert !call.contains("timeout_secs")
+
+        let details = j(r#"{"subagents":[
+            {"kind":"subagent","subagentId":"sa-1","handle":"snake-game","role":"Snake Game Builder","depth":1,"status":"completed","elapsedMs":86736,"usage":{"totalTokens":23818},"toolCalls":[{"name":"write","summary":"/Users/dennison/develop/pi-port/snake.html","status":"ok"}],"output":"Created `/Users/dennison/develop/pi-port/snake.html`. Polished responsive Snake."},
+            {"kind":"subagent","subagentId":"sa-2","handle":"memory-game","role":"Memory Game Builder","depth":1,"status":"completed","elapsedMs":72973,"usage":{"totalTokens":82351},"toolCalls":[{"name":"write","summary":"/Users/dennison/develop/pi-port/memory.html","status":"ok"}],"output":"Created `/Users/dennison/develop/pi-port/memory.html`. Accessible memory game."}
+        ]}"#)
+        let rendered = render_bus_tool_result("wait_subagent", details, false, "", false, 100) ?? ""
+        assert rendered.contains("2 finished")
+        assert rendered.contains("1 · snake-game · 1:26")
+        assert rendered.contains("2 · memory-game · 1:12")
+        assert rendered.contains("write snake.html")
+        assert rendered.contains("╭") && rendered.contains("╰")
+        assert !rendered.contains("{\"subagents\"")
+
+        let msg_call = render_bus_tool_call("send_message", j(r#"{"to":"researcher-1","message":"Share findings"}"#), 100) ?? ""
+        assert msg_call.contains("Message → researcher-1")
+        assert !msg_call.contains("{\"to\"")
+
+        let msg_res = render_bus_tool_result("send_message", j(r#"{"delivered":true,"to":"researcher-1"}"#), false, "", false, 100) ?? ""
+        assert msg_res.contains("Delivered to researcher-1")
+
+        // User prompts carry distinct chevron + theme userMessageBg band, unlike assistant text.
+        let md = typo.interactive.markdown.Markdown.with_styles(true)
+        let user_out = md.render("hello world", 80, "user", false)
+        let asst_out = md.render("hello world", 80, "assistant", false)
+        assert user_out.contains("❯")
+        assert !asst_out.contains("❯")
+    } }
+}
+
+test "tool_results_handle_empty_grep_bash_exit_code_expanded_indent_and_image_read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // P1-5: grep with "No matches found" shows ○ no matches, not "✓ 1 item".
+        let grep_empty = render_bus_tool_result("grep", typo.json.Value.Null, false, "No matches found", false, 80) ?? ""
+        assert grep_empty.contains("○") && grep_empty.contains("no matches")
+        assert !grep_empty.contains("1 item")
+
+        // P1-5: bash error pulls exit code onto line 1 even with many output lines.
+        let bash_err = render_bus_tool_result("bash", typo.json.Value.Null, true,
+            "line 1\nline 2\nline 3\nline 4\nline 5\n\nCommand exited with code 3", false, 80) ?? ""
+        let first_row = first_line(bash_err)
+        assert first_row.contains("✗") && first_row.contains("exit 3")
+
+        // P0-7: expanded read/bash keep 3-space header + 5-space body indentation.
+        let read_exp = render_bus_tool_result("read", typo.json.Value.Null, false, "alpha\nbeta", true, 80) ?? ""
+        let exp_lines = typo.text.lines(read_exp)
+        assert exp_lines[0].starts_with("   ")
+        assert exp_lines[1].starts_with("     ")
+        assert exp_lines[2].starts_with("     ")
+
+        // P0-6: image read formats cleanly at col 3 instead of col-0 raw fallback.
+        let img_res = j(r#"{"content":[{"type":"text","text":"Read image file [image/png]"},{"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}"#)
+        let rendered_img = render_image_read_result(img_res, .Some("tc-img-1"), false, .Some("pixel.png"), Images.default(), true, 80)
+        assert rendered_img.starts_with("   ")
+        assert rendered_img.contains("pixel.png · image/png · 1×1")
+        assert !rendered_img.contains("[Image:")
+    } }
+}
+
+test "response_stats_line_formats_tps_duration_and_finish_time_only_for_final_replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let md = typo.interactive.markdown.Markdown.with_styles(false)
+        let msg = j(r#"{"role":"assistant","stopReason":"stop","durationMs":2500,"finishedAt":1795986000000,"usage":{"output":125}}"#)
+        let rendered = response_stats_line_for_width(msg, md, 80) ?? ""
+        assert rendered.contains("✓ 2.5s")
+        assert rendered.contains("50.0 tok/s")
+        assert rendered.contains("2.5s")
+        assert rendered.contains("2026-11-29")
+
+        // Truncated `length` replies never display a `✓` completion check.
+        let trunc = msg.clone()
+        trunc.put("stopReason", "length")
+        let trunc_line = response_stats_line_for_width(trunc, md, 80)
+        assert trunc_line is .Some(_)
+        let trunc_rendered = trunc_line ?? ""
+        assert !trunc_rendered.contains("✓")
+        assert trunc_rendered.contains("2.5s")
+
+        // Intent-first bash description keeps both description and `$$ command` on line 1
+        // so collapsed rows and one-line headers always show what executed.
+        let bash_hdr = render_bus_tool_call("bash", j(r#"{"command":"pytest -q","description":"Run unit tests"}"#), 80) ?? ""
+        let plain_hdr = typo.interactive.strip_ansi_and_controls(bash_hdr, false)
+        assert typo.text.lines(plain_hdr).len() == 1
+        assert plain_hdr.contains("● Bash Run unit tests · $$ pytest -q")
+
+        // Ultra-narrow splits (< 30 cols) omit the stats line so it never wraps over reply text.
+        assert response_stats_line_for_width(msg, md, 13) is .None
+
+        // Intermediate toolUse turn and legacy messages without timing stay silent.
+        let tool_turn = j(r#"{"role":"assistant","stopReason":"toolUse","durationMs":500,"finishedAt":1795986000000,"usage":{"output":20}}"#)
+        assert response_stats_line(tool_turn, md) is .None
+
+        let legacy = j(r#"{"role":"assistant","stopReason":"stop","timestamp":1795986000000,"usage":{"output":20}}"#)
+        assert response_stats_line(legacy, md) is .None
+
+        // Extreme numeric edge cases and widths must never panic or overflow.
+        let extremes: Vec<(u64, u64, u64)> = [
+            (0, 0, 0),
+            (0, 500, 1795986000000),
+            (1, 18446744073709551615, 18446744073709551615),
+            (18446744073709551615, 100, 18446744073709551615),
+        ]
+        for (dur, out_tok, ts) in extremes {
+            let usage = typo.json.object()
+            usage.put("output", out_tok)
+            let extreme = typo.json.object()
+            extreme.put("role", "assistant")
+            extreme.put("stopReason", "stop")
+            extreme.put("durationMs", dur)
+            extreme.put("finishedAt", ts)
+            extreme.put("usage", usage)
+            assert response_stats_line_for_width(extreme, md, 0) is .None
+            assert response_stats_line_for_width(extreme, md, 29) is .None
+            let line = response_stats_line_for_width(extreme, md, 80) ?? ""
+            assert !line.is_empty()
+        }
+    } }
+}
+
+test "a_failed_reply_in_a_list_is_a_sentence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let raw = r#"401 {"type":"error","error":{"type":"authentication_error"}}"#
+        assert error_summary(raw, "anthropic") == "Anthropic refused your key. Change it in /provider."
+        assert error_summary("curl: (7) Failed to connect", "groq") == "Could not reach Groq."
+        assert error_summary("boom", "") == "Error: boom"
+    } }
+}
+
+test "a_model_without_tools_is_named_and_points_to_model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let raw = "404: {\"message\":\"No endpoints found that support tool use. Try disabling \\\"read\\\".\",\"code\":404}"
+        let message = typo.json.object()
+        message.put("provider", "openrouter")
+        message.put("model", "perplexity/sonar")
+        message.put("errorMessage", raw)
+        assert plain_saved_error(message, .None) == .Some("perplexity/sonar cannot use tools, which Typo needs. Choose another model with /model.")
+        assert no_tools("400: registry.ollama.ai/library/x does not support tools", "x") is .Some(_)
+        assert no_tools("404: model not found", "x") is .None
+    } }
+}
+
+test "humanize_error_detail_strips_raw_json_and_keeps_status_and_hints" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let freepi_403 = r#"403: {"message":"This model needs premium credits. Get premium credits with /buy-credits.","code":"model_requires_credits","type":"free_pi_error"}"#
+        assert humanize_error_detail(freepi_403) == "403: This model needs premium credits. Get premium credits with /buy-credits."
+
+        let nested_503 = r#"503: {"error":{"message":"Service temporarily unavailable","code":503}}"#
+        assert humanize_error_detail(nested_503) == "503: Service temporarily unavailable"
+
+        let with_hint = "401: {\"message\":\"invalid or expired token\",\"type\":\"free_pi_error\"}\nRun /login to reconnect to FreePi."
+        assert humanize_error_detail(with_hint) == "401: invalid or expired token\nRun /login to reconnect to FreePi."
+
+        let bare_json = r#"{"error":{"message":"Invalid API key"}}"#
+        assert humanize_error_detail(bare_json) == "Invalid API key"
+
+        let plain = "Connection timed out"
+        assert humanize_error_detail(plain) == "Connection timed out"
+    } }
+}
+
+test "a_saved_failure_names_the_provider_that_was_asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let message = j(r#"{"provider":"groq","errorMessage":"curl: (7) Failed to connect"}"#)
+        assert plain_saved_error(message, .None) == .Some("Could not reach Groq. Check its address in /provider.")
+        assert plain_saved_error(message, .Some(("Groq", "http://127.0.0.1:9999/v1"))) == .Some("Could not reach Groq (127.0.0.1:9999). Start it, or change its address in /provider.")
+    } }
+}
+
+test "a_credential_failure_is_not_called_a_network_failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let raws: Vec<str> = [
+            "Could not resolve AWS credentials. Configure an AWS profile or access keys, or install AWS CLI v2 for the credential provider chain.",
+            "Could not resolve Vertex credentials with gcloud: Provider credential command failed",
+            "Provider credential command timed out",
+        ]
+        for raw in raws {
+            assert plain_error(raw, .Some(("Amazon Bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com"))) == .None
+        }
+    } }
+}
+
+test "a_failed_request_says_what_happened_and_what_to_do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let local: (str, str) = ("Acme", "http://127.0.0.1:9999/v1")
+        let groq: (str, str) = ("Groq", "https://api.groq.com/openai/v1")
+        assert plain_error("curl: (7) Failed to connect to 127.0.0.1 port 9999", .Some(local.clone())) == .Some("Could not reach Acme (127.0.0.1:9999). Start it, or change its address in /provider.")
+        assert plain_error("curl: (6) Could not resolve host: api.groq.com", .Some(groq.clone())) == .Some("Could not reach Groq (api.groq.com). Check your connection, or change its address in /provider.")
+        assert plain_error("401: {\"error\":\"bad key\"}", .Some(groq.clone())) == .Some("Groq refused your key. Change it in /provider.")
+        assert plain_error("401: {}\nThe API key looks like a variable name. Did you mean $$GROQ_API_KEY?", .Some(groq.clone())) == .Some("Groq refused your key. Change it in /provider. The API key looks like a variable name. Did you mean $$GROQ_API_KEY?")
+        assert plain_error("404: model `x` does not exist", .Some(groq.clone())) == .Some("This model is not available from Groq. Choose another with /model.")
+        assert plain_error("Stream ended without finish_reason", .Some(local.clone())) == .Some("Acme stopped before finishing its reply. Try again, or choose another model with /model.")
+        assert retry_reason("Stream ended without finish_reason", .Some(local.clone())) == "Acme sent an incomplete reply"
+        assert plain_error("500: boom", .Some(groq.clone())) == .None
+        let refused = j(r#"{"role":"assistant","provider":"openai","stopReason":"error","errorMessage":"curl: (7) refused"}"#)
+        assert (message_status(refused, .Some(local.clone())) ?? "").replace("\n", " ") == "Could not reach OpenAI. Check its address in /provider. Press ↑ to send your message again."
+        assert how_to_resend("Could not reach FreePi (freepi.ai). Check your connection, then try again.") == "Could not reach FreePi (freepi.ai). Check your connection, then press ↑ to send your message again."
+        assert retried(refused, .Some(refused.clone()))
+        assert !retried(refused, .Some(j(r#"{"role":"user"}"#)))
+        assert !retried(refused, .None)
+        assert plain_error("401: expired", .None) == .None
+        assert retry_reason("curl: (7) refused", .Some(local.clone())) == "Could not reach Acme"
+    } }
+}
+
+test "a_saved_message_reports_the_blocks_that_border_its_neighbours" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let message = j(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"  "},{"type":"toolCall","id":"1","name":"bash"}]}"#)
+        assert saved_blocks(message, false) == .Some((Block.Thinking, Block.Tool))
+        assert saved_blocks(message, true) == .Some((Block.Tool, Block.Tool))
+        assert saved_blocks(j(r#"{"role":"assistant","content":[]}"#), false) == .None
+        assert saved_blocks(j(r#"{"role":"toolResult"}"#), false) == .Some((Block.Tool, Block.Tool))
+    } }
+}
+
+test "a_background_command_says_that_more_lines_run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let header = generic_header(typo.json.Value.Str("background_shell"), j(r#"{"action":"start","command":"echo ok\nrm -rf x"}"#))
+        assert header.contains("echo ok … +1 line")
+        let header = generic_header(typo.json.Value.Str("background_shell"), j(r#"{"action":"start","command":"echo \u202eko"}"#))
+        assert !header.contains("\u{202e}")
+    } }
+}
