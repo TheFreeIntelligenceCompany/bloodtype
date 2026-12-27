@@ -1,3 +1,4 @@
+/// Exact resource overrides accepted by Pi's package and top-level settings.
 namespace typo.package_config.settings
 
 @derive(Copy, Eq) pub enum State {
@@ -6,11 +7,162 @@ namespace typo.package_config.settings
     Unload
 }
 
-pub fn State.next(move this: typo.package_config.settings.State, inherited: bool) -> typo.package_config.settings.State { typo.todo() }
+pub fn State.next(move this: typo.package_config.settings.State, inherited: bool) -> typo.package_config.settings.State {
+    match this {
+        .Inherit => if inherited { State.Unload } else { State.Load }
+        .Load => if inherited { State.Inherit } else { State.Unload }
+        .Unload => if inherited { State.Load } else { State.Inherit }
+    }
+}
 
-pub fn relative(base: str, path: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn relative(base: str, path: str) -> str needs { typo.Sys } {
+    typo.packages.source.relative(base, path)
+}
 
-pub fn state(settings: typo.json.Value, item: typo.package_config.Item, base: str) -> typo.package_config.settings.State needs { typo.Sys } { typo.todo() }
+priv fn source(v: typo.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    v.at("source").as_str()
+}
 
-pub fn update(mut settings: typo.json.Value, item: typo.package_config.Item, base: str, project: bool, move state: typo.package_config.settings.State, inherited: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// What a local package's source names: the file itself, or the folder.
+priv fn root(item: typo.package_config.Item) -> str {
+    if item.file_package { item.path.clone() } else { item.base.clone() }
+}
 
+priv fn names_root(base: str, written: str, wanted: str) -> bool needs { typo.Sys } {
+    let .Some(normal) = (try typo.path_input.normalize(written)).ok() else { return false }
+    let .Some(p) = (try typo.path_input.resolve(base, normal)).ok() else { return false }
+    if typo.package_resources.compare_paths(p, wanted) == Ordering.Equal { return true }
+    let .Some(a) = (try typo.rt.canonicalize(p)).ok() else { return false }
+    let .Some(b) = (try typo.rt.canonicalize(wanted)).ok() else { return false }
+    a == b
+}
+
+priv fn pkg_index(settings: typo.json.Value, item: typo.package_config.Item, base: str) -> Option<u64> needs { typo.Sys } {
+    let entries = settings.at("packages").members()
+    for i in 0..entries.len() {
+        if source(entries[i]) is .Some(s) {
+            if s == item.source || (item.local_package && names_root(base, s, root(item))) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn signed(entry: str) -> bool {
+    entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-")
+}
+
+priv fn target(entry: str) -> str {
+    if signed(entry) { entry[1..entry.len()].clone() } else { entry.clone() }
+}
+
+priv fn patterns(item: typo.package_config.Item, base: str) -> Vec<str> needs { typo.Sys } {
+    let pattern = item.pattern()
+    if item.package {
+        [move pattern]
+    } else {
+        [move pattern, item.path.clone(), relative(base, item.path)]
+    }
+}
+
+/// What the last entry of `field` that names one of `paths` says.
+priv fn decided(field: typo.json.Value, paths: Vec<str>) -> State {
+    let found = State.Inherit
+    for value in field.members() {
+        let .Some(s) = value.as_str() else { continue }
+        if !paths.contains(target(s)) { continue }
+        found = if s.starts_with("!") || s.starts_with("-") { State.Unload } else { State.Load }
+    }
+    found
+}
+
+pub fn state(settings: typo.json.Value, item: typo.package_config.Item, base: str) -> typo.package_config.settings.State needs { typo.Sys } {
+    let field = typo.json.Value.Null
+    if item.package {
+        let .Some(index) = pkg_index(settings, item, base) else { return State.Inherit }
+        let package = settings.at("packages").idx(index).value()
+        field = package.at(item.kind).value()
+        if field.is_array() && field.is_empty() && package.at("autoload").as_bool() != Option.Some(false) {
+            return State.Unload
+        }
+    } else {
+        field = settings.at(item.kind).value()
+    }
+    decided(field, patterns(item, base))
+}
+
+/// Rewrites the list of one kind inside a package entry or the settings themselves.
+priv fn set_entries(mut object: typo.json.Value, item: typo.package_config.Item, paths: Vec<str>, path: str, project: bool, state: State, inherited: bool) {
+    let entries: Vec<typo.json.Value> = []
+    let listed = false
+    for v in object.at(item.kind).members() {
+        let keep = match v.as_str() {
+            .Some(s) => if !paths.contains(target(s)) {
+                true
+            } else if !project || item.package {
+                false
+            } else {
+                !(signed(s) || (state == State.Inherit && inherited && s == path))
+            }
+            .None => true
+        }
+        if keep {
+            if v.is(path) { listed = true }
+            entries.push(v.to_owned())
+        }
+    }
+    if state != State.Inherit {
+        if project && !item.package && inherited && item.source != "builtin" && !listed {
+            entries.push(typo.json.Value.Str(path.clone()))
+        }
+        let sign = if state == State.Load { "+" } else { "-" }
+        entries.push(typo.json.Value.Str("$sign$path"))
+    }
+    if entries.is_empty() && item.package {
+        let _ = object.remove(item.kind)
+    } else {
+        object.put(item.kind, typo.json.Value.Array(move entries))
+    }
+}
+
+pub fn update(mut settings: typo.json.Value, item: typo.package_config.Item, base: str, project: bool, move state: typo.package_config.settings.State, inherited: bool) needs { typo.Sys } fails { typo.Error } {
+    let paths = patterns(item, base)
+    let path: str = if project && inherited && !item.package { item.path.clone() } else { item.pattern() }
+    if !item.package {
+        set_entries(mut settings, item, paths, path, project, state, inherited)
+        return
+    }
+    if !settings.at("packages").is_array() {
+        settings.put("packages", typo.json.Value.Array([]))
+    }
+    let index: u64 = 0
+    if pkg_index(settings, item, base) is .Some(found) {
+        index = found
+    } else if project && state != State.Inherit {
+        let origin: str = if item.local_package { relative(base, root(item)) } else { item.source.clone() }
+        let entry = typo.json.object()
+        entry.put("source", origin.clone())
+        entry.put("autoload", false)
+        settings.edit("packages") { mut list => let _ = list.push(entry.clone()) }
+        index = settings.at("packages").len() - 1
+    } else {
+        return
+    }
+    let object = settings.at("packages").idx(index).value()
+    if object.as_str() is .Some(s) {
+        let wrapped = typo.json.object()
+        wrapped.put("source", s.clone())
+        object = move wrapped
+    }
+    set_entries(mut object, item, paths, path, project, state, inherited)
+    let filtered = false
+    for k in typo.package_resources.KINDS { if object.has_key(k) { filtered = true } }
+    if !filtered && object.at("autoload").as_bool() == Option.Some(false) {
+        settings.edit("packages") { mut list => let _ = list.array_remove(index) }
+    } else {
+        if !filtered { object = object.at("source").value() }
+        settings.edit("packages") { mut list =>
+            list.edit_at(index) { mut entry => entry = object.clone() }
+        }
+    }
+}

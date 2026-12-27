@@ -1,16 +1,114 @@
+/// What an Ollama server really loaded. Ollama cuts a prompt that does not fit its
+/// context without saying so, and the model then answers without Typo's instructions.
+/// `GET /api/ps` lists the loaded models with their `context_length`.
 namespace typo.ollama
 
 /// Below this the instructions, tools and a first exchange do not fit.
 pub const ENOUGH: u64 = 16_000
 
+/// Servers that answered and are not Ollama: not asked again.
 pub const OTHERS: typo.world.CellOptionSetStr = typo.world.OLLAMA_OTHERS
+
+/// `Ipv4Addr::from_str`: four numbers without leading zeros.
+priv fn ipv4(host: str) -> Option<(u64, u64)> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let octets: Vec<u64> = []
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return .None }
+        let n: u64 = 0
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < '0' || c > '9' { return .None }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if n > 255 { return .None }
+        octets.push(n)
+    }
+    .Some((octets[0], octets[1]))
+}
+
+/// Where to ask, for a server on this computer or network. Others are never asked.
+priv fn ps_url(provider: str, base: str) -> Option<str> {
+    let .Some(url) = (try std.url.parse(base)).ok() else { return .None }
+    if url.host.is_empty() { return .None }
+    let start: u64 = 0
+    let end = url.host.len()
+    while start < end && (url.host.byte(start) == '[' || url.host.byte(start) == ']') { start += 1 }
+    while end > start && (url.host.byte(end - 1) == '[' || url.host.byte(end - 1) == ']') { end -= 1 }
+    let host = url.host[start..end].clone()
+    // Tailscale and other carrier-grade NAT addresses.
+    let carrier = if ipv4(host) is .Some(ip) { ip.0 == 100 && (ip.1 & 0xc0) == 64 } else { false }
+    let near = provider == "ollama"
+        || (!host.contains(".") && !host.contains(":"))
+        || typo.interactive.provider_setup.endpoint.is_local_host(host)
+        || carrier
+    if !near { return .None }
+    let root = base.clone()
+    while root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+    .Some("${typo.text.strip_suffix(root, "/v1") ?? root}/api/ps")
+}
+
+priv fn loaded_window(ps: typo.json.Value, model: str) -> Option<u64> {
+    let latest = "$model:latest"
+    for entry in ps.at("models").members() {
+        let named = entry.at("name").is(model) || entry.at("name").is(latest)
+            || entry.at("model").is(model) || entry.at("model").is(latest)
+        if named {
+            let .Some(size) = entry.at("context_length").as_u64() else { return .None }
+            return if size > 0 { .Some(size) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The thread that asks: a failed request is `None`.
+pub fn report(url: str, answer: typo.world.ChanOptionU16Str) needs { typo.Sys } {
+    let cancel = typo.provider.Cancellation.new()
+    let got = (try typo.catalog.account_models.fetch_endpoint(url, [], cancel)).ok()
+    let _ = answer.send(move got)
+}
+
+priv fn not_ollama(url: str) needs { typo.Sys } {
+    OTHERS.with { mut others =>
+        let set: Set<str> = std.mem.replace(mut others, Option.None) ?? Set.new()
+        let _ = set.insert(url.clone())
+        others = .Some(move set)
+    }
+}
 
 /// The context `model` is loaded with, when its server is Ollama and has it loaded.
 /// Nothing is sent but the request for the list, and a failure is only "unknown".
-pub fn context_size(provider: str, base: str, model: str) -> Option<u64> needs { typo.Sys } { typo.todo() }
+pub fn context_size(provider: str, base: str, model: str) -> Option<u64> needs { typo.Sys } {
+    let .Some(url) = ps_url(provider, base) else { return .None }
+    let known = OTHERS.with { mut others => if others is .Some(set) { set.contains(url) } else { false } }
+    if known { return .None }
+    let answer = typo.world.ChanOptionU16Str.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.Ollama(url.clone(), answer))
+    // A server that takes this long to list nothing is not asked again: it must not slow each turn.
+    let .Ok(answered) = answer.recv_timeout(2_000_000_000) else {
+        not_ollama(url)
+        return .None
+    }
+    let .Some((status, body)) = answered else { return .None }
+    let ps = (try typo.json.parse(body)).ok() ?? typo.json.Value.Null
+    if status != 200 || !ps.at("models").is_array() {
+        not_ollama(url)
+        return .None
+    }
+    loaded_window(ps, model)
+}
 
 /// Whether the user wrote a context size for this model in models.json.
-pub fn user_sized(config: typo.json.Value, provider: str, model: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn user_sized(config: typo.json.Value, provider: str, model: str) -> bool needs { typo.Sys } {
+    let entry = config.at("providers").at(provider)
+    if !entry.at("modelOverrides").at(model).at("contextWindow").is_null() { return true }
+    for listed in entry.at("models").members() {
+        if listed.at("id").is(model) && !listed.at("contextWindow").is_null() { return true }
+    }
+    false
+}
 
-pub fn too_small(model: str, size: u64) -> str { typo.todo() }
-
+pub fn too_small(model: str, size: u64) -> str {
+    "Ollama loaded $model with a context of only $size tokens. Typo needs more: Ollama cuts off the start of a request that does not fit, so the model can miss its instructions and make up answers. Quit Ollama, start it with OLLAMA_CONTEXT_LENGTH=64000 ollama serve (or raise Context length in the Ollama app's settings), then ask again."
+}

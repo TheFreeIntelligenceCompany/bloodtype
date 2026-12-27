@@ -1,0 +1,320 @@
+namespace typo.packages.managed_update
+
+priv fn manifest(value: str) -> typo.json.Value {
+    match try typo.json.parse(value) {
+        .Ok(parsed) => parsed.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn temp_root(label: str) -> str needs { typo.Sys } {
+    let base = typo.rt.var("TMPDIR") ?? "/tmp"
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    "$base/typo-$label-${typo.rt.Posix.getpid()}-${seed()}"
+}
+
+priv fn made(dir: str) -> bool needs { typo.Sys } { (try std.sys.Fs.make_dir_all(dir)).is_ok() }
+
+priv fn linked(target: str, link: str) -> bool needs { typo.Sys } { (try std.os.symlink(target, link)).is_ok() }
+
+priv fn wrote(path: str, text: str) -> bool needs { typo.Sys } { (try std.sys.write_text(path, text)).is_ok() }
+
+priv fn removed(path: str) -> bool needs { typo.Sys } { (try std.sys.Fs.remove(path)).is_ok() }
+
+priv fn exists(path: str) -> bool needs { typo.Sys } { typo.package_resources.exists(path) }
+
+priv fn download_error(artifact: Artifact, destination: str) -> str needs { typo.Sys } {
+    match try download_archive(artifact, destination) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn reuse_error(releases: str, version: str) -> str needs { typo.Sys } {
+    match try reusable_release(releases, version) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn latest_error(body: str, host: str) -> str {
+    match try parse_latest(std.bytes.of_str(body), host) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn latest_is(body: str, host: str, version: str, tag: Option<str>) -> bool {
+    match try parse_latest(std.bytes.of_str(body), host) {
+        .Ok(found) => found.version == version && found.tag == tag
+        .Err(_) => false
+    }
+}
+
+priv fn bases_are(api_base: Option<str>, tag: Option<str>, wanted: Vec<str>) -> bool {
+    match try release_bases("1.2.3", api_base.clone(), tag.clone()) {
+        .Ok(found) => found == wanted
+        .Err(_) => false
+    }
+}
+
+/// The value after the last `flag`: curl takes the last value of a repeated option.
+priv fn last_value(args: Vec<str>, flag: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() { found = .Some(args[i + 1].clone()) }
+    }
+    found
+}
+
+test "a_download_that_differs_from_the_manifest_is_refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_root("download-check")
+        assert made(root)
+        let source = "$root/release.tar.gz"
+        assert wrote(source, "abc")
+        let destination = "$root/download"
+        let artifact = Artifact {
+            archive_url: "file://$source",
+            kind: ArchiveKind.Tar,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            binary: "bin/typo",
+            strip_components: 1,
+            size_bytes: Option.Some(3u64),
+        }
+        assert download_error(artifact, destination) == ""
+
+        artifact.size_bytes = Option.Some(4u64)
+        assert download_error(artifact, destination).contains("size mismatch")
+
+        artifact.size_bytes = Option.None
+        artifact.sha256 = std.text.repeat("0", 64)
+        assert download_error(artifact, destination).contains("checksum mismatch")
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "marker_requires_the_releases_layout" {
+    let valid = manifest(r#"{"kind":"pi-managed-install","schemaVersion":1,"layout":"releases-v1"}"#)
+    assert (try validate_marker(valid)).is_ok()
+
+    let wrong_kind = manifest(r#"{"kind":"other","schemaVersion":1,"layout":"releases-v1"}"#)
+    assert (try validate_marker(wrong_kind)).is_err()
+
+    let wrong_schema = manifest(r#"{"kind":"pi-managed-install","schemaVersion":2,"layout":"releases-v1"}"#)
+    assert (try validate_marker(wrong_schema)).is_err()
+
+    let wrong_layout = manifest(r#"{"kind":"pi-managed-install","schemaVersion":1,"layout":"other"}"#)
+    assert (try validate_marker(wrong_layout)).is_err()
+}
+
+test "artifact_paths_cannot_escape_the_release" {
+    assert safe_relative_path("bin/typo") == Option.Some("bin/typo")
+    assert safe_relative_path("../typo").is_none()
+    assert safe_relative_path("/bin/typo").is_none()
+    assert safe_relative_path("").is_none()
+}
+
+test "parses_the_distribution_manifest_shape" {
+    let parsed = try parse_manifest(
+        manifest(r#"{
+            "name":"typo-0.1.0-aarch64-apple-darwin",
+            "version":"0.1.0",
+            "target":"aarch64-apple-darwin",
+            "binary":"bin/typo",
+            "archive":"typo-0.1.0-aarch64-apple-darwin.tar.gz",
+            "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes":12
+        }"#),
+        "0.1.0",
+        "aarch64-apple-darwin",
+        "https://example.test/releases/0.1.0",
+    )
+    assert parsed is .Ok(_)
+    if parsed is .Ok(artifact) {
+        assert artifact.archive_url == "https://example.test/releases/0.1.0/typo-0.1.0-aarch64-apple-darwin.tar.gz"
+        assert artifact.binary == "bin/typo"
+        assert artifact.size_bytes == Option.Some(12u64)
+    }
+}
+
+test "rejects_a_javascript_release_as_a_rust_artifact" {
+    let parsed = try parse_manifest(
+        manifest(r#"{
+            "version":"0.1.0",
+            "target":"aarch64-apple-darwin",
+            "archive":"typo-0.1.0-aarch64-apple-darwin.tar.gz",
+            "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "binary":"node_modules/.bin/pi"
+        }"#),
+        "0.1.0",
+        "aarch64-apple-darwin",
+        "https://example.test/releases/0.1.0",
+    )
+    assert parsed is .Err(error) && error.message.contains("binary must be bin/typo")
+}
+
+test "archive_kind_follows_the_manifest_archive_name" {
+    assert archive_kind("typo-1.2.3-aarch64-apple-darwin.tar.gz") == Option.Some(ArchiveKind.TarGz)
+    assert archive_kind("typo-1.2.3-aarch64-apple-darwin.tgz") == Option.Some(ArchiveKind.Tgz)
+    assert archive_kind("typo-1.2.3-x86_64-pc-windows-msvc.zip") == Option.Some(ArchiveKind.Zip)
+    assert archive_kind("typo-1.2.3-x86_64-unknown-linux-gnu.tar") == Option.Some(ArchiveKind.Tar)
+    assert archive_kind("https://example.test/objects/real-payload.TGZ") == Option.Some(ArchiveKind.Tgz)
+    assert archive_kind("https://example.test/objects/abc123") == Option.None
+    assert archive_kind("typo-1.2.3.payload") == Option.None
+}
+
+test "staged_archive_name_is_fixed_and_plain" {
+    assert STAGED_ARCHIVE == "archive"
+    assert safe_relative_path(STAGED_ARCHIVE) == Option.Some("archive")
+}
+
+test "release_urls_select_the_project_and_preserve_custom_layouts" {
+    assert bases_are(Option.None, Option.None, [
+        "https://github.com/TheFreeIntelligenceCompany/typo/releases/download/v1.2.3",
+        "https://github.com/TheFreeIntelligenceCompany/typo/releases/download/freepi-v1.2.3",
+    ])
+    assert bases_are(Option.Some("https://example.test/artifacts/"), Option.Some("freepi-v1.2.3"), ["https://example.test/artifacts/1.2.3"])
+    assert bases_are(Option.None, Option.Some("freepi-v1.2.3"), ["https://github.com/TheFreeIntelligenceCompany/typo/releases/download/freepi-v1.2.3"])
+    assert bases_are(Option.None, Option.Some("v1.2.3"), ["https://github.com/TheFreeIntelligenceCompany/typo/releases/download/v1.2.3"])
+}
+
+test "latest_release_tag_supports_legacy_and_freepi_prefixes" {
+    assert latest_is(r#"{"tag_name":"v1.2.3"}"#, "api.github.com", "1.2.3", Option.Some("v1.2.3"))
+    assert latest_is(r#"{"tag_name":"freepi-v1.2.3"}"#, "api.github.com", "1.2.3", Option.Some("freepi-v1.2.3"))
+    assert latest_is(r#"{"version":"freepi-v1.2.3"}"#, "api.github.com", "1.2.3", Option.Some("freepi-v1.2.3"))
+    assert latest_is(r#"{"tag_name":"v1.2.3","version":"1.2.3"}"#, "api.github.com", "1.2.3", Option.Some("v1.2.3"))
+    assert latest_is(r#"{"version":"1.2.3"}"#, "api.github.com", "1.2.3", Option.None)
+    assert latest_error(r#"{"tag_name":"freepi-vlatest"}"#, "api.github.com") != ""
+}
+
+test "an_unreachable_or_unhelpful_update_server_is_named_without_credentials" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Port 1 on loopback refuses the connection: real curl, no network needed.
+        let outcome = try latest_release_from("http://user:pw@127.0.0.1:1/latest?token=t")
+        assert outcome is .Err(e) && e.message.starts_with("Could not reach the update server (127.0.0.1): curl: (")
+        assert outcome is .Err(e) && !e.message.contains("pw") && !e.message.contains("token=t")
+        let error = latest_error(r#"{"message":"API rate limit exceeded"}"#, "api.github.com")
+        assert error.contains("api.github.com") && error.contains("API rate limit exceeded") && !error.contains("has no version")
+        assert latest_error("<html>sign in</html>", "h").contains("did not send a release version")
+        assert latest_is(r#"{"tag_name":"v1.2.3"}"#, "h", "1.2.3", Option.Some("v1.2.3"))
+    } }
+}
+
+test "compares_versions_before_updating" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert (try is_newer("9.9.9", "0.1.0")) is .Ok(true)
+        assert (try is_newer("0.1.0", "0.1.0")) is .Ok(false)
+        assert (try is_newer("0.0.9", "0.1.0")) is .Ok(false)
+        assert (try is_newer("not-a-version", "0.1.0")) is .Err(_)
+    } }
+}
+
+priv fn age_lock(lock: str) -> bool needs { typo.Sys } {
+    let stale = typo.rt.SystemTime { ns: typo.rt.SystemTime.now().ns - 20_000_000_000 }
+    let .Ok(file) = try typo.resources.open_lock_dir(lock) else { return false }
+    defer file.close()
+    (try typo.resources.set_modified(file, stale)).is_ok()
+}
+
+/// Takes the update lock, sees its folder and releases it; the error otherwise.
+priv fn take_update_lock(root: str, lock: str) -> str needs { typo.Sys } {
+    match try typo.resources.lock_managed_update(root) {
+        .Ok(guard) => {
+            let held = typo.package_resources.is_dir(lock)
+            guard.dispose()
+            if held { "" } else { "the lock folder is missing" }
+        }
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "stale_locks_are_recoverable_but_live_locks_are_not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_root("managed-lock")
+        assert made(root)
+        let lock = "$root/update.lock"
+        assert made(lock)
+        assert age_lock(lock)
+        assert take_update_lock(root, lock) == ""
+        assert !exists(lock)
+
+        assert made(lock)
+        assert take_update_lock(root, lock).contains("Another managed Pi update")
+        let _ = try std.sys.Fs.remove_tree(lock)
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "release_reuse_refuses_symlinked_releases_and_executables" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let root = temp_root("managed-reuse")
+        let releases = "$root/releases"
+        assert made(releases)
+
+        let payload = "$root/outside"
+        assert made("$payload/bin")
+        let binary = "$payload/bin/typo"
+        let original = "$payload/script"
+        assert wrote(original, "#!/bin/sh\nprintf '%s\\n' 1.2.4\n")
+        assert (try copy_executable(original, binary)) is .Ok(_)
+
+        assert linked(payload, "$releases/1.2.3")
+        assert reuse_error(releases, "1.2.3").contains("is a symlink")
+
+        assert removed("$releases/1.2.3")
+        let release = "$releases/1.2.4"
+        assert made("$release/bin")
+        assert linked(binary, "$release/bin/typo")
+        assert reuse_error(releases, "1.2.4").contains("is a symlink")
+
+        assert removed("$release/bin/typo")
+        assert (try copy_executable(binary, "$release/bin/typo")) is .Ok(_)
+        let reused = try reusable_release(releases, "1.2.4")
+        assert reused is .Ok(.Some(found)) && found == release
+
+        let _ = try std.sys.Fs.remove_tree(root)
+    } }
+}
+
+test "the_archive_download_is_not_cut_off_after_thirty_seconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let command = archive_command("https://example.invalid/a.tar.gz", "/tmp/a")
+        let args = command.args.clone()
+        assert last_value(args, "--max-time") == Option.Some("900")
+        assert last_value(args, "--speed-limit").is_some() && last_value(args, "--speed-time").is_some()
+        assert args[args.len() - 1] == "https://example.invalid/a.tar.gz"
+    } }
+}
+
+test "leftover_update_staging_is_removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_root("staging-sweep")
+        for name in [".typo-update-1-2", ".typo-update-notes", "keep"] {
+            assert made("$dir/$name")
+        }
+        sweep_standalone_staging(dir, typo.rt.secs(3600))
+        // A running update keeps its files.
+        assert exists("$dir/.typo-update-1-2")
+        sweep_standalone_staging(dir, typo.rt.Duration.ZERO)
+        assert !exists("$dir/.typo-update-1-2")
+        assert exists("$dir/.typo-update-notes") && exists("$dir/keep")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "a_broken_release_that_is_not_current_is_downloaded_again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_root("broken-release")
+        let releases = "$dir/releases"
+        assert made("$releases/9.9.9/bin")
+        assert (try discard_broken_release(releases, "9.9.9")) is .Ok(_)
+        assert !exists("$releases/9.9.9")
+        // Symlinks are still refused rather than removed.
+        assert made("$dir/elsewhere")
+        assert linked("$dir/elsewhere", "$releases/9.9.8")
+        assert (try discard_broken_release(releases, "9.9.8")) is .Ok(_)
+        assert exists("$releases/9.9.8") && exists("$dir/elsewhere")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
