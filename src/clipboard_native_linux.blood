@@ -7,18 +7,107 @@ namespace typo.clipboard_native_linux
     Transfer
 }
 
+priv const MAX_CLIPBOARD_BYTES: u64 = 52428800
+priv const CLIPBOARD_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 2_000_000_000 }
+priv const ERROR: str = "Could not read X11 clipboard"
+
+priv const ATOM_NONE: u32 = 0
+priv const ATOM_ATOM: u32 = 4
+priv const ATOM_STRING: u32 = 31
+priv const PROPERTY_CHANGE_MASK: u32 = 4194304
+priv const EVENT_MASK_ATTRIBUTE: u32 = 2048
+
+priv const RESPONSE_ERROR: u8 = 0
+priv const RESPONSE_REPLY: u8 = 1
+priv const SELECTION_NOTIFY: u8 = 31
+priv const PROPERTY_NOTIFY: u8 = 28
+priv const PROPERTY_NEW_VALUE: u8 = 0
+
+priv fn text_targets() -> Vec<str> {
+    [
+        "text/plain;charset=utf-8",
+        "text/plain;charset=UTF-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+    ]
+}
+
+priv fn image_targets() -> Vec<str> {
+    [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/tiff",
+    ]
+}
+
+priv fn X11Error.transfer(this: X11Error) -> str {
+    match this {
+        .Unavailable => ERROR
+        .Transfer => ERROR
+    }
+}
+
 /// True when Pi should try the native X11 helper. Mirrors
 /// `getNativeClipboard()` on Linux: only `DISPLAY` is checked, and it is
 /// rechecked on every read so a recovered display becomes usable again.
-pub fn available() -> bool needs { typo.Sys } { typo.todo() }
+/// The helper exists on Linux only.
+pub fn available() -> bool needs { typo.Sys } { std.os.linux() && display_from_env().is_some() }
 
 /// Read clipboard text. `Ok(None)` means no text (including an unavailable
 /// display); `Err` means the transfer failed.
-pub fn read_text() -> Option<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn read_text() -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    try {
+        match read_selection(false)? {
+            .Some(contents) => decode_text(contents)
+            .None => Option.None
+        }
+    } catch {
+        X11Error.Unavailable => fail typo.Error.new(X11Error.Unavailable.transfer())
+        X11Error.Transfer => fail typo.Error.new(X11Error.Transfer.transfer())
+    }
+}
 
 /// Read clipboard image bytes. `Ok(None)` means no image; `Err` means the
 /// transfer failed.
-pub fn read_image() -> Option<Vec<u8>> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn read_image() -> Option<Vec<u8>> needs { typo.Sys } fails { typo.Error } {
+    try {
+        match read_selection(true)? {
+            .Some(contents) => if contents.data.is_empty() { Option.None } else { Option.Some(contents.data.clone()) }
+            .None => Option.None
+        }
+    } catch {
+        X11Error.Unavailable => fail typo.Error.new(X11Error.Unavailable.transfer())
+        X11Error.Transfer => fail typo.Error.new(X11Error.Transfer.transfer())
+    }
+}
+
+priv fn decode_text(contents: Contents) -> Option<str> {
+    if contents.data.is_empty() { return .None }
+    if contents.latin1 {
+        let text = ""
+        for byte in contents.data { text.push_scalar(byte.to_u32()) }
+        return .Some(text)
+    }
+    .Some(typo.rt.lossy(contents.data))
+}
+
+priv fn read_selection(image: bool) -> Option<Contents> needs { typo.Sys } fails { X11Error } {
+    if !available() { return .None }
+    // One deadline covers connection setup, atom lookup, and the transfer.
+    // Opening the display is the only step that can be "unavailable"; after
+    // that every failure is a transfer error, matching the helper's
+    // `open_clipboard` / `read_selection` split.
+    let clipboard = match try X11.open(typo.rt.Instant.now().plus(CLIPBOARD_TIMEOUT)) {
+        .Ok(c) => c
+        .Err(_) => { return .None }
+    }
+    defer clipboard.dispose()
+    clipboard.read(image)?
+}
 
 @derive(Show) pub struct Contents {
     data: Vec<u8>
@@ -37,16 +126,126 @@ pub fn read_image() -> Option<Vec<u8>> needs { typo.Sys } fails { typo.Error } {
     Tcp
 }
 
+priv fn display_from_env() -> Option<Display> needs { typo.Sys } {
+    let value = typo.rt.var("DISPLAY") ?? return .None
+    parse_display(value)
+}
+
+priv fn number_of(s: str, max: u64) -> Option<u64> {
+    let digits = typo.text.strip_prefix(s, "+") ?? s.clone()
+    if digits.is_empty() { return .None }
+    for b in std.bytes.of_str(digits) {
+        if b < '0' || b > '9' { return .None }
+    }
+    let n = (try std.num.parse_u64(digits)).ok() ?? return .None
+    if n > max { Option.None } else { Option.Some(n) }
+}
+
+priv fn parse_display(value: str) -> Option<Display> {
+    if value.is_empty() { return .None }
+    let protocol: Option<DisplayProtocol> = Option.None
+    let rest = value.clone()
+    if typo.text.split_once(value, "/") is .Some(parts) {
+        let (name, after) = parts
+        if name == "unix" {
+            protocol = .Some(DisplayProtocol.Unix)
+        } else if name == "tcp" || name == "inet" || name == "inet6" {
+            protocol = .Some(DisplayProtocol.Tcp)
+        } else {
+            return .None
+        }
+        rest = after.clone()
+    }
+    let (host, after) = typo.text.rsplit_once(rest, ":") ?? return .None
+    let (number_text, screen_text) = typo.text.split_once(after, ".") ?? (after.clone(), "0")
+    let number = (number_of(number_text, 65535) ?? return .None).to_u16()
+    let screen = number_of(screen_text, std.u64.MAX) ?? return .None
+    if host.is_empty() || host == "unix" {
+        return .Some(Display { protocol: .Some(DisplayProtocol.Unix), host: "", number, screen })
+    }
+    if protocol == Option.Some(DisplayProtocol.Unix) {
+        return .Some(Display { protocol, host: host.clone(), number, screen })
+    }
+    let start: u64 = 0
+    let end = host.len()
+    while start < end && (host.byte(start) == '[' || host.byte(start) == ']') { start += 1 }
+    while end > start && (host.byte(end - 1) == '[' || host.byte(end - 1) == ']') { end -= 1 }
+    .Some(Display {
+        protocol: .Some(protocol ?? DisplayProtocol.Tcp),
+        host: "${host[start..end]}",
+        number,
+        screen,
+    })
+}
+
 pub enum Stream {
     Unix(typo.rt.File)
     Tcp(typo.rt.File)
 }
 
-pub fn Stream.read(mut this: typo.clipboard_native_linux.Stream, mut buf: Vec<u8>) -> u64 fails { typo.Error } { typo.todo() }
+pub fn Stream.read(mut this: typo.clipboard_native_linux.Stream, mut buf: Vec<u8>) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let part = this.file().read(buf.len())?
+    for i in 0..part.len() { buf[i] = part[i] }
+    part.len()
+}
 
-pub fn Stream.write(mut this: typo.clipboard_native_linux.Stream, buf: Vec<u8>) -> u64 fails { typo.Error } { typo.todo() }
+pub fn Stream.write(mut this: typo.clipboard_native_linux.Stream, buf: Vec<u8>) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let file = this.file()
+    match try std.os.Libc.write(file.fd, buf[0..]) {
+        .Ok(n) => n.to_u64()
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+}
 
-pub fn Stream.flush(mut this: typo.clipboard_native_linux.Stream) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Stream.flush(mut this: typo.clipboard_native_linux.Stream) needs { typo.Sys } fails { typo.Error } {}
+
+priv fn Stream.file(this: typo.clipboard_native_linux.Stream) -> typo.rt.File {
+    match this {
+        .Unix(file) => file
+        .Tcp(file) => file
+    }
+}
+
+priv fn connect(display: Display, deadline: typo.rt.Instant) -> Stream needs { typo.Sys } fails { X11Error } {
+    let tcp = match display.protocol {
+        .Some(p) => p == DisplayProtocol.Tcp
+        .None => !display.host.is_empty() && display.host != "unix"
+    }
+    if !tcp {
+        let path = "/tmp/.X11-unix/X${display.number}"
+        return match try typo.rt.unix_connect(path) {
+            .Ok(file) => Stream.Unix(file)
+            .Err(_) => fail X11Error.Unavailable
+        }
+    }
+    let port = 6000u64 + display.number.to_u64()
+    if port > 65535 { fail X11Error.Unavailable }
+    for address in resolve(display.host, port.to_u16())? {
+        let remaining = deadline.since(typo.rt.Instant.now())
+        if remaining.ns == 0 { break }
+        let limit = std.os.Timespec { sec: remaining.as_secs().to_i64(), nsec: (remaining.ns % 1_000_000_000).to_i64() }
+        if (try std.os.tcp_connect_addr(address, Option.Some(limit))) is .Ok(fd) {
+            return Stream.Tcp(typo.rt.File { fd: std.os.into_raw(move fd) })
+        }
+    }
+    fail X11Error.Unavailable
+}
+
+priv fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { typo.Sys } fails { X11Error } {
+    let found: Result<Vec<str>, std.sys.DnsError> = provide { std.sys.Dns.Live } { try std.sys.Dns.resolve(host) }
+    let hosts = match found {
+        .Ok(h) => h
+        .Err(_) => fail X11Error.Unavailable
+    }
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for h in hosts {
+        match try std.sys.SocketAddr.parse_ip(h, port) {
+            .Ok(a) => addrs.push(a)
+            .Err(_) => {}
+        }
+    }
+    addrs
+}
 
 pub struct X11 {
     stream: typo.clipboard_native_linux.Stream
@@ -61,6 +260,276 @@ pub struct X11 {
     deadline: typo.rt.Instant
 }
 
+pub fn X11.open(deadline: typo.rt.Instant) -> X11 needs { typo.Sys } fails { X11Error } {
+    let display = display_from_env() ?? return_unavailable()?
+    let stream = connect(display, deadline)?
+    let fd = stream.file()
+    errdefer fd.close()
+    let (little, root, base, _mask) = handshake(mut stream, display, deadline)?
+    let clipboard = X11 {
+        stream: move stream,
+        little,
+        root,
+        window: base,
+        clipboard: 0,
+        property: 0,
+        targets: 0,
+        incr: 0,
+        next_sequence: 0,
+        deadline,
+    }
+    clipboard.clipboard = clipboard.setup_atom("CLIPBOARD")?
+    clipboard.property = clipboard.setup_atom("PI_CLIPBOARD")?
+    clipboard.targets = clipboard.setup_atom("TARGETS")?
+    clipboard.incr = clipboard.setup_atom("INCR")?
+    let atoms: Vec<u32> = [clipboard.clipboard, clipboard.property, clipboard.targets, clipboard.incr]
+    if atoms.contains(ATOM_NONE) {
+        fail X11Error.Unavailable
+    }
+    if (try clipboard.create_window()) is .Err(_) { fail X11Error.Unavailable }
+    clipboard
+}
+
+priv fn return_unavailable() -> Display fails { X11Error } { fail X11Error.Unavailable }
+
+priv fn X11.setup_atom(mut this: X11, name: str) -> u32 needs { typo.Sys } fails { X11Error } {
+    match try this.intern(name) {
+        .Ok(atom) => atom
+        .Err(_) => fail X11Error.Unavailable
+    }
+}
+
+priv fn X11.dispose(mut this: X11) needs { typo.Sys } { this.stream.file().close() }
+
+priv fn X11.read(mut this: X11, image: bool) -> Option<Contents> needs { typo.Sys } fails { X11Error } {
+    let target = this.preferred_target(image)? ?? return .None
+    let property = this.request_selection(target)? ?? return .None
+    .Some(Contents { latin1: property.kind == ATOM_STRING, data: property.data.clone() })
+}
+
+priv fn X11.preferred_target(mut this: X11, image: bool) -> Option<u32> needs { typo.Sys } fails { X11Error } {
+    let names = if image { image_targets() } else { text_targets() }
+    let wanted: Vec<u32> = []
+    for name in names {
+        wanted.push(this.intern(name)?)
+    }
+    if wanted.contains(ATOM_NONE) { fail X11Error.Transfer }
+    let found = this.request_selection(this.targets)?
+    let targets = match move found {
+        .Some(p) => p
+        // A refused TARGETS is recoverable for text only. This mirrors
+        // `preferred_target` in linux-platform-x11.c.
+        .None => { return if image { Option.None } else { Option.Some(wanted[2]) } }
+    }
+    if targets.kind != ATOM_ATOM || targets.format != 32 { fail X11Error.Transfer }
+    let offered: Vec<u32> = []
+    let at: u64 = 0
+    while at + 4 <= targets.data.len() {
+        offered.push(read_u32(targets.data, at, true) ?? 0)
+        at += 4
+    }
+    for target in wanted {
+        if offered.contains(target) { return .Some(target) }
+    }
+    .None
+}
+
+priv fn X11.request_selection(mut this: X11, target: u32) -> Option<Property> needs { typo.Sys } fails { X11Error } {
+    this.delete_property()?
+    let _sequence = this.send_convert_selection(target)?
+    while true {
+        let event = this.wait_event(SELECTION_NOTIFY)?
+        let selection = this.u32(event, 12) ?? return_transfer()?
+        let notified_target = this.u32(event, 16) ?? return_transfer()?
+        if selection != this.clipboard || notified_target != target { continue }
+        let atom = this.u32(event, 20) ?? return_transfer()?
+        if atom == ATOM_NONE { return .None }
+        let property = this.get_property(false)?
+        if property.kind != this.incr { return .Some(property) }
+        // The INCR property itself is metadata, not clipboard data.
+        // Deleting it tells the owner to send the first chunk; every
+        // chunk is then deleted and validated in order.
+        this.delete_property()?
+        return .Some(this.read_incremental_chunks()?)
+    }
+    .None
+}
+
+priv fn return_transfer() -> u32 fails { X11Error } { fail X11Error.Transfer }
+
+priv fn X11.read_incremental_chunks(mut this: X11) -> Property needs { typo.Sys } fails { X11Error } {
+    let result = Property { kind: ATOM_NONE, format: 0, items: 0, data: [] }
+    while true {
+        let event = this.wait_event(PROPERTY_NOTIFY)?
+        let atom = this.u32(event, 8) ?? return_transfer()?
+        if event.len() <= 16 { fail X11Error.Transfer }
+        if atom != this.property || event[16] != PROPERTY_NEW_VALUE { continue }
+        let chunk = this.get_property(true)?
+        append_property(mut result, chunk)?
+        if chunk.items == 0 { break }
+    }
+    result
+}
+
+priv fn X11.get_property(mut this: X11, delete: bool) -> Property needs { typo.Sys } fails { X11Error } {
+    let sequence = this.send_get_property(delete)?
+    let reply = this.wait_reply(sequence)?
+    if reply.len() <= 1 { fail X11Error.Transfer }
+    let format = reply[1]
+    let words = this.u32(reply, 4) ?? return_transfer()?
+    let kind = this.u32(reply, 8) ?? return_transfer()?
+    let after = this.u32(reply, 12) ?? return_transfer()?
+    let items = this.u32(reply, 16) ?? return_transfer()?
+    let extra = std.num.min(words.to_u64() * 4, MAX_CLIPBOARD_BYTES + 64)
+    if reply.len() < 32 + extra { fail X11Error.Transfer }
+    let length = std.u64.saturating_mul(items.to_u64(), format.to_u64() / 8)
+    let valid = (format == 8 || format == 16 || format == 32)
+        && after == 0
+        && kind != ATOM_NONE
+        && length <= MAX_CLIPBOARD_BYTES
+        && length <= extra
+    if !valid { fail X11Error.Transfer }
+    Property { kind, format, items, data: reply[32..32 + length].to_vec() }
+}
+
+priv fn X11.delete_property(mut this: X11) needs { typo.Sys } fails { X11Error } {
+    let _sequence = this.send_delete_property()?
+}
+
+priv fn X11.create_window(mut this: X11) needs { typo.Sys } fails { X11Error } {
+    let body = Writer.new(this.little)
+    body.u32(this.window)
+    body.u32(this.root)
+    body.i16(0)
+    body.i16(0)
+    body.u16(1)
+    body.u16(1)
+    body.u16(0)
+    body.u16(1) // InputOutput
+    body.u32(0) // visual: CopyFromParent
+    body.u32(EVENT_MASK_ATTRIBUTE)
+    body.u32(PROPERTY_CHANGE_MASK)
+    // CreateWindow carries the depth in the request's data byte.
+    let _ = this.write_request(1, 0, body.finish())?
+}
+
+priv fn X11.intern(mut this: X11, name: str) -> u32 needs { typo.Sys } fails { X11Error } {
+    let sequence = this.send_intern(name)?
+    let reply = this.wait_reply(sequence)?
+    this.u32(reply, 8) ?? return_transfer()?
+}
+
+priv fn X11.send_intern(mut this: X11, name: str) -> u16 needs { typo.Sys } fails { X11Error } {
+    let body = Writer.new(this.little)
+    body.u16((name.len() % 65536).to_u16())
+    body.u16(0) // padding after the name length
+    body.put(std.bytes.of_str(name))
+    this.write_request(16, 0, body.finish())?
+}
+
+priv fn X11.send_convert_selection(mut this: X11, target: u32) -> u16 needs { typo.Sys } fails { X11Error } {
+    let body = Writer.new(this.little)
+    body.u32(this.window)
+    body.u32(this.clipboard)
+    body.u32(target)
+    body.u32(this.property)
+    body.u32(0) // CurrentTime
+    this.write_request(24, 0, body.finish())?
+}
+
+priv fn X11.send_delete_property(mut this: X11) -> u16 needs { typo.Sys } fails { X11Error } {
+    let body = Writer.new(this.little)
+    body.u32(this.window)
+    body.u32(this.property)
+    this.write_request(19, 0, body.finish())?
+}
+
+priv fn X11.send_get_property(mut this: X11, delete: bool) -> u16 needs { typo.Sys } fails { X11Error } {
+    let body = Writer.new(this.little)
+    body.u32(this.window)
+    body.u32(this.property)
+    body.u32(0) // AnyPropertyType
+    body.u32(0) // offset
+    body.u32((MAX_CLIPBOARD_BYTES / 4).to_u32())
+    this.write_request(20, if delete { 1 } else { 0 }, body.finish())?
+}
+
+priv fn X11.next_sequence(mut this: X11) -> u16 {
+    this.next_sequence = if this.next_sequence == 65535 { 0 } else { this.next_sequence + 1 }
+    this.next_sequence
+}
+
+priv fn X11.write_request(mut this: X11, opcode: u8, data: u8, body: Vec<u8>) -> u16 needs { typo.Sys } fails { X11Error } {
+    let sequence = this.next_sequence()
+    let length = 1 + (body.len() + 3) / 4
+    if length > 65535 { fail X11Error.Transfer }
+    let request: Vec<u8> = [opcode, data]
+    let low = (length % 256).to_u8()
+    let high = (length / 256).to_u8()
+    if this.little {
+        request.push(low)
+        request.push(high)
+    } else {
+        request.push(high)
+        request.push(low)
+    }
+    request.append_cloned(body)
+    while request.len() < length * 4 { request.push(0) }
+    write_all_deadline(mut this.stream, request, this.deadline)?
+    sequence
+}
+
+priv fn X11.wait_reply(mut this: X11, sequence: u16) -> Vec<u8> needs { typo.Sys } fails { X11Error } {
+    while true {
+        let packet = this.read_packet()?
+        let response = if packet.is_empty() { 255u8 } else { packet[0] }
+        if response == RESPONSE_REPLY {
+            let actual = this.u16(packet, 2) ?? return_transfer_u16()?
+            if actual == sequence { return packet }
+        } else if response == RESPONSE_ERROR {
+            let actual = this.u16(packet, 2) ?? return_transfer_u16()?
+            if actual == sequence { fail X11Error.Transfer }
+        }
+        // Events that arrive while waiting for a reply are stale:
+        // selection requests are strictly sequential and a chunk
+        // PropertyNotify cannot precede the GetProperty reply that
+        // deleted the previous chunk.
+    }
+    fail X11Error.Transfer
+}
+
+priv fn return_transfer_u16() -> u16 fails { X11Error } { fail X11Error.Transfer }
+
+priv fn X11.wait_event(mut this: X11, kind: u8) -> Vec<u8> needs { typo.Sys } fails { X11Error } {
+    while true {
+        let packet = this.read_packet()?
+        let event = (if packet.is_empty() { 255u8 } else { packet[0] }) % 128
+        if event == kind { return packet }
+        // Ignore stale events; see wait_reply. SelectionNotify and
+        // PropertyNotify are the only events this client waits for.
+    }
+    fail X11Error.Transfer
+}
+
+priv fn X11.read_packet(mut this: X11) -> Vec<u8> needs { typo.Sys } fails { X11Error } {
+    let packet = read_exact_deadline(mut this.stream, 8, this.deadline)?
+    // Only replies carry a length field at bytes 4..8. Core events and
+    // errors are fixed 32-byte packets; those bytes are event data.
+    let extra: u64 = if packet[0] % 128 == RESPONSE_REPLY {
+        (this.u32(packet, 4) ?? return_transfer()?).to_u64() * 4
+    } else {
+        0
+    }
+    if extra > MAX_CLIPBOARD_BYTES + 64 { fail X11Error.Transfer }
+    let rest = read_exact_deadline(mut this.stream, 24 + extra, this.deadline)?
+    packet.append_move(move rest)
+    packet
+}
+
+priv fn X11.u16(this: X11, bytes: Vec<u8>, offset: u64) -> Option<u16> { read_u16(bytes, offset, this.little) }
+
+priv fn X11.u32(this: X11, bytes: Vec<u8>, offset: u64) -> Option<u32> { read_u32(bytes, offset, this.little) }
+
 @derive(Show) pub struct Property {
     kind: u32
     format: u8
@@ -68,8 +537,231 @@ pub struct X11 {
     data: Vec<u8>
 }
 
+/// Validate and append one incremental chunk. Port of `append_property` in
+/// linux-platform-x11.c, including the terminating-chunk checks.
+priv fn append_property(mut result: Property, chunk: Property) fails { X11Error } {
+    let bytes = chunk.items.to_u64() * (chunk.format.to_u64() / 8)
+    if !(chunk.format == 8 || chunk.format == 16 || chunk.format == 32)
+        || chunk.kind == ATOM_NONE
+        || bytes != chunk.data.len()
+        || (result.kind != ATOM_NONE && (result.kind != chunk.kind || result.format != chunk.format))
+        || chunk.items > std.u32.MAX - result.items
+        || chunk.data.len() > MAX_CLIPBOARD_BYTES - result.data.len()
+    {
+        fail X11Error.Transfer
+    }
+    result.kind = chunk.kind
+    result.format = chunk.format
+    result.items += chunk.items
+    result.data.append_cloned(chunk.data)
+}
+
 pub struct Writer {
     bytes: Vec<u8>
     little: bool
 }
 
+priv fn Writer.new(little: bool) -> Writer { Writer { bytes: [], little } }
+
+priv fn Writer.u16(mut this: Writer, value: u16) {
+    let low = (value % 256).to_u8()
+    let high = (value / 256).to_u8()
+    if this.little {
+        this.bytes.push(low)
+        this.bytes.push(high)
+    } else {
+        this.bytes.push(high)
+        this.bytes.push(low)
+    }
+}
+
+priv fn Writer.i16(mut this: Writer, value: i16) {
+    let wide = value.to_i64()
+    this.u16((if wide < 0 { wide + 65536 } else { wide }).to_u64().to_u16())
+}
+
+priv fn Writer.u32(mut this: Writer, value: u32) {
+    let low = (value % 65536).to_u16()
+    let high = (value / 65536).to_u16()
+    if this.little {
+        this.u16(low)
+        this.u16(high)
+    } else {
+        this.u16(high)
+        this.u16(low)
+    }
+}
+
+priv fn Writer.put(mut this: Writer, value: Vec<u8>) { this.bytes.append_cloned(value) }
+
+priv fn Writer.finish(this: Writer) -> Vec<u8> { this.bytes.clone() }
+
+priv fn read_u16(bytes: Vec<u8>, offset: u64, little: bool) -> Option<u16> {
+    if offset + 2 > bytes.len() { return .None }
+    let a = bytes[offset].to_u64()
+    let b = bytes[offset + 1].to_u64()
+    .Some((if little { a + b * 256 } else { a * 256 + b }).to_u16())
+}
+
+priv fn read_u32(bytes: Vec<u8>, offset: u64, little: bool) -> Option<u32> {
+    if offset + 4 > bytes.len() { return .None }
+    let value: u64 = 0
+    for i in 0..4u64 {
+        let at = if little { offset + 3 - i } else { offset + i }
+        value = value * 256 + bytes[at].to_u64()
+    }
+    .Some(value.to_u32())
+}
+
+priv fn read_exact_deadline(mut stream: Stream, count: u64, deadline: typo.rt.Instant) -> Vec<u8> needs { typo.Sys } fails { X11Error } {
+    let buffer: Vec<u8> = []
+    while buffer.len() < count {
+        let remaining = deadline.since(typo.rt.Instant.now())
+        if remaining.ns == 0 { fail X11Error.Transfer }
+        let file = stream.file()
+        if !file.wait_readable(remaining.ns) { continue }
+        match try file.read(count - buffer.len()) {
+            .Ok(part) => {
+                if part.is_empty() { fail X11Error.Transfer }
+                buffer.append_move(move part)
+            }
+            .Err(e) => if e.kind != "Interrupted" { fail X11Error.Transfer }
+        }
+    }
+    buffer
+}
+
+priv fn write_all_deadline(mut stream: Stream, buffer: Vec<u8>, deadline: typo.rt.Instant) needs { typo.Sys } fails { X11Error } {
+    let at: u64 = 0
+    while at < buffer.len() {
+        let remaining = deadline.since(typo.rt.Instant.now())
+        if remaining.ns == 0 { fail X11Error.Transfer }
+        if !writable(stream.file().fd, remaining) { continue }
+        match try stream.write(buffer[at..].to_vec()) {
+            .Ok(n) => {
+                if n == 0 { fail X11Error.Transfer }
+                at += n
+            }
+            .Err(e) => if e.kind != "Interrupted" { fail X11Error.Transfer }
+        }
+    }
+}
+
+priv fn writable(fd: i32, wait: typo.rt.Duration) -> bool needs { std.os.Libc } {
+    let batch = std.os.PollBatch { items: [std.os.PollFd { fd: 0, events: 0, revents: 0 }; 16] }
+    batch.items[0] = std.os.PollFd { fd, events: std.os.POLLOUT, revents: 0 }
+    ((try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), (wait.as_millis() + 1).to_i32())).ok() ?? 0) > 0
+}
+
+priv fn handshake(mut stream: Stream, display: Display, deadline: typo.rt.Instant) -> (bool, u32, u32, u32) needs { typo.Sys } fails { X11Error } {
+    let (name, cookie) = authorization(display.number) ?? ([], [])
+    // little-endian client, unused, protocol 11.0
+    let request: Vec<u8> = ['l', 0, 11, 0, 0, 0]
+    for length in [name.len(), cookie.len()] {
+        request.push((length % 256).to_u8())
+        request.push((length / 256 % 256).to_u8())
+    }
+    request.push(0)
+    request.push(0)
+    request.append_cloned(name)
+    while request.len() % 4 != 0 { request.push(0) }
+    request.append_cloned(cookie)
+    while request.len() % 4 != 0 { request.push(0) }
+    if (try write_all_deadline(mut stream, request, deadline)) is .Err(_) { fail X11Error.Unavailable }
+
+    let prefix = match try read_exact_deadline(mut stream, 8, deadline) {
+        .Ok(bytes) => bytes
+        .Err(_) => fail X11Error.Unavailable
+    }
+    if prefix[0] != 1 {
+        // Failed setup: no retry is useful, and the helper reports an
+        // unavailable display.
+        fail X11Error.Unavailable
+    }
+    let little = true
+    let additional: u64 = match read_u16(prefix, 6, little) {
+        .Some(words) => words.to_u64() * 4
+        .None => fail X11Error.Unavailable
+    }
+    if additional > 65536 { fail X11Error.Unavailable }
+    let setup = match try read_exact_deadline(mut stream, additional, deadline) {
+        .Ok(bytes) => bytes
+        .Err(_) => fail X11Error.Unavailable
+    }
+    let (root, base, mask) = parse_setup(setup, little, display.screen)?
+    (little, root, base, mask)
+}
+
+priv fn parse_setup(setup: Vec<u8>, little: bool, screen: u64) -> (u32, u32, u32) fails { X11Error } {
+    if setup.len() <= 21 { fail X11Error.Unavailable }
+    let roots = setup[20].to_u64()
+    if screen >= roots { fail X11Error.Unavailable }
+    let base = read_u32(setup, 4, little) ?? unavailable_u32()?
+    let mask = read_u32(setup, 8, little) ?? unavailable_u32()?
+    let vendor: u64 = match read_u16(setup, 16, little) {
+        .Some(v) => v.to_u64()
+        .None => fail X11Error.Unavailable
+    }
+    let formats = setup[21].to_u64()
+    let offset = 32 + vendor
+    offset = (offset + 3) / 4 * 4
+    offset += formats * 8
+    for index in 0..=screen {
+        if index == screen {
+            let root = read_u32(setup, offset, little) ?? unavailable_u32()?
+            return (root, base, mask)
+        }
+        if offset + 39 >= setup.len() { fail X11Error.Unavailable }
+        let depths = setup[offset + 39].to_u64()
+        let next = offset + 40
+        for _ in 0..depths {
+            let visuals: u64 = match read_u16(setup, next + 2, little) {
+                .Some(v) => v.to_u64()
+                .None => fail X11Error.Unavailable
+            }
+            next += 8 + visuals * 24
+        }
+        offset = next
+    }
+    fail X11Error.Unavailable
+}
+
+priv fn unavailable_u32() -> u32 fails { X11Error } { fail X11Error.Unavailable }
+
+/// Best-effort `MIT-MAGIC-COOKIE-1` lookup. Xvfb in the acceptance fixture uses
+/// no authority; real desktops use `$$XAUTHORITY` or `~/.Xauthority`. A missing
+/// or unreadable file simply means an empty authorization, as with libxcb.
+priv fn authorization(display: u16) -> Option<(Vec<u8>, Vec<u8>)> needs { typo.Sys } {
+    let path = match typo.rt.var("XAUTHORITY") {
+        .Some(p) => p.clone()
+        .None => match typo.rt.var("HOME") {
+            .Some(home) => std.path.join(home, ".Xauthority")
+            .None => { return .None }
+        }
+    }
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? return .None
+    let wanted_number = std.bytes.of_str("$display")
+    let magic = std.bytes.of_str("MIT-MAGIC-COOKIE-1")
+    let offset: u64 = 0
+    while offset + 2 <= bytes.len() {
+        let family = read_u16(bytes, offset, false) ?? return .None
+        offset += 2
+        let _address = read_field(bytes, mut offset) ?? return .None
+        let number = read_field(bytes, mut offset) ?? return .None
+        let name = read_field(bytes, mut offset) ?? return .None
+        let data = read_field(bytes, mut offset) ?? return .None
+        if name == magic && number == wanted_number && (family == 0 || family == 256 || family == 65535) {
+            return .Some((name.clone(), data.clone()))
+        }
+    }
+    .None
+}
+
+priv fn read_field(bytes: Vec<u8>, mut offset: u64) -> Option<Vec<u8>> {
+    let length = (read_u16(bytes, offset, false) ?? return .None).to_u64()
+    offset += 2
+    if offset + length > bytes.len() { return .None }
+    let value = bytes[offset..offset + length].to_vec()
+    offset += length
+    .Some(value)
+}

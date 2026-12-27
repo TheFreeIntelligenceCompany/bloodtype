@@ -1,0 +1,223 @@
+namespace typo.editor_completion
+
+test "enter_never_runs_a_command_that_was_only_guessed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let catalog = Catalog.default()
+        catalog.limit = 5
+        catalog.immediate.clear()
+        catalog.entries = [("theme", ""), ("skill:migrate-thematic", ""), ("skill:haiku", "")]
+        let menu = Menu.default()
+        defer menu.dispose()
+        for (typed, guessed) in [("/th", false), ("/theme", false), ("/haiku", false), ("/thema", true), ("/mgrt", true)] {
+            assert (try menu.update(catalog, typed, "", false, typo.json.Value.Null, .None)) is .Ok(_)
+            assert menu.guesses(typed) == guessed
+        }
+        // A row picked with the arrows is not a pick for something typed later.
+        assert (try menu.update(catalog, "/the", "", false, typo.json.Value.Null, .None)) is .Ok(_)
+        menu.navigate(false)
+        while !menu.result.at("items").idx(menu.selected).at("value").is("theme") { menu.navigate(false) }
+        menu.dismiss()
+        assert (try menu.update(catalog, "/thema", "", false, typo.json.Value.Null, .None)) is .Ok(_)
+        assert menu.guesses("/thema")
+        // A built-in comes before a skill that also matches.
+        assert (try menu.update(catalog, "/the", "", false, typo.json.Value.Null, .None)) is .Ok(_)
+        assert menu.result.at("items").idx(0).at("value").is("theme")
+    } }
+}
+
+priv fn model(provider: str, id: str, name: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("provider", provider.clone())
+    out.put("id", id.clone())
+    out.put("name", name.clone())
+    out
+}
+
+test "enter_never_picks_a_look_alike_argument" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let catalog = Catalog.default()
+        catalog.limit = 5
+        catalog.models.set(.Some([
+            model("openrouter", "moonshotai/kimi-k2", "MoonshotAI: Kimi K2"),
+            model("openrouter", "anthropic/claude-sonnet-5", "Anthropic: Claude Sonnet 5"),
+            model("openrouter", "nousresearch/hermes-3-llama-3.1-405b", "Nous: Hermes 3 405B Instruct, a mighty open one"),
+        ]))
+        for (typed, guessed) in [
+            ("/model kimi", false),
+            ("/model sonnet 5", false),
+            ("/model sonnet5", false),
+            ("/model openrouter/moonshotai/kimi-k2", false),
+            ("/model my typo", true),
+            ("/model nosuch/nothing", true),
+            ("/model mnshtkm", true),
+            ("/provider rem", false),
+            ("/provider open", true),
+        ] {
+            let menu = Menu.default()
+            defer menu.dispose()
+            assert (try menu.update(catalog, typed, "", false, typo.json.Value.Null, .None)) is .Ok(_)
+            // No rows is as good: Enter then sends what was typed.
+            assert !menu.visible() || menu.guesses(typed) == guessed
+        }
+    } }
+}
+
+priv fn utf16_prefix(text: str, columns: u64) -> str {
+    let units: u64 = 0
+    let offset: u64 = 0
+    for c in text.chars() {
+        let next = units + if c >= 0x10000 { 2 } else { 1 }
+        if next > columns { return text[0..offset].clone() }
+        units = next
+        offset += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if units == columns { return text[0..offset].clone() }
+    }
+    text.clone()
+}
+
+priv fn suite_suggestions(cwd: str, lines: Vec<str>, cursor_line: u64, cursor_col: u64, force: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let line = lines.get_cloned(cursor_line) ?? ""
+    let before = utf16_prefix(line, cursor_col)
+    let catalog = Catalog.default()
+    catalog.cwd = cwd.clone()
+    let menu = Menu.default()
+    defer menu.dispose()
+    start_base(mut menu, catalog, before, force, .None)?
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(10))
+    while menu.pending() {
+        poll(mut menu, catalog, typo.json.Value.Null)?
+        assert typo.rt.Instant.now().ns <= deadline.ns
+        typo.rt.sleep(typo.rt.millis(1))
+    }
+    poll(mut menu, catalog, typo.json.Value.Null)?
+    menu.result.clone()
+}
+
+priv fn suite_apply(lines: Vec<str>, cursor_line: u64, cursor_col: u64, item: typo.json.Value, prefix: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let line = lines.get_cloned(cursor_line) ?? ""
+    let before = utf16_prefix(line, cursor_col)
+    let after = line[before.len()..line.len()].clone()
+    let catalog = Catalog.default()
+    let menu = Menu.default()
+    defer menu.dispose()
+    menu.result = typo.json.object()
+    menu.result.put("prefix", prefix.clone())
+    let items: Vec<typo.json.Value> = [item.clone()]
+    menu.result.put("items", typo.json.array(move items))
+    menu.selected = 0
+    menu.apply(catalog, mut before, mut after)?
+    let updated = lines.clone()
+    if cursor_line < updated.len() { updated[cursor_line] = "$before$after" }
+    let out = typo.json.object()
+    out.put("lines", typo.json.array(move updated))
+    out.put("cursorLine", cursor_line)
+    out.put("cursorCol", utf16_len(before))
+    out
+}
+
+priv fn row(value: str, label: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("value", value.clone())
+    out.put("label", label.clone())
+    out
+}
+
+priv fn has_value(all: typo.json.Value, value: str) -> bool {
+    for row in all.at("items").members() { if row.at("value").is(value) { return true } }
+    false
+}
+
+test "tab_on_an_empty_prompt_inserts_nothing_and_git_needs_typing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try std.test.TempDir.with_prefix("typo-tab-")
+        assert made is .Ok(_)
+        if move made is .Ok(temp) {
+            let dir = std.test.TempDir.path(temp).clone()
+            assert (try std.sys.Fs.make_dir_all("$dir/.git")) is .Ok(_)
+            let catalog = Catalog.default()
+            catalog.cwd = dir.clone()
+            catalog.limit = 5
+            let menu = Menu.default()
+            defer menu.dispose()
+            assert (try menu.update(catalog, "", "", true, typo.json.Value.Null, .None)) is .Ok(_)
+            assert !menu.visible()
+            for typed in ["ls ", "./", "."] {
+                let found = try suite_suggestions(dir, [typed.clone()], 0, typed.len(), true)
+                assert found is .Ok(v) && !v.dump().contains(".git")
+            }
+            let found = try suite_suggestions(dir, [".g"], 0, 2, true)
+            assert found is .Ok(v) && v.dump().contains(".git/")
+            let _ = try std.test.TempDir.close(move temp)
+        }
+    } }
+}
+
+test "completing_an_absolute_directory_on_a_later_line_keeps_one_slash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = try suite_apply(["see", "/us"], 1, 3, row("/usr/", "usr/"), "/us")
+        assert result is .Ok(r) && r.at("lines").idx(1).is("/usr/")
+        // A command name still gets its slash.
+        let result = try suite_apply(["/mo"], 0, 3, row("model", "model"), "/mo")
+        assert result is .Ok(r) && r.at("lines").idx(0).is("/model ")
+    } }
+}
+
+// Ignored in Rust: tests/reference/editor-autocomplete-suite.py drives it through `PI_COMPLETION_CASE`.
+test "upstream_suite_adapter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let .Some(given) = typo.rt.var("PI_COMPLETION_CASE") else { return }
+        let parsed = try typo.json.parse(given)
+        assert parsed is .Ok(_)
+        if parsed is .Ok(call) {
+            let args = call.at("args")
+            let op = call.at("op").as_str() ?? ""
+            let at: u64 = if op == "getSuggestions" { 1 } else { 0 }
+            let lines: Vec<str> = []
+            for line in args.idx(at).members() { if line.as_str() is .Some(text) { lines.push(text.clone()) } }
+            let result: typo.json.Value = typo.json.Value.Null
+            if op == "getSuggestions" {
+                let found = try suite_suggestions(args.idx(0).as_str() ?? "", lines, args.idx(2).as_u64() ?? 0, args.idx(3).as_u64() ?? 0, args.idx(4).as_bool() ?? false)
+                assert found is .Ok(_)
+                if found is .Ok(v) { result = v.clone() }
+            } else {
+                assert op == "applyCompletion"
+                let found = try suite_apply(lines, args.idx(1).as_u64() ?? 0, args.idx(2).as_u64() ?? 0, args.idx(3).value(), args.idx(4).as_str() ?? "")
+                assert found is .Ok(_)
+                if found is .Ok(v) { result = v.clone() }
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("COMPLETION ${result.dump()}\n"))
+        }
+    } }
+}
+
+test "other_words_find_the_command_they_mean" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let catalog = Catalog.for_files("/tmp")
+        for name in ["tasks", "permissions", "logout", "resume"] { catalog = catalog.with_command(name) }
+        for (typed, command) in [("/sign", "logout"), ("/ask", "permissions"), ("/res", "resume")] {
+            let menu = Menu.default()
+            defer menu.dispose()
+            assert (try start_base(mut menu, catalog, typed, false, .None)) is .Ok(_)
+            assert menu.result.at("items").idx(0).at("value").is(command)
+        }
+    } }
+}
+
+test "jobs_completion_lists_finished_cleanup_and_running_controls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let catalog = Catalog.default()
+        let all = slash(catalog, "/jobs ")
+        for command in ["list", "output", "stop", "clear"] { assert has_value(all, command) }
+        let stops = slash(catalog, "/jobs stop ")
+        assert has_value(stops, "stop all")
+    } }
+}
+
+test "ranked_splits_slash_queries_into_independent_tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let entries: Vec<str> = ["gpt-5.5 openai-codex", "unrelated"]
+        let rows = ranked(move entries, "gpt-5.5/openai-codex", { text => text.clone() }, { text => typo.json.Value.Str(text.clone()) })
+        assert rows.len() == 1
+        assert rows[0].is("gpt-5.5 openai-codex")
+    } }
+}

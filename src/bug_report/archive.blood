@@ -1,10 +1,163 @@
 namespace typo.bug_report.archive
 
+/// The local time as `%Y-%m-%dT%H:%M:%S`, in DOS (time, date) form.
+priv fn timestamp() -> (u16, u16) needs { typo.Sys } {
+    let date = typo.rt.Command.new("/bin/date")
+    date.args.push("+%Y-%m-%dT%H:%M:%S")
+    let local: Option<str> = match try date.output() {
+        .Ok(out) => if out.status.success() { .Some(typo.rt.lossy(out.stdout.clone())) } else { Option.None }
+        .Err(_) => Option.None
+    }
+    let iso: str = match local {
+        .Some(text) => text.clone()
+        .None => typo.session.timestamp(typo.session.millis())
+    }
+    let year = part(iso, 0, 4)
+    let clamped: u16 = if year < 1980 { 1980 } else if year > 2107 { 2107 } else { year }
+    (
+        (part(iso, 11, 13) << 11) | (part(iso, 14, 16) << 5) | (part(iso, 17, 19) >> 1),
+        ((clamped - 1980) << 9) | (part(iso, 5, 7) << 5) | part(iso, 8, 10),
+    )
+}
+
+/// The number in `text[from..to]`, or 0.
+priv fn part(text: str, from: u64, to: u64) -> u16 {
+    if to > text.len() { return 0 }
+    let n: u64 = 0
+    for i in from..to {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return 0 }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n.to_u16()
+}
+
 pub struct Sizes {
     crc: u32
     compressed: u32
     original: u32
 }
 
-pub fn write(output: str, files: Vec<(str, str)>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+const MAX_U32: u64 = 4294967295
 
+priv fn size32(n: u64, message: str) -> u32 fails { typo.Error } {
+    if n > MAX_U32 { fail typo.Error.new(message.clone()) }
+    n.to_u32()
+}
+
+priv fn le(mut out: Vec<u8>, value: u64, width: u64) {
+    let rest = value
+    for _i in 0..width {
+        out.push((rest % 256).to_u8())
+        rest /= 256
+    }
+}
+
+priv fn compress(input: Vec<u8>, mut output: Vec<u8>) -> Sizes fails { typo.Error } {
+    let original = size32(input.len(), "ZIP entry exceeds 4 GiB")?
+    let packed = std.compress.deflate.deflate_level(input, 6)
+    let compressed = size32(packed.len(), "Compressed ZIP entry exceeds 4 GiB")?
+    output.append_copy(packed)
+    Sizes { crc: std.hash.crc32(input), compressed, original }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let file = typo.rt.open(path, .Read)?
+    let data = try file.read_all()
+    file.close()
+    match data {
+        .Ok(bytes) => bytes.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// The whole archive for `files`, as (name in the archive, file to read).
+priv fn contents(files: Vec<(str, str)>) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    if files.len() > 65535 { fail typo.Error.new("Too many files for a classic ZIP") }
+    let count = files.len()
+    let (time, date) = timestamp()
+    let output: Vec<u8> = []
+    let directory: Vec<u8> = []
+    for (name, path) in files {
+        if name.len() > 65535 { fail typo.Error.new("ZIP entry name is too long") }
+        let input = read_file(path)?
+        let offset = size32(output.len(), "ZIP exceeds 4 GiB")?
+        let data: Vec<u8> = []
+        let sizes = compress(input, mut data)?
+        // Bytes 4..30 of the local header, which the central record repeats.
+        let shared: Vec<u8> = []
+        le(mut shared, 20, 2)
+        le(mut shared, 0x0800, 2)
+        le(mut shared, 8, 2)
+        le(mut shared, time.to_u64(), 2)
+        le(mut shared, date.to_u64(), 2)
+        le(mut shared, sizes.crc.to_u64(), 4)
+        le(mut shared, sizes.compressed.to_u64(), 4)
+        le(mut shared, sizes.original.to_u64(), 4)
+        le(mut shared, name.len(), 2)
+        le(mut shared, 0, 2)
+        le(mut output, 0x04034b50, 4)
+        output.append_copy(shared)
+        output.append_move(std.bytes.of_str(name))
+        output.append_move(data)
+        le(mut directory, 0x02014b50, 4)
+        le(mut directory, 20, 2)
+        directory.append_copy(shared)
+        for _i in 32..42u64 { directory.push(0) }
+        le(mut directory, offset.to_u64(), 4)
+        directory.append_move(std.bytes.of_str(name))
+    }
+    let offset = size32(output.len(), "ZIP exceeds 4 GiB")?
+    let size = size32(directory.len(), "ZIP directory exceeds 4 GiB")?
+    output.append_move(directory)
+    le(mut output, 0x06054b50, 4)
+    le(mut output, 0, 4)
+    le(mut output, count, 2)
+    le(mut output, count, 2)
+    le(mut output, size.to_u64(), 4)
+    le(mut output, offset.to_u64(), 4)
+    le(mut output, 0, 2)
+    output
+}
+
+priv fn temp_name() -> str needs { typo.Sys } fails { typo.Error } {
+    let nonce = match try std.sys.Random.bytes(16) {
+        .Ok(bytes) => bytes.clone()
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    let digits = "0123456789abcdef"
+    let name: str = ".pi-bug-report-"
+    for b in nonce {
+        let high = (b / 16).to_u64()
+        let low = (b % 16).to_u64()
+        name.push(digits[high..high + 1])
+        name.push(digits[low..low + 1])
+    }
+    name.push(".tmp")
+    name
+}
+
+priv fn done(move result: Result<(), std.sys.IoError>) fails { typo.Error } {
+    if result is .Err(e) { fail typo.rt.io_error(e) }
+}
+
+priv fn fill(fd: std.os.Fd, temp: str, output: str, files: Vec<(str, str)>) needs { typo.Sys } fails { typo.Error } {
+    let bytes = contents(files)?
+    done(try std.sys.Fs.write_all(fd, bytes))?
+    done(try std.sys.Fs.sync(fd, .Stable))?
+    done(try std.sys.Fs.rename(temp, output))?
+}
+
+pub fn write(output: str, files: Vec<(str, str)>) needs { typo.Sys } fails { typo.Error } {
+    let temp = std.path.join(std.path.parent(output) ?? ".", temp_name()?)
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600) {
+        .Ok(f) => f
+        .Err(e) => fail typo.rt.io_error(e)
+    }
+    let result = try fill(fd, temp, output, files)
+    std.sys.Fs.close_quiet(move fd)
+    if result is .Err(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail e.clone()
+    }
+}

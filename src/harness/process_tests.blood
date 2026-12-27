@@ -1,0 +1,113 @@
+namespace typo.harness.process
+
+priv fn shell(script: str) -> typo.rt.Child needs { typo.Sys } {
+    let cmd = typo.rt.Command.new("sh")
+    cmd.args = ["-c", script.clone()]
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+    configure_isolated_process_group(mut cmd)
+    match try cmd.spawn() {
+        .Ok(child) => move child
+        .Err(e) => typo.todo()
+    }
+}
+
+priv fn gone(pid: i32) -> bool needs { typo.Sys } {
+    for _i in 0..200 {
+        // A killed process whose new parent has not collected it yet is gone too.
+        let dead = match try std.sys.Fs.read("/proc/$pid/stat") {
+            .Ok(stat) => typo.rt.lossy(stat).contains(") Z ")
+            .Err(_) => false
+        }
+        if dead || !typo.rt.kill(pid, 0) { return true }
+        typo.rt.sleep(typo.rt.millis(10))
+    }
+    false
+}
+
+test "a_grandchild_that_ignores_term_is_killed_even_after_the_leader_is_reaped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let child = shell("(trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $$!; wait")
+        let pid = child.pid.to_u32()
+        let .Some(stdout) = child.stdout else { assert false; return }
+        child.stdout = .None
+        let reader = Output.new(stdout, typo.rt.Flag.new(false))
+        let line = ""
+        assert (try next_line(mut reader, mut line)) is .Ok(true)
+        typo.rt.sleep(typo.rt.millis(100))
+        // The leader is reaped here while the group is being terminated.
+        scope {
+            let killer = fork { terminate_process_group(pid, typo.rt.millis(300)) }
+            assert (try child.wait()).is_ok()
+            killer.join()
+        }
+        let .Some(grandchild) = (try std.num.parse_i32(typo.text.trim(line))).ok() else { assert false; return }
+        assert gone(grandchild)
+    } }
+}
+
+test "a_process_left_holding_the_output_neither_hangs_the_run_nor_times_it_out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for script in ["sleep 30 & echo done", "sleep 30 >/dev/null & echo done"] {
+            let child = shell(script)
+            let pid = child.pid.to_u32()
+            let started = typo.rt.Instant.now()
+            let cancel = typo.provider.Cancellation { v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }), v1: typo.rt.Signal.new(), v2: Option.None }
+            let watchdog = Watchdog.start(pid, cancel, typo.rt.secs(8))
+            let (_errors, thread) = ErrorOutput.drain(child.stderr)
+            child.stderr = .None
+            let .Some(stdout) = child.stdout else { assert false; return }
+            child.stdout = .None
+            let bytes: Vec<u8> = []
+            loop {
+                let part: Vec<u8> = match try stdout.read(4096) {
+                    .Ok(part) => move part
+                    .Err(e) => typo.todo()
+                }
+                if part.is_empty() { break }
+                bytes.append_move(move part)
+            }
+            stdout.close()
+            let timed_out = watchdog.finish()
+            let _ = finish_harness_child(mut child, pid, thread)
+            assert typo.rt.lossy(bytes) == "done\n"
+            assert !timed_out && started.elapsed() < typo.rt.secs(5)
+        }
+    } }
+}
+
+test "a_probe_does_not_wait_for_what_the_command_left_running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for script in ["sleep 9 & echo v1.0", "setsid sleep 9 & echo v1.0"] {
+            let started = typo.rt.Instant.now()
+            let args: Vec<str> = ["-c", script.clone()]
+            let out = match try run_bounded_probe("sh", args, typo.rt.millis(2500)) {
+                .Ok(out) => move out
+                .Err(e) => typo.todo()
+            }
+            assert out.stdout == "v1.0"
+            assert out.success() && started.elapsed() < typo.rt.secs(5)
+        }
+    } }
+}
+
+test "handing_a_large_task_to_a_harness_that_does_not_read_does_not_block" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let child = shell("sleep 30")
+        let pid = child.pid.to_u32()
+        let .Some(stdin) = child.stdin else { assert false; return }
+        child.stdin = .None
+        let started = typo.rt.Instant.now()
+        scope {
+            let killer = fork {
+                typo.rt.sleep(typo.rt.secs(5))
+                terminate_process_group(pid, typo.rt.millis(100))
+            }
+            feed_stdin(stdin, "x".repeat(1 << 20))
+            assert started.elapsed() < typo.rt.secs(3)
+            killer.join()
+        }
+        let _ = try child.wait()
+    } }
+}

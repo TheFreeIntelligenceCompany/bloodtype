@@ -2,25 +2,704 @@ namespace typo
 
 /// What stops part of Typo from working, said once at start: rules that refuse every tool,
 /// hooks that are not installed as written, and `mcp.json` files that could not be used.
-pub fn start_problems(agent: typo.agent.Agent) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn start_problems(agent: typo.agent.Agent) -> Vec<str> needs { typo.Sys } {
+    let (_, mcp) = agent.mcp_view()
+    // The project's file was only read if it is trusted.
+    let harnesses: Vec<str> = match try typo.resources.agent_dir() {
+        .Ok(dir) => {
+            let trusted = agent.prompt_resources.project_files_trusted
+            typo.harness.HarnessRegistry.load(agent.settings.shell.cwd, dir, trusted).problems()
+        }
+        .Err(_) => []
+    }
+    let out: Vec<str> = []
+    if agent.permissions.broken is .Some(broken) { out.push(broken.clone()) }
+    out.append_cloned(agent.permissions.warnings)
+    for warning in agent.prompt_resources.hooks.warnings { out.push("hooks: $warning") }
+    // The others come from extensions, which have already been reported.
+    for error in mcp {
+        if error.contains("mcp.json") { out.push("config error: $error") }
+    }
+    out.append_cloned(harnesses)
+    out
+}
 
-// TODO const CLIENT_STALL: typo.rt.Duration = std :: time :: Duration :: from_secs (3)
+/// How long a signalled server waits for a client that takes none of its output.
+pub const CLIENT_STALL: typo.rt.Duration = typo.rt.Duration { ns: 3_000_000_000 }
 
 /// The signal thread of `--mode rpc`, `typo acp` and `typo mcp serve`. `first` starts the
 /// shutdown and returns false once one is already under way: then the process ends at once.
 /// `first` must not block, or that second signal is never seen.
-pub fn stop_on_signals(name: str, kinds: Vec<i32>, first: (i32) -> bool from { first }) -> typo.rt.Opaque needs { typo.Sys } fails { typo.Error } { typo.todo() }
+///
+/// A closure cannot be stored in a job, so this is the whole body of the caller's own thread:
+/// the caller spawns a job that calls it. `started` is set once the signals are watched (or
+/// watching them failed); setting `closed` ends the thread, as closing Rust's handle does.
+pub fn stop_on_signals(kinds: Vec<i32>, started: typo.rt.Flag, closed: typo.rt.Flag, first: (i32) -> bool from { first }) needs { typo.Sys } fails { typo.Error } {
+    provide { std.sys.Signals.Live } {
+        let watched: Vec<std.sys.Signal> = []
+        for kind in kinds {
+            if std.sys.Signal.from_number(kind) is .Some(signal) { watched.push(signal) }
+        }
+        match try std.sys.Signals.open(watched) {
+            .Err(error) => {
+                started.store(true)
+                fail typo.rt.io_error(error)
+            }
+            .Ok(watcher) => {
+                started.store(true)
+                let failed: Option<std.sys.IoError> = .None
+                while !closed.load() && failed.is_none() {
+                    match try std.sys.Signals.wait(watcher, .Some(100_000_000)) {
+                        .Err(error) => failed = .Some(error.clone())
+                        .Ok(.None) => {}
+                        .Ok(.Some(caught)) => {
+                            let signal = caught.number()
+                            if !first(signal) {
+                                typo.proc.kill_running()
+                                typo.background_shells.manager().stop_all_reporting()
+                                std.sys.Process.exit((128 + signal).to_u8())
+                            }
+                        }
+                    }
+                }
+                let _ = try std.sys.Signals.close(move watcher)
+                if move failed is .Some(error) { fail typo.rt.io_error(error) }
+            }
+        }
+    }
+}
+
+/// Waits until the signal thread watches, so a signal that comes right after the start is not lost.
+pub fn await_signals(started: typo.rt.Flag) needs { typo.Sys } {
+    while !started.load() { typo.rt.sleep(typo.rt.Duration { ns: 1_000_000 }) }
+}
+
+/// A read that may block, done on a thread of its own.
+pub enum LibRead {
+    Stdin
+    Files(Vec<str>)
+}
+
+pub enum LibDone {
+    Stdin(Result<Vec<u8>, typo.Error>)
+    Files(Result<(str, Vec<typo.json.Value>), typo.Error>)
+}
+
+pub enum LibJob {
+    Read(typo.LibRead, typo.world.ChanLibDone)
+}
+
+pub fn LibJob.run(move this: typo.LibJob) needs { typo.Sys } {
+    match move this {
+        .Read(read, sent) => {
+            let value = match move read {
+                .Stdin => typo.LibDone.Stdin(try read_stdin())
+                .Files(files) => typo.LibDone.Files(try typo.input.attachments(files))
+            }
+            let _ = sent.send(move value)
+        }
+    }
+}
+
+priv fn read_stdin() -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let reader = typo.rt.stdin()
+    reader.rest()?
+}
+
+/// Run a read that may block on a thread: a signal does not interrupt a blocked read.
+priv fn unless_signalled(mut agent: typo.agent.Agent, move read: typo.LibRead) -> typo.LibDone needs { typo.Sys } fails { typo.Error } {
+    let received = typo.world.ChanLibDone.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.Lib(typo.LibJob.Read(move read, received)))
+    while true {
+        let got = received.recv_timeout(50_000_000)
+        if got is .Err(error) && error != typo.rt.TryRecv.Empty { fail typo.Error.new("receiving on a closed channel") }
+        if move got is .Ok(value) { return value }
+        if typo.terminal.process_signal() != 0 {
+            agent.shutdown_mcp()
+            typo.background_shells.manager().stop_all_reporting()
+            std.sys.Process.exit((128 + typo.terminal.process_signal()).to_u8())
+        }
+    }
+    fail typo.Error.new("receiving on a closed channel")
+}
+
+/// Said by name here; creating a session in a file only reports "File exists".
+priv fn session_folder_is_a_folder(move flag: Option<str>) needs { typo.Sys } fails { typo.Error } {
+    let named: Vec<(str, str)> = []
+    if flag is .Some(dir) { named.push(("--session-dir", dir.clone())) }
+    for name in ["TYPO_SESSION_DIR", "PI_CODING_AGENT_SESSION_DIR"] {
+        if typo.rt.var(name) is .Some(dir) { named.push((name.clone(), dir)) }
+    }
+    for (name, dir) in named {
+        if dir.is_empty() { continue }
+        let path = std.path.OsPath.from_str(typo.path_input.normalize(dir)?)
+        if (try std.sys.Fs.stat_follow_os(path)) is .Ok(found) && found.kind != std.sys.FileKind.Dir {
+            fail typo.Error.new("Error: $name: $dir is not a folder. Name a folder.")
+        }
+        break
+    }
+}
+
+/// A subcommand written after a flag would be sent to the model as a prompt. Only these
+/// pairs are unmistakably commands; anything else stays a prompt.
+priv fn misplaced_subcommand(words: Vec<str>) -> Option<str> {
+    if words.len() < 2 { return .None }
+    let command = words[0].clone()
+    let verb = words[1].clone()
+    let known = match command {
+        "cron" => match verb {
+            "add" | "create" | "list" | "ls" | "show" | "run" | "pause" | "disable" | "resume" | "enable" | "delete" | "remove" | "rm" | "logs" => true
+            _ => false
+        }
+        "trigger" => match verb {
+            "add" | "list" | "ls" | "rm" | "remove" | "delete" | "fire" | "test" | "serve" | "install" | "uninstall" | "status" => true
+            _ => false
+        }
+        "mcp" => match verb {
+            "list" | "login" | "logout" | "add" | "remove" | "bus-bridge" => true
+            _ => false
+        }
+        "secret" => match verb {
+            "set" | "list" | "ls" | "rm" | "remove" | "delete" | "get" | "run" | "path" => true
+            _ => false
+        }
+        "extension" | "extensions" => match verb {
+            "new" | "list" | "check" => true
+            _ => false
+        }
+        "auth" => match verb {
+            "check" | "print-api-key" | "print-bearer-token" => true
+            _ => false
+        }
+        _ => false
+    }
+    if known { .Some(command) } else { .None }
+}
+
+/// `print!`. Rust panics when the reader has gone (`typo cron list | head -1`); that ends the
+/// program quietly with success.
+priv fn out(text: str) needs { typo.Sys } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(text))) is .Err(error) && error.kind == .BrokenPipe {
+        typo.background_shells.manager().stop_all()
+        std.sys.Process.exit(0)
+    }
+}
+
+priv fn current_dir() -> str needs { typo.Sys } fails { typo.Error } {
+    match try std.sys.Fs.resolve(".") {
+        .Ok(dir) => dir
+        .Err(error) => fail typo.rt.io_error(error)
+    }
+}
+
+priv fn stdin_tty() -> bool needs { typo.Sys } { typo.rt.Posix.isatty(0) != 0 }
+priv fn stdout_tty() -> bool needs { typo.Sys } { typo.rt.Posix.isatty(1) != 0 }
+
+priv fn extension_flags(args: typo.Args) -> str needs { typo.Sys } fails { typo.Error } {
+    let cwd = current_dir()?
+    let resources = typo.resources.Resources.for_session(cwd, args)?
+    typo.extensions.Extensions.help(resources, args)?
+}
+
+priv fn models_config() -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let dir = typo.resources.agent_dir()?
+    typo.resources.config(dir, "models.json")?
+}
+
+priv fn after_sign_in(code: str) needs { typo.Sys } {
+    typo.freepi.redeem_after_sign_in(code)
+    out("FreePi code $code will be redeemed once you sign in with /login.\n")
+}
+
+priv fn redeem(agent_dir: str, code: str) needs { typo.Sys } {
+    match typo.freepi.credentials.load_credential(agent_dir, typo.freepi.base_url()) {
+        .Some(cred) => match try typo.freepi.api.redeem_code(typo.freepi.base_url(), cred.token, code) {
+            .Ok(val) => {
+                let added = match val.at("credits_added").as_i64() {
+                    .Some(n) => typo.freepi.credits.format_number(n)
+                    .None => "credits"
+                }
+                out("Redeemed FreePi code $code: +$added credits added.\n")
+            }
+            .Err(e) => if e.message.contains("(guest_login_required)") {
+                after_sign_in(code)
+            } else {
+                std.sys.Stdio.eprintln("Failed to redeem FreePi code $code: ${e.message}")
+            }
+        }
+        .None => after_sign_in(code)
+    }
+}
+
+/// Keeps the first failure, as `Result::and` does with a second value already computed.
+priv fn and_then_keep(move first: Result<(), typo.Error>, move second: Result<(), typo.Error>) -> Result<(), typo.Error> {
+    match move first {
+        .Ok(_) => second
+        .Err(error) => .Err(error)
+    }
+}
+
+/// An `AssistantFailure` is remembered and the run goes on; any other error ends it.
+priv fn prompt_result(mut last_assistant_failure: Option<str>, move result: Result<(), typo.Error>) fails { typo.Error } {
+    match move result {
+        .Ok(_) => last_assistant_failure = .None
+        .Err(error) => if error.kind == "AssistantFailure" {
+            last_assistant_failure = .Some(error.message.clone())
+        } else {
+            fail error
+        }
+    }
+}
+
+priv fn discard_text(move result: Result<str, typo.Error>) -> Result<(), typo.Error> {
+    match move result {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn print_text_blocks(message: typo.json.Value) needs { typo.Sys } {
+    for block in message.at("content").members() {
+        if block.at("type").is("text") {
+            let text = typo.unicode.replace_lone(block.at("text").as_str() ?? "")
+            out("$text\n")
+        }
+    }
+}
+
+priv fn run_prompts(mut agent: typo.agent.Agent, mut sink: typo.events.Events, move prompts: Vec<str>, mut images: Vec<typo.json.Value>, json_mode: bool) needs { typo.Sys } fails { typo.Error } {
+    let last_assistant_failure: Option<str> = .None
+    let triggered = try agent.run_triggered_messages(mut sink)
+    prompt_result(mut last_assistant_failure, move triggered)?
+    let asked = !prompts.is_empty()
+    // The model would only guess at what `/undo` or `/new` does.
+    for prompt in prompts {
+        if agent.terminal_only_command(prompt) is .Some(command) {
+            fail typo.Error.new(typo.editor_completion.terminal_only(command, false))
+        }
+    }
+    for prompt in move prompts {
+        // After Ctrl+C/SIGTERM, don't start the next prompt (or its submit hooks).
+        // Nor after the spending limit stopped one.
+        if typo.terminal.process_signal() != 0 || agent.spend_stopped().is_some() { break }
+        agent.finish_print_followups(mut sink, false)?
+        let taken = std.mem.replace(mut images, [])
+        let answered_prompt = try agent.prompt(move prompt, move taken, mut sink)
+        prompt_result(mut last_assistant_failure, discard_text(move answered_prompt))?
+    }
+    if agent.spend_stopped() is .Some(said) {
+        // What the model already wrote is printed; then the reason, and its own exit code.
+        if !json_mode && agent.session is .Some(session) {
+            let history = session.projected_messages()?
+            let i = history.len()
+            while i > 0 {
+                i -= 1
+                if history[i].at("role").is("user") { break }
+                let has_text = history[i].at("content").members().any { b => b.at("type").is("text") }
+                if history[i].at("role").is("assistant") && !history[i].at("stopReason").is("error") && has_text {
+                    print_text_blocks(history[i])
+                    break
+                }
+            }
+        }
+        fail typo.Error.of("Stopped", said.clone())
+    }
+    // Scripts read the exit code, so a run that ends in an error fails in JSON mode too.
+    // Pi exits 0 there. A run that recovered after a retry ends in its answer, and a
+    // saved session opened without a question has not failed now.
+    if json_mode && !asked && last_assistant_failure.is_none() { return }
+    if agent.session is .Some(session) {
+        let history = session.projected_messages()?
+        let count = history.len()
+        if count > 0 && history[count - 1].at("role").is("assistant") {
+            let reason = history[count - 1].at("stopReason").as_str() ?? ""
+            if reason == "error" || reason == "aborted" {
+                // Plain text output says what the chat says. JSON keeps the provider's words.
+                let plain: Option<str> = if !json_mode && reason == "error" {
+                    typo.interactive.transcript.print_failure(history[count - 1], typo.interactive.endpoint(agent))
+                } else { Option.None }
+                let said = match move plain {
+                    .Some(text) => if text.is_empty() { history[count - 1].at("errorMessage").as_str() } else { Option.Some(text) }
+                    .None => history[count - 1].at("errorMessage").as_str()
+                }
+                let message = match move said {
+                    .Some(text) => if text.is_empty() { "Request $reason" } else { text }
+                    .None => "Request $reason"
+                }
+                fail typo.Error.new(message)
+            }
+            if history[count - 1].at("stopReason").is("length") && !answered(history[count - 1]) {
+                fail typo.Error.new(typo.OUTPUT_LIMIT.clone())
+            }
+            if !json_mode { print_text_blocks(history[count - 1]) }
+        } else if last_assistant_failure is .Some(err) {
+            // An extension that answers a failed turn with its own
+            // message has the last word, as in Pi.
+            if count == 0 || !history[count - 1].at("role").is("custom") { fail typo.Error.new(err.clone()) }
+        }
+    } else if last_assistant_failure is .Some(err) {
+        fail typo.Error.new(err.clone())
+    }
+}
+
+priv fn run_args(move parsed: typo.Args) needs { typo.Sys } fails { typo.Error } {
+    let args = parsed
+    let diagnostics = ["$level: $message" for (level, message) in args.diagnostics()]
+    if !args.errors.is_empty() { fail typo.Error.new(std.text.join(diagnostics, "\n")) }
+    for warning in diagnostics { std.sys.Stdio.eprintln(warning) }
+    if misplaced_subcommand(args.messages) is .Some(command) {
+        fail typo.Error.new("`$command` is a command: put it first, as in `typo $command ${args.messages[1]}`. To send these words as a prompt, quote them as one argument.")
+    }
+    if args.version {
+        out("$VERSION\n")
+        return
+    }
+    if args.describe {
+        out("${describe_cli().dump()}\n")
+        return
+    }
+    if args.export is .Some(input) {
+        match try typo.export.file(input, args.messages.get_cloned(0), args) {
+            .Ok(path) => out("Exported to: $path\n")
+            .Err(error) => fail typo.Error.new("Error: ${error.message}")
+        }
+        return
+    }
+    if args.mode == .Some("rpc") && !args.file_args.is_empty() {
+        fail typo.Error.new("Error: @file arguments are not supported in RPC mode")
+    }
+    if (try typo.session.Session.validate(args)) is .Err(error) { fail typo.Error.new("Error: ${error.message}") }
+    if args.name is .Some(name) && normalize_session_name(name).is_none() {
+        fail typo.Error.new("Error: --name requires a non-empty value")
+    }
+    if args.import_source.is_some() && !args.help && !args.is_interactive(stdin_tty(), stdout_tty()) {
+        fail typo.Error.new("Use --import in an interactive terminal to choose a session.")
+    }
+    let migrated_credentials = typo.legacy_auth.migrate()
+    typo.session.migrate_agent_root_sessions()
+    let interactive = args.is_interactive(stdin_tty(), stdout_tty())
+    typo.resources.migrate_managed_binaries() { message => out("$message\n") }
+    typo.keybinding_config.migrate()
+    typo.resources.migrate_legacy_prompt_directories() { message => out("$message\n") }
+    if args.help {
+        typo.resources.initialize_auth_storage()
+        let flags = try extension_flags(args)
+        let help = typo.assets.SRC_HELP_TXT.clone()
+        if stdout_tty() {
+            out(typo.cli_help.render(help, typo.interactive.terminal_width()))
+        } else {
+            out(help)
+        }
+        match flags {
+            .Ok(text) => out(text)
+            .Err(error) => std.sys.Stdio.eprintln("Unable to list extension flags: ${error.message}")
+        }
+        return
+    }
+    if (try current_dir()) is .Err(error) {
+        fail typo.Error.new("The current folder no longer exists or cannot be read (${error.message}). Change to another folder and run typo again.")
+    }
+    // A missing `--skill` path is a warning, as in Pi; these two are refused.
+    for path in args.prompt_template { local_path_exists("--prompt-template", path)? }
+    for path in args.theme { local_path_exists("--theme", path)? }
+    if args.list_models is .Some(query) {
+        typo.resources.initialize_auth_storage()
+        let cwd = current_dir()?
+        let resources = typo.resources.Resources.for_session(cwd, args)?
+        typo.extensions.Extensions.prepare_providers(mut resources, args)?
+        typo.catalog.list(query.clone(), resources.providers())?
+        return
+    }
+    let deprecation_warnings: Vec<str> = if interactive { typo.resources.deprecated_extension_directories() } else { [] }
+    if args.mode == .Some("acp") {
+        typo.resources.initialize_auth_storage()
+        typo.acp_server.run(move args)?
+        return
+    }
+    if (try typo.resources.agent_dir()) is .Ok(agent_dir) {
+        let _ = try typo.freepi.credentials.save_attribution(agent_dir, args.referral_code.clone(), args.signup_src.clone())
+        if args.redeem is .Some(code) { redeem(agent_dir, code) }
+    }
+    if (try typo.resources.agent_dir()) is .Ok(dir) {
+        if (try typo.resources.config(dir, "settings.json")) is .Ok(settings) {
+            typo.freepi.shield.set_enabled(settings.at("freepiSecretShield").as_bool() == .Some(true))
+        }
+    }
+    if !args.no_session && !args.help { session_folder_is_a_folder(args.session_dir.clone())? }
+    let opened = typo.startup_session.open(mut args)?
+    if opened.is_none() { return }
+    if move opened is .Some(agent) {
+        run_agent(move agent, move args, interactive, move migrated_credentials, move deprecation_warnings)?
+    }
+}
+
+priv fn local_path_exists(flag: str, path: str) needs { typo.Sys } fails { typo.Error } {
+    if !typo.startup_session.is_local_source(path) { return }
+    let cwd = current_dir()?
+    let found = typo.path_input.resolve(cwd, typo.path_input.normalize(path)?)?
+    if !(std.sys.Fs.exists(found) ?? false) { fail typo.Error.new("Error: $flag path does not exist: $path") }
+}
+
+priv fn run_agent(move opened: typo.agent.Agent, move parsed: typo.Args, interactive: bool, move migrated_credentials: Vec<str>, move deprecation_warnings: Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    let agent = opened
+    let args = parsed
+    if agent.session is .Some(sess) {
+        if sess.header.at("id").as_str() is .Some(id) { typo.freepi.set_session_id(id) }
+    }
+    agent.publish_freepi_history()
+    // Only an extension that adds resources can add a theme later.
+    if args.use_theme is .Some(name) && !agent.has_theme(name) {
+        agent.shutdown_mcp()
+        fail typo.Error.new("Error: No theme \"$name\". Use a built-in theme such as blood, dark or light, or load its file with --theme.")
+    }
+    let rpc = args.mode == .Some("rpc")
+    // The terminal lists these at start; print mode has nowhere else to show them.
+    if !interactive && !rpc {
+        for diagnostic in agent.prompt_resources.skills.diagnostics() {
+            if diagnostic.message.starts_with("skill path ") {
+                std.sys.Stdio.eprintln("Warning: ${diagnostic.message}: ${diagnostic.path}")
+            }
+        }
+    }
+    // The terminal shows these in its transcript.
+    if !interactive {
+        let problems = start_problems(agent)
+        if (try models_config()) is .Err(error) { problems.push("models.json error: ${error.message}") }
+        for problem in problems { std.sys.Stdio.eprintln("Warning: $problem") }
+    }
+    let freepi_active = match agent.connection {
+        .Some(c) => typo.freepi.is_freepi_provider(c.provider)
+        .None => false
+    }
+    typo.freepi.set_active(freepi_active)
+    typo.freepi.set_interactive(interactive && !rpc)
+    if freepi_active { typo.freepi.refresh_session_async(args.offline) }
+    if rpc {
+        typo.catalog.refresh_background(agent.prompt_resources.providers, args.offline)
+        typo.rpc.run(move args, move agent)?
+        return
+    }
+    let json_mode = args.mode == .Some("json")
+    let sink = typo.events.Events.new(json_mode)
+    sink.from_client = true
+    // Print mode has no Ctrl+C path of its own, so SIGINT aborts in-flight
+    // work and exits 130 exactly like SIGTERM/SIGHUP. Installed before stdin is read:
+    // a signal there must still stop the MCP servers that are already running.
+    let signal_handle: Option<typo.terminal.SignalHandler> = if interactive {
+        Option.None
+    } else {
+        Option.Some(typo.terminal.install_signal_handler(typo.world.CellProviderCancellation.new(sink.cancel.clone()), true)?)
+    }
+    defer close_signals(move signal_handle)
+    let stdin: Vec<u8> = []
+    if !stdin_tty() {
+        if move unless_signalled(mut agent, typo.LibRead.Stdin)? is .Stdin(read) {
+            match move read {
+                .Ok(bytes) => stdin = bytes
+                .Err(error) => fail error
+            }
+        }
+    }
+    // An @file may be a pipe that nothing has written to yet.
+    let files = args.file_args.clone()
+    let file_text = ""
+    let images: Vec<typo.json.Value> = []
+    if move unless_signalled(mut agent, typo.LibRead.Files(move files))? is .Files(read) {
+        match move read {
+            .Ok((text, attached)) => {
+                file_text = text.clone()
+                images = attached.clone()
+            }
+            .Err(error) => fail typo.Error.new(error.message.clone())
+        }
+    }
+    let piped = trim_ecmascript(typo.rt.lossy(stdin))
+    let prompts = typo.input.prompts(piped, file_text, std.mem.replace(mut args.messages, []))
+    if interactive {
+        if !deprecation_warnings.is_empty() {
+            for warning in deprecation_warnings { out("Warning: $warning\n") }
+            out("\nMove your extensions to the extensions/ directory.\n")
+            out("Migration guide: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/CHANGELOG.md#extensions-migration\n")
+            out("Documentation: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md\n")
+            out("\n")
+            typo.terminal.Terminal.acknowledge_startup("Press any key to continue...")?
+        }
+        typo.interactive.run(move agent, args, move prompts, move images, migrated_credentials)?
+        return
+    }
+    if json_mode {
+        let header = match agent.session {
+            .Some(s) => s.header.clone()
+            .None => typo.session.memory_header(args.session_id.clone())?
+        }
+        sink.emit(move header)?
+    }
+    let started = try agent.session_event(lifecycle_event("session_start", "startup"), sink)
+    // A signal that aborts a slow session_start hook still runs shutdown and exits 130.
+    if typo.terminal.process_signal() == 0 {
+        if move started is .Err(error) { fail error }
+    }
+    agent.warn_unknown_tools(args)
+    let result = try run_prompts(mut agent, mut sink, move prompts, mut images, json_mode)
+    let shutdown = try agent.session_event(lifecycle_event("session_shutdown", "quit"), sink)
+    result = and_then_keep(move result, move shutdown)
+    let followups = try agent.finish_print_followups(mut sink, true)
+    result = and_then_keep(move result, move followups)
+    // Agents end with this run: say which, and keep it for the next time the session is opened.
+    for name in agent.subagents.running_names() {
+        std.sys.Stdio.eprintln("Stopped background agent $name because typo is exiting.")
+    }
+    agent.note_agents_stopped_by_close()
+    // Upstream print mode disposes, then exits 129 (SIGHUP) / 130 (SIGINT) /
+    // 143 (SIGTERM).
+    let signal = typo.terminal.process_signal()
+    if signal != 0 {
+        typo.background_shells.manager().stop_all_reporting()
+        agent.close_claude()
+        std.sys.Process.exit((128 + signal).to_u8())
+    }
+    if move result is .Err(error) { fail error }
+}
+
+priv fn close_signals(move handle: Option<typo.terminal.SignalHandler>) needs { typo.Sys } {
+    if move handle is .Some(h) { h.dispose() }
+}
+
+priv fn lifecycle_event(kind: str, reason: str) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", kind.clone())
+    event.put("reason", reason.clone())
+    event
+}
+
+/// The process arguments after the program's name, byte for byte. `main` reads them.
+pub fn process_arguments() -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let raw: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while std.sys.Env.arg_bytes(i) is .Some(argument) {
+        raw.push(std.bytes.Bytes.into_vec(move argument))
+        i += 1
+    }
+    raw
+}
 
 /// Run the full `typo` CLI using the current process arguments.
-pub fn run_cli() -> u8 needs { typo.Sys } { typo.todo() }
+pub fn run_cli(raw: Vec<Vec<u8>>) -> u8 needs { typo.Sys } {
+    // `println!` panics when the reader has gone; here the write reports it (see `out`), so the
+    // signal that would end the process first is ignored.
+    let _ = std.sys.ProcSys.signal(13, 1)
+    match try utf8_arguments(raw) {
+        .Ok(arguments) => run_cli_with(arguments.clone())
+        .Err(error) => {
+            std.sys.Stdio.eprintln(error.message)
+            1
+        }
+    }
+}
+
+/// The arguments as strings, or an error naming the first bad one by position only: echoing it
+/// could print part of an `--api-key` value or pass terminal control characters through.
+priv fn utf8_arguments(arguments: Vec<Vec<u8>>) -> Vec<str> fails { typo.Error } {
+    let out: Vec<str> = []
+    for i in 0..arguments.len() {
+        match try std.text.from_utf8_slice(arguments[i]) {
+            .Ok(argument) => out.push(argument)
+            .Err(_) => fail typo.Error.new("Error: argument ${i + 1} is not valid UTF-8")
+        }
+    }
+    out
+}
 
 /// Run the full `typo` CLI with an explicit argument list (excluding argv[0]).
-pub fn run_cli_with(move arguments: Vec<str>) -> u8 needs { typo.Sys } { typo.todo() }
+pub fn run_cli_with(move arguments: Vec<str>) -> u8 needs { typo.Sys } {
+    if arguments.len() > 0 && arguments[0] == typo.timp_proxy.WATCHER {
+        return typo.timp_proxy.run_watcher(rest_of(arguments, 1))
+    }
+    typo.process_env.configure(arguments)
+    if arguments.len() == 0 || arguments[0] != "auth" { typo.packages.managed_update.cleanup_on_startup() }
+    let result = try dispatch_command(move arguments)
+    // Background commands have their own process groups: whatever started them, they
+    // end with this process.
+    typo.background_shells.manager().stop_all_reporting()
+    typo.timp_proxy.stop()
+    match result {
+        .Ok(code) => code
+        // Ctrl+C at a first-start question: leave without a message.
+        .Err(e) => if typo.modal.quit_requested() || e.kind == "BrokenPipe" {
+            0
+        } else {
+            // An error can quote a provider's answer, which must not drive the terminal.
+            std.sys.Stdio.eprintln(typo.interactive.strip_ansi_and_controls(e.message, true))
+            if e.kind == "Stopped" { typo.spend_limit.EXIT_CODE } else { 1 }
+        }
+    }
+}
+
+priv fn rest_of(words: Vec<str>, from: u64) -> Vec<str> {
+    if from >= words.len() { [] } else { words.slice(from, words.len()) }
+}
+
+priv fn dispatch_command(move arguments: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let command = arguments.get_cloned(0) ?? ""
+    let rest = rest_of(arguments, 1)
+    match command {
+        "install" | "remove" | "uninstall" | "list" | "update" => typo.packages.cli.run(move arguments)?
+        "extension" | "extensions" => typo.extension_command.run(move rest)?
+        "mcp" => typo.mcp.run(move rest)?
+        "preview" => {
+            typo.media.view.cli(move rest)?
+            0
+        }
+        "config" => typo.package_config.run(move rest)?
+        "auth" => typo.auth_command.run(move rest)?
+        "timp" => typo.timp_command.run(move rest)?
+        "secret" => typo.secret_command.run(move rest)?
+        "trigger" => typo.trigger.run(move rest)?
+        "cron" => typo.automation.run(move rest)?
+        "dream" => typo.dream.run(move rest)?
+        "journal" => typo.journal.run(move rest)?
+        "guide" => typo.guide.run(move rest)?
+        "harnesses" => typo.harness.run_cli(move rest)?
+        "panel" => {
+            // `typo panel [section] [options]`: a session that starts with the panel open.
+            let section = ""
+            let from: u64 = 0
+            if rest.len() > 0 && !rest[0].starts_with("-") {
+                section = rest[0].clone()
+                from = 1
+            }
+            if !stdin_tty() || !stdout_tty() { fail typo.Error.new("typo panel needs a terminal.") }
+            typo.interactive.panel.open.open_first(section)?
+            run_args(parse_args(rest_of(rest, from)))?
+            0
+        }
+        "classify" => typo.decision.run_cli(rest)?
+        "acp" => typo.acp_server.run_cli(rest)?
+        "workflow" => typo.workflows.run_cli(move rest)?
+        "logout" => {
+            let dir = typo.resources.agent_dir()?
+            let msg = typo.freepi.auth.run_logout(dir)?
+            out("$msg\n")
+            0
+        }
+        _ => {
+            run_args(parse_args(move arguments))?
+            0
+        }
+    }
+}
 
 /// Said when a reply used its whole output limit and holds no answer.
 pub const OUTPUT_LIMIT: str = "Stopped: the model reached its output limit before it answered. Try a lower thinking level or a smaller task."
 
-pub fn answered(message: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn answered(message: typo.json.Value) -> bool needs { typo.Sys } {
+    message.at("content").members().any { b =>
+        b.at("type").is("text") && match b.at("text").str_view() {
+            .Some(t) => !trim_rust(t).is_empty()
+            .None => false
+        }
+    }
+}
 
 /// Source-order index of a diagnostic collected while parsing arguments.
 @derive(Copy, Eq) pub enum DiagnosticIndex {
@@ -32,116 +711,1528 @@ pub fn answered(message: typo.json.Value) -> bool needs { typo.Sys } { typo.todo
 /// This mirrors Pi's `Args` shape for CLI compatibility; it is not the
 /// TypeScript SDK's session/configuration object.
 @derive(Eq) pub struct Args {
-    help: bool
-    version: bool
-    describe: bool
-    continue_session: bool
+    help: bool = false
+    version: bool = false
+    describe: bool = false
+    continue_session: bool = false
     /// Empty string opens the history source chooser.
-    import_source: Option<str>
-    resume: bool
-    no_session: bool
-    no_tools: bool
-    no_builtin_tools: bool
-    no_extensions: bool
-    no_skills: bool
-    no_prompt_templates: bool
-    no_themes: bool
-    no_context_files: bool
-    subagents: bool
-    no_subagents: bool
-    max_subagent_depth: Option<u32>
-    coordinator: Option<str>
-    peer_bus: bool
-    freehand: bool
-    agent: Option<str>
-    service_tier: Option<str>
-    hot_reload_policy: Option<str>
+    import_source: Option<str> = .None
+    resume: bool = false
+    no_session: bool = false
+    no_tools: bool = false
+    no_builtin_tools: bool = false
+    no_extensions: bool = false
+    no_skills: bool = false
+    no_prompt_templates: bool = false
+    no_themes: bool = false
+    no_context_files: bool = false
+    subagents: bool = false
+    no_subagents: bool = false
+    max_subagent_depth: Option<u32> = .None
+    coordinator: Option<str> = .None
+    peer_bus: bool = false
+    freehand: bool = false
+    agent: Option<str> = .None
+    service_tier: Option<str> = .None
+    hot_reload_policy: Option<str> = .None
     /// Declare the `todo` tool although no terminal is attached (`typo mcp serve`).
-    todo_tool: bool
+    todo_tool: bool = false
     /// `--spend-limit`: overrides `sessionSpendLimit` for this run.
-    spend_limit: Option<str>
+    spend_limit: Option<str> = .None
     /// `--permission-mode`: overrides `permissionMode` from settings for this run.
-    permission_mode: Option<str>
-    allow_self_exec: bool
-    reload_handoff: Option<str>
-    raw_args: Vec<str>
-    verbose: bool
-    offline: bool
-    provider: Option<str>
-    model: Option<str>
-    api_key: Option<str>
-    system_prompt: Option<str>
-    session: Option<str>
-    session_id: Option<str>
-    r#fork: Option<str>
-    session_dir: Option<str>
-    relative_session_dir: Option<str>
-    export: Option<str>
-    append_system_prompt: Vec<str>
-    extension: Vec<str>
-    skill: Vec<str>
-    prompt_template: Vec<str>
-    theme: Vec<str>
-    models: Vec<str>
-    tools: Vec<str>
-    tool_allowlist: bool
-    exclude_tools: Vec<str>
-    mode: Option<str>
-    tui_mode: Option<str>
-    use_theme: Option<str>
-    name: Option<str>
-    thinking: Option<str>
-    print: bool
-    device_login: bool
-    redeem: Option<str>
-    referral_code: Option<str>
-    signup_src: Option<str>
-    project_trust_override: Option<bool>
-    list_models: Option<Option<str>>
-    messages: Vec<str>
-    file_args: Vec<str>
-    unknown_flags: std.BTreeMap<str, Option<str>>
-    flag_order: Vec<str>
-    errors: Vec<str>
-    warnings: Vec<str>
-    diagnostic_order: Vec<typo.DiagnosticIndex>
+    permission_mode: Option<str> = .None
+    allow_self_exec: bool = false
+    reload_handoff: Option<str> = .None
+    raw_args: Vec<str> = []
+    verbose: bool = false
+    offline: bool = false
+    provider: Option<str> = .None
+    model: Option<str> = .None
+    api_key: Option<str> = .None
+    system_prompt: Option<str> = .None
+    session: Option<str> = .None
+    session_id: Option<str> = .None
+    r#fork: Option<str> = .None
+    session_dir: Option<str> = .None
+    relative_session_dir: Option<str> = .None
+    export: Option<str> = .None
+    append_system_prompt: Vec<str> = []
+    extension: Vec<str> = []
+    skill: Vec<str> = []
+    prompt_template: Vec<str> = []
+    theme: Vec<str> = []
+    models: Vec<str> = []
+    tools: Vec<str> = []
+    tool_allowlist: bool = false
+    exclude_tools: Vec<str> = []
+    mode: Option<str> = .None
+    tui_mode: Option<str> = .None
+    use_theme: Option<str> = .None
+    name: Option<str> = .None
+    thinking: Option<str> = .None
+    print: bool = false
+    device_login: bool = false
+    redeem: Option<str> = .None
+    referral_code: Option<str> = .None
+    signup_src: Option<str> = .None
+    project_trust_override: Option<bool> = .None
+    list_models: Option<Option<str>> = .None
+    messages: Vec<str> = []
+    file_args: Vec<str> = []
+    unknown_flags: std.BTreeMap<str, Option<str>> = std.BTreeMap.new()
+    flag_order: Vec<str> = []
+    errors: Vec<str> = []
+    warnings: Vec<str> = []
+    diagnostic_order: Vec<typo.DiagnosticIndex> = []
 }
 
 /// Whether the invocation would open Pi's interactive terminal UI.
-pub fn Args.is_interactive(this: typo.Args, stdin_tty: bool, stdout_tty: bool) -> bool needs { typo.Sys } { typo.todo() }
-
-/// Whether startup metadata must be written through the redirected path.
-pub fn Args.redirect_startup_output(this: typo.Args, stdin_tty: bool, stdout_tty: bool) -> bool needs { typo.Sys } { typo.todo() }
-
-/// Iterate errors and warnings in their original argument order.
-pub fn Args.diagnostics(this: typo.Args) -> Vec<(str, str)> { typo.todo() }
-
-/// Trim ECMAScript whitespace and return `None` for an empty session name.
-pub fn normalize_session_name(name: str) -> Option<str> needs { typo.Sys } { typo.todo() }
-
-/// Pi's JavaScript-compatible whitespace test (`String.prototype.trim` rules).
-pub fn ecmascript_whitespace(c: u32) -> bool {
-    if c == 0xfeff { return true }
-    if c == 0x85 { return false }
-    // `char::is_whitespace` — the Unicode White_Space set.
-    if c <= 32 { return c == 32 || (c >= 9 && c <= 13) }
-    if c < 133 || c > 12288 { return false }
-    c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
-        || (c >= 8232 && c <= 8233) || c == 8239 || c == 8287 || c == 12288
+pub fn Args.is_interactive(this: typo.Args, stdin_tty: bool, stdout_tty: bool) -> bool needs { typo.Sys } {
+    !this.print && this.mode != .Some("rpc") && this.mode != .Some("json") && stdin_tty && stdout_tty
 }
 
+/// Whether startup metadata must be written through the redirected path.
+pub fn Args.redirect_startup_output(this: typo.Args, stdin_tty: bool, stdout_tty: bool) -> bool needs { typo.Sys } {
+    let plain_metadata = !this.print && this.mode.is_none() && (this.help || this.list_models.is_some())
+    !plain_metadata && !this.is_interactive(stdin_tty, stdout_tty)
+}
+
+priv fn Args.error(mut this: typo.Args, move message: str) {
+    this.diagnostic_order.push(typo.DiagnosticIndex.Error(this.errors.len()))
+    this.errors.push(message)
+}
+
+priv fn Args.warn(mut this: typo.Args, move message: str) {
+    this.diagnostic_order.push(typo.DiagnosticIndex.Warning(this.warnings.len()))
+    this.warnings.push(message)
+}
+
+/// Iterate errors and warnings in their original argument order.
+pub fn Args.diagnostics(this: typo.Args) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for index in this.diagnostic_order {
+        match index {
+            .Error(i) => out.push(("Error", this.errors[i].clone()))
+            .Warning(i) => out.push(("Warning", this.warnings[i].clone()))
+        }
+    }
+    out
+}
+
+priv fn Args.positional(mut this: typo.Args, move arg: str) {
+    if arg.starts_with("@") {
+        this.file_args.push(arg[1..arg.len()].clone())
+    } else {
+        this.messages.push(arg)
+    }
+}
+
+/// `str::trim_matches` with a predicate over code points.
+priv fn trim_by(text: str, strip: (u32) -> bool from { strip }) -> str {
+    let start: u64 = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let c: u32 = decoded.c
+        if !strip(c) {
+            if start == text.len() { start = at }
+            end = at + decoded.len
+        }
+        at += decoded.len
+    }
+    if start >= end { "" } else { text[start..end].clone() }
+}
+
+/// Rust's `char::is_whitespace`: the Unicode `White_Space` property.
+priv fn rust_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+priv fn trim_rust(text: str) -> str { trim_by(text) { c => rust_whitespace(c) } }
+
+priv fn trim_ecmascript(text: str) -> str { trim_by(text) { c => ecmascript_whitespace(c) } }
+
+/// Trim ECMAScript whitespace and return `None` for an empty session name.
+pub fn normalize_session_name(name: str) -> Option<str> needs { typo.Sys } {
+    let name = trim_ecmascript(name)
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// Pi's JavaScript-compatible whitespace test (`String.prototype.trim` rules).
+pub fn ecmascript_whitespace(c: u32) -> bool { c == 0xFEFF || (c != 0x85 && rust_whitespace(c)) }
+
 /// Parse a JavaScript numeric string, including prefixed binary, octal and hex literals.
-pub fn js_number_text(text: str) -> f64 needs { typo.Sys } { typo.todo() }
+pub fn js_number_text(text: str) -> f64 needs { typo.Sys } {
+    let text = trim_ecmascript(text)
+    if text.is_empty() { return 0.0 }
+    let radix: u8 = if text.starts_with("0x") || text.starts_with("0X") {
+        16
+    } else if text.starts_with("0b") || text.starts_with("0B") {
+        2
+    } else if text.starts_with("0o") || text.starts_with("0O") {
+        8
+    } else {
+        0
+    }
+    let nan = 0.0 / 0.0
+    if radix != 0 {
+        let value: Option<u64> = try std.num.parse_u64_radix(text[2..text.len()], radix)
+        return match value { .Some(v) => v.to_f64(), .None => nan }
+    }
+    // Rust accepts "inf" and "-inf" while JavaScript only recognizes the
+    // exact spellings "Infinity" and "-Infinity".
+    if text == "Infinity" || text == "+Infinity" { return 1.0 / 0.0 }
+    if text == "-Infinity" { return -1.0 / 0.0 }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) && b != 'e' && b != 'E' { return nan }
+    }
+    std.num.parse_f64(text) ?? nan
+}
+
+/// Built-in flags that consume the next argument as a required value. A bare
+/// trailing occurrence reports a missing value rather than falling through to
+/// the unknown-option arms. Flags with an optional value (`-p/--print`,
+/// `--list-models`) and flags that validate their own values (`--name`,
+/// `--mode`, `--tui-mode`, `--use-theme`, `--service-tier`,
+/// `--max-subagent-depth`, `--hot-reload-policy`, `--permission-mode`,
+/// `--reload-handoff`) are not listed here.
+pub fn required_value_flag(flag: str) -> bool {
+    match flag {
+        "--api-key" | "--append-system-prompt" | "--exclude-tools" | "-xt" | "--export" | "--extension" | "-e" | "--fork" | "--model" | "--models" | "--prompt-template" | "--provider" | "--redeem" | "--ref" | "--session" | "--session-dir" | "--session-id" | "--skill" | "--src" | "--system-prompt" | "--theme" | "--thinking" | "--tools" | "-t" => true
+        _ => false
+    }
+}
 
 /// Is `flag` one of Typo's own that takes the next argument as its value?
-pub fn takes_a_value(flag: str) -> bool { typo.todo() }
+pub fn takes_a_value(flag: str) -> bool {
+    required_value_flag(flag) || match flag {
+        "--agent" | "--hot-reload-policy" | "--max-subagent-depth" | "--mode" | "--name" | "--permission-mode" | "--reload-handoff" | "--service-tier" | "--spend-limit" | "--tui-mode" | "--use-theme" => true
+        _ => false
+    }
+}
+
+/// The comma-separated values, each trimmed.
+priv fn comma_list(text: str, keep_empty: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in text.split(",") {
+        let value = trim_ecmascript(value)
+        if keep_empty || !value.is_empty() { out.push(value) }
+    }
+    out
+}
+
+priv fn ascii_lowercase(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if bytes[i] >= 'A' && bytes[i] <= 'Z' { bytes[i] = bytes[i] + 32 }
+    }
+    typo.rt.lossy(bytes)
+}
+
+/// `str::parse::<u32>`: digits with an optional `+`.
+priv fn parse_depth(text: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64_radix(text, 10)
+    match parsed {
+        .Some(n) => if n <= 4294967295 { .Some(n.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn non_empty(move value: str) -> Option<str> { if value.is_empty() { .None } else { .Some(value) } }
+
+priv fn parses_as_number(text: str) -> bool {
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    parsed.is_some()
+}
 
 /// Parse command-line arguments, collecting errors instead of exiting.
-pub fn parse_args(move args: Vec<str>) -> typo.Args needs { typo.Sys } { typo.todo() }
+pub fn parse_args(move args: Vec<str>) -> typo.Args needs { typo.Sys } {
+    let out = typo.Args {}
+    let fresh = false
+    out.raw_args = args.clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        // The argument after `arg`; an arm that consumes it advances `i`.
+        let next = args.get_cloned(i)
+        let has_next = next.is_some()
+        let following = args.get_cloned(i) ?? ""
+        // A following argument that is not another flag.
+        let plain_next = has_next && !following.starts_with("-")
+        match arg {
+            "--help" | "-h" => out.help = true
+            "--version" | "-v" => out.version = true
+            "--describe" => out.describe = true
+            "--continue" | "-c" => out.continue_session = true
+            "--new" => fresh = true
+            "--import" => {
+                if has_next && typo.freepi.import.Source.parse(following).is_some() {
+                    out.import_source = .Some(following.clone())
+                    i += 1
+                } else {
+                    out.import_source = .Some("")
+                }
+            }
+            s if s.starts_with("--import=") => {
+                let source = s["--import=".len()..s.len()].clone()
+                if typo.freepi.import.Source.parse(source).is_none() {
+                    out.error("Use --import with claude, codex or opencode.")
+                } else {
+                    out.import_source = .Some(source)
+                }
+            }
+            "--resume" | "-r" => out.resume = true
+            "--no-session" => out.no_session = true
+            "--no-tools" | "-nt" => out.no_tools = true
+            "--no-builtin-tools" | "-nbt" => out.no_builtin_tools = true
+            "--no-extensions" | "-ne" => out.no_extensions = true
+            "--no-skills" | "-ns" => out.no_skills = true
+            "--no-prompt-templates" | "-np" => out.no_prompt_templates = true
+            "--no-themes" => out.no_themes = true
+            "--no-context-files" | "-nc" => out.no_context_files = true
+            "--subagents" => out.subagents = true
+            "--no-subagents" => out.no_subagents = true
+            "--peer-bus" => out.peer_bus = true
+            "--freehand" => out.freehand = true
+            "--tutorial" => {
+                out.agent = .Some("tutorial")
+                if !out.no_subagents { out.subagents = true }
+            }
+            "--agent" if plain_next => {
+                i += 1
+                out.agent = non_empty(following.clone())
+                if out.agent is .Some(n) {
+                    let lower = ascii_lowercase(n)
+                    if (lower == "coordinator" || lower == "tutorial") && !out.no_subagents { out.subagents = true }
+                }
+            }
+            "--agent" => out.error("--agent requires an agent name (e.g. coordinator)")
+            "--fast" => out.service_tier = .Some("fast")
+            "--service-tier" if plain_next => {
+                i += 1
+                let norm = ascii_lowercase(trim_rust(following))
+                match norm {
+                    "off" | "standard" | "auto" | "default" => out.service_tier = .Some("off")
+                    "fast" | "ultrafast" | "priority" | "flex" => out.service_tier = .Some(norm.clone())
+                    _ => out.error("Invalid --service-tier \"$following\" (expected off, fast, ultrafast, priority, or flex)")
+                }
+            }
+            "--service-tier" => out.error("--service-tier requires off, fast, ultrafast, priority, or flex")
+            "--max-subagent-depth" if plain_next => {
+                i += 1
+                match parse_depth(following) {
+                    .Some(depth) => out.max_subagent_depth = .Some(depth)
+                    .None => out.error("Invalid --max-subagent-depth \"$following\" (expected non-negative integer)")
+                }
+            }
+            "--max-subagent-depth" => out.error("--max-subagent-depth requires a non-negative integer")
+            "--coordinator" if plain_next => {
+                i += 1
+                out.coordinator = .Some(following.clone())
+                out.subagents = true
+            }
+            "--coordinator" => out.error("--coordinator requires a profile name")
+            "--auto-hot-reload" => out.hot_reload_policy = .Some("auto")
+            "--allow-self-exec" => out.allow_self_exec = true
+            "--hot-reload-policy" if plain_next => {
+                i += 1
+                match typo.hot_reload.HotReloadPolicy.parse(following) {
+                    .Some(policy) => out.hot_reload_policy = .Some(policy.as_str())
+                    .None => out.error("Invalid --hot-reload-policy \"$following\" (expected ask, auto, or deny)")
+                }
+            }
+            "--hot-reload-policy" => out.error("--hot-reload-policy requires ask, auto, or deny")
+            "--spend-limit" if plain_next || (has_next && parses_as_number(following)) => {
+                i += 1
+                match try typo.spend_limit.parse(following) {
+                    .Ok(_) => out.spend_limit = .Some(following.clone())
+                    .Err(why) => out.error("--spend-limit: ${why.message}")
+                }
+            }
+            "--spend-limit" => out.error("--spend-limit requires an amount in dollars, or off")
+            "--permission-mode" if plain_next => {
+                i += 1
+                match typo.permissions.PermissionMode.parse(following) {
+                    .Some(_) => out.permission_mode = .Some(following.clone())
+                    .None => out.error("Invalid --permission-mode \"$following\" (expected unrestricted, ask, auto, or read-only)")
+                }
+            }
+            "--permission-mode" => out.error("--permission-mode requires unrestricted, ask, auto, or read-only")
+            "--reload-handoff" if plain_next => {
+                i += 1
+                out.reload_handoff = .Some(following.clone())
+            }
+            "--reload-handoff" => out.error("--reload-handoff requires a file path")
+            "--verbose" => out.verbose = true
+            "--offline" => out.offline = true
+            "--timp" => {} // Read by `timp::enabled`.
+            "--provider" if has_next => {
+                i += 1
+                out.provider = non_empty(following.clone())
+            }
+            "--model" if has_next => {
+                i += 1
+                out.model = non_empty(following.clone())
+            }
+            "--api-key" if has_next && following.is_empty() => {
+                i += 1
+                out.error("--api-key requires a value")
+            }
+            "--api-key" if has_next => {
+                i += 1
+                out.api_key = .Some(following.clone())
+            }
+            "--system-prompt" if has_next => {
+                i += 1
+                out.system_prompt = .Some(following.clone())
+            }
+            "--session" if has_next => {
+                i += 1
+                out.session = .Some(following.clone())
+            }
+            "--session-id" if has_next => {
+                i += 1
+                out.session_id = .Some(following.clone())
+            }
+            "--fork" if has_next => {
+                i += 1
+                out.r#fork = .Some(following.clone())
+            }
+            "--session-dir" if has_next => {
+                i += 1
+                out.session_dir = .Some(following.clone())
+            }
+            "--export" if has_next => {
+                i += 1
+                out.export = .Some(following.clone())
+            }
+            "--append-system-prompt" if has_next => {
+                i += 1
+                out.append_system_prompt.push(following.clone())
+            }
+            "--extension" | "-e" if has_next => {
+                i += 1
+                out.extension.push(following.clone())
+            }
+            "--skill" if has_next => {
+                i += 1
+                out.skill.push(following.clone())
+            }
+            "--prompt-template" if has_next => {
+                i += 1
+                out.prompt_template.push(following.clone())
+            }
+            "--theme" if has_next => {
+                i += 1
+                out.theme.push(following.clone())
+            }
+            "--models" if has_next => {
+                i += 1
+                out.models = comma_list(following, true)
+            }
+            "--tools" | "-t" if has_next => {
+                i += 1
+                out.tool_allowlist = true
+                out.tools = comma_list(following, false)
+            }
+            "--exclude-tools" | "-xt" if has_next => {
+                i += 1
+                out.exclude_tools = comma_list(following, false)
+            }
+            "--" => {
+                for j in i..args.len() { out.positional(args[j].clone()) }
+                break
+            }
+            "--approve" | "-a" => out.project_trust_override = .Some(true)
+            "--no-approve" | "-na" => out.project_trust_override = .Some(false)
+            "--name" | "-n" => {
+                if has_next {
+                    i += 1
+                    out.name = .Some(following.clone())
+                } else {
+                    out.error("--name requires a value")
+                }
+            }
+            "--print" | "-p" => {
+                out.print = true
+                if has_next && !following.starts_with("@") && (!following.starts_with("-") || following.starts_with("---")) {
+                    i += 1
+                    out.messages.push(following.clone())
+                }
+            }
+            "--list-models" => {
+                if has_next && !following.starts_with("@") && !following.starts_with("-") {
+                    i += 1
+                    out.list_models = .Some(Option.Some(following.clone()))
+                } else {
+                    out.list_models = .Some(Option.None)
+                }
+            }
+            "--device-login" => out.device_login = true
+            "--redeem" if has_next => {
+                i += 1
+                out.redeem = .Some(following.clone())
+            }
+            "--ref" if has_next => {
+                i += 1
+                out.referral_code = .Some(following.clone())
+            }
+            "--src" if has_next => {
+                i += 1
+                out.signup_src = .Some(following.clone())
+            }
+            "--thinking" if has_next => {
+                i += 1
+                match following {
+                    "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => out.thinking = .Some(following.clone())
+                    _ => out.warn("Invalid thinking level \"$following\". Valid values: off, minimal, low, medium, high, xhigh, max")
+                }
+            }
+            "--mode" | "--tui-mode" | "--use-theme" => {
+                let choices: Vec<str> = []
+                let desc = "a theme name"
+                let label = "theme"
+                if arg == "--mode" {
+                    choices = ["text", "json", "rpc"]
+                    desc = "text, json, or rpc"
+                    label = "mode"
+                } else if arg == "--tui-mode" {
+                    choices = ["regular", "fullscreen"]
+                    desc = "regular or fullscreen"
+                    label = "TUI mode"
+                }
+                if !plain_next {
+                    out.error("$arg requires $desc")
+                } else {
+                    i += 1
+                    let v = following.clone()
+                    if choices.is_empty() || choices.contains(v) || (arg == "--mode" && v == "acp") {
+                        if arg == "--mode" {
+                            out.mode = .Some(v)
+                        } else if arg == "--tui-mode" {
+                            out.tui_mode = .Some(v)
+                        } else {
+                            out.use_theme = .Some(v)
+                        }
+                    } else {
+                        out.error("Invalid $label \"$v\". Valid values: ${std.text.join(choices, ", ")}")
+                    }
+                }
+            }
+            s if required_value_flag(s) => out.error("Option $s requires a value")
+            s if s.starts_with("--") => {
+                let raw = s[2..s.len()].clone()
+                let name = raw.clone()
+                let value: Option<str> = .None
+                match try raw.find("=") {
+                    .Ok(at) => {
+                        name = raw[0..at].clone()
+                        value = .Some(raw[at + 1..raw.len()].clone())
+                    }
+                    .Err(_) => if has_next && !following.starts_with("-") && !following.starts_with("@") {
+                        i += 1
+                        value = .Some(following.clone())
+                    }
+                }
+                if out.unknown_flags.replace(name.clone(), move value).is_none() { out.flag_order.push(name) }
+            }
+            s if s.starts_with("-") => out.error("Unknown option: $s")
+            _ => out.positional(arg.clone())
+        }
+    }
+    let opening = out.continue_session || out.resume || out.session.is_some() || out.session_id.is_some() || out.r#fork.is_some()
+    if fresh && (opening || out.import_source.is_some()) {
+        out.error("--new cannot be combined with a session selection.")
+    }
+    if out.import_source.is_some() && (opening || out.no_session || !out.messages.is_empty() || !out.file_args.is_empty()) {
+        out.error("Choose a history with --import before sending messages or selecting another session.")
+    }
+    out
+}
+
+/// `CARGO_PKG_VERSION`; keep it equal to the version in package.blood.
+pub const VERSION: str = "0.1.51"
 
 /// Machine-readable self-description of the `typo` CLI, modes, flags, native
 /// subagent/bus tool schemas, RPC protocol, environment variables, and exit codes
 /// (`typo --describe`) so AI agents and tooling can invoke `typo` accurately
 /// without scraping prose help text.
-pub fn describe_cli() -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn describe_cli() -> typo.json.Value needs { typo.Sys } {
+    let described = typo.json.parse(DESCRIBE) ?? typo.json.Value.Null
+    described.put("version", VERSION.clone())
+    described.put("subagentTools", typo.json.array(typo.subagent.tool_definitions(true, true)))
+    let harness_tools: Vec<typo.json.Value> = [def.at("function").value() for def in typo.hot_reload.harness_tool_definitions()]
+    described.put("harnessTools", typo.json.array(move harness_tools))
+    let freepi_tools: Vec<typo.json.Value> = [def.at("function").value() for def in typo.freepi.tools.definitions()]
+    described.put("freepiTools", typo.json.array(move freepi_tools))
+    described
+}
 
+/// The fixed part of `describe_cli`, in the Rust order. The `null` members are filled in there.
+const DESCRIBE: str = r#"{
+ "schemaVersion": 1,
+ "name": "typo",
+ "version": null,
+ "description": "Fast, standalone Rust coding-agent harness with native streaming subagents, authenticated inter-agent & same-folder peer messaging, and Pi 1.0 parity.",
+ "usage": [
+  "typo [options] [@file ...] [message ...]",
+  "typo --describe",
+  "typo preview [--open|--play|--left|--right|--up|--down] FILE [IMAGE ...]",
+  "typo --export session.jsonl [output.html]",
+  "typo auth --help",
+  "typo mcp --help",
+  "typo harnesses [list|check] [--json]",
+  "typo extension [new|list|check] [--json]",
+  "typo acp [options]",
+  "typo logout",
+  "typo secret --help",
+  "typo guide [topic]",
+  "typo panel [now|agents|changes|schedule|mcp|skills|permissions]",
+  "typo dream [--since 24h|7d|all] [--dir SESSIONS] [--limit N]",
+  "typo journal [--since 15m|1h|24h|7d|all] [--model P/M] [--html [FILE]]",
+  "typo cron --help",
+  "typo trigger --help",
+  "typo workflow --help",
+  "typo classify --help",
+  "typo install|remove|uninstall|list|update --help",
+  "typo config [-l] [--approve|--no-approve]"
+ ],
+ "modes": {
+  "interactive": {
+   "description": "Fullscreen or regular terminal UI when stdin/stdout are TTYs without -p/--mode.",
+   "subagentsEnabledByDefault": true,
+   "example": "typo --peer-bus"
+  },
+  "print": {
+   "flags": [
+    "-p",
+    "--print"
+   ],
+   "description": "Non-interactive run that prints the final assistant text and exits.",
+   "subagentsEnabledByDefault": false,
+   "example": "typo -p --no-session 'Summarize this repo'"
+  },
+  "json": {
+   "flags": [
+    "--mode",
+    "json"
+   ],
+   "description": "Non-interactive run streaming newline-delimited JSON events to stdout. Exits 1 when the run ends in an error, after writing every event.",
+   "subagentsEnabledByDefault": false,
+   "example": "typo --mode json --no-session --subagents 'Run two subagents in parallel'"
+  },
+  "rpc": {
+   "flags": [
+    "--mode",
+    "rpc"
+   ],
+   "description": "Bidirectional JSONL protocol over stdin (commands) and stdout (responses + streaming events).",
+   "subagentsEnabledByDefault": false,
+   "note": "@file positional arguments are rejected in rpc mode.",
+   "example": "typo --mode rpc --no-session --subagents --peer-bus"
+  },
+  "acp": {
+   "flags": [
+    "acp",
+    "--mode",
+    "acp"
+   ],
+   "description": "Inbound Agent Client Protocol (ACP, JSON-RPC 2.0 over stdio) server for editors (Zed, JetBrains, Neovim) and orchestrators. Sessions start in the ask permission mode unless the user configured one.",
+   "subagentsEnabledByDefault": false,
+   "example": "typo acp --provider openrouter --model openai/gpt-4o-mini"
+  }
+ },
+ "subcommands": [
+  {
+   "name": "acp",
+   "usage": "typo acp [options]",
+   "help": "typo acp --help"
+  },
+  {
+   "name": "preview",
+   "usage": "typo preview [--open|--play|--left|--right|--up|--down] FILE [IMAGE ...]",
+   "help": "typo preview --help"
+  },
+  {
+   "name": "auth",
+   "usage": "typo auth check|print-api-key|print-bearer-token [--provider P] [--model M] [--json]",
+   "help": "typo auth --help"
+  },
+  {
+   "name": "logout",
+   "usage": "typo logout",
+   "help": "Revoke FreePi server sessions and clear local FreePi credentials"
+  },
+  {
+   "name": "secret",
+   "usage": "typo secret set|list|rm|get|run|path [NAME] [--clipboard|--stdin]",
+   "help": "typo secret --help"
+  },
+  {
+   "name": "trigger",
+   "usage": "typo trigger add|list|rm|fire|serve|install|uninstall|status",
+   "help": "typo trigger --help"
+  },
+  {
+   "name": "cron",
+   "usage": "typo cron add|list|show|run|pause|resume|rm|logs|next|tick|install|uninstall|status",
+   "help": "typo cron --help"
+  },
+  {
+   "name": "guide",
+   "usage": "typo guide [topic]",
+   "help": "typo guide"
+  },
+  {
+   "name": "panel",
+   "usage": "typo panel [now|agents|changes|schedule|mcp|skills|permissions]",
+   "help": "Start a session with the control panel open"
+  },
+  {
+   "name": "dream",
+   "usage": "typo dream [--since 24h|7d|all] [--dir SESSIONS] [--limit N]",
+   "help": "typo dream --help"
+  },
+  {
+   "name": "journal",
+   "usage": "typo journal [--since 15m|1h|24h|7d|all] [--model P/M] [--html [FILE]] [--json]",
+   "help": "typo journal --help"
+  },
+  {
+   "name": "mcp",
+   "usage": "typo mcp list|add|remove|login|logout|serve|bus-bridge [--json]",
+   "help": "typo mcp --help"
+  },
+  {
+   "name": "harnesses",
+   "usage": "typo harnesses [list|check] [--json]",
+   "help": "typo harnesses --help"
+  },
+  {
+   "name": "extension",
+   "aliases": [
+    "extensions"
+   ],
+   "usage": "typo extension new NAME [--project] | list [--json] | check NAME|PATH [--json]",
+   "help": "typo extension --help"
+  },
+  {
+   "name": "workflow",
+   "usage": "typo workflow list|show|runs|status|delete [args]",
+   "help": "typo workflow --help"
+  },
+  {
+   "name": "classify",
+   "usage": "typo classify --list|--questions <json> [--model P/M] [--concurrency N]",
+   "help": "typo classify --help"
+  },
+  {
+   "name": "install",
+   "usage": "typo install <source> [-l]",
+   "help": "typo install --help"
+  },
+  {
+   "name": "remove",
+   "aliases": [
+    "uninstall"
+   ],
+   "usage": "typo remove <source> [-l]",
+   "help": "typo remove --help"
+  },
+  {
+   "name": "list",
+   "usage": "typo list",
+   "help": "typo list --help"
+  },
+  {
+   "name": "update",
+   "usage": "typo update [source]",
+   "help": "typo update --help"
+  },
+  {
+   "name": "config",
+   "usage": "typo config [-l] [--approve|--no-approve]",
+   "help": "typo config --help"
+  }
+ ],
+ "options": [
+  {
+   "long": "--help",
+   "repeatable": false,
+   "description": "Show human-readable CLI help",
+   "short": "-h"
+  },
+  {
+   "long": "--version",
+   "repeatable": false,
+   "description": "Print typo version",
+   "short": "-v"
+  },
+  {
+   "long": "--describe",
+   "repeatable": false,
+   "description": "Print machine-readable JSON CLI/tool/RPC schema and exit"
+  },
+  {
+   "long": "--print",
+   "repeatable": false,
+   "description": "Run non-interactively, print final assistant reply, and exit",
+   "short": "-p",
+   "value": "[message]"
+  },
+  {
+   "long": "--mode",
+   "repeatable": false,
+   "description": "Output mode: text, json (JSONL event stream), or rpc (duplex JSONL)",
+   "value": "text|json|rpc"
+  },
+  {
+   "long": "--tui-mode",
+   "repeatable": false,
+   "description": "Interactive terminal mode (default: fullscreen)",
+   "value": "fullscreen|regular"
+  },
+  {
+   "long": "--verbose",
+   "repeatable": false,
+   "description": "Show expanded startup details"
+  },
+  {
+   "long": "--offline",
+   "repeatable": false,
+   "description": "Skip startup network checks"
+  },
+  {
+   "long": "--provider",
+   "repeatable": false,
+   "description": "Select model provider",
+   "value": "NAME"
+  },
+  {
+   "long": "--model",
+   "repeatable": false,
+   "description": "Select model by ID or provider/model",
+   "value": "ID"
+  },
+  {
+   "long": "--models",
+   "repeatable": false,
+   "description": "Comma-separated model patterns for selection and cycling",
+   "value": "PATTERNS"
+  },
+  {
+   "long": "--list-models",
+   "repeatable": false,
+   "description": "List available models, optionally filtered by query",
+   "value": "[QUERY]"
+  },
+  {
+   "long": "--thinking",
+   "repeatable": false,
+   "description": "Set reasoning/thinking level",
+   "value": "off|minimal|low|medium|high|xhigh|max"
+  },
+  {
+   "long": "--fast",
+   "repeatable": false,
+   "description": "Shorthand for --service-tier fast"
+  },
+  {
+   "long": "--service-tier",
+   "repeatable": false,
+   "description": "Set provider speed/service tier",
+   "value": "off|fast|ultrafast|priority|flex"
+  },
+  {
+   "long": "--api-key",
+   "repeatable": false,
+   "description": "Override provider API key for this run (prefer env vars)",
+   "value": "KEY"
+  },
+  {
+   "long": "--device-login",
+   "repeatable": false,
+   "description": "Sign in to FreePi using GitHub device-code flow"
+  },
+  {
+   "long": "--redeem",
+   "repeatable": false,
+   "description": "Redeem a FreePi credit or promo code on startup",
+   "value": "CODE"
+  },
+  {
+   "long": "--ref",
+   "repeatable": false,
+   "description": "Record a FreePi referral code for first-touch attribution",
+   "value": "CODE"
+  },
+  {
+   "long": "--src",
+   "repeatable": false,
+   "description": "Record a FreePi signup source for attribution",
+   "value": "CHANNEL"
+  },
+  {
+   "long": "--continue",
+   "repeatable": false,
+   "description": "Continue latest session for current directory",
+   "short": "-c"
+  },
+  {
+   "long": "--resume",
+   "repeatable": false,
+   "description": "Open interactive session picker",
+   "short": "-r"
+  },
+  {
+   "long": "--new",
+   "repeatable": false,
+   "description": "Start a fresh session"
+  },
+  {
+   "long": "--import",
+   "repeatable": false,
+   "description": "Choose a project history to import into a new Typo session",
+   "value": "[claude|codex|opencode]"
+  },
+  {
+   "long": "--session",
+   "repeatable": false,
+   "description": "Open session by path or ID prefix",
+   "value": "PATH|ID"
+  },
+  {
+   "long": "--session-id",
+   "repeatable": false,
+   "description": "Create or reopen session with this ID",
+   "value": "ID"
+  },
+  {
+   "long": "--session-dir",
+   "repeatable": false,
+   "description": "Override session storage directory",
+   "value": "DIR"
+  },
+  {
+   "long": "--fork",
+   "repeatable": false,
+   "description": "Fork a new session from an existing transcript",
+   "value": "PATH|ID"
+  },
+  {
+   "long": "--name",
+   "repeatable": false,
+   "description": "Set session name",
+   "short": "-n",
+   "value": "NAME"
+  },
+  {
+   "long": "--no-session",
+   "repeatable": false,
+   "description": "Keep conversation in memory without writing a session file"
+  },
+  {
+   "long": "--export",
+   "repeatable": false,
+   "description": "Export a saved session JSONL to self-contained HTML",
+   "value": "FILE"
+  },
+  {
+   "long": "--use-theme",
+   "repeatable": false,
+   "description": "Select initial terminal or HTML export theme",
+   "value": "NAME"
+  },
+  {
+   "long": "--subagents",
+   "repeatable": false,
+   "description": "Enable native streaming subagent & bus tools (required in -p/json/rpc unless --max-subagent-depth is set)"
+  },
+  {
+   "long": "--no-subagents",
+   "repeatable": false,
+   "description": "Disable native subagent & bus tools"
+  },
+  {
+   "long": "--max-subagent-depth",
+   "repeatable": false,
+   "description": "Maximum subagent recursion depth (default: 3; also enables subagents)",
+   "value": "N"
+  },
+  {
+   "long": "--peer-bus",
+   "repeatable": false,
+   "description": "Enable authenticated HMAC-SHA256 same-folder peer session bus"
+  },
+  {
+   "long": "--freehand",
+   "repeatable": false,
+   "description": "Start in minimal Freehand mode (single shell tool, ~160-word runtime prompt, self-managed editable transcript.json)"
+  },
+  {
+   "long": "--tutorial",
+   "repeatable": false,
+   "description": "Start the interactive Typo Tutorial Coach (alias for --agent tutorial; auto-enables --subagents)"
+  },
+  {
+   "long": "--agent",
+   "repeatable": false,
+   "description": "Start with an active agent mode (e.g. built-in `coordinator`, `tutorial`, or a persona from agents/*.md)",
+   "value": "NAME"
+  },
+  {
+   "long": "--tools",
+   "repeatable": false,
+   "description": "Allowlist comma-separated built-in tools (default: read,bash,edit,write)",
+   "short": "-t",
+   "value": "NAMES"
+  },
+  {
+   "long": "--exclude-tools",
+   "repeatable": false,
+   "description": "Exclude comma-separated tools",
+   "short": "-xt",
+   "value": "NAMES"
+  },
+  {
+   "long": "--no-tools",
+   "repeatable": false,
+   "description": "Disable default tool set",
+   "short": "-nt"
+  },
+  {
+   "long": "--no-builtin-tools",
+   "repeatable": false,
+   "description": "Disable every built-in tool",
+   "short": "-nbt"
+  },
+  {
+   "long": "--system-prompt",
+   "repeatable": false,
+   "description": "Replace system prompt with text or file path",
+   "value": "VALUE"
+  },
+  {
+   "long": "--append-system-prompt",
+   "repeatable": true,
+   "description": "Append text or file path to system prompt",
+   "value": "VALUE"
+  },
+  {
+   "long": "--no-context-files",
+   "repeatable": false,
+   "description": "Skip project instruction files (AGENTS.md / CLAUDE.md)",
+   "short": "-nc"
+  },
+  {
+   "long": "--extension",
+   "repeatable": true,
+   "description": "Load a local JS/TS extension",
+   "short": "-e",
+   "value": "PATH"
+  },
+  {
+   "long": "--no-extensions",
+   "repeatable": false,
+   "description": "Disable automatic extension discovery",
+   "short": "-ne"
+  },
+  {
+   "long": "--skill",
+   "repeatable": true,
+   "description": "Load a skill file or directory",
+   "value": "PATH"
+  },
+  {
+   "long": "--no-skills",
+   "repeatable": false,
+   "description": "Disable skill discovery and hosted guide lookup",
+   "short": "-ns"
+  },
+  {
+   "long": "--prompt-template",
+   "repeatable": true,
+   "description": "Load prompt templates from a path",
+   "value": "PATH"
+  },
+  {
+   "long": "--no-prompt-templates",
+   "repeatable": false,
+   "description": "Disable automatic prompt template discovery",
+   "short": "-np"
+  },
+  {
+   "long": "--theme",
+   "repeatable": true,
+   "description": "Load a theme file or directory",
+   "value": "PATH"
+  },
+  {
+   "long": "--no-themes",
+   "repeatable": false,
+   "description": "Disable automatic theme discovery"
+  },
+  {
+   "long": "--approve",
+   "repeatable": false,
+   "description": "Trust project resources for this run",
+   "short": "-a"
+  },
+  {
+   "long": "--no-approve",
+   "repeatable": false,
+   "description": "Skip resources requiring project trust",
+   "short": "-na"
+  },
+  {
+   "long": "--hot-reload-policy",
+   "repeatable": false,
+   "description": "Approval policy for reload_harness and save_capability (default: ask)",
+   "value": "ask|auto|deny"
+  },
+  {
+   "long": "--spend-limit",
+   "repeatable": false,
+   "description": "Pause once the session has spent this much (models billed per token)",
+   "value": "DOLLARS|off"
+  },
+  {
+   "long": "--permission-mode",
+   "repeatable": false,
+   "description": "Override permissionMode for this run (unattended runs: use unrestricted, auto or read-only)",
+   "value": "unrestricted|ask|auto|read-only"
+  },
+  {
+   "long": "--auto-hot-reload",
+   "repeatable": false,
+   "description": "Shorthand for --hot-reload-policy auto (with 5m circuit breaker)"
+  },
+  {
+   "long": "--allow-self-exec",
+   "repeatable": false,
+   "description": "Allow reload_harness(mode=\"exec\") binary replacement under auto policy"
+  }
+ ],
+ "providerSetup": {
+  "interactive": [
+   "/provider",
+   "/setup",
+   "/provider custom",
+   "/provider key [id]",
+   "/provider models [id]",
+   "/provider remove [id]",
+   "/provider model"
+  ],
+  "accountShortcuts": [
+   "/login codex",
+   "/login chatgpt"
+  ],
+  "apiFormats": [
+   "openai-completions",
+   "openai-responses",
+   "anthropic-messages",
+   "google-generative-ai"
+  ],
+  "modelSearch": "active provider tab",
+  "keyStorage": "auth.json"
+ },
+ "builtinTools": {
+  "default": [
+   "read",
+   "bash",
+   "edit",
+   "write"
+  ],
+  "all": [
+   "read",
+   "bash",
+   "edit",
+   "write",
+   "grep",
+   "find",
+   "ls",
+   "powershell"
+  ]
+ },
+ "subagentTools": null,
+ "harnessTools": null,
+ "freepiTools": null,
+ "claudeCodeModels": {
+  "provider": "claude-code",
+  "example": "claude-code/opus",
+  "requires": "Claude Code installed, with any sign-in it accepts (`claude auth login`, an API key or a cloud account)",
+  "startsWhen": "a claude-code model was chosen and a message is sent; never picked automatically"
+ },
+ "harnesses": {
+  "builtins": [
+   {
+    "id": "claude",
+    "displayName": "Claude Code",
+    "protocol": "claude-stream-json",
+    "command": "claude"
+   },
+   {
+    "id": "codex",
+    "displayName": "OpenAI Codex",
+    "protocol": "codex-exec-json",
+    "command": "codex"
+   },
+   {
+    "id": "opencode",
+    "displayName": "OpenCode (ACP)",
+    "protocol": "acp",
+    "command": "opencode"
+   },
+   {
+    "id": "gemini",
+    "displayName": "Gemini CLI (ACP · API key)",
+    "protocol": "acp",
+    "command": "gemini"
+   }
+  ],
+  "busBridge": "typo mcp bus-bridge",
+  "configPaths": [
+   "~/.typo/agent/harnesses.json",
+   ".pi/harnesses.json (trusted projects only)"
+  ]
+ },
+ "coordinator": {
+  "slashCommand": "/coordinator [profile|off|check|new]",
+  "cliFlag": "--coordinator <profile>",
+  "configPaths": [
+   "~/.typo/agent/coordinators.json",
+   ".pi/coordinators.json (trusted projects only)"
+  ]
+ },
+ "rpc": {
+  "framing": "One JSON object per line (JSONL) on stdin and stdout.",
+  "correlation": "Any stdin command may include optional string field `id`, echoed back on its matching `{\"type\":\"response\",\"id\":...}` frame.",
+  "stdinCommands": [
+   {
+    "type": "prompt",
+    "fields": {
+     "message": "string (required)",
+     "images": "array (optional)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "steer",
+    "fields": {
+     "message": "string (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "follow_up",
+    "fields": {
+     "message": "string (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "abort",
+    "fields": {
+     "id": "string (optional)"
+    },
+    "description": "Abort active turn and all running subagents."
+   },
+   {
+    "type": "abort_subagent",
+    "fields": {
+     "handle": "string (preferred)",
+     "subagentId": "string (preferred)",
+     "target": "string (alias)",
+     "id": "string (optional RPC correlation id)"
+    },
+    "description": "Abort a specific subagent (direct child or grandchild)."
+   },
+   {
+    "type": "list_subagents",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "list_peers",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "send_bus_message",
+    "fields": {
+     "to": "string (required)",
+     "message": "string (required)",
+     "topic": "string (optional)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "poll_bus_inbox",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_state",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_messages",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_last_assistant_text",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_session_stats",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_available_models",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "set_model",
+    "fields": {
+     "provider": "string (required)",
+     "modelId": "string (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "set_thinking_level",
+    "fields": {
+     "level": "off|minimal|low|medium|high|xhigh|max",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "compact",
+    "fields": {
+     "customInstructions": "string (optional)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "new_session",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "switch_session",
+    "fields": {
+     "sessionPath": "string (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "fork",
+    "fields": {
+     "entryId": "string (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "clone",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "export_html",
+    "fields": {
+     "outputPath": "string (optional)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "bash",
+    "fields": {
+     "command": "string (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "abort_bash",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_entries",
+    "fields": {
+     "since": "string (optional entry id)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_tree",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_commands",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_fork_messages",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "get_available_thinking_levels",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "cycle_thinking_level",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "cycle_model",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "set_session_name",
+    "fields": {
+     "name": "string (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "set_steering_mode",
+    "fields": {
+     "mode": "all|one-at-a-time (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "set_follow_up_mode",
+    "fields": {
+     "mode": "all|one-at-a-time (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "clear_queue",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "set_auto_compaction",
+    "fields": {
+     "enabled": "boolean (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "set_auto_retry",
+    "fields": {
+     "enabled": "boolean (required)",
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "abort_retry",
+    "fields": {
+     "id": "string (optional)"
+    }
+   },
+   {
+    "type": "extension_ui_response",
+    "fields": {
+     "id": "string (required, the dialog request id)",
+     "value": "string (answer to input, select or editor)",
+     "confirmed": "boolean (answer to confirm)",
+     "cancelled": "boolean (dismiss)"
+    },
+    "description": "Answer a dialog raised by an extension."
+   }
+  ],
+  "stdoutEvents": [
+   "response",
+   "agent_start",
+   "turn_start",
+   "message_start",
+   "message_update",
+   "message_end",
+   "tool_execution_start",
+   "tool_execution_update",
+   "tool_execution_end",
+   "subagent_update",
+   "agent_message",
+   "turn_end",
+   "agent_end",
+   "agent_settled",
+   "compaction_start",
+   "compaction_end"
+  ]
+ },
+ "environment": {
+  "FREEPI_BASE_URL": "Override FreePi API base URL (default: https://api.freepi.ai)",
+  "FREEPI_API_KEY": "FreePi inference key when no account is signed in. Account tools require /login.",
+  "TYPO_CHROME_PATH": "Absolute browser executable path for local URL screenshots",
+  "FREEPI_NO_TIPS": "Set to 1 to hide FreePi session review tips",
+  "FREEPI_NO_INTRO": "Set to 1 or true to hide the first FreePi follow-up suggestion",
+  "FREEPI_DEVICE_LOGIN": "Set to 1 to force GitHub device-code sign-in",
+  "FREEPI_NO_GRAVITY_PIXEL": "Set to 1 to disable ad context (sends x-ad-context: none)",
+  "FREEPI_REF": "Default FreePi referral code",
+  "FREEPI_SRC": "Default FreePi signup source",
+  "FREEPI_BYO": "Set to 1 to enable /connect and /disconnect for personal provider keys",
+  "FREEPI_MAX_AUTONOMOUS_TURNS": "Pause after this many FreePi turns without user input (default 40)",
+  "FREEPI_MAX_AUTONOMOUS_COMPACTIONS": "Pause after this many automatic FreePi compactions (default 3)",
+  "FREEPI_NO_LOOP_GUARD": "Set to 1 to disable the automatic FreePi turn and compaction pauses",
+  "FREEPI_TIMP_ENCLAVE_URL": "HTTPS enclave endpoint for a pinned private model",
+  "FREEPI_TIMP_MODEL": "Private model ID for the configured enclave",
+  "FREEPI_TIMP_EXPECTED_MRTD": "Comma-separated allowed 48-byte MRTD measurements in hex",
+  "FREEPI_TIMP_EXPECTED_RTMR0": "Optional comma-separated allowed 48-byte RTMR0 measurements in hex",
+  "FREEPI_TIMP_EXPECTED_RTMR1": "Optional comma-separated allowed 48-byte RTMR1 measurements in hex",
+  "FREEPI_TIMP_EXPECTED_RTMR2": "Optional comma-separated allowed 48-byte RTMR2 measurements in hex",
+  "FREEPI_TIMP_EXPECTED_RTMR3": "Comma-separated allowed 48-byte RTMR3 measurements in hex",
+  "FREEPI_TIMP_STREAM": "Set to 1 if the configured enclave supports encrypted streaming",
+  "FREEPI_TIMP_UPSTREAM_BASE_URL": "Optional HTTPS private gateway base URL ending in /v1",
+  "FREEPI_TIMP_UPSTREAM_TOKEN": "Separate private gateway credential, required for another origin",
+  "OPENROUTER_API_KEY": "OpenRouter API key",
+  "OPENAI_API_KEY": "OpenAI API key",
+  "ANTHROPIC_API_KEY": "Anthropic API key",
+  "GEMINI_API_KEY": "Google Gemini API key",
+  "TYPO_AGENT_DIR": "Config & auth directory (default: ~/.typo/agent; fallback: PI_CODING_AGENT_DIR)",
+  "TYPO_SESSION_DIR": "Session storage directory (fallback: PI_CODING_AGENT_SESSION_DIR)",
+  "TYPO_OFFLINE": "Set to 1 to skip startup network checks (fallback: PI_OFFLINE)"
+ },
+ "exitCodes": {
+  "0": "Success",
+  "1": "Error or aborted request",
+  "3": "Spending limit reached (-p and --mode json)",
+  "129": "Terminated by SIGHUP",
+  "130": "Terminated by SIGINT",
+  "143": "Terminated by SIGTERM"
+ }
+}"#

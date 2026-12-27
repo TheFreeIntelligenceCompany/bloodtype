@@ -1,5 +1,16 @@
 namespace typo.freepi.jobs
 
+/// Freepi background-job tools (`bg_output`, `bg_list`, `bg_stop`) and the
+/// `/jobs` slash command, mirroring `packages/cli/src/bg-shell.ts`.
+///
+/// This is an adapter over the shared `typo.background_shells` manager —
+/// it does not spawn, buffer, or reap processes itself. Typo retains output as
+/// a bounded *line* ring (`ShellSnapshot.output_lines` / `total_lines`) rather
+/// than the Freepi CLI's byte ring, so byte-oriented fields are computed
+/// against the retained buffer and evicted history is reported in lines
+/// (`droppedLines`) instead of bytes. `ShellSnapshot` also does not expose pid,
+/// signal, or wall-clock timestamps, so those Freepi fields are omitted.
+///
 /// Read buffered stdout/stderr and status for one background job.
 pub const BG_OUTPUT_TOOL_NAME: str = "bg_output"
 
@@ -9,18 +20,418 @@ pub const BG_LIST_TOOL_NAME: str = "bg_list"
 /// Terminate a running background job and its process group.
 pub const BG_STOP_TOOL_NAME: str = "bg_stop"
 
-pub const READ_CURSORS: typo.world.CellMapStrU64U64 = typo.world.CellMapStrU64U64 { id: 0 }
+/// Freepi `DEFAULT_BG_MAX_OUTPUT_RETURN_BYTES` — per-call return cap.
+const MAX_OUTPUT_RETURN_BYTES: u64 = 32 * 1024
+/// Freepi `BG_OUTPUT_PARAMS` `tail_lines` maximum.
+const MAX_TAIL_LINES: u64 = 500
+/// Lines shown by `/jobs output <id>` (Freepi uses `tailLines: 30`).
+const COMMAND_TAIL_LINES: u64 = 30
+
+/// Incremental `bg_output` read cursors keyed by job id: each value is
+/// `(all-time lines delivered, bytes consumed into the next line)`, measured
+/// against `ShellSnapshot.total_lines`, which is monotonic — so the cursor
+/// stays correct while the line ring appends and evicts. If the cursor's line
+/// was itself evicted, the next read clamps to the retained start and reports
+/// `truncatedBefore`.
+pub const READ_CURSORS: typo.world.CellMapStrU64U64 = typo.world.FREEPI_JOBS_READ_CURSORS
+
+const OUTPUT_DEFINITION: str = r#"{"type":"function","function":{"name":"bg_output","description":"Read buffered stdout/stderr and status for a background shell job started with bash (background: true). By default returns unread output since the last check; pass offset: 0 or tail_lines to inspect earlier output.","parameters":{"type":"object","properties":{"job_id":{"type":"string","description":"Background job id returned by bash (for example \"sh-1\")."},"offset":{"type":"number","description":"Byte offset to read from within the retained buffer. Omit to read unread output since the last check; pass 0 to read from the start of retained output."},"tail_lines":{"type":"integer","minimum":1,"maximum":500,"description":"Return only the last N lines currently in the buffer (ignores offset)."}},"required":["job_id"]}}}"#
+
+const STOP_DEFINITION: str = r#"{"type":"function","function":{"name":"bg_stop","description":"Terminate a running background shell job (and its child process group).","parameters":{"type":"object","properties":{"job_id":{"type":"string","description":"Background job id to terminate (for example \"sh-1\")."}},"required":["job_id"]}}}"#
+
+const LIST_DEFINITION: str = r#"{"type":"function","function":{"name":"bg_list","description":"List all background shell jobs in this session with their job_id, status, duration, and command.","parameters":{"type":"object","properties":{}}}}"#
 
 /// OpenAI function-calling definitions for the Freepi background-job tools.
-pub fn definitions() -> Vec<typo.json.Value> { typo.todo() }
+pub fn definitions() -> Vec<typo.json.Value> {
+    [parsed(OUTPUT_DEFINITION), parsed(STOP_DEFINITION), parsed(LIST_DEFINITION)]
+}
+
+priv fn parsed(text: str) -> typo.json.Value { typo.json.parse(text) ?? typo.json.Value.Null }
 
 /// Dispatch a Freepi background-job tool call. User-facing failures come back
 /// as `Ok` results with `isError: true` (matching the Freepi CLI, which returns
 /// an `AgentToolResult` rather than throwing); an unrecognized `name` is a
 /// wiring error and returns `Err`.
-pub fn execute(name: str, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn execute(name: str, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if name == BG_OUTPUT_TOOL_NAME {
+        execute_output(args)
+    } else if name == BG_LIST_TOOL_NAME {
+        execute_list()
+    } else if name == BG_STOP_TOOL_NAME {
+        execute_stop(args)?
+    } else {
+        fail typo.Error.new("Unknown Freepi background-job tool `$name`.")
+    }
+}
 
 /// `/jobs [list | stop <id|all> | output|log <id> | clear]` — text for the TUI to print.
 /// Only performs actions the user explicitly typed; registers no hooks.
-pub fn command(arg: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn command(arg: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let parts = typo.text.words(typo.text.trim(arg))
+    let verb = ascii_lower(if parts.len() > 0 { parts[0] } else { "" })
+    let target: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let mgr = typo.background_shells.manager()
 
+    if verb == "" || verb == "list" {
+        format_jobs_list(mgr.list())
+    } else if verb == "stop" {
+        if target.is_empty() { fail typo.Error.new("Usage: /jobs stop <job_id|all>") }
+        if std.text.eq_ignore_ascii_case(target, "all") {
+            let running: Vec<str> = []
+            for s in mgr.list() {
+                if s.status.is_running() { running.push(s.id.clone()) }
+            }
+            if running.is_empty() { return "No running background jobs." }
+            let count = running.len()
+            for id in running { let _ = try mgr.stop(id) }
+            let plural = if count == 1 { "" } else { "s" }
+            return "Stopped $count background job$plural."
+        }
+        let .Some(snap) = mgr.get(target) else { return "Unknown background job \"$target\"." }
+        if !snap.status.is_running() { return "Job ${snap.id} already ${job_status_label(snap.status)}." }
+        let _ = mgr.stop(target)?
+        "Stopped background job $target."
+    } else if verb == "output" || verb == "log" {
+        if target.is_empty() { fail typo.Error.new("Usage: /jobs output <job_id>") }
+        let .Some(snap) = mgr.get(target) else { return "Unknown background job \"$target\"." }
+        let retained = retained_text(snap)
+        let (body, _) = tail_lines(retained, COMMAND_TAIL_LINES)
+        let shown = if body.is_empty() { "(no output)" } else { body.clone() }
+        "[${snap.id} · ${job_status_label(snap.status)}]\n$shown"
+    } else if verb == "clear" {
+        // Freepi `/jobs clear`: drop finished entries from the in-memory
+        // manager only — no signals, no file deletions, running jobs stay.
+        let removed = mgr.clear_finished()
+        if removed.is_empty() { return "No finished jobs to clear." }
+        READ_CURSORS.with { mut cursors =>
+            for id in removed { let _ = cursors.remove(id) }
+        }
+        let count = removed.len()
+        let plural = if count == 1 { "" } else { "s" }
+        "Cleared $count finished background job$plural."
+    } else {
+        fail typo.Error.new("Usage: /jobs [stop <id|all> | output <id> | clear]")
+    }
+}
+
+// ---------- tool handlers ----------
+
+priv fn execute_list() -> typo.json.Value needs { typo.Sys } {
+    let mgr = typo.background_shells.manager()
+    let items = mgr.list()
+    let running: u64 = 0
+    let jobs: Vec<typo.json.Value> = []
+    for s in items {
+        if s.status.is_running() { running += 1 }
+        jobs.push(job_listing_json(s))
+    }
+    let details = typo.json.object()
+    details.put("jobs", typo.json.array(jobs))
+    details.put("runningCount", running)
+    ok_result(format_jobs_list(items), details)
+}
+
+priv fn stopped_already(snap: typo.background_shells.ShellSnapshot) -> typo.json.Value needs { typo.Sys } {
+    let text = "Job ${snap.id} already ${job_status_label(snap.status)} (${format_elapsed(snap.elapsed())})."
+    let details = job_details(snap)
+    details.put("alreadyStopped", true)
+    ok_result(text, details)
+}
+
+priv fn execute_stop(args: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(job_id) = job_id_arg(args) else {
+        return error_result("$BG_STOP_TOOL_NAME requires a non-empty `job_id`.")
+    }
+    let mgr = typo.background_shells.manager()
+    let .Some(before) = mgr.get(job_id) else { return error_result(unknown_job_text(job_id)) }
+    if !before.status.is_running() { return stopped_already(before) }
+
+    let stopped = mgr.stop(job_id)?
+    let snap = match mgr.get(job_id) {
+        .Some(after) => after
+        .None => before
+    }
+    // The job finished between the get() and the stop().
+    if !stopped { return stopped_already(snap) }
+    let text = "Stopped background job ${snap.id} after ${format_elapsed(snap.elapsed())}."
+    let details = job_details(snap)
+    details.put("alreadyStopped", false)
+    ok_result(text, details)
+}
+
+priv fn execute_output(args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let .Some(job_id) = job_id_arg(args) else {
+        return error_result("$BG_OUTPUT_TOOL_NAME requires a non-empty `job_id`.")
+    }
+    let .Some(snap) = typo.background_shells.manager().get(job_id) else {
+        return error_result(unknown_job_text(job_id))
+    }
+    let retained = retained_text(snap)
+    let buffered = retained.len()
+    let dropped_lines = std.u64.saturating_sub(snap.total_lines, snap.output_lines.len())
+    let header = "[${snap.id} · ${job_status_label(snap.status)} · ${format_elapsed(snap.elapsed())} · ${format_bytes(buffered)} total]"
+    let details = job_details(snap)
+
+    if args.at("tail_lines").is_number() {
+        let n = std.num.clamp(args.at("tail_lines").as_u64() ?? 1, 1, MAX_TAIL_LINES)
+        let (tail, truncated_by_bytes) = tail_lines(retained, n)
+        let notes: Vec<str> = []
+        if dropped_lines > 0 { notes.push("oldest $dropped_lines line(s) evicted from ring buffer") }
+        if truncated_by_bytes { notes.push("tail capped to ${format_bytes(MAX_OUTPUT_RETURN_BYTES)}") }
+        let body = if tail.is_empty() { "(no output)" } else { tail.clone() }
+        return ok_result("$header${note_line(notes)}\n$body", details)
+    }
+
+    // Range mode: `offset` is a byte offset into the retained buffer; omitting
+    // it reads unread output since the last incremental check of this job.
+    let incremental = !args.at("offset").is_number()
+    let offsets = line_offsets(snap.output_lines)
+    let evicted = dropped_lines
+    let truncated_before = false
+    let start: u64 = 0
+    if incremental {
+        let (delivered, partial) = READ_CURSORS.with { mut cursors => cursors.lookup(job_id) ?? (0u64, 0u64) }
+        if delivered < evicted {
+            truncated_before = true
+        } else {
+            let retained_idx = std.num.min(delivered - evicted, snap.output_lines.len())
+            start = std.num.min(offsets[retained_idx] + partial, buffered)
+        }
+    } else {
+        // `as usize` saturates; anything past the buffer reads its end.
+        let offset = args.at("offset").as_f64() ?? 0.0
+        start = if offset >= buffered.to_f64() { buffered } else if offset > 0.0 { offset.to_u64() } else { 0 }
+    }
+    start = ceil_char_boundary(retained, std.num.min(start, buffered))
+    let end = floor_char_boundary(retained, std.num.min(std.u64.saturating_add(start, MAX_OUTPUT_RETURN_BYTES), buffered))
+    let next_offset = end
+    let has_more = next_offset < buffered
+    if incremental {
+        let first_unread = evicted
+        while first_unread - evicted < snap.output_lines.len() {
+            let idx = first_unread - evicted
+            if offsets[idx] + snap.output_lines[idx].len() <= end { first_unread += 1 } else { break }
+        }
+        let idx = first_unread - evicted
+        let into_next = std.u64.saturating_sub(end, offsets[std.num.min(idx, snap.output_lines.len())])
+        READ_CURSORS.with { mut cursors => cursors.insert(job_id.clone(), (first_unread, into_next)) }
+    }
+    let notes: Vec<str> = []
+    if truncated_before {
+        notes.push("older output truncated ($dropped_lines line(s) evicted; buffer holds last ${format_bytes(buffered)})")
+    }
+    let empty_label = if incremental && snap.total_lines > 0 { "(no new output)" } else { "(no output)" }
+    let body: str = if start >= end { empty_label.clone() } else { retained[start..end].clone() }
+    let more_line = if has_more { "\n\n[more output available; pass offset=$next_offset to continue]" } else { "" }
+    details.put("nextOffset", next_offset)
+    details.put("hasMore", has_more)
+    ok_result("$header${note_line(notes)}\n$body$more_line", details)
+}
+
+// ---------- formatting ----------
+
+/// Freepi `formatJobsList`: one `id · status · elapsed · bytes · command` row
+/// per job (Typo lists newest first; pid is not exposed by `ShellSnapshot`).
+priv fn format_jobs_list(jobs: Vec<typo.background_shells.ShellSnapshot>) -> str needs { typo.Sys } {
+    if jobs.is_empty() { return "No background jobs in this session." }
+    let rows: Vec<str> = []
+    for j in jobs {
+        let elapsed = format_elapsed(j.elapsed())
+        let cmd_preview = std.text.join(typo.text.words(j.command), " ")
+        let count: u64 = 0
+        for _c in cmd_preview.chars() { count += 1 }
+        let short_cmd = if count > 80 {
+            let s = typo.text.take_chars(cmd_preview, 79)
+            s.push("…")
+            s
+        } else {
+            cmd_preview.clone()
+        }
+        rows.push("${j.id} · ${job_status_label(j.status)} · $elapsed · ${format_bytes(retained_text(j).len())} · $short_cmd")
+    }
+    std.text.join(rows, "\n")
+}
+
+/// Freepi `formatBytes`.
+priv fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let out = ""
+    if bytes < 1024 * 1024 {
+        std.text.push_f64_ties_even(mut out, bytes.to_f64() / 1024.0, 1)
+        "$out KB"
+    } else {
+        std.text.push_f64_ties_even(mut out, bytes.to_f64() / (1024.0 * 1024.0), 1)
+        "$out MB"
+    }
+}
+
+/// Freepi `formatDuration` over a duration.
+priv fn format_elapsed(elapsed: typo.rt.Duration) -> str {
+    let secs = elapsed.as_secs_f64()
+    if secs < 60.0 {
+        if secs < 10.0 {
+            let out = ""
+            std.text.push_f64_ties_even(mut out, secs, 1)
+            "${out}s"
+        } else {
+            "${elapsed.as_secs()}s"
+        }
+    } else {
+        "${elapsed.as_secs() / 60}m ${elapsed.as_secs() % 60}s"
+    }
+}
+
+/// Freepi `formatJobStatus` (`running` / `stopped` / `exited (code N)`).
+/// Typo additionally has `Failed`, which has no Freepi analogue.
+priv fn job_status_label(status: typo.background_shells.ShellStatus) -> str {
+    match status {
+        .Running => "running"
+        .Stopped => "stopped"
+        .Exited(code) => "exited (code $code)"
+        .Failed(err) => "failed ($err)"
+    }
+}
+
+/// Map `ShellStatus` onto the Freepi `BgJobStatus` union for `details`.
+/// `Failed` reports as `exited` with the wait error surfaced via `error`,
+/// matching how the Freepi snapshot reports spawn/close errors.
+priv fn status_name(status: typo.background_shells.ShellStatus) -> str {
+    match status {
+        .Running => "running"
+        .Stopped => "stopped"
+        .Exited(_) => "exited"
+        .Failed(_) => "exited"
+    }
+}
+
+priv fn note_line(notes: Vec<str>) -> str {
+    if notes.is_empty() { "" } else { "\n[${std.text.join(notes, "; ")}]" }
+}
+
+// ---------- buffer model ----------
+
+/// The retained output as a single buffer; `bg_output` byte offsets address
+/// this text. Lines evicted from the 2000-line ring are unrecoverable.
+priv fn retained_text(snap: typo.background_shells.ShellSnapshot) -> str { std.text.join(snap.output_lines, "\n") }
+
+/// Byte offset of each retained line's start within `retained_text`, plus a
+/// trailing sentinel (`len + 1` when non-empty so `offsets[n]` is always valid).
+priv fn line_offsets(lines: Vec<str>) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    let pos: u64 = 0
+    for line in lines {
+        offsets.push(pos)
+        pos += line.len() + 1
+    }
+    offsets.push(pos)
+    offsets
+}
+
+/// Last `n` lines of `text`, first capped to `MAX_OUTPUT_RETURN_BYTES` from the
+/// end without splitting a UTF-8 sequence (Freepi `tailLines` order: cap bytes,
+/// then take the last n lines). Returns `(text, truncated_by_bytes)`.
+priv fn tail_lines(text: str, n: u64) -> (str, bool) {
+    let capped_start = ceil_char_boundary(text, std.u64.saturating_sub(text.len(), MAX_OUTPUT_RETURN_BYTES))
+    let capped: str = text[capped_start..text.len()].clone()
+    let lines = capped.split("\n")
+    let take = std.num.min(std.num.max(n, 1), lines.len())
+    let kept: Vec<str> = []
+    for i in lines.len() - take..lines.len() { kept.push(lines[i].clone()) }
+    (std.text.join(kept, "\n"), capped_start > 0)
+}
+
+priv fn floor_char_boundary(text: str, idx: u64) -> u64 {
+    let i = std.num.min(idx, text.len())
+    while i > 0 && !text.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+priv fn ceil_char_boundary(text: str, idx: u64) -> u64 {
+    let i = std.num.min(idx, text.len())
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+// ---------- result helpers ----------
+
+priv fn job_id_arg(args: typo.json.Value) -> Option<str> {
+    let id = typo.text.trim(args.at("job_id").as_str() ?? "")
+    if id.is_empty() { .None } else { .Some(id) }
+}
+
+priv fn unknown_job_text(job_id: str) -> str {
+    "Unknown background job \"$job_id\". Call $BG_LIST_TOOL_NAME to list jobs."
+}
+
+priv fn text_content(text: str) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", text.clone())
+    let content: Vec<typo.json.Value> = [move block]
+    typo.json.array(content)
+}
+
+priv fn error_result(text: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("isError", true)
+    o.put("content", text_content(text))
+    o
+}
+
+priv fn ok_result(text: str, move details: typo.json.Value) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("isError", false)
+    o.put("content", text_content(text))
+    o.put("details", move details)
+    o
+}
+
+/// `details` payload shared by `bg_output` and `bg_stop`, keyed like the
+/// Freepi tool results (`jobId`, `status`, `exitCode`, …). `droppedBytes` is
+/// `0` when nothing was evicted and `null` when the byte count is unknowable;
+/// `droppedLines` is always exact.
+priv fn job_details(snap: typo.background_shells.ShellSnapshot) -> typo.json.Value {
+    let details = typo.json.object()
+    details.put("jobId", snap.id.clone())
+    put_status_fields(mut details, snap)
+    put_buffer_fields(mut details, snap)
+    details
+}
+
+/// One entry of the `bg_list` `details.jobs` array, keyed like the Freepi
+/// `BgJobSnapshot` (`id`, `command`, `cwd`, … rather than `jobId`).
+priv fn job_listing_json(snap: typo.background_shells.ShellSnapshot) -> typo.json.Value {
+    let job = typo.json.object()
+    job.put("id", snap.id.clone())
+    job.put("command", snap.command.clone())
+    job.put("cwd", snap.cwd.clone())
+    put_status_fields(mut job, snap)
+    put_buffer_fields(mut job, snap)
+    job
+}
+
+priv fn put_status_fields(mut obj: typo.json.Value, snap: typo.background_shells.ShellSnapshot) {
+    obj.put("status", status_name(snap.status))
+    match snap.status {
+        .Exited(code) => obj.put("exitCode", code)
+        _ => obj.put("exitCode", typo.json.Value.Null)
+    }
+    if snap.status is .Failed(reason) { obj.put("error", reason.clone()) }
+}
+
+priv fn put_buffer_fields(mut obj: typo.json.Value, snap: typo.background_shells.ShellSnapshot) {
+    let buffered = retained_text(snap).len()
+    let dropped_lines = std.u64.saturating_sub(snap.total_lines, snap.output_lines.len())
+    obj.put("totalBytes", buffered)
+    obj.put("bufferedBytes", buffered)
+    obj.put("droppedLines", dropped_lines)
+    if dropped_lines == 0 { obj.put("droppedBytes", 0u64) } else { obj.put("droppedBytes", typo.json.Value.Null) }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if bytes[i] >= 'A' && bytes[i] <= 'Z' { bytes[i] = bytes[i] + 32 }
+    }
+    typo.rt.lossy(bytes)
+}

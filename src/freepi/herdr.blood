@@ -1,5 +1,12 @@
 namespace typo.freepi.herdr
 
+/// Best-effort Herdr pane lifecycle reporting for an explicitly injected pane.
+const REPORT_TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 500_000_000 }
+const MAX_VERSION_OUTPUT: u64 = 256
+const HERDR_RESUME_MIN_VERSION: Version = Version { major: 0, minor: 9, patch: 2 }
+const SOURCE: str = "typo"
+const AGENT: str = "typo"
+
 @derive(Copy, Eq, Show) pub enum PaneState {
     Idle
     Working
@@ -54,22 +61,349 @@ pub struct Reporter {
     shared: typo.freepi.herdr.Shared
 }
 
+priv fn PaneState.as_str(this: PaneState) -> str {
+    match this {
+        .Idle => "idle"
+        .Working => "working"
+        .Blocked => "blocked"
+    }
+}
+
+fn Machine.apply(mut this: Machine, event: Event) {
+    match event {
+        .Busy => this.run_active = true
+        .Blocked => this.blocked_depth = std.u64.saturating_add(this.blocked_depth, 1)
+        .Unblocked => this.blocked_depth = std.u64.saturating_sub(this.blocked_depth, 1)
+        .Settled => this.run_active = false
+    }
+}
+
+fn Machine.visible(this: Machine) -> PaneState {
+    if this.blocked_depth != 0 { PaneState.Blocked } else if this.run_active { PaneState.Working } else { PaneState.Idle }
+}
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && digit(text.byte(end)) { end += 1 }
+    end
+}
+
+priv fn parse_version(text: str) -> Option<Version> {
+    let n = text.len()
+    for start in 0..n {
+        if !digit(text.byte(start))
+            || (start > 0 && (digit(text.byte(start - 1)) || text.byte(start - 1) == '.')) {
+            continue
+        }
+        let end = digits_end(text, start)
+        if end >= n || text.byte(end) != '.' { continue }
+        let .Some(major) = number(text, start, end) else { return .None }
+        let minor_start = end + 1
+        end = digits_end(text, minor_start)
+        if end == minor_start || end >= n || text.byte(end) != '.' { continue }
+        let .Some(minor) = number(text, minor_start, end) else { return .None }
+        let patch_start = end + 1
+        end = digits_end(text, patch_start)
+        if end == patch_start { continue }
+        let .Some(patch) = number(text, patch_start, end) else { return .None }
+        return .Some(Version { major, minor, patch })
+    }
+    .None
+}
+
+priv fn number(text: str, from: u64, to: u64) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(text[from..to].clone())
+    parsed
+}
+
+priv fn supports_resume(version: Option<Version>) -> bool {
+    let .Some(v) = version else { return false }
+    let min = HERDR_RESUME_MIN_VERSION
+    if v.major != min.major { return v.major > min.major }
+    if v.minor != min.minor { return v.minor > min.minor }
+    v.patch >= min.patch
+}
+
+priv fn safe_id(value: str, limit: u64, extra: str) -> bool {
+    if value.is_empty() || value.len() > limit { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let alnum = digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !alnum && !std.bytes.of_str(extra).contains(b) { return false }
+    }
+    true
+}
+
+priv fn safe_pane_id(value: str) -> bool { safe_id(value, 256, "-_.:") }
+
+priv fn safe_session_id(value: str) -> bool { safe_id(value, 128, "-_") }
+
+priv fn is_off_value(value: str) -> bool {
+    value == "0" || std.text.eq_ignore_ascii_case(value, "false") || std.text.eq_ignore_ascii_case(value, "off")
+}
+
+priv fn report_args(pane_id: str, state: PaneState, seq: u64, move session_id: Option<str>, resume_supported: bool) -> Vec<str> {
+    let args: Vec<str> = ["pane", "report-agent", pane_id.clone(), "--source", SOURCE.clone(), "--agent", AGENT.clone(), "--state", state.as_str(), "--seq", "$seq"]
+    if state == PaneState.Blocked {
+        args.push("--message")
+        args.push("waiting for a decision")
+    }
+    if resume_supported && session_id is .Some(id) && safe_session_id(id) {
+        args.push("--agent-session-id")
+        args.push(id.clone())
+        args.push("--")
+        args.push("typo")
+        args.push("--session")
+        args.push(id.clone())
+    }
+    args
+}
+
+priv fn release_args(pane_id: str, seq: u64) -> Vec<str> {
+    ["pane", "release-agent", pane_id.clone(), "--source", SOURCE.clone(), "--agent", AGENT.clone(), "--seq", "$seq"]
+}
+
+priv fn detect() -> Option<Pane> needs { typo.Sys } {
+    if typo.rt.var("HERDR_ENV") != .Some("1") { return .None }
+    if typo.rt.var("FREEPI_HERDR") is .Some(value) && is_off_value(value) { return .None }
+    let .Some(id) = typo.rt.var("HERDR_PANE_ID") else { return .None }
+    let .Some(bin) = typo.rt.var("HERDR_BIN_PATH") else { return .None }
+    if !safe_pane_id(id) || !bin.starts_with("/") { return .None }
+    .Some(Pane { id: id.clone(), bin: bin.clone() })
+}
+
+priv fn session_ref(session: Option<typo.session.Session>) -> Option<SessionRef> {
+    let .Some(session) = session else { return .None }
+    if !session.header.at("type").is("session") { return .None }
+    let .Some(id) = session.header.at("id").as_str() else { return .None }
+    if !safe_session_id(id) { return .None }
+    if session.path.is_empty() || !session.path.starts_with("/") { return .None }
+    .Some(SessionRef { id: id.clone(), path: session.path.clone() })
+}
+
+priv fn persisted_session_id(session: Option<SessionRef>) -> Option<str> needs { typo.Sys } {
+    let .Some(session) = session else { return .None }
+    // `stat` does not follow links, so a link is not a file.
+    let .Ok(metadata) = try std.sys.Fs.stat(session.path) else { return .None }
+    if metadata.kind != std.sys.FileKind.File || metadata.len == 0 { return .None }
+    .Some(session.id.clone())
+}
+
 /// Start only when Herdr injected a pane id and absolute CLI path.
-pub fn Reporter.start(move session: Option<typo.session.Session>) -> Option<typo.freepi.herdr.Reporter> needs { typo.Sys } { typo.todo() }
+pub fn Reporter.start(session: Option<typo.session.Session>) -> Option<typo.freepi.herdr.Reporter> needs { typo.Sys } {
+    let .Some(pane) = detect() else { return .None }
+    let pending = typo.world.CellFreepiHerdrPending.new(Pending {
+        machine: Machine { run_active: false, blocked_depth: 0 },
+        session: session_ref(session),
+        seq: std.num.max(epoch_millis(), 1),
+        report_pending: true,
+        resume_supported: false,
+        shutdown: false,
+    })
+    let wake = typo.rt.Signal.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.FreepiHerdr(Job { pane, shared: Shared { pending, wake } }))
+    .Some(Reporter { shared: Shared { pending, wake } })
+}
 
-pub fn Reporter.busy(this: typo.freepi.herdr.Reporter) { typo.todo() }
+priv fn Reporter.update(this: Reporter, event: Event) needs { typo.Sys } {
+    let changed = this.shared.pending.with { mut pending =>
+        if pending.shutdown {
+            false
+        } else {
+            let before = pending.machine
+            pending.machine.apply(event)
+            if before.run_active != pending.machine.run_active || before.blocked_depth != pending.machine.blocked_depth {
+                schedule_report(mut pending)
+                true
+            } else {
+                false
+            }
+        }
+    }
+    if changed { this.shared.wake.notify() }
+}
 
-pub fn Reporter.blocked(this: typo.freepi.herdr.Reporter) { typo.todo() }
+pub fn Reporter.busy(this: typo.freepi.herdr.Reporter) needs { typo.Sys } { this.update(.Busy) }
 
-pub fn Reporter.unblocked(this: typo.freepi.herdr.Reporter) { typo.todo() }
+pub fn Reporter.blocked(this: typo.freepi.herdr.Reporter) needs { typo.Sys } { this.update(.Blocked) }
 
-pub fn Reporter.settled(this: typo.freepi.herdr.Reporter) { typo.todo() }
+pub fn Reporter.unblocked(this: typo.freepi.herdr.Reporter) needs { typo.Sys } { this.update(.Unblocked) }
+
+pub fn Reporter.settled(this: typo.freepi.herdr.Reporter) needs { typo.Sys } { this.update(.Settled) }
 
 /// Switch to another persisted Typo session, or clear the restore target.
-pub fn Reporter.switch(this: typo.freepi.herdr.Reporter, move session: Option<typo.session.Session>) needs { typo.Sys } { typo.todo() }
+pub fn Reporter.switch(this: typo.freepi.herdr.Reporter, session: Option<typo.session.Session>) needs { typo.Sys } {
+    let next = session_ref(session)
+    let changed = this.shared.pending.with { mut pending =>
+        if pending.shutdown || pending.session == next {
+            false
+        } else {
+            pending.session = copy_ref(next)
+            schedule_report(mut pending)
+            true
+        }
+    }
+    if changed { this.shared.wake.notify() }
+}
+
+priv fn copy_ref(session: Option<SessionRef>) -> Option<SessionRef> {
+    match session {
+        .Some(s) => .Some(SessionRef { id: s.id.clone(), path: s.path.clone() })
+        .None => .None
+    }
+}
 
 /// Request a final best-effort release without blocking the caller.
-pub fn Reporter.shutdown(this: typo.freepi.herdr.Reporter) needs { typo.Sys } { typo.todo() }
+pub fn Reporter.shutdown(this: typo.freepi.herdr.Reporter) needs { typo.Sys } {
+    let changed = this.shared.pending.with { mut pending =>
+        if pending.shutdown {
+            false
+        } else {
+            pending.shutdown = true
+            pending.report_pending = false
+            pending.seq = std.u64.saturating_add(pending.seq, 1)
+            true
+        }
+    }
+    if changed { this.shared.wake.notify() }
+}
 
-pub fn Reporter.dispose(mut this: typo.freepi.herdr.Reporter) { typo.todo() }
+pub fn Reporter.dispose(mut this: typo.freepi.herdr.Reporter) needs { typo.Sys } { this.shutdown() }
 
+priv fn schedule_report(mut pending: Pending) {
+    pending.seq = std.u64.saturating_add(pending.seq, 1)
+    pending.report_pending = true
+}
+
+priv fn epoch_millis() -> u64 needs { typo.Sys } { typo.rt.SystemTime.now().unix().as_millis() }
+
+/// What the reporter's thread owns (`typo.jobs.Job.FreepiHerdr`).
+pub struct Job {
+    pane: Pane
+    shared: Shared
+}
+
+priv struct Snapshot {
+    shutdown: bool
+    seq: u64
+    machine: Machine
+    session: Option<SessionRef>
+    resume_supported: bool
+}
+
+pub fn run_job(move job: Job) needs { typo.Sys } {
+    let pane = Pane { id: job.pane.id.clone(), bin: job.pane.bin.clone() }
+    let pending = job.shared.pending
+    let wake = job.shared.wake
+    let version_checked = false
+    while true {
+        let snapshot: Option<Snapshot> = .None
+        while snapshot.is_none() {
+            // Read before the check, so a wake between the two is not lost.
+            let seen = wake.epoch()
+            snapshot = pending.with { mut p => take_snapshot(mut p) }
+            if snapshot.is_none() { let _ = wake.wait(seen, typo.rt.FOREVER) }
+        }
+        let .Some(now) = snapshot else { return }
+        if now.shutdown {
+            let _ = run_cli(pane.bin, release_args(pane.id, now.seq))
+            return
+        }
+        let _ = run_cli(pane.bin, report_args(pane.id, now.machine.visible(), now.seq, persisted_session_id(now.session), now.resume_supported))
+        let supported = false
+        if !version_checked {
+            version_checked = true
+            if read_version(pane.bin) is .Some(text) { supported = supports_resume(parse_version(text)) }
+        }
+        let again = pending.with { mut p =>
+            if !p.shutdown && supported && !p.resume_supported {
+                p.resume_supported = true
+                schedule_report(mut p)
+            }
+            p.report_pending
+        }
+        if again { wake.notify() }
+    }
+}
+
+priv fn take_snapshot(mut pending: Pending) -> Option<Snapshot> {
+    if !pending.report_pending && !pending.shutdown { return .None }
+    if pending.shutdown {
+        return .Some(Snapshot { shutdown: true, seq: pending.seq, machine: Machine { run_active: false, blocked_depth: 0 }, session: .None, resume_supported: false })
+    }
+    pending.report_pending = false
+    .Some(Snapshot { shutdown: false, seq: pending.seq, machine: pending.machine, session: copy_ref(pending.session), resume_supported: pending.resume_supported })
+}
+
+priv fn child_command(bin: str, move args: Vec<str>, capture_stdout: bool) -> typo.rt.Command needs { typo.Sys } {
+    let command = typo.rt.Command.new(bin)
+    command.args = args
+    command.env_clear = true
+    command.stdin = .Null
+    command.stdout = if capture_stdout { typo.rt.Stdio.Piped } else { typo.rt.Stdio.Null }
+    command.stderr = .Null
+    for key in ["PATH", "HOME", "USERPROFILE", "SystemRoot", "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "APPDATA", "LANG", "LC_ALL"] {
+        if typo.rt.var(key) is .Some(value) { command.env.push((key.clone(), Option.Some(value.clone()))) }
+    }
+    typo.harness.process.configure_isolated_process_group(mut command)
+    command
+}
+
+priv fn run_cli(bin: str, move args: Vec<str>) -> bool needs { typo.Sys } {
+    let .Ok(child) = try child_command(bin, args, false).spawn() else { return false }
+    match wait_child(mut child) {
+        .Some(status) => status.success()
+        .None => false
+    }
+}
+
+priv fn read_version(bin: str) -> Option<str> needs { typo.Sys } {
+    let .Ok(child) = try child_command(bin, ["--version"], true).spawn() else { return .None }
+    let .Some(stdout) = child.stdout else { return .None }
+    child.stdout = .None
+    defer stdout.close()
+    // Read after the wait: more than the pipe holds would be an overflow either way.
+    let status = wait_child(mut child)
+    let .Some((output, overflow)) = read_limited(stdout, MAX_VERSION_OUTPUT) else { return .None }
+    let ok = match status { .Some(s) => s.success(), .None => false }
+    if !ok || overflow { return .None }
+    let .Ok(value) = try typo.rt.utf8(output) else { return .None }
+    .Some(typo.text.trim(value))
+}
+
+priv fn read_limited(reader: typo.rt.File, limit: u64) -> Option<(Vec<u8>, bool)> needs { typo.Sys } {
+    let output: Vec<u8> = []
+    let overflow = false
+    while true {
+        let .Ok(part) = try reader.read(1024) else { return .None }
+        if part.is_empty() { break }
+        let remaining = std.u64.saturating_sub(limit, output.len())
+        if part.len() > remaining {
+            overflow = true
+            part.truncate(remaining)
+        }
+        output.append_move(move part)
+    }
+    .Some((output, overflow))
+}
+
+priv fn wait_child(mut child: typo.rt.Child) -> Option<typo.rt.ExitStatus> needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(REPORT_TIMEOUT)
+    while true {
+        match try child.try_wait() {
+            .Ok(.Some(status)) => return .Some(status)
+            .Ok(.None) => if typo.rt.Instant.now() < deadline {
+                typo.rt.sleep(typo.rt.millis(10))
+                continue
+            }
+            .Err(_) => {}
+        }
+        typo.harness.process.terminate_process_group(child.pid.to_u32(), typo.rt.millis(100))
+        child.kill()
+        let waited: Option<typo.rt.ExitStatus> = (try child.wait()).ok()
+        return waited
+    }
+    .None
+}

@@ -1,0 +1,714 @@
+namespace typo.resources
+
+priv fn temp_dir(label: str) -> str needs { typo.Sys } {
+    let base = typo.rt.var("TMPDIR") ?? "/tmp"
+    let dir = join_path(base, "typo-auth-storage-${typo.rt.Posix.getpid()}-$label-${std.sys.Clock.wall().ns}")
+    mkdirs(dir)
+    dir
+}
+priv fn mkdirs(path: str) needs { typo.Sys } { assert (try std.sys.Fs.make_dir_all(path)).is_ok() }
+priv fn mkdir_one(path: str) needs { typo.Sys } { assert (try std.os.mkdir(path, 0o777)).is_ok() }
+priv fn rmdir(path: str) needs { typo.Sys } { assert (try std.os.rmdir(path)).is_ok() }
+priv fn wipe(path: str) needs { typo.Sys } { let _ = try std.sys.Fs.remove_tree(path) }
+priv fn put(path: str, text: str) needs { typo.Sys } { assert (try std.sys.write_text(path, text)).is_ok() }
+priv fn slurp(path: str) -> str needs { typo.Sys } {
+    match try read_bytes(path) {
+        .Ok(bytes) => typo.rt.lossy(bytes)
+        .Err(e) => "unreadable: ${e.message}"
+    }
+}
+priv fn auth_path(dir: str) -> str { join_path(dir, "auth.json") }
+priv fn lock_file(file: str) -> str { "$file.lock" }
+priv fn doc(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
+priv fn write_auth_json(dir: str, text: str) needs { typo.Sys } { put(auth_path(dir), doc(text).dump()) }
+priv fn read_auth_json(dir: str) -> typo.json.Value needs { typo.Sys } {
+    match try auth_config(dir) {
+        .Ok(value) => value.clone()
+        .Err(e) => typo.json.Value.Str("unreadable: ${e.message}")
+    }
+}
+priv fn api_key(key: str) -> typo.json.Value {
+    let out = typo.json.object()
+    out.put("type", "api_key")
+    out.put("key", key.clone())
+    out
+}
+priv fn set_key(dir: str, provider: str, key: str) -> Result<typo.json.Value, typo.Error> needs { typo.Sys } {
+    try update_json(dir, "auth.json", { mut doc => doc.put(provider, api_key(key)) })
+}
+priv fn mode(path: str) -> u32 needs { typo.Sys } {
+    match try metadata(path) {
+        .Ok(found) => found.mode.to_u32() & 0o777
+        .Err(_) => 0
+    }
+}
+priv fn chmod(path: str, bits: u32) needs { typo.Sys } {
+    let opened = try typo.rt.File.open(path)
+    assert opened is .Ok(_)
+    if opened is .Ok(file) {
+        assert (try std.os.fchmod(file.fd, bits)).is_ok()
+        file.close()
+    }
+}
+/// Puts the lock's modification time `seconds` in the past.
+priv fn age(path: str, seconds: i64) needs { typo.Sys } {
+    let opened = try open_lock_dir(path)
+    assert opened is .Ok(_)
+    if opened is .Ok(file) {
+        assert (try set_modified(file, typo.rt.SystemTime { ns: typo.rt.SystemTime.now().ns - seconds * 1_000_000_000 })).is_ok()
+        file.close()
+    }
+}
+priv fn modified(path: str) -> i64 needs { typo.Sys } {
+    match try lock_snapshot(path) {
+        .Ok(found) => found.modified.ns
+        .Err(_) => -1
+    }
+}
+priv fn count(dir: str, part: str) -> u64 needs { typo.Sys } {
+    let n: u64 = 0
+    for name in names(dir) { if name.contains(part) { n += 1 } }
+    n
+}
+priv fn write_after(go: typo.rt.Flag, folder: typo.world.CellStr, anthropic: bool) needs { typo.Sys } {
+    while !go.load() { typo.rt.sleep(typo.rt.millis(1)) }
+    let (provider, key) = if anthropic { ("anthropic", "anthropic-key") } else { ("openai", "openai-key") }
+    assert set_key(folder.get(), provider, key).is_ok()
+}
+priv fn contended_writer(folder: typo.world.CellStr, done: typo.world.ChanBool) needs { typo.Sys } {
+    let result = set_key(folder.get(), "openai", "new")
+    assert done.send(result.is_ok())
+}
+/// One try waits 180 ms, less than a busy machine may pause this test for.
+priv fn patient_writer(folder: typo.world.CellStr, done: typo.world.ChanBool) needs { typo.Sys } {
+    let dir = folder.get()
+    let ok = loop {
+        match set_key(dir, "openai", "new") {
+            .Ok(_) => break true
+            .Err(e) => if !e.message.starts_with("Timed out") { break false }
+        }
+    }
+    assert done.send(ok)
+}
+priv fn holding_writer(folder: typo.world.CellStr, entered: typo.world.ChanBool, release: typo.world.ChanBool) needs { typo.Sys } {
+    let result = try update_json(folder.get(), "auth.json", { mut doc =>
+        assert entered.send(true)
+        assert release.recv() == Option.Some(true)
+        doc.put("first", true)
+    })
+    assert result.is_ok()
+}
+priv fn waiting_writer(folder: typo.world.CellStr, seen: typo.world.CellStr, done: typo.world.ChanBool) needs { typo.Sys } {
+    let result = try update_json(folder.get(), "auth.json", { mut doc => doc.put("second", true) })
+    if result is .Ok(value) { seen.set(value.dump()) }
+    assert done.send(result.is_ok())
+}
+
+test "upstream_reads_and_resolves_stored_api_key_credentials" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Rust runs this in a child process with these variables set.
+        let dir = temp_dir("read-api-key")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"$$TEST_AUTH_STORAGE_KEY"}}"#)
+        typo.rt.with_world { mut w =>
+            let _ = w.env.remove("TYPO_AGENT_DIR")
+            w.env.insert("PI_CODING_AGENT_DIR", dir.clone())
+            w.env.insert("TEST_AUTH_STORAGE_KEY", "environment-key")
+        }
+        let agent = try agent_dir()
+        assert agent is .Ok(_)
+        if agent is .Ok(found) {
+            let auth = read_auth_json(found)
+            let record = auth.at("anthropic").value()
+            assert record.at("type").is("api_key")
+            let resolved = try typo.connection.resolve_value(record.at("key").as_str() ?? "", record.at("env").value(), true)
+            assert resolved is .Ok(key) && key == "environment-key"
+        }
+        wipe(dir)
+    } }
+}
+
+test "upstream_resolves_command_backed_api_key_credentials" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let command = "!printf 'command-key'"
+        let dir = temp_dir("command-api-key")
+        let auth = typo.json.object()
+        auth.put("anthropic", api_key(command))
+        put(auth_path(dir), auth.dump())
+        let stored = read_auth_json(dir)
+        let record = stored.at("anthropic").value()
+        let key = record.at("key").as_str() ?? ""
+        let resolved = try typo.connection.resolve_value(key, record.at("env").value(), true)
+        assert resolved is .Ok(value) && value == "command-key"
+        // The production credential-command cache returns the same result.
+        let again = try typo.connection.resolve_value(key, record.at("env").value(), true)
+        assert again is .Ok(value) && value == "command-key"
+        wipe(dir)
+    } }
+}
+
+test "upstream_returns_oauth_credentials_unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let credential = doc(r#"{"type":"oauth","access":"access-token","refresh":"refresh-token","expires":1234567890}"#)
+        let dir = temp_dir("oauth-unchanged")
+        let auth = typo.json.object()
+        auth.put("anthropic", credential.clone())
+        put(auth_path(dir), auth.dump())
+        let before = slurp(auth_path(dir))
+        assert read_auth_json(dir).at("anthropic").value() == credential
+        assert slurp(auth_path(dir)) == before
+        wipe(dir)
+    } }
+}
+
+test "upstream_credential_scoped_env_takes_precedence_and_remains_inspectable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("scoped-env")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"$$SCOPED_KEY","env":{"SCOPED_KEY":"scoped-value","REGION":"test-region"}}}"#)
+        let auth = read_auth_json(dir)
+        let record = auth.at("anthropic").value()
+        let key = record.at("key").as_str() ?? ""
+        let resolved = try typo.connection.resolve_value(key, record.at("env").value(), true)
+        assert resolved is .Ok(value) && value == "scoped-value"
+        assert record.at("env").at("SCOPED_KEY").as_str() == Option.Some("scoped-value")
+        assert record.at("env").at("REGION").as_str() == Option.Some("test-region")
+        wipe(dir)
+    } }
+}
+
+test "upstream_creates_new_auth_files_with_owner_only_permissions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("create-mode")
+        let auth = auth_path(dir)
+        assert !exists(auth)
+        let written = try update_json_if(dir, "auth.json", { => typo.json.object() }, { mut _doc => !exists(auth) })
+        assert written is .Ok(_)
+        assert exists(auth)
+        assert mode(auth) == 0o600
+        wipe(dir)
+    } }
+}
+
+test "upstream_preserves_mode_of_existing_auth_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("preserve-mode")
+        let auth = auth_path(dir)
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"old"}}"#)
+        chmod(auth, 0o660)
+        assert set_key(dir, "anthropic", "new").is_ok()
+        assert read_auth_json(dir).at("anthropic").at("key").as_str() == Option.Some("new")
+        assert mode(auth) == 0o660
+        wipe(dir)
+    } }
+}
+
+test "upstream_modify_persists_credential_while_preserving_external_edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("external-edits")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"old"}}"#)
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"old"},"openai":{"type":"api_key","key":"external"}}"#)
+        assert set_key(dir, "anthropic", "new").is_ok()
+        assert read_auth_json(dir) == doc(r#"{"anthropic":{"type":"api_key","key":"new"},"openai":{"type":"api_key","key":"external"}}"#)
+        wipe(dir)
+    } }
+}
+
+test "upstream_modify_with_undefined_leaves_current_credential_unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("undefined-modify")
+        let auth = auth_path(dir)
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let before = slurp(auth)
+        let current = try update_json_if(dir, "auth.json", { => auth_config(dir)? }, { mut _doc => false })
+        assert current is .Ok(value) && value.at("anthropic").at("key").as_str() == Option.Some("stored")
+        assert read_auth_json(dir).at("anthropic").at("key").as_str() == Option.Some("stored")
+        assert slurp(auth) == before
+        wipe(dir)
+    } }
+}
+
+test "upstream_serializes_concurrent_modifications" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("concurrent-modify")
+        write_auth_json(dir, "{}")
+        let go = typo.rt.Flag.new(false)
+        let folder = typo.world.CellStr.new(dir.clone())
+        scope {
+            let first = fork { write_after(go, folder, true) }
+            let second = fork { write_after(go, folder, false) }
+            go.store(true)
+            std.tasks.Task.join_ok(move first)
+            std.tasks.Task.join_ok(move second)
+        }
+        assert read_auth_json(dir) == doc(r#"{"anthropic":{"type":"api_key","key":"anthropic-key"},"openai":{"type":"api_key","key":"openai-key"}}"#)
+        wipe(dir)
+    } }
+}
+
+test "upstream_delete_removes_one_credential_while_preserving_others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("delete-one")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"anthropic-key"},"openai":{"type":"api_key","key":"openai-key"},"google":{"type":"api_key","key":"external-key"}}"#)
+        let removed = try update_json(dir, "auth.json", { mut doc => let _ = doc.remove("anthropic") })
+        assert removed is .Ok(_)
+        let auth = read_auth_json(dir)
+        assert auth.at("anthropic").is_null()
+        assert auth.at("openai").at("key").as_str() == Option.Some("openai-key")
+        assert auth.at("google").at("key").as_str() == Option.Some("external-key")
+        wipe(dir)
+    } }
+}
+
+test "upstream_does_not_write_after_lock_failure_and_recovers_on_retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("lock-failure")
+        let auth = auth_path(dir)
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let before = slurp(auth)
+        // A stale lock directory with an unexpected child cannot be reclaimed the
+        // way an empty proper-lockfile directory can, so the write fails.
+        let lock = lock_file(auth)
+        mkdir_one(lock)
+        put("$lock/unexpected", "x")
+        age(lock, 60)
+        assert set_key(dir, "openai", "new").is_err()
+        assert slurp(auth) == before
+        wipe(lock)
+        assert set_key(dir, "openai", "new").is_ok()
+        assert read_auth_json(dir) == doc(r#"{"anthropic":{"type":"api_key","key":"stored"},"openai":{"type":"api_key","key":"new"}}"#)
+        assert !exists(lock)
+        wipe(dir)
+    } }
+}
+
+test "upstream_retries_a_briefly_contended_directory_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("contended-lock")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let lock_path = lock_file(auth_path(dir))
+        mkdir_one(lock_path)
+        let done = typo.world.ChanBool.new()
+        let folder = typo.world.CellStr.new(dir.clone())
+        scope {
+            let worker = fork { contended_writer(folder, done) }
+            // the writer must wait for the held lock
+            assert done.recv_timeout(80_000_000).is_err()
+            rmdir(lock_path)
+            // the writer resumes after the lock is released
+            assert done.recv_timeout(2_000_000_000).ok() == Option.Some(true)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert read_auth_json(dir) == doc(r#"{"anthropic":{"type":"api_key","key":"stored"},"openai":{"type":"api_key","key":"new"}}"#)
+        assert !exists(lock_path)
+        wipe(dir)
+    } }
+}
+
+test "upstream_does_not_overwrite_malformed_auth_files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("malformed")
+        let auth = auth_path(dir)
+        put(auth, "{invalid-json")
+        assert set_key(dir, "openai", "new").is_err()
+        assert slurp(auth) == "{invalid-json"
+        wipe(dir)
+    } }
+}
+
+test "lock_directory_uses_pi_path_and_is_removed_after_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("lock-cleanup")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"old"}}"#)
+        let lock = lock_file(auth_path(dir))
+        assert !exists(lock)
+        assert set_key(dir, "anthropic", "new").is_ok()
+        assert lock == join_path(dir, "auth.json.lock")
+        // the lock directory must be removed
+        assert !exists(lock)
+        assert read_auth_json(dir).at("anthropic").at("key").as_str() == Option.Some("new")
+        wipe(dir)
+    } }
+}
+
+test "reclaims_a_stale_lock_directory_and_removes_it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("stale-lock")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let lock = lock_file(auth_path(dir))
+        mkdir_one(lock)
+        age(lock, 60)
+        assert set_key(dir, "openai", "new").is_ok()
+        assert !exists(lock)
+        assert read_auth_json(dir) == doc(r#"{"anthropic":{"type":"api_key","key":"stored"},"openai":{"type":"api_key","key":"new"}}"#)
+        wipe(dir)
+    } }
+}
+
+test "reclaims_a_legacy_advisory_lock_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("legacy-lock-file")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let lock = lock_file(auth_path(dir))
+        put(lock, "")
+        assert set_key(dir, "openai", "new").is_ok()
+        assert !exists(lock)
+        assert read_auth_json(dir) == doc(r#"{"anthropic":{"type":"api_key","key":"stored"},"openai":{"type":"api_key","key":"new"}}"#)
+        wipe(dir)
+    } }
+}
+
+test "waits_for_a_legacy_advisory_lock_then_reclaims_it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("legacy-lock-held")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let lock = lock_file(auth_path(dir))
+        put(lock, "")
+        let opened = try typo.rt.open(lock, std.sys.OpenHow.ReadWrite)
+        assert opened is .Ok(_)
+        if opened is .Ok(held) {
+            assert (try std.os.Libc.flock(held.fd, std.os.LOCK_EX)).is_ok()
+            let done = typo.world.ChanBool.new()
+            let folder = typo.world.CellStr.new(dir.clone())
+            scope {
+                let worker = fork { patient_writer(folder, done) }
+                // an older typo process still holds the advisory lock
+                assert done.recv_timeout(300_000_000).is_err()
+                held.close()
+                // the writer resumes after the legacy lock is released
+                assert done.recv_timeout(2_000_000_000).ok() == Option.Some(true)
+                std.tasks.Task.join_ok(move worker)
+            }
+        }
+        assert !exists(lock)
+        assert read_auth_json(dir) == doc(r#"{"anthropic":{"type":"api_key","key":"stored"},"openai":{"type":"api_key","key":"new"}}"#)
+        wipe(dir)
+    } }
+}
+
+test "cancelled_waiter_never_runs_its_mutation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("cancelled-waiter")
+        let auth = auth_path(dir)
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let before = slurp(auth)
+        let lock = lock_file(auth)
+        mkdir_one(lock)
+        let started = typo.rt.Instant.now()
+        let result = try lock_json(dir, "auth.json", "OAuth refresh cancelled", { => started.elapsed().ns > 40_000_000 })
+        assert result is .Err(e) && e.message == "OAuth refresh cancelled"
+        // The waiter must not remove a lock it never acquired.
+        assert exists(lock)
+        assert slurp(auth) == before
+        rmdir(lock)
+        typo.rt.sleep(typo.rt.millis(80))
+        assert slurp(auth) == before
+        assert !exists(lock)
+        assert read_auth_json(dir).at("anthropic").at("key").as_str() == Option.Some("stored")
+        wipe(dir)
+    } }
+}
+
+test "synchronous_writer_times_out_like_pi_and_leaves_the_holder_alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("sync-timeout")
+        let auth = auth_path(dir)
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let before = slurp(auth)
+        let lock = lock_file(auth)
+        mkdir_one(lock)
+        let started = typo.rt.Instant.now()
+        let result = set_key(dir, "openai", "new")
+        let elapsed = started.elapsed().ns
+        assert result.is_err()
+        // sync writes use Pi's bounded retry window
+        assert elapsed >= 150_000_000 && elapsed < 2_000_000_000
+        // the waiter must not remove a lock it never acquired
+        assert exists(lock)
+        assert slurp(auth) == before
+        rmdir(lock)
+        assert set_key(dir, "openai", "new").is_ok()
+        assert !exists(lock)
+        wipe(dir)
+    } }
+}
+
+test "local_writers_do_not_exhaust_the_cross_process_retry_window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("local-writer")
+        let entered = typo.world.ChanBool.new()
+        let release = typo.world.ChanBool.new()
+        let done = typo.world.ChanBool.new()
+        let folder = typo.world.CellStr.new(dir.clone())
+        let seen = typo.world.CellStr.new("")
+        scope {
+            let holder = fork { holding_writer(folder, entered, release) }
+            assert entered.recv() == Option.Some(true)
+            let waiter = fork { waiting_writer(folder, seen, done) }
+            let early = done.recv_timeout(400_000_000)
+            assert release.send(true)
+            assert early is .Err(.Empty)
+            assert done.recv() == Option.Some(true)
+            assert doc(seen.get()) == doc(r#"{"first":true,"second":true}"#)
+            std.tasks.Task.join_ok(move holder)
+            std.tasks.Task.join_ok(move waiter)
+        }
+        wipe(dir)
+    } }
+}
+
+test "synchronous_lock_does_not_spawn_a_heartbeat" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("sync-lock")
+        let locked = try lock_json_with_timing(dir, "auth.json", "cancelled", SYNC_LOCK, { => false })
+        assert locked is .Ok(_)
+        if move locked is .Ok(guard) {
+            assert guard.heartbeat.is_none()
+            assert (try guard.ensure_owned()).is_ok()
+            guard.dispose()
+        }
+        assert !exists(join_path(dir, "auth.json.lock"))
+        wipe(dir)
+    } }
+}
+
+test "held_lock_stays_empty_and_heartbeat_refreshes_its_mtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("heartbeat")
+        let lock = lock_file(auth_path(dir))
+        mkdir_one(lock)
+        age(lock, 60)
+        let locked = try JsonLock.acquire(lock.clone(), ASYNC_LOCK)
+        assert locked is .Ok(_)
+        if move locked is .Ok(guard) {
+            assert names(lock).is_empty()
+            assert guard.held.heartbeat()
+            // mtime was not refreshed
+            assert typo.rt.SystemTime.now().ns - modified(lock) < 5_000_000_000
+            guard.dispose()
+        }
+        assert !exists(lock)
+        wipe(dir)
+    } }
+}
+
+test "drop_does_not_remove_a_replacement_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("drop-replacement")
+        let lock = lock_file(auth_path(dir))
+        mkdir_one(lock)
+        let locked = try JsonLock.acquire(lock.clone(), ASYNC_LOCK)
+        assert locked is .Ok(_)
+        if move locked is .Ok(guard) {
+            rmdir(lock)
+            mkdir_one(lock)
+            let replacement = modified(lock)
+            guard.dispose()
+            // the replacement lock must survive
+            assert exists(lock)
+            assert modified(lock) == replacement
+        }
+        rmdir(lock)
+        wipe(dir)
+    } }
+}
+
+test "ownership_loss_refuses_the_rotated_credential_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("write-loss")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let before = slurp(auth_path(dir))
+        // acquire the credential lock
+        let locked = try lock_auth_json(dir, { => false })
+        assert locked is .Ok(_)
+        if move locked is .Ok(pair) {
+            let (path, guard) = move pair
+            let lock = lock_file(path)
+            rmdir(lock)
+            mkdir_one(lock)
+            let result = try update_json_if_locked(guard, path, "auth.json", { => read_auth_json(dir) }, { mut doc =>
+                doc.put("openai", api_key("stale"))
+                true
+            })
+            // a lost owner must not write
+            assert result.is_err()
+            assert slurp(path) == before
+            guard.dispose()
+            // a lost owner must not remove the replacement
+            assert exists(lock)
+            rmdir(lock)
+        }
+        wipe(dir)
+    } }
+}
+
+test "deleted_lock_refuses_write_and_is_not_recreated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("write-deleted")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let before = slurp(auth_path(dir))
+        // acquire the credential lock
+        let locked = try lock_auth_json(dir, { => false })
+        assert locked is .Ok(_)
+        if move locked is .Ok(pair) {
+            let (path, guard) = move pair
+            let lock = lock_file(path)
+            rmdir(lock)
+            let result = try update_json_if_locked(guard, path, "auth.json", { => read_auth_json(dir) }, { mut doc =>
+                doc.put("openai", api_key("stale"))
+                true
+            })
+            // a lost owner must not write
+            assert result.is_err()
+            assert slurp(path) == before
+            guard.dispose()
+            // a deleted owner must not recreate the lock
+            assert !exists(lock)
+        }
+        wipe(dir)
+    } }
+}
+
+test "legacy_reclaim_preserves_a_replacement_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("legacy-lock-replaced")
+        let lock = join_path(dir, "auth.json.lock")
+        put(lock, "legacy")
+        let opened = try typo.rt.open(lock, std.sys.OpenHow.ReadWrite)
+        assert opened is .Ok(_)
+        if opened is .Ok(old) {
+            assert (try std.os.Libc.flock(old.fd, std.os.LOCK_EX | std.os.LOCK_NB)).is_ok()
+            let observed = try snapshot_of(old)
+            assert observed is .Ok(_)
+            assert (try std.sys.Fs.rename(lock, join_path(dir, "old"))).is_ok()
+            put(lock, "replacement")
+            if observed is .Ok(snapshot) {
+                let reclaimed = try reclaim_observed_lock(lock, snapshot)
+                assert reclaimed is .Ok(done) && !done
+            }
+            assert slurp(lock) == "replacement"
+            old.close()
+        }
+        wipe(dir)
+    } }
+}
+
+test "stale_reclaim_restores_a_lock_touched_after_the_snapshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("reclaim-touched")
+        let lock = lock_file(auth_path(dir))
+        mkdir_one(lock)
+        age(lock, 60)
+        let snapshot = try lock_snapshot(lock)
+        assert snapshot is .Ok(_)
+        age(lock, 0)
+        let before = modified(lock)
+        if snapshot is .Ok(observed) {
+            let reclaimed = try reclaim_observed_lock(lock, observed)
+            assert reclaimed is .Ok(done) && !done
+        }
+        assert exists(lock)
+        assert modified(lock) == before
+        assert count(dir, "-reclaim-") == 0
+        rmdir(lock)
+        wipe(dir)
+    } }
+}
+
+test "stale_reclaim_restores_a_non_empty_directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("reclaim-nonempty")
+        let lock = lock_file(auth_path(dir))
+        mkdir_one(lock)
+        put("$lock/unexpected", "x")
+        age(lock, 60)
+        let snapshot = try lock_snapshot(lock)
+        assert snapshot is .Ok(_)
+        if snapshot is .Ok(observed) { assert (try reclaim_observed_lock(lock, observed)).is_err() }
+        assert is_file("$lock/unexpected")
+        wipe(lock)
+        wipe(dir)
+    } }
+}
+
+test "restore_displaced_keeps_a_fresh_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("reclaim-fresh")
+        let lock = lock_file(auth_path(dir))
+        let tombstone = join_path(dir, ".auth.json.lock-reclaim-fresh.tmp")
+        mkdir_one(tombstone)
+        put("$tombstone/old", "x")
+        mkdir_one(lock)
+        // restore must not replace a fresh lock
+        assert (try restore_displaced(tombstone, lock)).is_err()
+        assert exists(lock)
+        assert !exists("$lock/old")
+        assert is_file("$tombstone/old")
+        wipe(tombstone)
+        rmdir(lock)
+        wipe(dir)
+    } }
+}
+
+test "stale_reclaim_leaves_no_tombstones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("reclaim-clean")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let lock = lock_file(auth_path(dir))
+        mkdir_one(lock)
+        age(lock, 60)
+        assert set_key(dir, "openai", "new").is_ok()
+        assert !exists(lock)
+        assert count(dir, "-reclaim-") == 0
+        wipe(dir)
+    } }
+}
+
+test "a_synchronous_writer_leaves_a_refresh_lock_between_heartbeats_alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("between-heartbeats")
+        write_auth_json(dir, r#"{"anthropic":{"type":"api_key","key":"stored"}}"#)
+        let locked = try lock_auth_json(dir, { => false })
+        assert locked is .Ok(_)
+        if move locked is .Ok(pair) {
+            let (_, guard) = move pair
+            // The refresh holder renews its lock every 15 seconds, so at 11 seconds it is still live.
+            assert (try set_modified(guard.held.handle, typo.rt.SystemTime { ns: typo.rt.SystemTime.now().ns - 11_000_000_000 })).is_ok()
+            // the writer must not take a live lock
+            assert set_key(dir, "openai", "new").is_err()
+            assert (try guard.ensure_owned()).is_ok()
+            guard.dispose()
+        }
+        wipe(dir)
+    } }
+}
+
+test "saving_a_credential_leaves_an_auth_file_that_is_not_an_object_alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temp_dir("not-an-object")
+        put(auth_path(dir), r#"[{"anthropic":{"type":"api_key","key":"stored"}}]"#)
+        let before = slurp(auth_path(dir))
+        let result = try update_auth_json(dir, { mut doc =>
+            doc.put("openai", api_key("new"))
+            true
+        })
+        assert result.is_err()
+        assert slurp(auth_path(dir)) == before
+        wipe(dir)
+    } }
+}
+
+test "a_refused_credential_write_names_the_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = join_path(typo.rt.var("TMPDIR") ?? "/tmp", "typo-auth-readonly-${typo.freepi.new_uuid()}")
+        mkdir_one(dir)
+        chmod(dir, 0o500)
+        let result = try update_auth_json(dir, { mut _doc => true })
+        chmod(dir, 0o700)
+        rmdir(dir)
+        assert result is .Err(error) && error.message.starts_with("Could not save ") && error.message.contains("auth.json: permission denied")
+    } }
+}

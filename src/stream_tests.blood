@@ -1,0 +1,307 @@
+namespace typo.stream
+
+priv fn sr_json(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn parsed_packet(content: str, arguments: str) -> typo.json.Value {
+    let c = typo.json.of(content.clone()).dump()
+    let a = typo.json.of(arguments.clone()).dump()
+    sr_json("{\"choices\":[{\"delta\":{\"content\":$c,\"tool_calls\":[{\"function\":{\"arguments\":$a}}]}}]}")
+}
+
+priv fn output(packet: typo.json.Value, key: str) -> str {
+    if key == "content" {
+        packet.at("choices").idx(0).at("delta").at("content").as_str() ?? "<missing>"
+    } else {
+        packet.at("choices").idx(0).at("delta").at("tool_calls").idx(0).at("function").at("arguments").as_str() ?? "<missing>"
+    }
+}
+
+/// `packet["choices"][0]["delta"].remove("tool_calls")`
+priv fn drop_tool_calls(mut packet: typo.json.Value) {
+    packet.edit("choices") { mut choices =>
+        choices.edit_at(0) { mut choice => choice.edit("delta") { mut d => let _ = d.remove("tool_calls") } }
+    }
+}
+
+priv fn new_shield() -> typo.world.CellFreepiShieldSecretShield needs { typo.Sys } fails { typo.Error } {
+    typo.world.CellFreepiShieldSecretShield.new(typo.freepi.shield.SecretShield.new(true)?)
+}
+
+/// `SecretShield::scrub`, through the value walk.
+priv fn scrubbed(shield: typo.world.CellFreepiShieldSecretShield, text: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let value = typo.json.of(text.clone())
+    shield.with { mut s => s.scrub_value(mut value)? }?
+    value.as_str() ?? ""
+}
+
+priv fn the_secret() -> str { "sk-ant-${"Q".repeat(32)}" }
+
+priv fn assert_streamed_boundary(splits: Vec<u64>) needs { typo.Sys } fails { typo.Error } {
+    let shield = new_shield()?
+    let secret = the_secret()
+    let placeholder = scrubbed(shield, secret)?
+    let ends = splits.clone()
+    ends.push(placeholder.len())
+    let pieces: Vec<str> = []
+    let start: u64 = 0
+    for end in ends {
+        pieces.push(placeholder[start..end].clone())
+        start = end
+    }
+    let stream = Stream.default()
+    stream.set_secret_shield(.Some(shield))
+    let streamed_text = ""
+    let streamed_arguments = ""
+    for index in 0..pieces.len() {
+        let piece = pieces[index].clone()
+        let content = if index == 0 {
+            "visible $piece"
+        } else if index + 1 == pieces.len() {
+            "$piece end"
+        } else {
+            piece.clone()
+        }
+        let arguments = if index == 0 {
+            "{\"secret\":\"$piece"
+        } else if index + 1 == pieces.len() {
+            "$piece\"}"
+        } else {
+            piece.clone()
+        }
+        let packet = parsed_packet(content, arguments)
+        // json-rust keeps a string of at most 30 bytes as `Short`.
+        let short = index > 0
+        assert (output(packet, "content").len() <= 30) == short
+        assert (output(packet, "arguments").len() <= 30) == short
+        stream.restore_secret_packet(mut packet, true)
+        streamed_text.push(output(packet, "content"))
+        streamed_arguments.push(output(packet, "arguments"))
+    }
+    assert streamed_text == "visible $secret end"
+    assert streamed_arguments == "{\"secret\":\"$secret\"}"
+}
+
+priv fn run_read(api: str, move body: Vec<u8>) -> Result<(), str> needs { typo.Sys } {
+    let model = sr_json("{\"provider\":\"p\",\"id\":\"m\"}")
+    model.put("api", api.clone())
+    let stream = Stream.default()
+    let input = typo.rt.Reader.of(move body)
+    match try read(mut stream, move input, model, typo.events.Events.new(false), Option.None, Option.None, false, Option.None) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error.display())
+    }
+}
+
+priv fn run_text(api: str, body: str) -> Result<(), str> needs { typo.Sys } {
+    let bytes = std.bytes.of_str(body)
+    run_read(api, move bytes)
+}
+
+priv fn error_of(result: Result<(), str>) -> str {
+    match result {
+        .Ok(_) => "<no error>"
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn cache_seconds_of(provider: str, report: str) -> Option<u64> needs { typo.Sys } {
+    let model = sr_json("{\"id\":\"m\",\"api\":\"openai-completions\"}")
+    model.put("provider", provider.clone())
+    let chunk = sr_json("{\"id\":\"g\",$report\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1}}")
+    assert !chunk.is_null()
+    let stream = Stream.default()
+    stream.sent_at = 7
+    assert (try stream.delta(chunk, model, typo.events.Events.new(false))) is .Ok(_)
+    let message = typo.json.object()
+    stream.finish_message(mut message, model)
+    let reported = message.at("cacheSeconds").as_u64()
+    let sent: Option<u64> = if reported is .Some(_) { .Some(7) } else { .None }
+    assert message.at("cacheSentAt").as_u64() == sent
+    reported
+}
+
+test "streaming_content_and_tool_arguments_restore_only_for_attached_freepi_session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done = try {
+            let shield = new_shield()?
+                let secret = the_secret()
+                let placeholder = scrubbed(shield, secret)?
+                let stream = Stream.default()
+                stream.set_secret_shield(.Some(shield))
+                let packet = sr_json("{\"choices\":[{\"delta\":{\"content\":\"$placeholder\",\"tool_calls\":[{\"function\":{\"arguments\":\"$placeholder\"}}]}}]}")
+                stream.restore_secret_packet(mut packet, true)
+                assert output(packet, "content") == secret
+                assert output(packet, "arguments") == secret
+                let nonstream = Stream.default()
+                nonstream.set_secret_shield(.Some(shield))
+                let whole = sr_json("{\"choices\":[{\"message\":{\"content\":\"$placeholder\",\"tool_calls\":[{\"function\":{\"arguments\":\"$placeholder\"}}]}}],\"metadata\":\"$placeholder\"}")
+                nonstream.restore_secret_packet(mut whole, false)
+                assert whole.at("choices").idx(0).at("message").at("content").is(secret)
+                assert whole.at("choices").idx(0).at("message").at("tool_calls").idx(0).at("function").at("arguments").is(secret)
+                assert whole.at("metadata").is(placeholder)
+                let other = Stream.default()
+                other.set_secret_shield(Option.None)
+                let original = sr_json("{\"choices\":[{\"delta\":{\"content\":\"$placeholder\"}}]}")
+                let untouched = original.clone()
+                other.restore_secret_packet(mut untouched, true)
+                assert untouched == original
+        }
+        assert done is .Ok(_)
+    } }
+}
+
+test "streaming_restores_long_to_short_and_short_to_short_boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done = try {
+            let shield = new_shield()?
+                let placeholder = scrubbed(shield, the_secret())?
+                assert_streamed_boundary([placeholder.len() - 4])?
+                assert_streamed_boundary([placeholder.len() - 4, placeholder.len() - 2])?
+        }
+        assert done is .Ok(_)
+    } }
+}
+
+test "shield_preserves_json_escaping_in_function_arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done = try {
+            let shield = new_shield()?
+                let secret = "password=\"test-value\\path\""
+                let placeholder = scrubbed(shield, secret)?
+                assert placeholder != secret
+                for streaming in [false, true] {
+                    let stream = Stream.default()
+                    stream.set_secret_shield(.Some(shield))
+                    let o = typo.json.object()
+                    o.put("value", placeholder.clone())
+                    let packet = parsed_packet(placeholder, o.dump())
+                    stream.restore_secret_packet(mut packet, streaming)
+                    assert output(packet, "content") == secret
+                    let args = sr_json(output(packet, "arguments"))
+                    assert !args.is_null()
+                    assert args.at("value").is(secret)
+                }
+        }
+        assert done is .Ok(_)
+    } }
+}
+
+test "shield_handles_arbitrary_prefix_splits_and_a_final_literal_bracket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done = try {
+            let shield = new_shield()?
+                let secret = the_secret()
+                let token = scrubbed(shield, secret)?
+                let stream = Stream.default()
+                stream.set_secret_shield(.Some(shield))
+                let events = typo.events.Events.new(false)
+                let text = ""
+                for i in 0..token.len() {
+                    let packet = parsed_packet(token[i..i + 1], "")
+                    drop_tool_calls(mut packet)
+                    stream.restore_secret_packet(mut packet, true)
+                    text.push(output(packet, "content"))
+                    stream.delta(packet, typo.json.Value.Null, events)?
+                }
+                assert text == secret
+                let tail = parsed_packet(" array[", "")
+                drop_tool_calls(mut tail)
+                stream.restore_secret_packet(mut tail, true)
+                stream.delta(tail, typo.json.Value.Null, events)?
+                let (reply, _) = stream.finish(events, false)?
+                assert reply.at("content").is("$secret array[")
+        }
+        assert done is .Ok(_)
+    } }
+}
+
+test "interleaved_function_calls_keep_separate_secret_fragments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done = try {
+            let shield = new_shield()?
+                let secret = the_secret()
+                let token = scrubbed(shield, secret)?
+                let stream = Stream.default()
+                stream.set_secret_shield(.Some(shield))
+                let head = token[0..token.len() - 2].clone()
+                let tail = token[token.len() - 2..token.len()].clone()
+                let arguments: Vec<str> = ["", ""]
+                for (index, part) in [(0u64, head.clone()), (1u64, head.clone()), (0u64, tail.clone()), (1u64, tail.clone())] {
+                    let at = typo.json.of(part.clone()).dump()
+                    let packet = sr_json("{\"choices\":[{\"delta\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"arguments\":$at},\"index\":$index}]}}]}")
+                    stream.restore_secret_packet(mut packet, true)
+                    arguments[index].push(output(packet, "arguments"))
+                }
+                assert arguments == [secret.clone(), secret.clone()]
+        }
+        assert done is .Ok(_)
+    } }
+}
+
+test "a_google_stream_error_keeps_its_code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let error = error_of(run_text("google-generative-ai", "data: {\"error\":{\"code\":503,\"message\":\"The service is currently unavailable.\"}}\n\n"))
+        assert typo.retry.retryable(error)
+        let whole = error_of(run_text("google-generative-ai", "{\"error\":{\"code\":503,\"message\":\"The service is currently unavailable.\"}}"))
+        assert whole == error
+    } }
+}
+
+test "a_blocked_google_prompt_says_so_and_is_not_repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let error = error_of(run_text("google-generative-ai", "data: {\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\"}}\n\n"))
+        assert error.contains("PROHIBITED_CONTENT") && !typo.retry.retryable(error)
+    } }
+}
+
+test "a_mistral_stream_error_keeps_its_message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for body in [
+            "data: {\"error\":{\"message\":\"Rate limit exceeded\"}}\n\n",
+            "data: {\"object\":\"error\",\"message\":\"Rate limit exceeded\"}\n\n",
+        ] {
+            assert error_of(run_text("mistral-conversations", body)) == "Rate limit exceeded"
+        }
+    } }
+}
+
+test "a_stray_byte_does_not_lose_the_reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let body: Vec<u8> = std.bytes.of_str(": ping ")
+        body.push(0xc3)
+        for b in std.bytes.of_str("\ndata: {\"choices\":[{\"delta\":{\"content\":\"a") { body.push(b) }
+        body.push(0xff)
+        for b in std.bytes.of_str("b\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n") { body.push(b) }
+        assert run_read("openai-completions", move body) is .Ok(_)
+    } }
+}
+
+test "a_json_error_sent_as_success_is_reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let body = "{\"error\":{\"message\":\"Invalid model: qwen9\"}}"
+        for api in ["openai-completions", "openai-responses", "anthropic-messages"] {
+            assert error_of(run_text(api, body)) == "Invalid model: qwen9"
+        }
+        let busy = error_of(run_text("openai-completions", "{\"error\":{\"message\":\"Upstream busy\",\"code\":503}}"))
+        assert busy == "503: Upstream busy" && typo.retry.retryable(busy)
+        assert error_of(run_text("openai-completions", ": keep-alive\n\n")) == "Stream ended without finish_reason"
+    } }
+}
+
+test "a_freepi_cache_report_is_kept_with_the_message_and_ignored_elsewhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dated = "\"freepi_cache\":{\"ttl_seconds\":300,\"expires_at\":\"2026-12-13T00:05:00.000Z\",\"expiry_estimated\":true,\"refreshes_on_hit\":true},"
+        let undated = "\"freepi_cache\":{\"ttl_seconds\":300,\"expires_at\":null},"
+        assert cache_seconds_of("free-pi", dated) == .Some(300)
+        assert cache_seconds_of("free-pi-defense", dated) == .Some(300)
+        assert cache_seconds_of("free-pi", undated) == .Some(0)
+        assert cache_seconds_of("free-pi", "\"freepi_cache\":\"soon\",") == .Some(0)
+        assert cache_seconds_of("free-pi", "") is .None
+        assert cache_seconds_of("openai", dated) is .None
+    } }
+}

@@ -1,6 +1,34 @@
+/// Execute Code Mode scripts in a fresh QuickJS WebAssembly instance.
 namespace typo.codemode
 
-pub fn definition() -> typo.json.Value { typo.todo() }
+priv const GRAMMAR: str = "\nstart: options_source | plain_source\noptions_source: OPTIONS_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nOPTIONS_LINE: /[ \\t]*\\/\\/ @options:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n"
+
+pub fn definition() -> typo.json.Value {
+    let code = typo.json.object()
+    code.put("type", "string")
+    code.put("description", "Raw JavaScript source.")
+    let properties = typo.json.object()
+    properties.put("code", code)
+    let required: Vec<str> = ["code"]
+    let parameters = typo.json.object()
+    parameters.put("type", "object")
+    parameters.put("properties", properties)
+    parameters.put("required", required)
+    let function = typo.json.object()
+    function.put("name", "codemode")
+    function.put("description", "Run JavaScript that calls other tools. Find tools with ALL_TOOLS or await searchTools(query). Inspect a tool with await describeTool(name) or a server with await describeNamespace(name). Call await tools.<name>(args). Use text(value), image(item), console.log(), or return a value to show output. Look up chat, image, and classifier model metadata with await models.getModelsOfType(type, provider?), models.getAvailableOfType(type, provider?), or models.getModelOfType(type, provider, id). Classify with await models.classify(model, {state, questions}). Generate images with await models.generateImages(model, {input: [{type: \"text\", text: prompt}]}), then show the image blocks with image(block). Use store(key, value) and load(key) for small values shared by scripts on this session branch. Build up reusable tools: searchTools(query) also finds functions saved by earlier scripts, so search before writing one again. When a function is likely to be useful again, call await saveTool({name, description, inputs, run, example, scope}) instead of running it yourself. It runs run(example), returns the result, and saves the function so later scripts can call tools.<name>(args). run must be a self-contained async (args) => {...} that uses only args and globals such as tools. inputs is a JSON Schema for args. scope is \"project\" (default), or \"global\" for a function that is useful in every project.")
+    function.put("parameters", parameters)
+    let variants = typo.json.object()
+    variants.put("openai_lark", GRAMMAR.clone())
+    let sampling = typo.json.object()
+    sampling.put("type", "grammar")
+    sampling.put("variants", variants)
+    let out = typo.json.object()
+    out.put("type", "function")
+    out.put("function", function)
+    out.put("constrainedSampling", sampling)
+    out
+}
 
 pub struct Source {
     code: str
@@ -8,9 +36,273 @@ pub struct Source {
     max_tokens: u64
 }
 
-pub fn store(move session: Option<typo.session.Session>) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Source.parse(code: str) -> Source fails { typo.Error } {
+    if typo.text.trim(code).is_empty() {
+        fail typo.Error.new("Expected JavaScript source text (non-empty)")
+    }
+    let source = Source { code: code.clone(), timeout: .None, max_tokens: 10000 }
+    let lines = typo.text.lines(code)
+    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    let options = typo.text.strip_prefix(typo.text.trim_start(first), "// @options:") ?? return source
+    source.code = match typo.text.find(code, "\n") {
+        .Some(i) => "${code[i..code.len()]}"
+        .None => ""
+    }
+    if typo.text.trim(source.code).is_empty() {
+        fail typo.Error.new("The @options line must be followed by JavaScript source on subsequent lines")
+    }
+    let options = match try typo.json.parse(typo.text.trim(options)) {
+        .Ok(value) => value
+        .Err(err) => fail typo.Error.new("@options must be valid JSON: ${err.message}")
+    }
+    if !options.is_object() { fail typo.Error.new("@options must be a JSON object") }
+    for (name, value) in options.entries() {
+        if name == "timeout_ms" {
+            match value.as_u64() {
+                .Some(ms) if ms >= 1 && ms <= 2147483647 => source.timeout = .Some(typo.rt.millis(ms))
+                _ => fail typo.Error.new("@options field `timeout_ms` must be a positive integer up to 2147483647")
+            }
+        } else if name == "max_output_tokens" {
+            match value.as_u64() {
+                .Some(tokens) if tokens <= 9007199254740991 => source.max_tokens = tokens
+                _ => fail typo.Error.new("@options field `max_output_tokens` must be a non-negative safe integer")
+            }
+        } else {
+            fail typo.Error.new("@options only supports `max_output_tokens` and `timeout_ms`; got `$name`")
+        }
+    }
+    source
+}
 
-pub fn preview(text: str, limit: u64) -> str needs { typo.Sys } { typo.todo() }
+priv fn frame(out: typo.rt.File, data: Vec<u8>) needs { typo.Sys } fails { typo.Error } {
+    let len = data.len()
+    if len > 4294967295 { fail typo.Error.new("out of range integral type conversion attempted") }
+    let header: Vec<u8> = [(len / 16777216).to_u8(), (len / 65536 % 256).to_u8(), (len / 256 % 256).to_u8(), (len % 256).to_u8()]
+    out.write_all(header)?
+    out.write_all(data)?
+}
+
+pub fn store(move session: Option<typo.session.Session>) -> typo.json.Value needs { typo.Sys } {
+    let store = typo.json.object()
+    if session is .Some(session) {
+        let branch: Vec<typo.json.Value> = []
+        for e in session.branch_entries() {
+            if e.at("type").is("custom") && e.at("customType").is("codemode-store") { branch.push(e.clone()) }
+        }
+        let i = branch.len()
+        while i > 0 {
+            i -= 1
+            for (key, value) in branch[i].at("data").at("set").entries() {
+                store.put(key.clone(), value.dump())
+            }
+            for key in branch[i].at("data").at("delete").members() {
+                if key.as_str() is .Some(key) { let _ = store.remove(key) }
+            }
+        }
+    }
+    store
+}
+
+priv fn namespace_matches(ns: typo.json.Value, query: str) -> bool {
+    match ns.as_str() {
+        .Some(s) => {
+            if s == query { return true }
+            match typo.text.strip_prefix(s, "mcp__") {
+                .Some(rest) => rest == query || rest == query.replace("-", "_")
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn optional_str(value: typo.json.Value) -> Option<str> {
+    match value.as_str() {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn discover(name: str, args: typo.json.Value, tools: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    if typo.text.strip_prefix(name, "models.") is .Some(method) {
+        let first = args.idx(0).value()
+        let kind = match first.as_str() {
+            .Some(k) if k == "chat" || k == "image" || k == "classifier" => k.clone()
+            _ => fail typo.Error.new("Unknown model type ${first.dump()}. Use \"chat\", \"image\", or \"classifier\".")
+        }
+        if method == "getModelOfType" {
+            let provider = optional_str(args.idx(1).value())
+            let id = optional_str(args.idx(2).value())
+            if provider.is_none() || id.is_none() {
+                fail typo.Error.new("models.getModelOfType(type, provider, id) expects three strings")
+            }
+            let found = typo.catalog.script_models(kind, move provider, move id, false, providers)?
+            return (try found.pop()).ok()
+        }
+        let provider: Option<str> = if args.idx(1).is_null() {
+            Option.None
+        } else {
+            match args.idx(1).as_str() {
+                .Some(p) => .Some(p.clone())
+                .None => fail typo.Error.new("provider must be a string")
+            }
+        }
+        let models = if method == "getAvailableOfType" {
+            typo.catalog.script_available_of_type(kind, move provider, providers, cancel)?
+        } else if method == "getModelsOfType" {
+            typo.catalog.script_models(kind, move provider, .None, false, providers)?
+        } else {
+            fail typo.Error.new("Unknown model helper")
+        }
+        return .Some(typo.json.array(move models))
+    }
+    let query = match args.idx(0).as_str() {
+        .Some(q) => q.clone()
+        .None => fail typo.Error.new(if name == "describeTool" {
+            "describeTool() expects a tool name"
+        } else if name == "describeNamespace" {
+            "describeNamespace() expects a namespace name"
+        } else if name == "searchTools" {
+            "searchTools() expects a query string"
+        } else {
+            "Unknown discovery helper"
+        })
+    }
+    if name == "describeTool" {
+        for f in tools {
+            if f.at("name").is(query) || f.at("jsName").is(query) {
+                return .Some(typo.json.of(typo.codemode.declarations.sample(f)))
+            }
+        }
+        return .None
+    }
+    if name == "describeNamespace" {
+        let names: Vec<typo.json.Value> = []
+        let first: Option<typo.json.Value> = Option.None
+        for f in tools {
+            if !namespace_matches(f.at("namespace").value(), query) { continue }
+            if first.is_none() { first = .Some(f.clone()) }
+            names.push(f.at("jsName").value())
+        }
+        let f = match move first {
+            .Some(f) => f
+            .None => { return .None }
+        }
+        let v = typo.json.object()
+        v.put("name", f.at("namespace").value())
+        v.put("tools", typo.json.array(move names))
+        if !f.at("namespaceDescription").is_empty() { v.put("description", f.at("namespaceDescription").value()) }
+        if !f.at("instructions").is_empty() { v.put("instructions", f.at("instructions").value()) }
+        return .Some(v)
+    }
+    if name == "searchTools" {
+        let opts = args.idx(1).value()
+        let limit: u64 = if opts.at("limit").is_null() {
+            8
+        } else {
+            match opts.at("limit").as_u64() {
+                .Some(n) if n > 0 => n
+                _ => fail typo.Error.new("searchTools() limit must be a positive integer")
+            }
+        }
+        if !opts.at("namespace").is_null() && !opts.at("namespace").is_string() {
+            fail typo.Error.new("searchTools() namespace must be a string")
+        }
+        let wanted = opts.at("namespace").as_str() ?? ""
+        let candidates: Vec<typo.json.Value> = []
+        for f in tools {
+            if wanted.is_empty() || namespace_matches(f.at("namespace").value(), wanted) { candidates.push(f.clone()) }
+        }
+        let documents: Vec<typo.mcp.search.Document> = []
+        for f in candidates {
+            documents.push(typo.mcp.search.Document.new(
+                f,
+                f.at("namespace").as_str() ?? "",
+                f.at("namespaceDescription").as_str() ?? "",
+                f.at("instructions").as_str() ?? "",
+            ))
+        }
+        let hits: Vec<typo.json.Value> = []
+        for i in typo.mcp.search.rank(query, documents, limit) {
+            let hit = typo.json.object()
+            hit.put("name", candidates[i].at("jsName").value())
+            hit.put("description", typo.codemode.declarations.sample(candidates[i]))
+            hits.push(hit)
+        }
+        return .Some(typo.json.array(move hits))
+    }
+    fail typo.Error.new("Unknown Code Mode helper")
+}
+
+pub fn preview(text: str, limit: u64) -> str needs { typo.Sys } {
+    if utf16_len(text) <= limit { return text.clone() }
+    "${utf16_slice(text, 0, limit - 3)}..."
+}
+
+priv fn utf16_len(text: str) -> u64 {
+    let units: u64 = 0
+    for c in text.chars() { units += if c >= 0x10000 { 2 } else { 1 } }
+    units
+}
+
+/// UTF-16 units `from..to` of `text`, read back as `String::from_utf16_lossy` does: half of a
+/// surrogate pair becomes U+FFFD.
+priv fn utf16_slice(text: str, from: u64, to: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in text.chars() {
+        let end = at + (if c >= 0x10000 { 2 } else { 1 })
+        if at >= from && end <= to {
+            out.push_scalar(c)
+        } else if at < to && end > from {
+            out.push_scalar(0xFFFD)
+        }
+        at = end
+    }
+    out
+}
+
+priv fn call_outcome(name: str, move result: Result<typo.json.Value, typo.Error>) -> (typo.json.Value, Option<str>) {
+    let result = match move result {
+        .Ok(r) => r
+        .Err(e) => {
+            let response = typo.json.object()
+            response.put("error", e.message.clone())
+            return (response, Option.Some(e.message.clone()))
+        }
+    }
+    let texts: Vec<str> = []
+    for c in result.at("content").members() {
+        if c.at("type").is("text") && c.at("text").as_str() is .Some(text) { texts.push(text.clone()) }
+    }
+    let text = std.text.join(texts, "\n")
+    let error: Option<str> = if result.at("isError").as_bool() == Option.Some(true) {
+        Option.Some(if text.is_empty() { "Tool \"$name\" failed" } else { text.clone() })
+    } else {
+        Option.None
+    }
+    let response = typo.json.object()
+    if result.has_key("structuredContent") {
+        response.put("value", result.at("structuredContent").value())
+    } else if error is .Some(message) {
+        response.put("error", message.clone())
+    } else {
+        response.put("value", text)
+    }
+    (response, error)
+}
+
+priv fn add_model_usage(mut total: typo.json.Value, usage: typo.json.Value) needs { typo.Sys } {
+    typo.timp.add_unknown(mut total, usage)
+    for key in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
+        let sum = std.u64.saturating_add(total.at(key).as_u64() ?? 0, usage.at(key).as_u64() ?? 0)
+        total.put(key, sum)
+    }
+    for key in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+        let sum = (total.at("cost").at(key).as_f64() ?? 0.0) + (usage.at("cost").at(key).as_f64() ?? 0.0)
+        total.edit("cost") { mut cost => cost.put(key, sum) }
+    }
+}
 
 pub struct Bindings {
     tools: Vec<typo.json.Value>
@@ -25,9 +317,19 @@ pub struct ToolCompletion {
     reply: u64
 }
 
-pub fn ToolCompletion.finish(move this: typo.codemode.ToolCompletion, move result: Result<typo.json.Value, typo.Error>) needs { typo.Sys } { typo.todo() }
+pub fn ToolCompletion.finish(move this: typo.codemode.ToolCompletion, move result: Result<typo.json.Value, typo.Error>) needs { typo.Sys } {
+    if this.events is .Some(events) {
+        let _ = events.send(WorkerEvent.Tool { reply: this.reply, result: move result })
+    }
+}
 
-pub fn ToolCompletion.dispose(mut this: typo.codemode.ToolCompletion) { typo.todo() }
+/// Call this where Rust drops a completion that was not finished.
+pub fn ToolCompletion.dispose(mut this: typo.codemode.ToolCompletion) needs { typo.Sys } {
+    if this.events is .Some(events) {
+        this.events = .None
+        let _ = events.send(WorkerEvent.Tool { reply: this.reply, result: .Err(typo.Error.new("Nested tool dispatch closed")) })
+    }
+}
 
 pub enum WorkerEvent {
     Frame(Result<str, typo.Error>)
@@ -43,5 +345,503 @@ pub struct RunningCall {
     started: typo.rt.Instant
 }
 
-pub fn execute(move args: typo.json.Value, move bindings: typo.codemode.Bindings, id: str, cancel: typo.provider.Cancellation, update: (Vec<typo.json.Value>) -> () from { update } fails E, call: (typo.json.Value, typo.json.Value, move typo.json.Value, typo.provider.Cancellation, Vec<typo.json.Value>, move typo.codemode.ToolCompletion) -> () from { call } fails E) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+/// The threads of one running script.
+pub enum Job {
+    /// Kills the worker when the turn is cancelled or the script runs out of time.
+    Watch(Watch)
+    /// The worker's output, one line for each event.
+    Read(typo.rt.File, typo.world.ChanCodemodeWorkerEvent)
+    Model(ModelJob)
+    Discover(DiscoverJob)
+}
 
+pub struct Watch {
+    finished: typo.rt.Signal
+    cancel: typo.provider.Cancellation
+    nested: typo.provider.Cancellation
+    timeout: Option<typo.rt.Duration>
+    started: typo.rt.Instant
+    pid: i32
+}
+
+pub struct ModelJob {
+    request: typo.model_call.Request
+    cancel: typo.provider.Cancellation
+    events: typo.world.ChanCodemodeWorkerEvent
+    reply: u64
+}
+
+pub struct DiscoverJob {
+    name: str
+    args: typo.json.Value
+    tools: Vec<typo.json.Value>
+    providers: typo.catalog.ProviderRegistrations
+    cancel: typo.provider.Cancellation
+    events: typo.world.ChanCodemodeWorkerEvent
+    reply: u64
+}
+
+pub fn run_job(move job: Job) needs { typo.Sys } {
+    match move job {
+        .Watch(watch) => {
+            while !watch.finished.wait(0, 10_000_000) {
+                let late = match watch.timeout {
+                    .Some(limit) => watch.started.elapsed().ns >= limit.ns
+                    .None => false
+                }
+                if watch.cancel.aborted() || late {
+                    watch.nested.abort()
+                    let _ = typo.rt.kill(watch.pid, std.sys.SIGKILL)
+                    break
+                }
+            }
+        }
+        .Read(stdout, events) => read_lines(stdout, events)
+        .Model(call) => {
+            let result = call.request.execute(call.cancel, .None)
+            let _ = call.events.send(WorkerEvent.Model { reply: call.reply, result: move result })
+        }
+        .Discover(call) => {
+            let response = answer(call.name, call.args, call.tools, call.providers, call.cancel)
+            let _ = call.events.send(WorkerEvent.Global { reply: call.reply, response: move response })
+        }
+    }
+}
+
+priv fn read_lines(stdout: typo.rt.File, events: typo.world.ChanCodemodeWorkerEvent) needs { typo.Sys } {
+    let reader = stdout.reader()
+    while true {
+        match try reader.until(10) {
+            .Ok(.Some(bytes)) => {
+                if !bytes.is_empty() && bytes[bytes.len() - 1] == 10 {
+                    let _ = try bytes.pop()
+                    if !bytes.is_empty() && bytes[bytes.len() - 1] == 13 { let _ = try bytes.pop() }
+                }
+                let line: Result<str, typo.Error> = try typo.rt.utf8(bytes)
+                if !events.send(WorkerEvent.Frame(move line)) { return }
+            }
+            .Ok(.None) => break
+            .Err(e) => {
+                let _ = events.send(WorkerEvent.Frame(.Err(e.clone())))
+                break
+            }
+        }
+    }
+    let _ = events.send(WorkerEvent.Closed)
+}
+
+/// What `discover` found, as the reply the worker reads.
+priv fn answer(name: str, args: typo.json.Value, tools: Vec<typo.json.Value>, providers: typo.catalog.ProviderRegistrations, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } {
+    let response = typo.json.object()
+    match try discover(name, args, tools, providers, cancel) {
+        .Ok(.Some(value)) => response.put("value", value.clone())
+        .Ok(.None) => {}
+        .Err(error) => response.put("error", error.message.clone())
+    }
+    response
+}
+
+priv fn send_reply(stdin: typo.rt.File, id: u64, move response: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    response.put("id", id)
+    match try frame(stdin, std.bytes.of_str(response.dump())) {
+        // A script can settle before an unawaited call returns. The stdout
+        // reader still reports whether the guest completed or crashed.
+        .Err(error) => if error.kind != "BrokenPipe" { fail error.clone() }
+        .Ok(_) => {}
+    }
+}
+
+/// The tools among `calls` that `which` picks, each with how many calls it was.
+priv fn counted(calls: Vec<typo.json.Value>, which: (typo.json.Value) -> bool from { which }) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for call in calls {
+        if !which(call) { continue }
+        let name = call.at("name").as_str() ?? "?"
+        let seen = (try counts.get(name)).ok() ?? 0
+        counts.insert(name.clone(), seen + 1)
+    }
+    let names: Vec<str> = []
+    for (name, _) in counts.entries() { names.push(name.clone()) }
+    names.sort()
+    let parts: Vec<str> = []
+    for name in names {
+        let count = (try counts.get(name)).ok() ?? 0
+        parts.push("$name ($count)")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// What one script has done so far.
+priv struct Run {
+    calls: Vec<typo.json.Value> = []
+    items: Vec<typo.json.Value> = []
+    writes: typo.json.Value = typo.json.Value.Null
+    model_usage: typo.json.Value = typo.json.Value.Null
+    generated_images: u64 = 0
+    model_calls: u64 = 0
+    tool_calls: u64 = 0
+    running: Map<u64, RunningCall> = Map.new()
+    threads: Vec<typo.rt.JoinHandle> = []
+}
+
+/// The worker's side of one script.
+priv struct Worker {
+    stdin: typo.rt.File
+    events: typo.world.ChanCodemodeWorkerEvent
+}
+
+pub fn execute(move args: typo.json.Value, move bindings: typo.codemode.Bindings, id: str, cancel: typo.provider.Cancellation, update: (Vec<typo.json.Value>) -> Result<(), typo.Error> from { update }, call: (typo.json.Value, typo.json.Value, move typo.json.Value, typo.provider.Cancellation, Vec<typo.json.Value>, move typo.codemode.ToolCompletion) -> Result<(), typo.Error> from { call }) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let parameters = definition().at("function").at("parameters").value()
+    let args = typo.tool_arguments.validate("codemode", move args, parameters)?
+    let source = Source.parse(args.at("code").as_str() ?? "")?
+    let started = typo.rt.Instant.now()
+    let command = typo.process_env.command("node")
+    command.args = ["-e", typo.assets.SRC_CODEMODE_WORKER_CJS.clone()]
+    command.env.push(("NODE_OPTIONS", Option.None))
+    command.env.push(("NODE_PATH", Option.None))
+    command.stdin = .Piped
+    command.stdout = .Piped
+    command.stderr = .Null
+    let child = match try command.spawn() {
+        .Ok(child) => child
+        // Said to the model, which would otherwise try the same script again.
+        .Err(e) => fail typo.Error.new(if e.kind == "NotFound" {
+            "Code Mode cannot run: there is no `node` on PATH. Do not call codemode again in this session, it will fail the same way. Tell the user: Install Node.js, or give the MCP server `--exposure direct` (typo mcp add), then start Typo again."
+        } else {
+            "Could not start Node.js for Code Mode: ${e.message}"
+        })
+    }
+    let stdin = child.stdin ?? typo.rt.File { fd: -1 }
+    let stdout = child.stdout ?? typo.rt.File { fd: -1 }
+    child.stdin = .None
+    let nested = typo.provider.Cancellation {
+        v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+        v1: typo.rt.Signal.new(),
+        v2: .None,
+    }
+    let run = Run {}
+    let finished = typo.rt.Signal.new()
+    let events = typo.world.ChanCodemodeWorkerEvent.new()
+    let watch = Watch {
+        finished,
+        cancel: cancel.clone(),
+        nested: nested.clone(),
+        timeout: source.timeout,
+        started,
+        pid: child.pid,
+    }
+    run.threads.push(typo.rt.spawn(typo.jobs.Job.Codemode(Job.Watch(move watch))))
+    run.threads.push(typo.rt.spawn(typo.jobs.Job.Codemode(Job.Read(stdout, events))))
+    let worker = Worker { stdin, events }
+    let served: Result<(), typo.Error> = try serve(
+        mut run,
+        worker,
+        source.code,
+        bindings,
+        id,
+        nested,
+        { calls => update(calls) },
+        { function, nested_id, move arguments, token, calls, move complete => call(function, nested_id, move arguments, token, calls, move complete) },
+    )
+    finished.notify()
+    let timed_out = source.timeout.is_some() && nested.aborted()
+    nested.abort()
+    for (_, pending) in run.running.entries() {
+        run.calls[pending.index].put("status", "cancelled")
+        run.calls[pending.index].put("durationMs", pending.started.elapsed().as_secs_f64() * 1000.0)
+    }
+    child.kill()
+    for thread in run.threads { thread.join() }
+    events.close()
+    stdin.close()
+    stdout.close()
+    child.stdout = .None
+    let _ = child.wait()?
+    let failure: Option<str> = if cancel.aborted() {
+        Option.Some("Script aborted: Execution aborted")
+    } else if timed_out {
+        Option.Some("Script timed out: Execution timed out after ${(source.timeout ?? typo.rt.Duration.ZERO).as_millis()} ms")
+    } else {
+        match served {
+            .Ok(_) => Option.None
+            .Err(e) => Option.Some(e.message.clone())
+        }
+    }
+    let ok = failure.is_none()
+    if failure is .Some(e) {
+        let summary = if run.calls.is_empty() {
+            "No tool calls were made."
+        } else {
+            let entries: Vec<str> = []
+            for c in run.calls { entries.push("${c.at("name")} (${c.at("status")})") }
+            "Tool calls made before the failure (they are not undone): ${std.text.join(entries, ", ")}"
+        }
+        run.items.push(text_item("Script error:\n$e\n\n$summary"))
+    }
+    let images = false
+    for b in run.items {
+        if b.at("type").is("image") { images = true }
+    }
+    if run.generated_images > 0 && !images {
+        let plural = if run.generated_images == 1 { "" } else { "s" }
+        run.items.push(text_item("Note: models.generateImages() returned ${run.generated_images} image$plural that the script did not show. Show each image block of result.output with image(block)."))
+    }
+    if ok && run.items.is_empty() && !run.calls.is_empty() {
+        run.items.push(text_item("(No output was printed. Call console.log(...) or return a value from the script to inspect tool results.)"))
+    }
+    // What the script did not wait for it never saw, so neither would whoever reads its output.
+    if ok {
+        let cancelled = counted(run.calls) { c => c.at("status").is("cancelled") }
+        if !cancelled.is_empty() {
+            run.items.push(text_item("Warning: the script ended before these calls finished, so they were cancelled and may not have run: $cancelled. Await every tool call."))
+        }
+        let failed = counted(run.calls) { c => c.at("status").is("error") && (c.at("name").is("edit") || c.at("name").is("write")) }
+        if !failed.is_empty() {
+            run.items.push(text_item("Note: these calls failed and did not change their file: $failed."))
+        }
+    }
+    let status = if ok { "Script completed" } else { "Script failed" }
+    let header = "$status\nWall time ${tenths(started.elapsed().as_secs_f64())} seconds\nOutput:\n"
+    let details = typo.json.object()
+    details.put("calls", typo.json.array(run.calls.clone()))
+    let texts: Vec<str> = []
+    for i in run.items {
+        if i.at("text").as_str() is .Some(text) { texts.push(text.clone()) }
+    }
+    let combined = std.text.join(texts, "\n")
+    let size = utf16_len(combined)
+    let budget = std.u64.saturating_mul(source.max_tokens, 4)
+    let items: Vec<typo.json.Value> = [text_item(header)]
+    if size > budget {
+        let head = utf16_slice(combined, 0, budget / 2)
+        let tail = utf16_slice(combined, size - (budget / 2 + budget % 2), size)
+        let lines: u64 = 1
+        for b in std.bytes.of_str(combined) {
+            if b == '\n' { lines += 1 }
+        }
+        let summary = "Warning: truncated output (original token count: ${(size + 3) / 4})\nTotal output lines: $lines\n\n$head…${(size - budget + 3) / 4} tokens truncated…$tail"
+        match try save_output(combined) {
+            .Ok(path) => {
+                summary.push("\n\n[Full output: $path (read with offset/limit)]")
+                details.put("fullOutputPath", path.clone())
+            }
+            .Err(e) => summary.push("\n\n[Could not save the full output: ${e.message}]")
+        }
+        items.push(text_item(summary))
+        for item in run.items {
+            if item.at("type").is("image") { items.push(item.clone()) }
+        }
+    } else {
+        items.append_cloned(run.items)
+    }
+    let result_value = typo.json.object()
+    result_value.put("content", typo.json.array(move items))
+    result_value.put("details", details)
+    if run.model_usage.is_object() { result_value.put("usage", run.model_usage.clone()) }
+    if !ok { result_value.put("isError", true) }
+    let writes = if ok { run.writes.clone() } else { typo.json.Value.Null }
+    (result_value, writes)
+}
+
+/// `{:.1}` of a number of seconds.
+priv fn tenths(seconds: f64) -> str {
+    let out = ""
+    std.text.push_f64_ties_even(mut out, seconds, 1)
+    out
+}
+
+priv fn text_item(text: str) -> typo.json.Value {
+    let item = typo.json.object()
+    item.put("type", "text")
+    item.put("text", text.clone())
+    item
+}
+
+priv fn save_output(combined: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let (path, file) = typo.shell.output_file("codemode")?
+    defer file.close()
+    file.write_str(combined)?
+    path
+}
+
+/// `?` on what a callback returned.
+priv fn succeeded(result: Result<(), typo.Error>) fails { typo.Error } {
+    if result is .Err(e) { fail e.clone() }
+}
+
+/// Sends the sandbox and the script to the worker, then answers its events until it is done.
+priv fn serve(mut run: Run, worker: Worker, code: str, bindings: Bindings, id: str, nested: typo.provider.Cancellation, update: (Vec<typo.json.Value>) -> Result<(), typo.Error> from { update }, call: (typo.json.Value, typo.json.Value, move typo.json.Value, typo.provider.Cancellation, Vec<typo.json.Value>, move typo.codemode.ToolCompletion) -> Result<(), typo.Error> from { call }) needs { typo.Sys } fails { typo.Error } {
+    let stdin = worker.stdin
+    let events = worker.events
+    frame(stdin, std.bytes.of_str(typo.assets.VENDOR_QUICKJS_WASI_RUNTIME_CJS))?
+    frame(stdin, typo.assets.bytes(typo.assets.VENDOR_QUICKJS_WASI_QUICKJS_WASM))?
+    frame(stdin, std.bytes.of_str(typo.assets.SRC_CODEMODE_GUEST_JS))?
+    let tools: Vec<typo.json.Value> = []
+    for f in bindings.tools {
+        let tool = typo.json.object()
+        tool.put("name", f.at("name").value())
+        tool.put("jsName", f.at("jsName").value())
+        tool.put("description", typo.codemode.declarations.sample(f))
+        if f.at("source").is_string() { tool.put("source", f.at("source").value()) }
+        tools.push(tool)
+    }
+    let request = typo.json.object()
+    request.put("code", code.clone())
+    request.put("tools", typo.json.array(move tools))
+    request.put("store", bindings.store.clone())
+    frame(stdin, std.bytes.of_str(request.dump()))?
+    while true {
+        let incoming = events.recv() ?? WorkerEvent.Closed
+        match move incoming {
+            .Frame(line) => {
+                let text = match move line {
+                    .Ok(text) => text
+                    .Err(e) => fail e
+                }
+                let event = typo.json.parse(text)?
+                let method = event.at("method").as_str() ?? ""
+                if method == "text" {
+                    let item = typo.json.object()
+                    item.put("type", "text")
+                    item.put("text", event.at("text").value())
+                    run.items.push(item)
+                } else if method == "image" {
+                    let item = typo.json.object()
+                    item.put("type", "image")
+                    item.put("data", event.at("data").value())
+                    item.put("mimeType", event.at("mimeType").value())
+                    run.items.push(item)
+                } else if method == "done" {
+                    run.writes = event.at("writes").value()
+                    return
+                } else if method == "error" {
+                    fail typo.Error.new("${event.at("error")}")
+                } else if method == "global" || method == "call" {
+                    let name = event.at("name").as_str() ?? ""
+                    let args = event.at("args").value()
+                    let reply = match event.at("id").as_u64() {
+                        .Some(reply) => reply
+                        .None => fail typo.Error.new("Missing Code Mode request ID")
+                    }
+                    if method == "call" {
+                        run.tool_calls += 1
+                        let nested_id = typo.json.of("$id/${run.tool_calls}")
+                        let index = run.calls.len()
+                        let record = typo.json.object()
+                        record.put("id", "$id/?")
+                        record.put("name", name.clone())
+                        record.put("args", preview(args.dump(), 200))
+                        record.put("status", "running")
+                        run.calls.push(record)
+                        run.running.insert(reply, RunningCall { index, id: nested_id.clone(), started: typo.rt.Instant.now() })
+                        let found = false
+                        for function in bindings.tools {
+                            if !function.at("name").is(name) { continue }
+                            found = true
+                            let complete = ToolCompletion { events: .Some(events), reply }
+                            succeeded(call(function, nested_id, args.clone(), nested, run.calls, move complete))?
+                            break
+                        }
+                        if !found {
+                            succeeded(update(run.calls))?
+                            let _ = events.send(WorkerEvent.Tool { reply, result: .Err(typo.Error.new("Tool $name not found")) })
+                        }
+                    } else if name == "models.classify" || name == "models.generateImages" {
+                        // Calls already in flight may still go past the limit.
+                        let spent = run.model_usage.at("cost").at("total").as_f64() ?? 0.0
+                        let reached = match bindings.spend_left {
+                            .Some(left) => spent >= left
+                            .None => false
+                        }
+                        let prepared: Result<typo.model_call.Request, typo.Error> = if reached {
+                            Result.Err(typo.Error.new("$name() did not run: stopped at the spending limit."))
+                        } else {
+                            try typo.model_call.Request.prepare(name, args, bindings.providers)
+                        }
+                        match move prepared {
+                            .Err(error) => {
+                                let response = typo.json.object()
+                                response.put("error", error.message.clone())
+                                send_reply(stdin, reply, move response)?
+                            }
+                            .Ok(prepared) => {
+                                run.model_calls += 1
+                                let index = run.calls.len()
+                                let call_id = typo.json.of("$id/$name/${run.model_calls}")
+                                let record = typo.json.object()
+                                record.put("id", call_id.clone())
+                                record.put("name", name.clone())
+                                record.put("args", prepared.reference())
+                                record.put("status", "running")
+                                run.calls.push(record)
+                                run.running.insert(reply, RunningCall { index, id: call_id, started: typo.rt.Instant.now() })
+                                succeeded(update(run.calls))?
+                                let job = ModelJob { request: move prepared, cancel: nested.clone(), events, reply }
+                                run.threads.push(typo.rt.spawn(typo.jobs.Job.Codemode(Job.Model(move job))))
+                            }
+                        }
+                    } else if name == "models.getModelsOfType" || name == "models.getModelOfType" {
+                        // Answered here, one at a time: each catalog is megabytes, and a
+                        // thread apiece would hold them all at once, outside the script's limit.
+                        let response = answer(name, args, bindings.tools, bindings.providers, nested)
+                        send_reply(stdin, reply, move response)?
+                    } else {
+                        let job = DiscoverJob {
+                            name: name.clone(),
+                            args: args.clone(),
+                            tools: bindings.tools.clone(),
+                            providers: bindings.providers.clone(),
+                            cancel: nested.clone(),
+                            events,
+                            reply,
+                        }
+                        run.threads.push(typo.rt.spawn(typo.jobs.Job.Codemode(Job.Discover(move job))))
+                    }
+                } else {
+                    fail typo.Error.new("Invalid Code Mode worker event")
+                }
+            }
+            .Closed => fail typo.Error.new("Code Mode worker ended before the script completed")
+            .Tool { reply, result } => {
+                let pending = match move run.running.remove(reply) {
+                    .Some(pending) => pending
+                    .None => fail typo.Error.new("Unknown Code Mode tool reply")
+                }
+                let index = pending.index
+                let name = run.calls[index].at("name").as_str() ?? ""
+                let (response, error) = call_outcome(name, move result)
+                run.calls[index].put("id", pending.id.clone())
+                run.calls[index].put("durationMs", pending.started.elapsed().as_secs_f64() * 1000.0)
+                let status = if error.is_none() { "ok" } else if nested.aborted() { "cancelled" } else { "error" }
+                run.calls[index].put("status", status)
+                if error is .Some(message) { run.calls[index].put("error", preview(message, 500)) }
+                succeeded(update(run.calls))?
+                send_reply(stdin, reply, move response)?
+            }
+            .Model { reply, result } => {
+                let pending = match move run.running.remove(reply) {
+                    .Some(pending) => pending
+                    .None => fail typo.Error.new("Unknown Code Mode model reply")
+                }
+                for b in result.at("output").members() {
+                    if b.at("type").is("image") { run.generated_images += 1 }
+                }
+                let index = pending.index
+                run.calls[index].put("durationMs", pending.started.elapsed().as_secs_f64() * 1000.0)
+                let stop = result.at("stopReason").as_str() ?? ""
+                let status = if stop == "stop" { "ok" } else if stop == "aborted" { "cancelled" } else { "error" }
+                run.calls[index].put("status", status)
+                if result.at("errorMessage").as_str() is .Some(e) { run.calls[index].put("error", preview(e, 500)) }
+                if result.at("usage").is_object() {
+                    run.calls[index].put("cost", result.at("usage").at("cost").at("total").value())
+                    add_model_usage(mut run.model_usage, result.at("usage").value())
+                }
+                succeeded(update(run.calls))?
+                let response = typo.json.object()
+                response.put("value", result.clone())
+                send_reply(stdin, reply, move response)?
+            }
+            .Global { reply, response } => send_reply(stdin, reply, response.clone())?
+        }
+    }
+}

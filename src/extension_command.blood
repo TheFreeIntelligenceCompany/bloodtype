@@ -1,7 +1,491 @@
+//! `typo extension new|list|check` and the `/extensions` list. Discovery and loading are
+//! the session's own, so the list shows what a session loads.
 namespace typo.extension_command
 
-pub fn run(move arguments: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const USAGE: str = "Usage:\n  typo extension new NAME [--project]\n  typo extension list [--json]\n  typo extension check NAME|PATH [--json]\n\nnew    Write a starter extension you can edit (--project: in .pi/extensions).\nlist   Show every extension Typo loads in this folder and what it registers.\ncheck  Load one extension and show what it registers or why it fails.\n\n`typo extensions` is the same command, and lists when given nothing.\nExtensions run with your user rights. See `typo guide extensions`.\n\nOptions:\n  -a, --approve      Trust this folder's project extensions for this command\n  -na, --no-approve  Leave project extensions out"
+
+priv const UNTRUSTED: str = "Project extensions are not loaded: this folder is not trusted."
+priv const NONE: str = "No extensions. Make one with: typo extension new NAME"
+
+priv const SUCCESS: u8 = 0u8
+priv const FAILURE: u8 = 1u8
+
+/// `println!`. A reader that has gone ends the program quietly with success.
+priv fn out(text: str) needs { typo.Sys } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))) is .Err(error) && error.kind == .BrokenPipe {
+        std.sys.Process.exit(0)
+    }
+}
+
+pub fn run(move arguments: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let project = false
+    let as_json = false
+    let trust: Option<bool> = Option.None
+    let words: Vec<str> = []
+    for argument in arguments {
+        if argument == "-h" || argument == "--help" {
+            out(USAGE)
+            return SUCCESS
+        }
+        else if argument == "--project" { project = true }
+        else if argument == "--json" { as_json = true }
+        else if argument == "-a" || argument == "--approve" { trust = .Some(true) }
+        else if argument == "-na" || argument == "--no-approve" { trust = .Some(false) }
+        else if argument.starts_with("-") {
+            fail typo.Error.new("Unknown option $argument for \"extension\".\n$USAGE")
+        }
+        else { words.push(argument.clone()) }
+    }
+    let count = words.len()
+    if count == 2 && words[0] == "new" { return new(words[1], project)? }
+    if (count == 0 || (count == 1 && words[0] == "list")) && !project { return list(trust, as_json)? }
+    if count == 2 && words[0] == "check" && !project && !words[1].is_empty() { return check(words[1], trust, as_json)? }
+    fail typo.Error.new("$USAGE")
+}
+
+priv fn current_dir() -> str needs { typo.Sys } fails { typo.Error } {
+    match try std.sys.Fs.resolve(".") {
+        .Ok(dir) => dir
+        .Err(error) => fail typo.rt.io_error(error)
+    }
+}
+
+priv fn is_symlink(path: str) -> bool needs { typo.Sys } {
+    (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == std.sys.FileKind.Symlink
+}
+
+priv fn exists(path: str) -> bool needs { typo.Sys } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+priv fn is_file(path: str) -> bool needs { typo.Sys } { (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == std.sys.FileKind.File }
+priv fn is_dir(path: str) -> bool needs { typo.Sys } { (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == std.sys.FileKind.Dir }
+
+priv fn new(name: str, project: bool) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let name: str = match try typo.hot_reload.validate_slug(name) {
+        .Ok(name) => name
+        .Err(error) => fail typo.Error.new(replace_first(
+            replace_first(error.message, "Invalid capability", "Invalid extension"),
+            "Capability `name`",
+            "The extension name",
+        ))
+    }
+    let cwd = current_dir()?
+    let parent: str = if project { std.path.join(cwd, ".pi") } else { typo.resources.agent_dir()? }
+    let base = std.path.join(parent, "extensions")
+    // A repository could link this folder to somewhere else.
+    if project && (is_symlink(std.path.join(cwd, ".pi")) || is_symlink(base)) {
+        fail typo.Error.new("${clean(base)} is a link. Nothing was changed.")
+    }
+    let folder = std.path.join(base, name)
+    for taken in [folder.clone(), std.path.join(base, "$name.ts"), std.path.join(base, "$name.js")] {
+        if (try std.sys.Fs.lstat(taken)) is .Ok(_) {
+            fail typo.Error.new("${clean(taken)} already exists. Nothing was changed.")
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(base)) is .Err(error) {
+        fail typo.Error.new("Could not create ${clean(base)}: ${typo.rt.io_error(error).message}")
+    }
+    if (try std.sys.Fs.create_dir_mode(folder, 0o777u32)) is .Err(error) {
+        fail typo.Error.new("Could not create ${clean(folder)}: ${typo.rt.io_error(error).message}")
+    }
+    // Model providers limit a tool name to 64 characters.
+    let tool = typo.text.take_chars(name, 58)
+    let source = typo.assets.SRC_EXTENSIONS_STARTER_TS
+        .replace("__TOOL__", tool)
+        .replace("__NAME__", name)
+    let path = std.path.join(folder, "index.ts")
+    create_new(path, source)?
+    // The starter is in place, so trust is asked about a folder that has project files.
+    let approve: str = if project && !typo.resources.Resources.load(cwd, Option.None)?.trusted { " --approve" } else { "" }
+    out("Created ${clean(path)}\n\nNext:")
+    out("  1. Edit the file.")
+    // By path in a project: the same name may exist in the user's own folder.
+    let target: str = if project { ".pi/extensions/$name" } else { name.clone() }
+    out("  2. typo extension check $target$approve")
+    out("  3. Run /reload in Typo, or start typo.")
+    if !approve.is_empty() {
+        out("\nThis folder is not trusted, so Typo does not load the extension here yet. Start typo here and run /trust.")
+    }
+    SUCCESS
+}
+
+priv fn replace_first(text: str, from: str, to: str) -> str {
+    match typo.text.split_once(text, from) {
+        .Some((before, after)) => "$before$to$after"
+        .None => text.clone()
+    }
+}
+
+/// `File::create_new` then `write_all`.
+priv fn create_new(path: str, text: str) needs { typo.Sys } fails { typo.Error } {
+    let flags = std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.O_CLOEXEC
+    let file = match try std.os.Libc.open(path, flags, 0o666u32) {
+        .Ok(fd) => typo.rt.File { fd }
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    defer file.close()
+    file.write_str(text)?
+}
+
+/// The settings a `typo -p` here would use, without installing packages.
+priv fn resources(trust: Option<bool>) -> (typo.resources.Resources, typo.Args) needs { typo.Sys } fails { typo.Error } {
+    let args = typo.Args { print: true, offline: true, project_trust_override: trust }
+    typo.resources.initialize_auth_storage()
+    // Finding extensions already starts Node, which fails in its own words when it is too old.
+    let cwd = current_dir()?
+    let found = match try typo.resources.Resources.for_session(cwd, args) {
+        .Ok(found) => found
+        .Err(error) => {
+            if (try require_node()) is .Err(node) { fail node }
+            fail error
+        }
+    }
+    (found, args)
+}
+
+/// Whether the project has extensions of its own that trust keeps out.
+priv fn skips_project(cwd: str, trusted: bool) -> bool needs { typo.Sys } {
+    let project = std.path.join(cwd, ".pi")
+    if trusted { return false }
+    if is_dir(std.path.join(project, "extensions")) { return true }
+    match try typo.resources.config(project, "settings.json") {
+        .Ok(settings) => settings.has_key("extensions") || settings.has_key("packages")
+        .Err(_) => false
+    }
+}
+
+priv fn holds_extension(dir: str) -> bool needs { typo.Sys } {
+    let .Ok(files) = try std.sys.Fs.list(dir) else { return false }
+    for file in files {
+        let path = std.path.join(dir, file.name)
+        let ending = std.path.extension_view(path)
+        if ending == .Some("ts") || ending == .Some("js")
+            || is_file(std.path.join(path, "index.ts"))
+            || is_file(std.path.join(path, "index.js")) {
+            return true
+        }
+    }
+    false
+}
+
+/// `Path::parent`, when there is one.
+priv fn parent_of(path: str) -> Option<str> {
+    match std.path.parent_view(path) {
+        .Some(parent) => .Some(parent.to_owned())
+        .None => .None
+    }
+}
+
+/// Folders that look right but are not read, when they hold extensions.
+priv fn wrong_folders(cwd: str, agent: str) -> Vec<str> needs { typo.Sys } {
+    let project = std.path.join(cwd, ".pi/extensions")
+    let user = std.path.join(agent, "extensions")
+    let wrong: Vec<(str, str)> = [
+        (std.path.join(cwd, ".typo/extensions"), project.clone()),
+        (std.path.join(cwd, ".pi/extension"), project.clone()),
+    ]
+    if parent_of(agent) is .Some(typo_home) {
+        wrong.push((std.path.join(typo_home, "extensions"), user.clone()))
+        if parent_of(typo_home) is .Some(home) {
+            wrong.push((std.path.join(home, ".pi/agent/extensions"), user.clone()))
+        }
+    }
+    let notes: Vec<str> = []
+    for (dir, right) in wrong {
+        if dir != right && holds_extension(dir) {
+            notes.push("Typo does not read ${clean(dir)}. Put extensions in ${clean(right)}.")
+        }
+    }
+    notes
+}
+
+/// With `--json`, an extension that ends or stalls the whole load is reported as JSON too.
+priv fn inspect(resources: typo.resources.Resources, args: typo.Args, as_json: bool) -> (typo.json.Value, Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    match try typo.extensions.Extensions.inspect(resources, args) {
+        .Ok(result) => result
+        .Err(error) => {
+            if !as_json { fail error }
+            let empty = typo.json.object()
+            let none: Vec<typo.json.Value> = []
+            empty.put("extensions", none.clone())
+            empty.put("errors", none)
+            (empty, [error.message.clone()])
+        }
+    }
+}
+
+priv fn list(trust: Option<bool>, as_json: bool) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let (resources, args) = resources(trust)?
+    let paths = typo.extensions.discover(resources, args)
+    if !paths.is_empty() { require_node()? }
+    let (report, errors) = inspect(resources, args, as_json)?
+    let skipped = skips_project(resources.cwd, resources.trusted)
+    let notes: Vec<str> = []
+    if skipped {
+        notes.push("$UNTRUSTED Include them with `typo extension list --approve`, or run /trust in Typo and restart it.")
+    }
+    for wrong in wrong_folders(resources.cwd, resources.agent) { notes.push(wrong.clone()) }
+    for warning in typo.package_resources.extension_warnings(resources) {
+        notes.push(typo.interactive.strip_ansi_and_controls("${warning.at("path")}: ${warning.at("warning")}", false))
+    }
+    let note: Option<str> = if notes.is_empty() { Option.None } else { Option.Some(std.text.join(notes, "\n")) }
+    print(entries(paths, report), errors, note, as_json)
+}
+
+/// `std::path::absolute`: from the working directory, without `.` parts or following links.
+priv fn absolute(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let full: str = if path.starts_with("/") { path.clone() } else { std.path.join(current_dir()?, path) }
+    let parts: Vec<str> = []
+    for part in full.split("/") {
+        if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    let root: str = if full.starts_with("//") && !full.starts_with("///") { "//" } else { "/" }
+    let result = "$root${std.text.join(parts, "/")}"
+    if full.ends_with("/") && !result.ends_with("/") { result.push("/") }
+    result
+}
+
+priv fn check(target: str, trust: Option<bool>, as_json: bool) -> u8 needs { typo.Sys } fails { typo.Error } {
+    // A plain word is only ever a name: a folder called that here must not run.
+    let is_path = (target.contains("/") || target.contains("\\") || target.contains(".")) && exists(target)
+    // One file needs no trust decision, which would load the user's extensions to ask them.
+    let decision: Option<bool> = if is_path { Option.Some(trust ?? false) } else { trust }
+    let (resources, args) = resources(decision)?
+    let found: Vec<typo.json.Value> = []
+    for info in typo.extensions.discover(resources, args) {
+        if name_of(info.at("path").as_str() ?? "") == target { found.push(info.clone()) }
+    }
+    let path: str = if found.len() == 1 {
+        found[0].at("path").as_str() ?? ""
+    } else if found.is_empty() && is_path {
+        absolute(target)?
+    } else if found.is_empty() {
+        let project = std.path.join(resources.cwd, ".pi/extensions")
+        let own = false
+        for name in [target.clone(), "$target.ts", "$target.js"] {
+            if exists(std.path.join(project, name)) { own = true }
+        }
+        if own && !resources.trusted {
+            fail typo.Error.new("$target is a project extension and this folder is not trusted. Run: typo extension check $target --approve")
+        }
+        fail typo.Error.new("No extension named $target. `typo extension list` shows them.")
+    } else {
+        let paths: Vec<str> = []
+        for info in found {
+            if info.at("path").as_str() is .Some(path) { paths.push(path) }
+        }
+        fail typo.Error.new("Several extensions are named $target. Give one path:\n  ${typo.interactive.strip_ansi_and_controls(std.text.join(paths, "\n  "), true)}")
+    }
+    // Only this one, loaded the way `-e PATH` loads it.
+    let known = typo.extensions.discover(resources, args)
+    resources.extension_sources = [path.clone()]
+    resources.bootstrap_host = Option.None
+    args.no_extensions = true
+    args.extension = resources.extension_sources.clone()
+    let paths: Vec<typo.json.Value> = []
+    for info in typo.extensions.discover(resources, args) {
+        let replaced = info.clone()
+        for original in known {
+            if original.at("path").value() == info.at("path").value() {
+                replaced = original.clone()
+                break
+            }
+        }
+        paths.push(move replaced)
+    }
+    if !paths.is_empty() { require_node()? }
+    let (report, errors) = inspect(resources, args, as_json)?
+    if paths.is_empty() && errors.is_empty() { errors.push("No extension file at $path") }
+    print(entries(paths, report), errors, Option.None, as_json)
+}
 
 /// The list for `/extensions`: what this session loaded.
-pub fn session_list(agent: typo.agent.Agent) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn session_list(agent: typo.agent.Agent) -> str needs { typo.Sys } fails { typo.Error } {
+    let (paths, report) = agent.extension_commands().loaded_extensions()?
+    let extensions = entries(paths, report)
+    let text: str = if extensions.is_empty() {
+        "No extensions are loaded. Make one with: typo extension new NAME"
+    } else {
+        let parts: Vec<str> = []
+        for entry in extensions { parts.push(describe(entry)) }
+        std.text.join(parts, "\n")
+    }
+    if skips_project(agent.settings.shell.cwd, agent.prompt_resources.project_files_trusted) {
+        text.push("\n$UNTRUSTED Run /trust, then restart Typo.")
+    }
+    text
+}
 
+priv fn require_node() needs { typo.Sys } fails { typo.Error } {
+    let needs_node = "Extensions need Node.js 24 or newer"
+    let command = typo.process_env.command("node")
+    command.args = ["--version"]
+    let output = match try command.output() {
+        .Ok(output) => output
+        .Err(error) => {
+            if error.kind == "NotFound" { fail typo.Error.new("$needs_node, and `node` was not found on PATH.") }
+            fail typo.Error.new("$needs_node, and `node` could not be run: ${error.message}")
+        }
+    }
+    let version = typo.text.trim(typo.rt.lossy(output.stdout))
+    let at: u64 = 0
+    while at < version.len() && version.byte(at) == 118 { at += 1 }
+    let number = version[at..version.len()].clone()
+    let head: str = match typo.text.split_once(number, ".") {
+        .Some((head, _)) => head.clone()
+        .None => number.clone()
+    }
+    let major: Option<u64> = try std.num.parse_u64(head)
+    if major is .Some(major) && major < 24 {
+        fail typo.Error.new("$needs_node; `node` on PATH is ${typo.interactive.strip_ansi_and_controls(version, false)}.")
+    }
+}
+
+priv fn clean(path: str) -> str needs { typo.Sys } { typo.interactive.strip_ansi_and_controls(path, false) }
+
+/// The folder of an `index` file, otherwise the file's name without its ending.
+priv fn name_of(path: str) -> str {
+    let file: str = (std.path.file_name_view(path) ?? "").to_owned()
+    let stem: str = match std.path.extension_view(path) {
+        .Some(extension) => file[0..file.len() - extension.len() - 1].clone()
+        .None => file.clone()
+    }
+    if stem != "index" { return stem }
+    let parent: str = (std.path.parent_view(path) ?? "").to_owned()
+    (std.path.file_name_view(parent) ?? "").to_owned()
+}
+
+priv fn cleaned(value: typo.json.Value) -> str needs { typo.Sys } {
+    typo.interactive.strip_ansi_and_controls(value.as_str() ?? "", false)
+}
+
+/// What one file registered under `key`, without repeats.
+priv fn names(registered: Option<typo.json.Value>, key: str) -> Vec<str> needs { typo.Sys } {
+    let names: Vec<str> = []
+    if registered is .Some(found) {
+        for name in found.at(key).value().members() {
+            let name = cleaned(name.clone())
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    names
+}
+
+/// One entry per file: what was found, what it registered and what went wrong.
+/// Every string comes from an extension or a folder, so each is cleaned here.
+priv fn entries(paths: Vec<typo.json.Value>, report: typo.json.Value) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let paths = paths.clone()
+    let failures = report.at("errors").value()
+    let extensions = report.at("extensions").value()
+    for failed in failures.members() {
+        let listed = false
+        for info in paths {
+            if info.at("path").value() == failed.at("path").value() { listed = true }
+        }
+        if !listed {
+            let added = typo.json.object()
+            added.put("path", failed.at("path").value())
+            paths.push(added)
+        }
+    }
+    let result: Vec<typo.json.Value> = []
+    for info in paths {
+        let path: str = info.at("path").as_str() ?? ""
+        let registered: Option<typo.json.Value> = Option.None
+        for e in extensions.members() {
+            if e.at("path").is(path) {
+                registered = .Some(e.to_owned())
+                break
+            }
+        }
+        let said: Vec<str> = []
+        for e in failures.members() {
+            if !e.at("path").is(path) { continue }
+            // The entry already names the file.
+            let error: str = e.at("error").as_str() ?? ""
+            let error: str = typo.text.strip_prefix(error, "Failed to load extension \"$path\": ") ?? error.clone()
+            let error: str = typo.text.strip_prefix(error, "Failed to load extension: ") ?? error.clone()
+            let line: str = match e.at("line").as_u32() {
+                .Some(line) => "line $line: "
+                .None => ""
+            }
+            said.push("$line${typo.interactive.strip_ansi_and_controls(error, true)}")
+        }
+        let scope_of: str = if info.at("origin").is("package") { "package" } else { cleaned(info.at("scope").value()) }
+        let entry = typo.json.object()
+        entry.put("name", typo.interactive.strip_ansi_and_controls(name_of(path), false))
+        entry.put("scope", scope_of)
+        entry.put("path", typo.interactive.strip_ansi_and_controls(path, false))
+        entry.put("tools", names(registered.clone(), "tools"))
+        entry.put("commands", names(registered.clone(), "commands"))
+        entry.put("shortcuts", names(registered.clone(), "shortcuts"))
+        entry.put("flags", names(registered.clone(), "flags"))
+        entry.put("events", names(registered.clone(), "handlers"))
+        let none: Vec<typo.json.Value> = []
+        entry.put("warnings", none)
+        entry.put("error", typo.json.Value.Null)
+        let hidden: Vec<str> = []
+        for command in entry.at("commands").value().members() {
+            if command.as_str() is .Some(name) && name != "help" && typo.editor_completion.is_builtin(name) {
+                hidden.push("/$name is one of Typo's own commands, so this one never runs. Give it another name.")
+            }
+        }
+        // A file the host did not register failed to load; otherwise it loaded and complained.
+        if registered.is_some() {
+            for note in hidden { said.push(note.clone()) }
+            entry.put("warnings", said)
+        } else if !said.is_empty() {
+            entry.put("error", std.text.join(said, "\n"))
+        }
+        result.push(entry)
+    }
+    result
+}
+
+priv fn describe(entry: typo.json.Value) -> str {
+    let text = "${entry.at("name")}"
+    if !entry.at("scope").is_empty() { text.push(" (${entry.at("scope")})") }
+    text.push("\n  ${entry.at("path")}")
+    for (key, prefix) in [("tools", ""), ("commands", "/"), ("shortcuts", ""), ("flags", "--"), ("events", "")] {
+        let names: Vec<str> = []
+        for name in entry.at(key).value().members() { names.push("$prefix$name") }
+        if !names.is_empty() { text.push("\n  $key: ${std.text.join(names, ", ")}") }
+    }
+    for warning in entry.at("warnings").value().members() {
+        text.push("\n  warning: ${"$warning".replace("\n", "\n    ")}")
+    }
+    if entry.at("error").as_str() is .Some(error) {
+        text.push("\n  error: ${error.replace("\n", "\n    ")}")
+    }
+    text
+}
+
+priv fn print(move extensions: Vec<typo.json.Value>, errors: Vec<str>, move note: Option<str>, as_json: bool) -> u8 needs { typo.Sys } {
+    let failed = !errors.is_empty()
+    for e in extensions {
+        if !e.at("error").is_null() { failed = true }
+    }
+    // Errors that belong to no listed file, such as a path that does not exist.
+    let kept: Vec<str> = []
+    for raw in errors {
+        let error = typo.interactive.strip_ansi_and_controls(raw, true)
+        let listed = false
+        for e in extensions {
+            if !e.at("error").is_null() && error.contains("${e.at("path")}") { listed = true }
+        }
+        if !listed { kept.push(error) }
+    }
+    if as_json {
+        let report = typo.json.object()
+        report.put("extensions", move extensions)
+        report.put("errors", move kept)
+        if note is .Some(note) { report.put("note", note.clone()) }
+        out(report.pretty(2))
+    } else {
+        let parts: Vec<str> = []
+        for entry in extensions { parts.push(describe(entry)) }
+        for error in kept { parts.push("error: $error") }
+        if parts.is_empty() { parts.push("$NONE") }
+        if note is .Some(note) { parts.push(note.clone()) }
+        out(std.text.join(parts, "\n\n"))
+    }
+    if failed { FAILURE } else { SUCCESS }
+}

@@ -1,8 +1,331 @@
+/// Official Claude Code CLI (`claude`) streaming driver.
+///
+/// Uses `claude -p --output-format stream-json --verbose --include-partial-messages`
+/// with a `0600` RAII temp `--mcp-config` injecting `typo mcp bus-bridge` so
+/// Claude Code runs using the user's official Claude subscription while speaking
+/// directly on Typo's authenticated Tree Bus.
 namespace typo.harness.claude
 
-pub fn probe(spec: typo.harness.HarnessSpec) -> typo.harness.HarnessProbeResult needs { typo.Sys } { typo.todo() }
+priv fn probed(spec: typo.harness.HarnessSpec, version: str, auth: typo.harness.HarnessAuthState, move auth_detail: str) -> typo.harness.HarnessProbeResult {
+    typo.harness.HarnessProbeResult {
+        id: spec.id.clone(),
+        display_name: spec.display_name.clone(),
+        protocol: spec.protocol.as_str(),
+        command: spec.command.clone(),
+        installed: true,
+        version: .Some(first_line(version)),
+        auth,
+        auth_detail: move auth_detail,
+        enabled: spec.enabled,
+        login_hint: spec.login_hint(),
+    }
+}
 
-pub fn run(spec: typo.harness.HarnessSpec, ctx: typo.harness.HarnessLaunchContext, cancel: typo.provider.Cancellation, on_pid: (u32) -> () from { on_pid }, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn probe(spec: typo.harness.HarnessSpec) -> typo.harness.HarnessProbeResult needs { typo.Sys } {
+    let ver_args: Vec<str> = if spec.version_args.is_empty() { ["--version"] } else { spec.version_args.clone() }
+    let ver: str = match try typo.harness.process.run_bounded_probe(spec.command, ver_args, typo.rt.millis(2500)) {
+        .Ok(out) => if out.success() && !out.stdout.is_empty() { out.stdout.clone() } else { "" }
+        .Err(_) => ""
+    }
+    if ver.is_empty() {
+        return typo.harness.HarnessProbeResult.not_installed(spec, "Install Claude Code CLI (`npm i -g @anthropic-ai/claude-code`) and run `claude auth login`.")
+    }
 
-pub fn parse_claude_event(ev: typo.json.Value, mut streamed_text: str, mut final_result_text: str, mut turn_error: Option<str>, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) needs { typo.Sys } { typo.todo() }
+    // Official documented auth check: `claude auth status --json` (fallback: `claude auth status`).
+    match try typo.harness.process.run_bounded_probe(spec.command, ["auth", "status", "--json"], typo.rt.millis(2500)) {
+        .Ok(out) => {
+            if (try typo.json.parse(out.stdout)) is .Ok(parsed) {
+                let logged_in = parsed.at("loggedIn").as_bool() ?? out.success()
+                if logged_in {
+                    // `oauth_token` and friends are the CLI's words, not a person's.
+                    let method: str = match parsed.at("subscriptionType").as_str() {
+                        .Some(plan) => "Signed in ($plan plan)."
+                        .None => "Signed in."
+                    }
+                    return probed(spec, ver, .Ready, move method)
+                }
+                return probed(spec, ver, .LoginRequired, "not logged in")
+            }
+            if out.success() { return probed(spec, ver, .Ready, first_line(out.stdout)) }
+            let why: str = if !out.stderr.is_empty() { out.stderr.clone() } else { "login required" }
+            probed(spec, ver, .LoginRequired, first_line(why))
+        }
+        .Err(_) => probed(spec, ver, .Unknown, "auth status unavailable")
+    }
+}
 
+priv fn flags(mut cmd: typo.rt.Command, move items: Vec<str>) {
+    for item in items { cmd.args.push(item.clone()) }
+}
+
+/// The model asked for, else the harness's own default.
+priv fn chosen_model(spec: typo.harness.HarnessSpec, ctx: typo.harness.HarnessLaunchContext) -> str {
+    let model: Option<str> = ctx.explicit_model.clone()
+    if model.is_none() { model = spec.default_model.clone() }
+    typo.text.trim(model ?? "")
+}
+
+pub fn run(spec: typo.harness.HarnessSpec, ctx: typo.harness.HarnessLaunchContext, cancel: typo.provider.Cancellation, on_pid: (u32) -> () from { on_pid }, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) -> str needs { typo.Sys } fails { typo.Error } {
+    let env_obj = typo.json.object()
+    env_obj.put("TYPO_SUBAGENT_ID", ctx.spec.id.clone())
+    env_obj.put("TYPO_SUBAGENT_HANDLE", ctx.spec.handle.clone())
+    env_obj.put("TYPO_SUBAGENT_ROLE", ctx.spec.role.clone())
+    env_obj.put("TYPO_SUBAGENT_DEPTH", "${ctx.spec.depth}")
+    env_obj.put("TYPO_SESSION_ID", ctx.session_id.clone())
+    env_obj.put("TYPO_HARNESS_NAME", ctx.harness_id.clone())
+    env_obj.put("TYPO_SUBAGENT_MODEL", ctx.spec.model.clone())
+    env_obj.put(typo.bus.ENV_BUS_SOCKET, ctx.bus_socket.clone())
+    env_obj.put(typo.bus.ENV_BUS_TOKEN, ctx.bus_token.clone())
+    let server = typo.json.object()
+    server.put("command", ctx.typo_exe.clone())
+    server.put("args", typo.json.array<str>(["mcp", "bus-bridge"].to_vec()))
+    server.put("env", move env_obj)
+    let servers = typo.json.object()
+    servers.put("typo_bus", move server)
+    let mcp_cfg = typo.json.object()
+    mcp_cfg.put("mcpServers", move servers)
+    let mcp_file = typo.harness.process.PrivateTempFile.create("claude-mcp-${ctx.spec.id}", "json", std.bytes.of_str(mcp_cfg.dump()))?
+    defer mcp_file.dispose()
+
+    let cmd = typo.rt.Command.new(spec.command)
+    cmd.cwd = .Some(ctx.spec.cwd.clone())
+    flags(mut cmd, spec.args.clone())
+    flags(mut cmd, ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--mcp-config"])
+    cmd.args.push(mcp_file.path())
+    cmd.args.push("--append-system-prompt")
+    cmd.args.push(ctx.orchestration_prompt.clone())
+
+    if spec.strict_mcp_config { cmd.args.push("--strict-mcp-config") }
+    // `-p` skips Claude Code's own trust question, and project settings can run commands.
+    if !ctx.project_trusted && has_project_settings(ctx.spec.cwd) {
+        flags(mut cmd, ["--setting-sources", "user"])
+    }
+
+    let model = chosen_model(spec, ctx)
+    if !model.is_empty() { flags(mut cmd, ["--model", model.clone()]) }
+    if ctx.spec.max_turns is .Some(max_turns) { flags(mut cmd, ["--max-turns", "$max_turns"]) }
+    if ctx.spec.read_only {
+        flags(mut cmd, ["--permission-mode", "plan", "--disallowedTools", "Edit", "Write", "NotebookEdit", "Bash"])
+    } else if ctx.unrestricted(spec) {
+        cmd.args.push("--dangerously-skip-permissions")
+    } else {
+        let perm: str = if typo.harness.only_reads(spec.permission_mode) {
+            "plan"
+        } else if spec.permission_mode == "default" {
+            "default"
+        } else {
+            "acceptEdits"
+        }
+        flags(mut cmd, ["--permission-mode", move perm])
+    }
+
+    typo.harness.process.scrub_typo_secrets(mut cmd)
+    typo.harness.process.configure_isolated_process_group(mut cmd)
+    cmd.stdin = .Piped
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+
+    let child = match try cmd.spawn() {
+        .Ok(child) => move child
+        .Err(e) => fail typo.Error.new("Failed to launch Claude Code harness (`${spec.command}`): ${e.message}. Run `/provider harnesses` to check installation.")
+    }
+    let pid = child.pid.to_u32()
+    on_pid(pid)
+
+    // Deliver task prompt over stdin (never argv) and close stdin cleanly.
+    if std.mem.replace(mut child.stdin, Option.None) is .Some(stdin) {
+        typo.harness.process.feed_stdin(stdin, ctx.spec.task.clone())
+    }
+
+    let .Some(stdout) = std.mem.replace(mut child.stdout, Option.None) else { fail typo.Error.new("missing claude stdout") }
+    let (errors, stderr_thread) = typo.harness.process.ErrorOutput.drain(std.mem.replace(mut child.stderr, Option.None))
+
+    let watchdog = typo.harness.process.Watchdog.start(pid, cancel, typo.rt.secs(ctx.spec.timeout_secs))
+
+    let reader = watchdog.output(stdout)
+    let line = ""
+    let streamed_text = ""
+    let final_result_text = ""
+    let turn_error: Option<str> = .None
+
+    let read_error: Option<str> = .None
+    let completed = false
+    loop {
+        match try typo.harness.process.next_line(mut reader, mut line) {
+            .Ok(true) => {}
+            .Ok(false) => break
+            .Err(error) => {
+                read_error = .Some(error.message.clone())
+                break
+            }
+        }
+        let trimmed = typo.text.trim(line)
+        if trimmed.is_empty() { continue }
+        if (try typo.json.parse(trimmed)) is .Ok(ev) {
+            completed = completed || ev.at("type").is("result")
+            parse_claude_event(ev, mut streamed_text, mut final_result_text, mut turn_error, on_event)
+        }
+    }
+    stdout.close()
+
+    let timed_out = watchdog.finish()
+    let status = typo.harness.process.finish_harness_child(mut child, pid, stderr_thread)
+
+    if cancel.aborted() { fail typo.Error.new("Operation aborted") }
+    if timed_out { fail typo.Error.new("Claude Code harness timed out after ${ctx.spec.timeout_secs}s") }
+    if read_error is .Some(error) {
+        fail typo.Error.new("Could not read the output of the Claude Code harness (`${spec.command}`): $error. Run the task again.")
+    }
+    if turn_error is .Some(err) {
+        let env_key = !(typo.rt.var("ANTHROPIC_API_KEY") ?? "").is_empty()
+        fail typo.Error.new(explain_error(err.clone(), env_key))
+    }
+    if !completed { fail typo.Error.new(typo.harness.process.unfinished("Claude Code", status, errors.text(), streamed_text)) }
+    let output: str = if !final_result_text.is_empty() { final_result_text.clone() } else { streamed_text.clone() }
+    if output.is_empty() {
+        let stderr = errors.text()
+        if !stderr.is_empty() { fail typo.Error.new("Claude Code exited without output: $stderr") }
+    }
+    output
+}
+
+priv fn is_file(path: str) -> bool needs { typo.Sys } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(st) => st.kind == std.sys.FileKind.File, .Err(_) => false }
+}
+
+/// `Path::ancestors`: the path itself, then each parent.
+priv fn ancestors(path: str) -> Vec<str> {
+    let at: str = path.clone()
+    while at.len() > 1 && at.ends_with("/") { at = at[..at.len() - 1].clone() }
+    let out: Vec<str> = []
+    if at.is_empty() { return out }
+    loop {
+        out.push(at.clone())
+        if at == "/" { break }
+        match typo.text.rsplit_once(at, "/") {
+            .Some((head, _)) => {
+                let parent = head.clone()
+                while parent.len() > 1 && parent.ends_with("/") { parent = parent[..parent.len() - 1].clone() }
+                at = if parent.is_empty() { "/" } else { parent }
+            }
+            .None => {
+                out.push("")
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Claude settings files at or above `cwd`, other than the user's own in the home folder.
+priv fn has_project_settings(cwd: str) -> bool needs { typo.Sys } {
+    let home: Option<str> = typo.rt.var("HOME").map({ move h =>
+        let trimmed: str = move h
+        while trimmed.len() > 1 && trimmed.ends_with("/") { trimmed = trimmed[..trimmed.len() - 1].clone() }
+        trimmed
+    })
+    for dir in ancestors(cwd) {
+        if home is .Some(h) && h == dir { continue }
+        let base: str = if dir.is_empty() { "" } else if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+        if is_file("${base}.claude/settings.json") || is_file("${base}.claude/settings.local.json") { return true }
+    }
+    false
+}
+
+pub fn parse_claude_event(ev: typo.json.Value, mut streamed_text: str, mut final_result_text: str, mut turn_error: Option<str>, on_event: (move typo.harness.HarnessEvent) -> () from { on_event }) needs { typo.Sys } {
+    let kind: str = ev.at("type").as_str() ?? ""
+    match kind {
+        "system" => {
+            if ev.at("model").as_str() is .Some(model) && !model.is_empty() {
+                on_event(.ResolvedModel(model.clone()))
+            }
+            if ev.at("mcp_server_errors").is_array() && !ev.at("mcp_server_errors").is_empty() {
+                on_event(.Diagnostic("MCP server warnings: ${ev.at("mcp_server_errors").dump()}"))
+            }
+        }
+        "stream_event" => {
+            let inner: typo.json.Value = ev.at("event").value()
+            if inner.at("type").is("content_block_delta") {
+                let delta: typo.json.Value = inner.at("delta").value()
+                if delta.at("type").is("text_delta") {
+                    if delta.at("text").as_str() is .Some(t) && !t.is_empty() {
+                        streamed_text.push(t)
+                        on_event(.TextDelta(t.clone()))
+                    }
+                } else if delta.at("type").is("thinking_delta") {
+                    on_event(.ThinkingDelta)
+                }
+            }
+        }
+        "assistant" => {
+            for block in ev.at("message").at("content").members() {
+                if block.at("type").is("tool_use") {
+                    let call_id: str = block.at("id").as_str() ?? ""
+                    let name: str = block.at("name").as_str() ?? "tool"
+                    let summary = summarize_input(block.at("input").value())
+                    on_event(.ToolStart { call_id: move call_id, name: move name, summary: move summary })
+                } else if block.at("type").is("text") {
+                    if streamed_text.is_empty() && block.at("text").as_str() is .Some(t) && !t.is_empty() {
+                        streamed_text.push(t)
+                        on_event(.TextDelta(t.clone()))
+                    }
+                }
+            }
+        }
+        "user" => {
+            for block in ev.at("message").at("content").members() {
+                if block.at("type").is("tool_result") {
+                    let call_id: str = block.at("tool_use_id").as_str() ?? ""
+                    let is_error = block.at("is_error").as_bool() ?? false
+                    on_event(.ToolEnd { call_id: move call_id, name: "", is_error })
+                }
+            }
+        }
+        "result" => {
+            let u: typo.json.Value = ev.at("usage").value()
+            let input = (u.at("input_tokens").as_u64() ?? 0) + (u.at("cache_read_input_tokens").as_u64() ?? 0) + (u.at("cache_creation_input_tokens").as_u64() ?? 0)
+            let output = u.at("output_tokens").as_u64() ?? 0
+            let total = input + output
+            let cost = ev.at("total_cost_usd").as_f64() ?? 0.0
+            if total > 0 || cost > 0.0 { on_event(.Usage { input, output, total, cost }) }
+            if ev.at("is_error").as_bool() ?? false {
+                let err: str = match ev.at("result").as_str() {
+                    .Some(s) => s.clone()
+                    .None => ev.at("error").as_str() ?? "Claude Code returned an error"
+                }
+                turn_error = .Some(move err)
+            } else if ev.at("result").as_str() is .Some(res) && !res.is_empty() {
+                final_result_text = res.clone()
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Claude Code prefers an `ANTHROPIC_API_KEY` from the environment over the
+/// user's subscription, and its own error does not name the variable.
+priv fn explain_error(move err: str, env_key: bool) -> str {
+    let lower = std.text.ascii_lower_str(err)
+    if env_key && (lower.contains("api key") || lower.contains("credit balance")) {
+        return "$err\nClaude Code used the ANTHROPIC_API_KEY set in this terminal instead of your Claude sign-in. To use your Claude subscription, quit Typo, run `unset ANTHROPIC_API_KEY` and start Typo again."
+    }
+    err
+}
+
+priv fn summarize_input(input: typo.json.Value) -> str {
+    for key in ["file_path", "path", "command", "pattern", "to", "topic", "query"] {
+        let s: str = typo.text.trim(input.at(key).as_str() ?? "")
+        if s.is_empty() { continue }
+        let lines = typo.text.lines(s)
+        let first: str = lines.get_cloned(0) ?? ""
+        let out = typo.text.take_chars(first, 60)
+        if out.len() < first.len() { out.push("…") }
+        return out
+    }
+    ""
+}
+
+priv fn first_line(s: str) -> str {
+    let lines = typo.text.lines(s)
+    typo.text.trim(lines.get_cloned(0) ?? "")
+}

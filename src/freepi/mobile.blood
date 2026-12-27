@@ -1,5 +1,11 @@
 namespace typo.freepi.mobile
 
+priv const SHORT_SECS: u64 = 20
+priv const BOOT_SECS: u64 = 65
+priv const OUT_LIMIT: u64 = 8388608
+priv const LOG_LIMIT: u64 = 4194304
+priv const SHOT_LIMIT: u64 = 33554432
+
 @derive(Show) pub struct Device {
     platform: str
     id: str
@@ -20,19 +26,1012 @@ namespace typo.freepi.mobile
     height: i32
 }
 
-pub fn definition() -> typo.json.Value { typo.todo() }
+pub fn definition() -> typo.json.Value {
+    let parsed = try typo.json.parse(r#"{"type":"function","function":{"name":"mobile_device","description":"Inspect and control local iOS Simulators and Android Emulators: status, boot, accessibility tree, tap, swipe, type, buttons, screenshots, deep links, app install/launch, and bounded logs.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["status","boot","screenshot","ui_tree","tap","swipe","type","button","open_url","install","launch","logs"]},"platform":{"type":"string","enum":["ios","android"]},"device":{"type":"string","description":"Simulator UDID, emulator serial or AVD name."},"ref":{"type":"integer","minimum":1},"label":{"type":"string"},"id":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"direction":{"type":"string","enum":["up","down","left","right"]},"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"duration_ms":{"type":"integer","minimum":50,"maximum":5000},"text":{"type":"string"},"button":{"type":"string","enum":["home","back","lock","enter"]},"url":{"type":"string"},"path":{"type":"string"},"app_id":{"type":"string"},"lines":{"type":"integer","minimum":10,"maximum":200},"open_window":{"type":"boolean"}},"required":["action"]}}}"#)
+    match move parsed {
+        .Ok(value) => value
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+priv fn err(move message: str) -> typo.Error { typo.Error.of("Other", message) }
+
+priv fn text(v: typo.json.Value, key: str) -> Option<str> {
+    let .Some(s) = v.at(key).as_str() else { return .None }
+    let s = typo.text.trim(s)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn required(args: typo.json.Value, key: str, message: str) -> str fails { typo.Error } {
+    let .Some(value) = text(args, key) else { fail typo.Error.new(message.clone()) }
+    value
+}
+
+priv fn text_block(body: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", "text")
+    o.put("text", body.clone())
+    o
+}
+
+priv fn result(body: str, move details: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let redacted = typo.freepi.ads.redact_secrets(body)
+    let token: Option<str> = match try typo.resources.agent_dir() {
+        .Ok(dir) => match typo.freepi.credentials.load_credential(dir, typo.freepi.base_url()) {
+            .Some(credential) => .Some(credential.token.clone())
+            .None => .None
+        }
+        .Err(_) => .None
+    }
+    let redacted = typo.freepi.guard.redact_tool_output(redacted, token.clone())
+    let o = typo.json.object()
+    let content: Vec<typo.json.Value> = [text_block(redacted)]
+    o.put("content", typo.json.array(content))
+    o.put("details", move details)
+    o
+}
+
+priv fn details(ok: bool) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("ok", ok)
+    o
+}
+
+priv fn device_details(device: str) -> typo.json.Value {
+    let o = details(true)
+    o.put("device", device.clone())
+    o
+}
+
+priv fn refuse(body: str) -> typo.json.Value needs { typo.Sys } { result(body, details(false)) }
 
 pub struct CaptureDir {
     v0: str
 }
 
-pub fn CaptureDir.dispose(mut this: typo.freepi.mobile.CaptureDir) needs { typo.Sys } { typo.todo() }
+priv fn CaptureDir.create() -> typo.freepi.mobile.CaptureDir needs { typo.Sys } fails { typo.Error } {
+    let base = typo.rt.var("TMPDIR") ?? "/tmp"
+    if base.is_empty() { base = "/tmp" }
+    let path = std.path.join(base, "typo-mobile-${typo.freepi.new_uuid()}")
+    let made = try std.sys.Fs.create_dir_mode(path, 448u32)
+    if made is .Err(e) { fail typo.rt.io_error(e.clone()) }
+    CaptureDir { v0: path }
+}
+
+pub fn CaptureDir.dispose(mut this: typo.freepi.mobile.CaptureDir) needs { typo.Sys } {
+    let _ = try std.sys.Fs.remove_tree(this.v0)
+}
+
+priv fn kind_of_path(path: str) -> Option<std.sys.FileKind> needs { typo.Sys } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => .Some(stat.kind)
+        .Err(_) => .None
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { typo.Sys } {
+    kind_of_path(path) is .Some(k) && k == std.sys.FileKind.File
+}
+
+priv fn is_dir(path: str) -> bool needs { typo.Sys } {
+    kind_of_path(path) is .Some(k) && k == std.sys.FileKind.Dir
+}
+
+priv fn join(base: str, child: str) -> str {
+    if base.is_empty() { child.clone() } else { std.path.join(base, child) }
+}
+
+priv fn executable(name: str) -> str needs { typo.Sys } {
+    if !std.os.linux() && name == "xcrun" { return "/usr/bin/xcrun" }
+    let sdk: Option<str> = match typo.rt.var("ANDROID_HOME") {
+        .Some(dir) => .Some(dir)
+        .None => typo.rt.var("ANDROID_SDK_ROOT")
+    }
+    let roots: Vec<str> = []
+    if sdk is .Some(dir) { roots.push(dir.clone()) }
+    if typo.rt.var("HOME") is .Some(home) { roots.push(join(home, "Android/Sdk")) }
+    for root in roots {
+        let p = join(join(root, if name == "emulator" { "emulator" } else { "platform-tools" }), name)
+        if is_file(p) { return p }
+    }
+    if typo.rt.var("PATH") is .Some(path) {
+        for directory in path.split(":") {
+            let candidate = join(directory, name)
+            if is_file(candidate) { return candidate }
+        }
+    }
+    name.clone()
+}
+
+/// A device tool's command: no input, and an environment without provider credentials or user
+/// shell customizations.
+priv fn device_command(program: str, args: Vec<str>, keys: Vec<str>) -> typo.rt.Command needs { typo.Sys } {
+    let cmd = typo.rt.Command.new(program)
+    cmd.args = args.clone()
+    cmd.stdin = .Null
+    cmd.stderr = .Null
+    cmd.env_clear = true
+    for key in keys {
+        if typo.rt.var(key) is .Some(v) { cmd.env.push((key.clone(), .Some(v.clone()))) }
+    }
+    typo.harness.process.configure_isolated_process_group(mut cmd)
+    cmd
+}
+
+priv fn base_keys() -> Vec<str> {
+    ["HOME", "USERPROFILE", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_AVD_HOME", "ANDROID_USER_HOME", "LOCALAPPDATA", "SystemRoot", "TEMP", "TMP", "PATH"]
+}
+
+priv struct Captured {
+    kept: Vec<u8>
+    eof: bool
+}
+
+/// Takes what the pipe holds, waiting at most `ns`; bytes past `limit` are dropped.
+priv fn pump(out: typo.rt.File, mut captured: Captured, limit: u64, ns: u64) needs { typo.Sys } {
+    if captured.eof {
+        typo.rt.sleep(typo.rt.Duration { ns })
+        return
+    }
+    if !out.wait_readable(ns) { return }
+    match move try out.read(8192) {
+        .Ok(part) => {
+            if part.is_empty() {
+                captured.eof = true
+                return
+            }
+            let room = if limit > captured.kept.len() { limit - captured.kept.len() } else { 0 }
+            let take = std.num.min(part.len(), room)
+            captured.kept.append_move(part.slice(0, take))
+        }
+        .Err(_) => captured.eof = true
+    }
+}
+
+priv fn drain(out: typo.rt.File, mut captured: Captured, limit: u64, wait: typo.rt.Duration) needs { typo.Sys } {
+    let end = typo.rt.Instant.now().plus(wait)
+    while !captured.eof && typo.rt.Instant.now().ns < end.ns { pump(out, mut captured, limit, 20_000_000) }
+}
+
+priv fn stop_child(mut child: typo.rt.Child, grace_ms: u64) needs { typo.Sys } {
+    typo.harness.process.terminate_process_group(child.pid.to_u32(), typo.rt.millis(grace_ms))
+    child.kill()
+    let _ = try child.wait()
+}
+
+priv fn supervise(mut child: typo.rt.Child, out: typo.rt.File, mut captured: Captured, program: str, timeout: typo.rt.Duration, limit: u64, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let end = typo.rt.Instant.now().plus(timeout)
+    let status = typo.rt.ExitStatus.Code(0)
+    while true {
+        if cancel.aborted() || typo.rt.Instant.now().ns >= end.ns {
+            stop_child(mut child, 200)
+            fail err(if cancel.aborted() { "Mobile operation cancelled." } else { "Mobile operation timed out." })
+        }
+        match try child.try_wait() {
+            .Err(error) => {
+                stop_child(mut child, 200)
+                fail error
+            }
+            .Ok(done) => {
+                if done is .Some(s) {
+                    status = s
+                    break
+                }
+                pump(out, mut captured, limit, 20_000_000)
+            }
+        }
+    }
+    drain(out, mut captured, limit, typo.rt.secs(2))
+    if !captured.eof {
+        typo.harness.process.terminate_process_group(child.pid.to_u32(), typo.rt.millis(200))
+        drain(out, mut captured, limit, typo.rt.secs(1))
+        if !captured.eof { captured.kept.clear() }
+    }
+    if !status.success() { fail err("$program failed (exit ${status.code() ?? -1i32}).") }
+}
+
+/// Run a fixed executable with bounded output, timeout, cancellation, and child reaping.
+priv fn run(program: str, args: Vec<str>, timeout_secs: u64, limit: u64, cancel: typo.provider.Cancellation) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    if cancel.aborted() { fail err("Mobile operation cancelled.") }
+    let keys = base_keys()
+    keys.push("DISPLAY")
+    keys.push("WAYLAND_DISPLAY")
+    keys.push("XDG_RUNTIME_DIR")
+    let cmd = device_command(program, args, keys)
+    cmd.stdout = .Piped
+    let child = cmd.spawn()?
+    let .Some(out) = child.stdout else { fail err("Could not read mobile tool output.") }
+    let captured = Captured { kept: [], eof: false }
+    let done: Result<(), typo.Error> = try supervise(mut child, out, mut captured, program, typo.rt.secs(timeout_secs), limit, cancel)
+    out.close()
+    if done is .Err(e) { fail e }
+    captured.kept.clone()
+}
+
+priv fn run_text(program: str, args: Vec<str>, timeout_secs: u64, limit: u64, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } fails { typo.Error } {
+    typo.rt.lossy(run(program, args, timeout_secs, limit, cancel)?)
+}
+
+priv fn runs(program: str, args: Vec<str>, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } {
+    let done = try run(program, args, 5, 4096, cancel)
+    done.is_ok()
+}
+
+priv fn discover_ios(c: typo.provider.Cancellation) -> Vec<typo.freepi.mobile.Device> needs { typo.Sys } {
+    let out: Vec<typo.freepi.mobile.Device> = []
+    if std.os.linux() { return out }
+    let ran = try run_text(executable("xcrun"), ["simctl", "list", "devices", "available", "-j"], SHORT_SECS, OUT_LIMIT, c)
+    let .Ok(s) = move ran else { return out }
+    let parsed = try typo.json.parse(s)
+    let .Ok(v) = move parsed else { return out }
+    for (key, items) in v.at("devices").entries() {
+        let runtime = key.clone()
+        if !runtime.contains("iOS") { continue }
+        for d in items.members() {
+            let id = text(d, "udid") ?? ""
+            let name = text(d, "name") ?? ""
+            let available = d.at("isAvailable").as_bool() ?? true
+            if id.is_empty() || name.is_empty() || !available { continue }
+            let parts = runtime.split("SimRuntime.")
+            let booted = match text(d, "state") { .Some(state) => state == "Booted", .None => false }
+            out.push(Device {
+                platform: "ios",
+                id,
+                name,
+                state: if booted { "booted" } else { "shutdown" },
+                runtime: parts[parts.len() - 1].replace("-", " "),
+            })
+        }
+    }
+    out
+}
+
+priv fn android_line(line: str) -> Option<typo.freepi.mobile.Device> {
+    let parts = typo.text.words(line)
+    if parts.len() < 2 || !parts[0].starts_with("emulator-") || parts[1] != "device" { return .None }
+    let model = parts[0].clone()
+    for i in 2..parts.len() {
+        if parts[i].starts_with("model:") {
+            model = parts[i][6..].clone()
+            break
+        }
+    }
+    .Some(Device { platform: "android", id: parts[0].clone(), name: model.replace("_", " "), state: "booted", runtime: "Android Emulator" })
+}
+
+priv fn discover_android(c: typo.provider.Cancellation) -> Vec<typo.freepi.mobile.Device> needs { typo.Sys } {
+    let adb = executable("adb")
+    let emulator = executable("emulator")
+    let out: Vec<typo.freepi.mobile.Device> = []
+    let listed = try run_text(adb, ["devices", "-l"], SHORT_SECS, 1048576, c)
+    if listed is .Ok(s) {
+        for line in typo.text.lines(s) {
+            if android_line(line) is .Some(d) { out.push(d.clone()) }
+        }
+    }
+    let avds = try run_text(emulator, ["-list-avds"], SHORT_SECS, 1048576, c)
+    if avds is .Ok(s) {
+        for line in typo.text.lines(s) {
+            let avd = typo.text.trim(line)
+            if avd.is_empty() { continue }
+            let known = false
+            for d in out { if d.name == avd { known = true } }
+            if !known {
+                out.push(Device { platform: "android", id: avd.clone(), name: avd.clone(), state: "shutdown", runtime: "AVD" })
+            }
+        }
+    }
+    out
+}
+
+priv fn devices(platform: str, c: typo.provider.Cancellation) -> Vec<typo.freepi.mobile.Device> needs { typo.Sys } {
+    let v: Vec<typo.freepi.mobile.Device> = []
+    if platform != "android" { v.append_move(discover_ios(c)) }
+    if platform != "ios" { v.append_move(discover_android(c)) }
+    v
+}
+
+// Bounded, dependency-free parsers for AXe JSON and uiautomator XML.
+priv fn clean(s: str) -> str { typo.text.take_chars(std.text.join(typo.text.words(s), " "), 100) }
+
+priv fn first_text(v: typo.json.Value, keys: Vec<str>) -> Option<str> {
+    for key in keys { if text(v, key) is .Some(s) { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn cleaned(v: typo.json.Value, keys: Vec<str>) -> str {
+    match first_text(v, keys) { .Some(s) => clean(s), .None => "" }
+}
+
+priv fn pixels(x: f64) -> i32 { std.f64.to_i32_sat(std.f64.round(x)) }
+
+priv fn parse_ios_value(v: typo.json.Value, mut out: Vec<typo.freepi.mobile.Element>) {
+    if out.len() >= 120 || !v.is_object() { return }
+    let role = first_text(v, ["type", "role"]) ?? "Element"
+    let label = cleaned(v, ["AXLabel", "label", "title"])
+    let id = cleaned(v, ["AXUniqueId", "identifier"])
+    let x = v.at("frame").at("x").as_f64()
+    let y = v.at("frame").at("y").as_f64()
+    let w = v.at("frame").at("width").as_f64()
+    let h = v.at("frame").at("height").as_f64()
+    let controls: Vec<str> = [
+        "AXButton", "AXTextField", "AXSecureTextField", "AXTextArea", "AXLink", "AXSwitch", "AXCheckBox",
+        "AXRadioButton", "AXSlider", "AXTab", "AXCell", "AXMenuItem", "AXSegmentedControl", "AXSearchField",
+        "AXStepper", "AXPopUpButton", "Button", "TextField", "SecureTextField", "Link", "Switch", "Cell", "Tab",
+    ]
+    let interactive = controls.contains(role)
+    if x is .Some(x) && y is .Some(y) && w is .Some(w) && h is .Some(h) {
+        if w > 0.0 && h > 0.0 && (interactive || !label.is_empty() || !id.is_empty()) {
+            out.push(Element {
+                ref_id: out.len() + 1,
+                role: if role.starts_with("AX") { role[2..].clone() } else { role.clone() },
+                label,
+                id,
+                value: cleaned(v, ["AXValue", "value"]),
+                x: pixels(x + w / 2.0),
+                y: pixels(y + h / 2.0),
+                width: pixels(w),
+                height: pixels(h),
+            })
+        }
+    }
+    for n in v.at("children").members() { parse_ios_value(n, mut out) }
+}
+
+priv fn decode_xml(s: str) -> str {
+    s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+priv fn attr(tag: str, key: str) -> str {
+    let needle = "$key=\""
+    let .Some(i) = typo.text.find(tag, needle) else { return "" }
+    let rest = tag[i + needle.len()..].clone()
+    match typo.text.find(rest, "\"") {
+        .Some(j) => decode_xml(rest[..j].clone())
+        .None => ""
+    }
+}
+
+priv fn parse_i32(s: str) -> Option<i32> {
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    match parsed {
+        .Some(n) => if n >= -2147483648 && n <= 2147483647 { .Some(n.to_i32()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn bounds(b: str) -> Vec<i32> {
+    let v: Vec<i32> = []
+    for n in b.replace("[", ",").replace("]", ",").split(",") {
+        if parse_i32(n) is .Some(value) { v.push(value) }
+    }
+    v
+}
+
+priv fn parse_android(s: str) -> Vec<typo.freepi.mobile.Element> {
+    let out: Vec<typo.freepi.mobile.Element> = []
+    let at: u64 = 0
+    while out.len() < 120 {
+        let found = try s.find_from("<node", at)
+        let .Ok(i) = found else { break }
+        let closed = try s.find_from(">", i)
+        let .Ok(j) = closed else { break }
+        let tag = s[i..j + 1].clone()
+        at = j + 1
+        let v = bounds(attr(tag, "bounds"))
+        if v.len() != 4 { continue }
+        let (x1, y1, x2, y2) = (v[0], v[1], v[2], v[3])
+        if x2 <= x1 || y2 <= y1 { continue }
+        let label = clean(attr(tag, "text"))
+        let desc = clean(attr(tag, "content-desc"))
+        let parts = attr(tag, "resource-id").split(":id/")
+        let id = parts[parts.len() - 1].clone()
+        let interactive = false
+        for k in ["clickable", "focusable", "scrollable", "checkable"] { if attr(tag, k) == "true" { interactive = true } }
+        if !interactive && label.is_empty() && id.is_empty() { continue }
+        let classes = attr(tag, "class").split(".")
+        let shown: str = if label.is_empty() { desc.clone() } else { label.clone() }
+        let value: str = if !desc.is_empty() && !label.is_empty() && desc != label { desc.clone() } else { "" }
+        out.push(Element {
+            ref_id: out.len() + 1,
+            role: classes[classes.len() - 1].clone(),
+            label: shown,
+            id,
+            value,
+            x: (x1 + x2) / 2,
+            y: (y1 + y2) / 2,
+            width: x2 - x1,
+            height: y2 - y1,
+        })
+    }
+    out
+}
+
+priv fn quote_sh(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// Rust's `{:?}` for a string.
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if unprintable(c) { out.push("\\u{${hex(c)}}") }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+/// What `char::escape_debug` writes as `\u{..}`: controls, formats, unassigned and private code
+/// points, separators other than the space, and combining marks.
+priv fn unprintable(c: u32) -> bool {
+    match typo.crates.unicode.general_category(c) {
+        .Control => true
+        .Format => true
+        .PrivateUse => true
+        .Surrogate => true
+        .Unassigned => true
+        .LineSeparator => true
+        .ParagraphSeparator => true
+        .NonspacingMark => true
+        .EnclosingMark => true
+        .SpaceSeparator => c != 32
+        _ => false
+    }
+}
+
+priv fn hex(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let shift: u64 = 1
+    while n.to_u64() / shift >= 16 { shift *= 16 }
+    let out = ""
+    while shift > 0 {
+        let d = n.to_u64() / shift % 16
+        out.push(digits[d..d + 1].clone())
+        shift /= 16
+    }
+    out
+}
+
+priv fn format_element(e: typo.freepi.mobile.Element) -> str {
+    let label: str = if e.label.is_empty() { "" } else { " ${quoted(e.label)}" }
+    let id: str = if e.id.is_empty() { "" } else { " id=${quoted(e.id)}" }
+    let value: str = if e.value.is_empty() { "" } else { " val=${quoted(e.value)}" }
+    "[${e.ref_id}] ${e.role}$label$id$value @(${e.x}, ${e.y})"
+}
+
+priv fn format_tree(es: Vec<typo.freepi.mobile.Element>) -> str {
+    if es.is_empty() { return "(no visible interactive or labeled UI elements found)" }
+    std.text.join([format_element(e) for e in es], "\n")
+}
 
 pub struct TreeCache {
     v0: Map<str, Vec<typo.freepi.mobile.Element>>
 }
 
-// TODO static TREE: typo.world.CellOptionTypoWorldCellFreepiMobileTreeCache
+pub const TREE: typo.world.CellOptionTypoWorldCellFreepiMobileTreeCache = typo.world.FREEPI_MOBILE_TREE
 
-pub fn execute(args: typo.json.Value, cwd: str, model: typo.json.Value, resize: bool, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn tree_cache() -> typo.world.CellFreepiMobileTreeCache needs { typo.Sys } {
+    TREE.with { mut slot =>
+        match slot {
+            .Some(cell) => cell
+            .None => {
+                let cell = typo.world.CellFreepiMobileTreeCache.new(typo.freepi.mobile.TreeCache { v0: Map.new() })
+                slot = .Some(cell)
+                cell
+            }
+        }
+    }
+}
 
+priv fn cached_tree(id: str) -> Option<Vec<typo.freepi.mobile.Element>> needs { typo.Sys } {
+    tree_cache().with { mut cache => cache.v0.lookup(id) }
+}
+
+priv fn device_line(d: typo.freepi.mobile.Device) -> str { "[${d.platform}] ${d.name} (${d.id})" }
+
+priv fn status(all: Vec<typo.freepi.mobile.Device>, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } {
+    let boot = [d.clone() for d in all if d.state == "booted"]
+    let shut: Vec<typo.freepi.mobile.Device> = []
+    for d in all { if d.state == "shutdown" && shut.len() < 12 { shut.push(d.clone()) } }
+    let simctl_ok = !std.os.linux() && runs(executable("xcrun"), ["simctl", "help"], cancel)
+    let axe_ok = !std.os.linux() && runs(executable("axe"), ["--version"], cancel)
+    let adb_ok = runs(executable("adb"), ["version"], cancel)
+    let lines: Vec<str> = ["Capabilities: simctl=${if simctl_ok { "yes" } else { "no" }}, axe=${if axe_ok { "yes" } else { "no (optional: install AXe)" }}, adb=${if adb_ok { "yes" } else { "no" }}"]
+    if boot.is_empty() {
+        lines.push("Booted: none")
+    } else {
+        let listed = std.text.join(["  - ${device_line(d)}" for d in boot], "\n")
+        lines.push("Booted (${boot.len()}):\n$listed")
+    }
+    if shut.is_empty() {
+        lines.push("Available to boot: none")
+    } else {
+        let listed = std.text.join(["  - ${device_line(d)} · ${d.runtime}" for d in shut], "\n")
+        lines.push("Available to boot (showing ${shut.len()}):\n$listed")
+    }
+    let o = details(true)
+    o.put("booted", boot.len())
+    o.put("total", all.len())
+    result(std.text.join(lines, "\n"), move o)
+}
+
+priv fn named(d: typo.freepi.mobile.Device, id: str) -> bool {
+    d.id == id || std.text.eq_ignore_ascii_case(d.name, id)
+}
+
+priv fn find_device(all: Vec<typo.freepi.mobile.Device>, args: typo.json.Value) -> Option<typo.freepi.mobile.Device> {
+    if text(args, "device") is .Some(id) {
+        for d in all { if named(d, id) { return .Some(d.clone()) } }
+        return .None
+    }
+    for d in all { if d.state == "booted" { return .Some(d.clone()) } }
+    all.get_cloned(0)
+}
+
+/// Waits for a booted emulator's process, so it does not stay a zombie.
+pub fn reap(move child: typo.rt.Child) needs { typo.Sys } {
+    let _ = try child.wait()
+}
+
+priv fn boot(all: Vec<typo.freepi.mobile.Device>, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(target) = find_device(all, args) else { fail typo.Error.new("No matching simulator or Android AVD found") }
+    if target.state == "booted" {
+        return result("${target.name} (${target.id}) is already booted.", device_details(target.id))
+    }
+    if target.platform == "ios" {
+        let _ = run(executable("xcrun"), ["simctl", "boot", target.id.clone()], SHORT_SECS, 10000, cancel)?
+        let waited = try run(executable("xcrun"), ["simctl", "bootstatus", target.id.clone(), "-b"], BOOT_SECS, 10000, cancel)
+        if waited is .Err(error) && cancel.aborted() { fail error.clone() }
+        if args.at("open_window").as_bool() ?? false {
+            let _ = try run("/usr/bin/open", ["-a", "Simulator"], 5, 10000, cancel)
+        }
+        return result("iOS simulator ${target.id} is booted and ready.", device_details(target.id))
+    }
+    let emulator = device_command(executable("emulator"), ["-avd", target.id.clone(), "-no-snapshot-load"], base_keys())
+    emulator.stdout = .Null
+    let child = emulator.spawn()?
+    let waited = try run(executable("adb"), ["-e", "wait-for-device"], BOOT_SECS, 10000, cancel)
+    if waited is .Err(error) {
+        stop_child(mut child, 250)
+        fail error.clone()
+    }
+    let _ = typo.rt.spawn(typo.jobs.Job.FreepiMobileReap(child))
+    result("Android emulator ${target.name} booted and connected to adb.", device_details(target.id))
+}
+
+priv fn no_active(all: Vec<typo.freepi.mobile.Device>, booted: Vec<typo.freepi.mobile.Device>) -> str {
+    if booted.len() > 1 {
+        let listed = std.text.join([device_line(d) for d in booted], ", ")
+        return "Multiple devices are booted ($listed). Pass platform or device to choose one."
+    }
+    let sample: Vec<str> = []
+    for d in all { if sample.len() < 5 { sample.push("${d.name} (${d.id})") } }
+    let sample = std.text.join(sample, ", ")
+    let more: str = if sample.is_empty() { "" } else { "Available to boot: $sample" }
+    "No booted mobile simulator/emulator found. $more"
+}
+
+priv fn screenshot(dev: typo.freepi.mobile.Device, cwd: str, model: typo.json.Value, resize: bool, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let temp_dir = CaptureDir.create()?
+    defer temp_dir.dispose()
+    let temp = std.path.join(temp_dir.v0, "capture.png")
+    let ios = dev.platform == "ios"
+    let bytes: Vec<u8> = []
+    if ios {
+        let _ = run(executable("xcrun"), ["simctl", "io", dev.id.clone(), "screenshot", "--type=png", temp.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+        let found = try std.sys.Fs.lstat(temp)
+        let md = match move found {
+            .Ok(md) => md
+            .Err(e) => fail typo.rt.io_error(e.clone())
+        }
+        if md.kind != std.sys.FileKind.File || md.len == 0 || md.len > SHOT_LIMIT {
+            fail err("Simulator screenshot was not a bounded regular image file.")
+        }
+        match move try std.sys.Fs.read(temp) {
+            .Ok(data) => bytes = move data
+            .Err(e) => fail typo.rt.io_error(e.clone())
+        }
+    } else {
+        bytes = run(executable("adb"), ["-s", dev.id.clone(), "exec-out", "screencap", "-p"], SHORT_SECS, SHOT_LIMIT, cancel)?
+    }
+    let png = match typo.image.mime(bytes) { .Some(kind) => kind == "image/png", .None => false }
+    if !png { fail err("Mobile device did not return a valid PNG.") }
+    if typo.image_render.decode_rgba(bytes).is_none() {
+        fail err("Mobile device returned a PNG that exceeds image decoding limits.")
+    }
+    let path = typo.media_file.save(cwd, ".freepi/screenshots", "mobile-${dev.platform}", "png", bytes)?
+    let content: Vec<typo.json.Value> = [text_block("Captured ${dev.platform} screenshot from ${dev.name} to $path.")]
+    let sees = false
+    for kind in model.at("input").members() { if kind.is("image") { sees = true } }
+    if sees {
+        let blocks = typo.image.read_blocks(bytes, "image/png", model, resize)
+        for b in blocks.members() { if b.at("type").is("image") { content.push(b.to_owned()) } }
+    }
+    let d = details(true)
+    d.put("path", path.clone())
+    d.put("device", dev.id.clone())
+    d.put("platform", dev.platform.clone())
+    let o = typo.json.object()
+    o.put("content", typo.json.array(content))
+    o.put("details", move d)
+    o
+}
+
+priv fn ui_tree(dev: typo.freepi.mobile.Device, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let ios = dev.platform == "ios"
+    let data = ""
+    if ios {
+        let axe = executable("axe")
+        if !is_file(axe) { return refuse("Install AXe for iOS UI inspection: brew install cameroncooke/axe/axe") }
+        data = run_text(axe, ["describe-ui", "--udid", dev.id.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    } else {
+        data = run_text(executable("adb"), ["-s", dev.id.clone(), "exec-out", "uiautomator", "dump", "/dev/stdout"], SHORT_SECS, OUT_LIMIT, cancel)?
+    }
+    let es: Vec<typo.freepi.mobile.Element> = []
+    if ios {
+        let parsed = try typo.json.parse(data)
+        let .Ok(v) = move parsed else { fail err("AXe returned invalid accessibility JSON.") }
+        if v.is_array() {
+            for n in v.members() { parse_ios_value(n, mut es) }
+        } else {
+            parse_ios_value(v, mut es)
+        }
+    } else {
+        es = parse_android(data)
+    }
+    let id = dev.id.clone()
+    let kept = es.clone()
+    tree_cache().with { mut cache => cache.v0.insert(id.clone(), kept.clone()) }
+    let d = details(true)
+    d.put("count", es.len())
+    d.put("device", dev.id.clone())
+    result("UI tree for ${dev.name} [${dev.platform}] (${es.len()} elements):\n${format_tree(es)}", move d)
+}
+
+priv fn find_ref(es: Vec<typo.freepi.mobile.Element>, args: typo.json.Value) -> Option<typo.freepi.mobile.Element> {
+    if args.at("ref").as_u64() is .Some(n) {
+        for e in es { if e.ref_id == n { return .Some(e.clone()) } }
+    }
+    if text(args, "id") is .Some(q) {
+        for e in es { if std.text.eq_ignore_ascii_case(e.id, q) { return .Some(e.clone()) } }
+    }
+    if text(args, "label") is .Some(q) {
+        for e in es { if std.text.eq_ignore_ascii_case(e.label, q) { return .Some(e.clone()) } }
+        let wanted = std.text.lower(q)
+        for e in es { if std.text.lower(e.label).contains(wanted) { return .Some(e.clone()) } }
+    }
+    .None
+}
+
+priv fn outside(n: f64) -> bool { !std.f64.is_finite(n) || n < 0.0 || n > 100000.0 }
+
+/// The answer is either the text of a done action or a refusal to hand back as it is.
+priv enum Acted {
+    Done(str)
+    Reply(typo.json.Value)
+}
+
+priv fn tap(dev: typo.freepi.mobile.Device, args: typo.json.Value, cancel: typo.provider.Cancellation) -> Acted needs { typo.Sys } fails { typo.Error } {
+    let x = args.at("x").as_f64()
+    let y = args.at("y").as_f64()
+    let description = ""
+    if args.at("ref").is_number() || text(args, "label").is_some() || text(args, "id").is_some() {
+        let .Some(es) = cached_tree(dev.id) else { fail typo.Error.new("Call ui_tree before tapping by label, id, or ref") }
+        let .Some(hit) = find_ref(es, args) else { fail typo.Error.new("Target element not found in last ui_tree") }
+        x = .Some(hit.x.to_f64())
+        y = .Some(hit.y.to_f64())
+        description = " (${hit.role})"
+    }
+    let .Some(x) = x else { fail err("tap requires finite x/y or a target from ui_tree") }
+    let .Some(y) = y else { fail err("tap requires finite x/y or a target from ui_tree") }
+    if outside(x) || outside(y) { fail err("Tap coordinates are outside allowed bounds.") }
+    let px = "${pixels(x)}"
+    let py = "${pixels(y)}"
+    if dev.platform == "ios" {
+        let axe = executable("axe")
+        if !is_file(axe) { return Acted.Reply(refuse("Install AXe for iOS touch control: brew install cameroncooke/axe/axe")) }
+        let _ = run(axe, ["tap", "-x", px.clone(), "-y", py.clone(), "--udid", dev.id.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    } else {
+        let _ = run(executable("adb"), ["-s", dev.id.clone(), "shell", "input", "tap", px.clone(), py.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    }
+    Acted.Done("Tapped ($px, $py)$description on ${dev.name}.")
+}
+
+priv fn screen_size(dev: typo.freepi.mobile.Device, cancel: typo.provider.Cancellation) -> (i32, i32) needs { typo.Sys } {
+    if dev.platform == "ios" {
+        if cached_tree(dev.id) is .Some(es) && !es.is_empty() {
+            return (std.num.max(es[0].width, 200i32), std.num.max(es[0].height, 200i32))
+        }
+        return (390i32, 844i32)
+    }
+    let ran = try run_text(executable("adb"), ["-s", dev.id.clone(), "shell", "wm", "size"], SHORT_SECS, 1024, cancel)
+    let s = match move ran { .Ok(s) => s, .Err(_) => "" }
+    let w = 1080.0
+    let h = 2400.0
+    for token in typo.text.words(s) {
+        if typo.text.split_once(token, "x") is .Some(parts) {
+            let first: Option<f64> = try std.num.parse_f64(parts.0)
+            let second: Option<f64> = try std.num.parse_f64(parts.1)
+            if first is .Some(a) && second is .Some(b) {
+                w = a
+                h = b
+            }
+        }
+    }
+    (std.f64.to_i32_sat(w), std.f64.to_i32_sat(h))
+}
+
+priv fn swipe(dev: typo.freepi.mobile.Device, args: typo.json.Value, cancel: typo.provider.Cancellation) -> Acted needs { typo.Sys } fails { typo.Error } {
+    let vals: Vec<Option<f64>> = [args.at("x1").as_f64(), args.at("y1").as_f64(), args.at("x2").as_f64(), args.at("y2").as_f64()]
+    if text(args, "direction") is .Some(d) {
+        let (w, h) = screen_size(dev, cancel)
+        let width = w.to_f64()
+        let height = h.to_f64()
+        if d == "up" {
+            vals = [.Some(width * 0.5), .Some(height * 0.72), .Some(width * 0.5), .Some(height * 0.28)]
+        } else if d == "down" {
+            vals = [.Some(width * 0.5), .Some(height * 0.28), .Some(width * 0.5), .Some(height * 0.72)]
+        } else if d == "left" {
+            vals = [.Some(width * 0.8), .Some(height * 0.5), .Some(width * 0.2), .Some(height * 0.5)]
+        } else if d == "right" {
+            vals = [.Some(width * 0.2), .Some(height * 0.5), .Some(width * 0.8), .Some(height * 0.5)]
+        } else {
+            fail err("Unknown swipe direction")
+        }
+    }
+    let points: Vec<f64> = []
+    for v in vals { if v is .Some(n) { points.push(n) } }
+    if points.len() != 4 { fail err("swipe requires direction or x1/y1/x2/y2") }
+    for n in points { if outside(n) { fail err("Swipe coordinates are outside allowed bounds.") } }
+    let dur = std.num.clamp(args.at("duration_ms").as_u64() ?? 300u64, 50u64, 5000u64)
+    let p = ["${pixels(n)}" for n in points]
+    if dev.platform == "ios" {
+        let axe = executable("axe")
+        if !is_file(axe) { return Acted.Reply(refuse("Install AXe for iOS touch control: brew install cameroncooke/axe/axe")) }
+        let seconds = std.text.fmt_f64_fixed_ties_even(dur.to_f64() / 1000.0, 2)
+        let _ = run(axe, ["swipe", "--start-x", p[0].clone(), "--start-y", p[1].clone(), "--end-x", p[2].clone(), "--end-y", p[3].clone(), "--duration", seconds, "--udid", dev.id.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    } else {
+        let _ = run(executable("adb"), ["-s", dev.id.clone(), "shell", "input", "swipe", p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone(), "$dur"], SHORT_SECS, OUT_LIMIT, cancel)?
+    }
+    Acted.Done("Swiped on ${dev.name}.")
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+priv fn type_text(dev: typo.freepi.mobile.Device, args: typo.json.Value, cancel: typo.provider.Cancellation) -> Acted needs { typo.Sys } fails { typo.Error } {
+    let value = required(args, "text", "type requires non-empty text")?
+    let controls = false
+    let breaks = false
+    for c in value.chars() {
+        if is_control(c) { controls = true }
+        if c == '\n' || c == '\r' || c == 0 { breaks = true }
+    }
+    if value.len() > 2000 || controls {
+        fail err("Typed text must be at most 2000 bytes and contain no control characters.")
+    }
+    if dev.platform == "ios" {
+        let axe = executable("axe")
+        if !is_file(axe) { return Acted.Reply(refuse("Install AXe for iOS text input: brew install cameroncooke/axe/axe")) }
+        let _ = run(axe, ["type", value.clone(), "--udid", dev.id.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    } else {
+        if breaks { fail err("Android type text cannot contain newlines or NUL bytes; use button enter between lines.") }
+        let encoded = value.replace(" ", "%s")
+        let _ = run(executable("adb"), ["-s", dev.id.clone(), "shell", "input", "text", quote_sh(encoded)], SHORT_SECS, OUT_LIMIT, cancel)?
+    }
+    Acted.Done("Typed text on ${dev.name}.")
+}
+
+priv fn button(dev: typo.freepi.mobile.Device, args: typo.json.Value, cancel: typo.provider.Cancellation) -> Acted needs { typo.Sys } fails { typo.Error } {
+    let b = required(args, "button", "button requires home, back, lock, or enter")?
+    let buttons: Vec<str> = ["home", "back", "lock", "enter"]
+    if !buttons.contains(b) { fail err("button must be home, back, lock, or enter") }
+    if dev.platform == "ios" {
+        if b == "back" {
+            return Acted.Reply(refuse("iOS has no hardware back button; use ui_tree or swipe from the left edge."))
+        }
+        let axe = executable("axe")
+        if !is_file(axe) { return Acted.Reply(refuse("Install AXe for iOS button control: brew install cameroncooke/axe/axe")) }
+        let cmd: Vec<str> = if b == "enter" { ["key", "40", "--udid", dev.id.clone()] } else { ["button", b.clone(), "--udid", dev.id.clone()] }
+        let _ = run(axe, cmd, SHORT_SECS, OUT_LIMIT, cancel)?
+    } else {
+        let code = if b == "home" { "KEYCODE_HOME" } else if b == "back" { "KEYCODE_BACK" } else if b == "lock" { "KEYCODE_POWER" } else { "KEYCODE_ENTER" }
+        let _ = run(executable("adb"), ["-s", dev.id.clone(), "shell", "input", "keyevent", code.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    }
+    Acted.Done("Pressed $b on ${dev.name}.")
+}
+
+priv fn valid_scheme(url: str) -> bool {
+    let .Some(parts) = typo.text.split_once(url, ":") else { return false }
+    let s = parts.0.clone()
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for b in std.bytes.of_str(s) { if !(std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { return false } }
+    true
+}
+
+priv fn open_url(dev: typo.freepi.mobile.Device, args: typo.json.Value, cancel: typo.provider.Cancellation) -> Acted needs { typo.Sys } fails { typo.Error } {
+    let url = required(args, "url", "open_url requires url")?
+    let spaced = false
+    for c in url.chars() { if is_control(c) || std.text.is_whitespace(c) { spaced = true } }
+    if url.starts_with("-") || spaced || !valid_scheme(url) { fail err("Invalid URL scheme or whitespace.") }
+    if dev.platform == "ios" {
+        let _ = run(executable("xcrun"), ["simctl", "openurl", dev.id.clone(), url.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    } else {
+        let _ = run(executable("adb"), ["-s", dev.id.clone(), "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", quote_sh(url)], SHORT_SECS, OUT_LIMIT, cancel)?
+    }
+    Acted.Done("Opened $url on ${dev.name}.")
+}
+
+priv fn launch(dev: typo.freepi.mobile.Device, args: typo.json.Value, cancel: typo.provider.Cancellation) -> Acted needs { typo.Sys } fails { typo.Error } {
+    let app = required(args, "app_id", "launch requires app_id")?
+    if dev.platform == "ios" {
+        if app.starts_with("-") || app.len() > 255 { fail err("Invalid iOS bundle identifier.") }
+        let _ = run(executable("xcrun"), ["simctl", "launch", dev.id.clone(), app.clone()], SHORT_SECS, OUT_LIMIT, cancel)?
+    } else {
+        if !valid_package(app) { fail err("Invalid Android package name.") }
+        let _ = run(executable("adb"), ["-s", dev.id.clone(), "shell", "monkey", "-p", app.clone(), "-c", "android.intent.category.LAUNCHER", "1"], SHORT_SECS, OUT_LIMIT, cancel)?
+    }
+    Acted.Done("Launched $app on ${dev.name}.")
+}
+
+priv fn has_extension(path: str, ext: str) -> bool {
+    match std.path.extension_view(path) { .Some(e) => std.text.eq_ignore_ascii_case(e.clone(), ext), .None => false }
+}
+
+priv fn install(dev: typo.freepi.mobile.Device, cwd: str, args: typo.json.Value, cancel: typo.provider.Cancellation) -> Acted needs { typo.Sys } fails { typo.Error } {
+    let rel = required(args, "path", "install requires a project-relative .app bundle or .apk path")?
+    let resolved = resolve_project_path(cwd, rel)?
+    if dev.platform == "ios" {
+        if !is_dir(resolved) || !has_extension(resolved, "app") {
+            fail err("iOS installation requires an in-project .app bundle.")
+        }
+        validate_app_bundle(resolved)?
+        let _ = run(executable("xcrun"), ["simctl", "install", dev.id.clone(), resolved.clone()], 60, OUT_LIMIT, cancel)?
+    } else {
+        if !is_file(resolved) || !has_extension(resolved, "apk") {
+            fail err("Android installation requires an in-project .apk file.")
+        }
+        let (path, file) = typo.media_file.open(cwd, rel, 1073741824)?
+        file.close()
+        let _ = run(executable("adb"), ["-s", dev.id.clone(), "install", "-r", path.clone()], 60, OUT_LIMIT, cancel)?
+    }
+    Acted.Done("Installed $rel on ${dev.name}.")
+}
+
+priv fn only(s: str, extra: str) -> bool {
+    for c in s.chars() {
+        let alnum = c < 128 && std.text.is_ascii_alnum(c.to_u8())
+        if !alnum && !extra.contains(std.text.from_scalar(c)) { return false }
+    }
+    true
+}
+
+priv fn logs(dev: typo.freepi.mobile.Device, args: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let n = std.num.clamp(args.at("lines").as_u64() ?? 60u64, 10u64, 200u64)
+    let out = ""
+    if dev.platform == "ios" {
+        let cmd: Vec<str> = ["simctl", "spawn", dev.id.clone(), "log", "show", "--last", "30s", "--style", "compact"]
+        if text(args, "app_id") is .Some(filter) && filter.len() <= 64 && only(filter, "._ -") {
+            cmd.push("--predicate")
+            cmd.push("process == \"$filter\"")
+        }
+        let s = run_text(executable("xcrun"), cmd, SHORT_SECS, LOG_LIMIT, cancel)?
+        let kept = [l.clone() for l in typo.text.lines(s) if !l.is_empty()]
+        let from = if kept.len() > n { kept.len() - n } else { 0 }
+        out = std.text.join(kept.slice(from, kept.len()), "\n")
+    } else {
+        let cmd: Vec<str> = ["-s", dev.id.clone(), "logcat", "-d", "-t", "$n"]
+        if text(args, "app_id") is .Some(f) && !f.is_empty() && f.len() <= 64 && only(f, "_.*:*-") {
+            cmd.push("$f:V")
+            cmd.push("*:S")
+        }
+        out = typo.text.trim(run_text(executable("adb"), cmd, SHORT_SECS, LOG_LIMIT, cancel)?)
+    }
+    if out.is_empty() { out = "(no recent device logs)" }
+    result(typo.text.take_chars(out, 20000), device_details(dev.id))
+}
+
+priv fn finish(move acted: Acted) -> typo.json.Value needs { typo.Sys } {
+    match move acted {
+        .Done(out) => result(out, details(true))
+        .Reply(value) => value
+    }
+}
+
+pub fn execute(args: typo.json.Value, cwd: str, model: typo.json.Value, resize: bool, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let action = required(args, "action", "mobile_device requires action")?
+    let platform = text(args, "platform") ?? ""
+    if !platform.is_empty() && platform != "ios" && platform != "android" { fail err("platform must be ios or android") }
+    let all = devices(platform, cancel)
+    if action == "status" { return status(all, cancel) }
+    if action == "boot" { return boot(all, args, cancel)? }
+    let booted = [d.clone() for d in all if d.state == "booted"]
+    let active: Option<typo.freepi.mobile.Device> = if text(args, "device") is .Some(id) {
+        let found: Option<typo.freepi.mobile.Device> = Option.None
+        for d in booted {
+            if named(d, id) {
+                found = .Some(d.clone())
+                break
+            }
+        }
+        found
+    } else if booted.len() == 1 {
+        .Some(booted[0].clone())
+    } else {
+        Option.None
+    }
+    let .Some(dev) = active else { return refuse(no_active(all, booted)) }
+    if action == "screenshot" { return screenshot(dev, cwd, model, resize, cancel)? }
+    if action == "ui_tree" { return ui_tree(dev, cancel)? }
+    if action == "tap" { return finish(tap(dev, args, cancel)?) }
+    if action == "swipe" { return finish(swipe(dev, args, cancel)?) }
+    if action == "type" { return finish(type_text(dev, args, cancel)?) }
+    if action == "button" { return finish(button(dev, args, cancel)?) }
+    if action == "open_url" { return finish(open_url(dev, args, cancel)?) }
+    if action == "launch" { return finish(launch(dev, args, cancel)?) }
+    if action == "install" { return finish(install(dev, cwd, args, cancel)?) }
+    if action == "logs" { return logs(dev, args, cancel)? }
+    fail err("Unknown mobile_device action")
+}
+
+priv fn valid_package(s: str) -> bool {
+    for p in s.split(".") {
+        if p.is_empty() || !std.text.is_ascii_alpha(p.byte(0)) { return false }
+        for b in std.bytes.of_str(p) { if !(std.text.is_ascii_alnum(b) || b == '_') { return false } }
+    }
+    true
+}
+
+/// `Path::starts_with`, for two canonical paths.
+priv fn inside(path: str, root: str) -> bool {
+    path == root || path.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" })
+}
+
+priv fn resolve_project_path(cwd: str, rel: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if rel.starts_with("/") { fail err("Mobile app paths must be project-relative.") }
+    let root = typo.rt.canonicalize(cwd)?
+    let path = typo.tools.resolve_path(cwd, rel)?
+    let real = typo.rt.canonicalize(path)?
+    if !inside(real, root) { fail err("Mobile app path must stay inside the project.") }
+    let guard_args = typo.json.object()
+    guard_args.put("path", real.clone())
+    let reason: Option<str> = match typo.freepi.guard.check_tool_call("read", guard_args) {
+        .Some(r) => .Some(r.clone())
+        .None => typo.permissions.credential_violation("read", guard_args)
+    }
+    if reason is .Some(r) { fail err(r.clone()) }
+    real
+}
+
+priv fn validate_app_bundle(path: str) needs { typo.Sys } fails { typo.Error } {
+    let root = typo.rt.canonicalize(path)?
+    let pending: Vec<str> = [path.clone()]
+    let visited: u64 = 0
+    while !pending.is_empty() {
+        let dir = (try pending.pop()).ok() ?? ""
+        let listed = try std.sys.Fs.list(dir)
+        let entries = match move listed {
+            .Ok(entries) => entries
+            .Err(e) => fail typo.rt.io_error(e.clone())
+        }
+        for entry in entries {
+            visited += 1
+            if visited > 100000 { fail err("App bundle contains too many files.") }
+            let p = std.path.join(dir, entry.name)
+            let found = try std.sys.Fs.lstat(p)
+            let meta = match move found {
+                .Ok(meta) => meta
+                .Err(e) => fail typo.rt.io_error(e.clone())
+            }
+            if meta.kind == std.sys.FileKind.Symlink {
+                if !inside(typo.rt.canonicalize(p)?, root) { fail err("App bundle contains a link outside its bundle.") }
+            } else if meta.kind == std.sys.FileKind.Dir {
+                pending.push(p)
+            }
+        }
+    }
+}

@@ -1,23 +1,130 @@
+/// OAuth form transport keeps credentials in curl's stdin.
 namespace typo.oauth_http
 
-pub fn request(url: std.url.Url, fields: Vec<(str, str)>, cancel: () -> bool from { cancel }, timeout: u16) -> (u16, typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn request(url: std.url.Url, fields: Vec<(str, str)>, cancel: () -> bool from { cancel }, timeout: u16) -> (u16, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let (status, body) = form_response(url, fields, cancel, timeout)?
+    let value = match try typo.json.parse(body) { .Ok(v) => v.clone(), .Err(_) => typo.json.Value.Null }
+    (status, value)
+}
 
-pub fn form_response(url: std.url.Url, fields: Vec<(str, str)>, cancel: () -> bool from { cancel }, timeout: u16) -> (u16, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn form_response(url: std.url.Url, fields: Vec<(str, str)>, cancel: () -> bool from { cancel }, timeout: u16) -> (u16, str) needs { typo.Sys } fails { typo.Error } {
+    if url.scheme != "http" && url.scheme != "https" { fail typo.Error.new("Invalid OAuth endpoint scheme") }
+    let config = "url = ${typo.provider.config_value(url.text)}\nmax-time = $timeout\n"
+    if !fields.is_empty() {
+        let data = form_encode(fields)
+        config.push("header = \"Content-Type: application/x-www-form-urlencoded\"\ndata-binary = ${typo.provider.config_value(data)}\n")
+    }
+    typo.mcp.oauth_refresh.post_cancellable(config, cancel)?
+}
 
-pub fn wait(move duration: typo.rt.Duration, cancel: () -> bool from { cancel }) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `application/x-www-form-urlencoded`, as the `url` crate writes it.
+priv fn form_encode(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        if i > 0 { out.push("&") }
+        form_component(mut out, fields[i].0)
+        out.push("=")
+        form_component(mut out, fields[i].1)
+    }
+    out
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+priv fn form_component(mut out: str, text: str) {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_' {
+            std.text.push_byte(mut out, c)
+        } else if c == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, HEX.byte((c >> 4).to_u64()))
+            std.text.push_byte(mut out, HEX.byte((c & 15).to_u64()))
+        }
+    }
+}
+
+pub fn wait(move duration: typo.rt.Duration, cancel: () -> bool from { cancel }) needs { typo.Sys } fails { typo.Error } {
+    let start = typo.rt.Instant.now()
+    while start.elapsed() < duration {
+        if cancel() { fail typo.Error.new("Login cancelled") }
+        typo.rt.sleep(std.num.min(typo.rt.millis(40), duration.minus(start.elapsed())))
+    }
+}
 
 /// What every sign-in says when it runs out of time.
-pub fn timed_out(who: str, command: str) -> str { typo.todo() }
+pub fn timed_out(who: str, command: str) -> str { "$who sign-in timed out. Run $command to try again." }
 
-pub fn device_timeout(provider: str, slowed: bool) -> typo.Error needs { typo.Sys } { typo.todo() }
+pub fn device_timeout(provider: str, slowed: bool) -> typo.Error {
+    let message = timed_out(provider, "/login")
+    if slowed {
+        // The usual cause after a slow_down.
+        message.push(" In WSL or a virtual machine, sync its clock first.")
+    }
+    typo.Error.new(move message)
+}
 
 /// A failed sign-in names its next step, unless it already does or the user left it.
-pub fn with_next_step(move error: typo.Error) -> typo.Error needs { typo.Sys } { typo.todo() }
+pub fn with_next_step(move error: typo.Error) -> typo.Error {
+    let message = error.display()
+    if message.contains("/login") || message == "Login cancelled" { return error }
+    let end = message.len()
+    while end > 0 && message.byte(end - 1) == '.' { end -= 1 }
+    typo.Error.new("${message[0..end]}. Run /login to try again.")
+}
 
 /// Make an accepted callback connection wait for its request. macOS and Windows
 /// hand out sockets that inherit the listener's nonblocking mode, where a read
 /// timeout does nothing and a request still in flight fails at once.
-pub fn prepare_callback(stream: typo.rt.File) fails { typo.Error } { typo.todo() }
+///
+/// Std cannot set `SO_RCVTIMEO` (its option value is one `i32`, not a `timeval`), so
+/// `callback_request` applies the 500 ms read timeout with `poll` before each read.
+pub fn prepare_callback(stream: typo.rt.File) needs { std.os.Libc } fails { typo.Error } {
+    try {
+        std.os.fcntl_nonblocking(stream.fd, false)?
+    } catch {
+        std.os.Errno { code } => fail typo.Error.os(code)
+    }
+}
 
-pub fn callback_request(move stream: typo.rt.Reader) -> Option<str> needs { typo.Sys } { typo.todo() }
+/// How long one read of a callback request may wait.
+priv const CALLBACK_READ_NS: u64 = 500_000_000
 
+pub fn callback_request(move stream: typo.rt.Reader) -> Option<str> needs { typo.Sys } {
+    // Never read more than this, whatever the client sends.
+    let left: u64 = 8192
+    let line = read_line(mut stream, mut left)
+    // A first line that is not UTF-8 is an error to Rust's `read_line`.
+    let text = typo.rt.lossy(line)
+    if std.bytes.of_str(text) != line { return .None }
+    while true {
+        let header = read_line(mut stream, mut left)
+        if header.is_empty() { return .None }
+        if (header.len() == 2 && header[0] == '\r' && header[1] == '\n') || (header.len() == 1 && header[0] == '\n') {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+/// The bytes through the next line feed, or what arrives before the stream ends, fails,
+/// times out or reaches the limit.
+priv fn read_line(mut stream: typo.rt.Reader, mut left: u64) -> Vec<u8> needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } {
+    let line: Vec<u8> = []
+    while left > 0 {
+        // Bytes already buffered are there to take; otherwise wait for the descriptor.
+        if stream.at >= stream.buf.len() {
+            if stream.source is .Fd(fd) {
+                if !(typo.rt.File { fd }).wait_readable(CALLBACK_READ_NS) { break }
+            }
+        }
+        let .Ok(byte) = try stream.exact(1) else { break }
+        left -= 1
+        let c = byte[0]
+        line.push(c)
+        if c == '\n' { break }
+    }
+    line
+}

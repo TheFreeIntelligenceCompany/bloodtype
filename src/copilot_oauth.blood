@@ -1,6 +1,35 @@
+/// GitHub device authorization and account-specific Copilot model discovery.
 namespace typo.copilot_oauth
 
-pub fn base_url(access: str, move enterprise: Option<str>) -> str needs { typo.Sys } { typo.todo() }
+priv const CLIENT_ID: str = "Iv1.b507a08c87ecfe98"
+priv const AGENT: str = "User-Agent: GitHubCopilotChat/0.35.0"
+priv const INDIVIDUAL: str = "https://api.individual.githubcopilot.com"
+
+priv fn domain(input: str) -> Option<str> {
+    let value = typo.text.trim(input)
+    let full = if value.contains("://") { value.clone() } else { "https://$value" }
+    match try std.url.parse(full) {
+        .Ok(url) => if url.host.is_empty() { Option.None } else { Option.Some(url.host.clone()) }
+        .Err(_) => Option.None
+    }
+}
+
+pub fn base_url(access: str, move enterprise: Option<str>) -> str needs { typo.Sys } {
+    if typo.text.split_once(access, "proxy-ep=") is .Some((_, tail)) {
+        let host = match typo.text.split_once(tail, ";") {
+            .Some((head, _)) => head.clone()
+            .None => tail.clone()
+        }
+        if !host.is_empty() {
+            return match typo.text.strip_prefix(host, "proxy.") {
+                .Some(h) => "https://api.$h"
+                .None => "https://$host"
+            }
+        }
+    }
+    if enterprise is .Some(name) && domain(name) is .Some(d) { return "https://copilot-api.$d" }
+    INDIVIDUAL.clone()
+}
 
 pub struct Reply {
     status: u16
@@ -9,7 +38,393 @@ pub struct Reply {
     retry: Option<str>
 }
 
-pub fn refresh(record: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+fn Reply.ok(this: typo.copilot_oauth.Reply) -> bool { this.status >= 200 && this.status < 300 }
 
-pub fn login(input: str) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+fn Reply.read_json(this: typo.copilot_oauth.Reply) -> typo.json.Value fails { typo.Error } {
+    if !this.ok() {
+        // A web page says nothing here, and can run to thousands of lines.
+        let parsed = match try typo.json.parse(this.body) {
+            .Ok(v) => v.clone()
+            .Err(_) => typo.json.Value.Null
+        }
+        let said: Option<str> = .None
+        for key in ["error_description", "message", "error"] {
+            if said.is_none() && parsed.at(key).as_str() is .Some(s) { said = .Some(s.clone()) }
+        }
+        let said = match said {
+            .Some(s) => s.clone()
+            .None => if typo.text.trim_start(this.body).starts_with("<") { "" } else { typo.text.trim(this.body) }
+        }
+        fail typo.Error.new("${this.status} ${this.reason}: ${brief(said)}")
+    }
+    match try typo.json.parse(this.body) {
+        .Ok(v) => v.clone()
+        .Err(_) => fail typo.Error.new("The server did not answer like GitHub. Check the company address, then run /login again.")
+    }
+}
 
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+/// The start of a server's words, on one line.
+priv fn brief(text: str) -> str {
+    let line = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count < 200 { line.push_scalar(if is_control(c) { ' ' } else { c }) }
+        count += 1
+    }
+    if count > 200 { "$line…" } else { line }
+}
+
+priv fn request(url: str, headers: Vec<str>, body: Option<str>, move timeout: typo.rt.Duration, cancel: () -> bool from { cancel }) -> typo.copilot_oauth.Reply needs { typo.Sys } fails { typo.Error } {
+    let secs = std.num.max(timeout.as_secs_f64(), 0.001)
+    let cfg = "url = ${typo.provider.config_value(url)}\ninclude\nsuppress-connect-headers\nmax-time = ${std.text.fmt_f64_fixed(secs, 3)}\nmax-filesize = 0\n"
+    for h in headers {
+        for c in h.chars() {
+            if is_control(c) { fail typo.Error.new("Invalid Copilot HTTP header") }
+        }
+        cfg.push("header = ${typo.provider.config_value(h)}\n")
+    }
+    if body is .Some(b) { cfg.push("data-binary = ${typo.provider.config_value(b)}\n") }
+    let (status, raw) = typo.mcp.oauth_refresh.post_cancellable(cfg, cancel)?
+    let (head, rest) = match typo.text.split_once(raw, "\r\n\r\n") {
+        .Some(pair) => pair.clone()
+        .None => match typo.text.split_once(raw, "\n\n") {
+            .Some(pair) => pair.clone()
+            .None => ("", raw.clone())
+        }
+    }
+    let reason = ""
+    let retry: Option<str> = .None
+    let first = true
+    for line in typo.text.lines(head) {
+        if first {
+            let parts = std.text.splitn(line, " ", 3)
+            if parts.len() == 3 { reason = parts[2].clone() }
+            first = false
+        } else if retry.is_none() && typo.text.split_once(line, ":") is .Some((k, v)) {
+            if std.text.eq_ignore_ascii_case(k, "retry-after") { retry = .Some(typo.text.trim(v)) }
+        }
+    }
+    typo.copilot_oauth.Reply { status, reason, body: rest.clone(), retry }
+}
+
+/// The pause a `Retry-After` value asks for, if it can be one.
+priv fn retry_delay(value: Option<str>, attempt: u64) -> Option<typo.rt.Duration> needs { typo.Sys } {
+    let ms: f64 = match value {
+        .None => if attempt == 0 { 500.0 } else { 1000.0 }
+        .Some(s) => {
+            let number: Option<f64> = match try std.num.parse_f64(s) {
+                .Ok(v) => if v - v == 0.0 { Option.Some(1000.0 * v) } else { Option.None }
+                .Err(_) => Option.None
+            }
+            match number {
+                .Some(v) => v
+                .None => {
+                    let .Some(at) = typo.provider.classifier_http.date_delay(s, typo.session.millis()) else { return Option.None }
+                    at
+                }
+            }
+        }
+    }
+    let secs = if ms > 0.0 { ms / 1000.0 } else { 0.0 }
+    if secs - secs == 0.0 && secs < 10000000000.0 { Option.Some(typo.rt.secs_f64(secs)) } else { Option.None }
+}
+
+priv fn copilot(url: str, token: str, policy: bool, retry: bool, cancel: () -> bool from { cancel }) -> typo.copilot_oauth.Reply needs { typo.Sys } fails { typo.Error } {
+    let headers: Vec<str> = [
+        AGENT.clone(),
+        "Authorization: Bearer $token",
+        "Editor-Version: vscode/1.107.0",
+        "Editor-Plugin-Version: copilot-chat/0.35.0",
+        "Copilot-Integration-Id: vscode-chat",
+    ]
+    let body: Option<str> = .None
+    if policy {
+        headers.push("Content-Type: application/json")
+        headers.push("openai-intent: chat-policy")
+        headers.push("x-interaction-type: chat-policy")
+        body = .Some("{\"state\":\"enabled\"}")
+    } else if url.ends_with("/models") {
+        headers.push("X-GitHub-Api-Version: 2026-06-01")
+    }
+    let budget = typo.rt.secs(5)
+    let start = typo.rt.Instant.now()
+    let n: u64 = 0
+    loop {
+        let timeout = if retry { budget.minus(start.elapsed()) } else { budget }
+        if timeout.ns == 0 { fail typo.Error.new("Copilot request timed out") }
+        let reply = request(url, headers, body, timeout, cancel)?
+        if !retry || n == 2 || reply.status != 429 { return reply }
+        let .Some(delay) = retry_delay(reply.retry, n) else { return reply }
+        if delay.ns >= budget.minus(start.elapsed()).ns { return reply }
+        typo.oauth_http.wait(delay, cancel)?
+        n += 1
+    }
+}
+
+priv fn exchange(github: str, enterprise: Option<str>, cancel: () -> bool from { cancel }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let site: str = match enterprise { .Some(name) => name.clone(), .None => "github.com" }
+    let url = "https://api.$site/copilot_internal/v2/token"
+    let reply = copilot(url, github, false, false, cancel)?.read_json()?
+    let .Some(access) = reply.at("token").as_str() else { fail typo.Error.new("Invalid Copilot token response fields") }
+    let .Some(expiry) = reply.at("expires_at").as_f64() else { fail typo.Error.new("Invalid Copilot token response fields") }
+    let stored = typo.json.object()
+    stored.put("type", "oauth")
+    stored.put("access", access.clone())
+    stored.put("refresh", github.clone())
+    stored.put("expires", expiry * 1000.0 - 300000.0)
+    if enterprise is .Some(name) { stored.put("enterpriseUrl", name.clone()) }
+    stored
+}
+
+priv fn picker(m: typo.json.Value) -> bool {
+    m.at("model_picker_enabled").as_bool() == Option.Some(true) && !m.at("policy").at("state").is("disabled")
+}
+
+priv fn model_ids(data: typo.json.Value, fallback: bool) -> (Vec<str>, Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    if !data.at("data").is_array() { fail typo.Error.new("Invalid Copilot models response") }
+    let models: Vec<typo.json.Value> = []
+    for m in data.at("data").members() {
+        if m.at("id").as_str().is_some() && m.at("capabilities").at("supports").at("tool_calls").as_bool() != Option.Some(false) {
+            models.push(m.to_owned())
+        }
+    }
+    let any_picked = false
+    for m in models { if picker(m) { any_picked = true } }
+    let fallback = fallback && !any_picked
+    let ids: Vec<str> = []
+    let policy: Vec<str> = []
+    for m in models {
+        let id: str = (m.at("id").as_str() ?? "").clone()
+        let state = m.at("policy").at("state").value()
+        if picker(m) || (fallback && state.is("enabled")) { ids.push(id.clone()) }
+        if state.is("unconfigured")
+            && (fallback || m.at("model_picker_enabled").as_bool() == Option.Some(true))
+        {
+            if typo.catalog.provider("github-copilot") is .Some(known) && known.contains(id) { policy.push(id.clone()) }
+        }
+    }
+    (ids, policy)
+}
+
+/// `Url::path_segments_mut().extend(["models", id, "policy"])`.
+priv fn policy_url(base: str, id: str) -> str fails { typo.Error } {
+    let url = match try std.url.parse(base) {
+        .Ok(u) => u.href()
+        .Err(_) => fail typo.Error.new("Invalid Copilot base URL")
+    }
+    let out: str = match typo.text.strip_suffix(url, "/") {
+        .Some(head) => head.clone()
+        .None => url.clone()
+    }
+    out.push("/models")
+    if id != "." && id != ".." {
+        out.push("/")
+        for byte in std.bytes.of_str(id) {
+            let c = byte.to_u32()
+            if c <= 32 || c >= 127 || c == '"' || c == '#' || c == '<' || c == '>' || c == '?' || c == '^' || c == '`' || c == '{' || c == '}' || c == '/' || c == '%' || c == '\\' {
+                let hex = "0123456789ABCDEF"
+                out.push("%")
+                let high = (c / 16).to_u64()
+                let low = (c % 16).to_u64()
+                out.push(hex[high..high + 1])
+                out.push(hex[low..low + 1])
+            } else {
+                out.push_scalar(c)
+            }
+        }
+    }
+    out.push("/policy")
+    out
+}
+
+priv fn asked(answer: Result<bool, typo.Error>) -> bool {
+    match answer {
+        .Ok(cancelled) => cancelled
+        .Err(_) => true
+    }
+}
+
+/// `screen(true)` says that models are being enabled; `screen(false)` asks
+/// whether the user cancelled.
+priv fn discover(record: typo.json.Value, enable: bool, screen: (bool) -> Result<bool, typo.Error> from { screen }) -> Vec<str> needs { typo.Sys } fails { typo.Error } {
+    let enterprise: Option<str> = match record.at("enterpriseUrl").as_str() { .Some(s) => Option.Some(s.clone()), .None => Option.None }
+    let base = base_url(record.at("access").as_str() ?? "", move enterprise)
+    let .Some(key) = record.at("access").as_str() else { fail typo.Error.new("Missing Copilot access token") }
+    let key: str = key.clone()
+    let models = copilot("$base/models", key, false, enable, { => asked(screen(false)) })?.read_json()?
+    let (ids, policy) = model_ids(models, base == INDIVIDUAL)?
+    let ids: Vec<str> = ids.clone()
+    if enable && !policy.is_empty() {
+        match screen(true) {
+            .Ok(_) => {}
+            .Err(e) => fail e.clone()
+        }
+        for id in policy {
+            let url = policy_url(base, id)?
+            match try copilot(url, key, true, true, { => asked(screen(false)) }) {
+                .Ok(r) => {
+                    if r.ok() { ids.push(id.clone()) }
+                    else if r.status == 429 { break }
+                }
+                .Err(e) => {
+                    if asked(screen(false)) || e.message == "Login cancelled" { fail e.clone() }
+                }
+            }
+        }
+    }
+    if enable {
+        let seen: Set<str> = Set.new()
+        let unique: Vec<str> = []
+        for id in ids { if seen.insert(id.clone()) { unique.push(id.clone()) } }
+        return unique
+    }
+    ids
+}
+
+pub fn refresh(record: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(github) = record.at("refresh").as_str() else { fail typo.Error.new("Missing GitHub refresh token") }
+    let enterprise: Option<str> = match record.at("enterpriseUrl").as_str() { .Some(s) => domain(s), .None => Option.None }
+    let next = exchange(github, enterprise, { => cancel.aborted() })?
+    let ids = discover(next, false, { notify => Result.Ok(!notify && cancel.aborted()) })?
+    next.put("availableModelIds", typo.json.array(ids.clone()))
+    next
+}
+
+/// Whether a key the user pressed, or a lost terminal, ends the sign-in.
+priv fn interrupted(mut term: typo.terminal.Terminal) -> bool needs { typo.Sys } {
+    match try term.poll_key() {
+        .Ok(key) => match key {
+            .Some(.Interrupt) => true
+            .Some(.Cancel) => true
+            .Some(.Eof) => true
+            _ => false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn form(site: str, path: str, move fields: Vec<(str, str)>, mut term: typo.terminal.Terminal) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let data = "client_id="
+    std.url.encode_form(mut data, CLIENT_ID)
+    for (key, value) in fields {
+        data.push("&")
+        std.url.encode_form(mut data, key)
+        data.push("=")
+        std.url.encode_form(mut data, value)
+    }
+    let headers: Vec<str> = [AGENT.clone(), "Content-Type: application/x-www-form-urlencoded"]
+    request("https://$site/login/$path", headers, .Some(data), typo.rt.secs(30), { => interrupted(mut term) })?.read_json()?
+}
+
+priv fn field(device: typo.json.Value, key: str) -> str fails { typo.Error } {
+    match device.at(key).as_str() {
+        .Some(s) => s.clone()
+        .None => fail typo.Error.new("Invalid device code response fields")
+    }
+}
+
+priv fn number(device: typo.json.Value, key: str) -> f64 fails { typo.Error } {
+    match device.at(key).as_f64() {
+        .Some(n) => n
+        .None => fail typo.Error.new("Invalid device code response fields")
+    }
+}
+
+/// A whole-number-safe `Duration` from seconds; too large ones saturate.
+priv fn seconds(n: f64) -> typo.rt.Duration {
+    let n = if n > 0.0 { n } else { 0.0 }
+    if n < 10000000000.0 { typo.rt.secs_f64(n) } else { typo.rt.Duration { ns: 18446744073709551615 } }
+}
+
+priv fn at_least_a_second(n: f64) -> typo.rt.Duration {
+    let d = seconds(n)
+    if d.ns < 1000000000 { typo.rt.secs(1) } else { d }
+}
+
+priv fn sign_in(site: str, enterprise: Option<str>, mut term: typo.terminal.Terminal) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let device = form(site, "device/code", [("scope", "read:user")], mut term)?
+    let code = field(device, "device_code")?
+    let user = ""
+    for c in field(device, "user_code")?.chars() { if !is_control(c) { user.push_scalar(c) } }
+    let verification_uri = field(device, "verification_uri")?
+    let .Ok(verification) = try std.url.parse(verification_uri) else { fail typo.Error.new("Untrusted verification_uri in device code response") }
+    if verification.scheme != "https" && verification.scheme != "http" {
+        fail typo.Error.new("Untrusted verification_uri in device code response")
+    }
+    let lifetime = seconds(number(device, "expires_in")?)
+    let interval = if device.has_key("interval") {
+        at_least_a_second(number(device, "interval")?)
+    } else {
+        typo.rt.secs(5)
+    }
+    let prompt = typo.interactive.sign_in.Prompt.device(mut term, "GitHub Copilot", verification, user)?
+    let start = typo.rt.Instant.now()
+    let slowed = false
+    let github = ""
+    loop {
+        let left = lifetime.minus(start.elapsed())
+        let pause = if interval.ns < left.ns { interval } else { left }
+        typo.oauth_http.wait(pause, { => prompt.cancelled(mut term) })?
+        if start.elapsed().ns >= lifetime.ns { fail typo.oauth_http.device_timeout("GitHub Copilot", slowed) }
+        let body = form(site, "oauth/access_token", [
+            ("device_code", code.clone()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ], mut term)?
+        if body.at("access_token").as_str() is .Some(token) {
+            github = token.clone()
+            break
+        }
+        let .Some(error) = body.at("error").as_str() else { fail typo.Error.new("Invalid device token response") }
+        if error == "authorization_pending" {
+        } else if error == "expired_token" {
+            fail typo.oauth_http.device_timeout("GitHub Copilot", slowed)
+        } else if error == "slow_down" {
+            slowed = true
+            let asked = body.at("interval").as_f64() ?? 0.0
+            interval = if asked > 0.0 {
+                at_least_a_second(asked)
+            } else {
+                typo.rt.Duration { ns: std.num.min(interval.ns, 18446744068709551615) + 5000000000 }
+            }
+        } else {
+            let detail = match body.at("error_description").as_str() {
+                .Some(d) => ": ${brief(d)}"
+                .None => ""
+            }
+            fail typo.Error.new("Device flow failed: ${brief(error)}$detail")
+        }
+    }
+    let next = exchange(github, enterprise, { => prompt.cancelled(mut term) })?
+    let ids = discover(next, true, { notify =>
+        if notify {
+            match try prompt.finish(mut term, "Enabling models...") {
+                .Ok(_) => Result.Ok(false)
+                .Err(e) => Result.Err(e.clone())
+            }
+        } else {
+            Result.Ok(prompt.cancelled(mut term))
+        }
+    })?
+    next.put("availableModelIds", typo.json.array(ids.clone()))
+    next
+}
+
+pub fn login(input: str) -> Option<typo.json.Value> needs { typo.Sys } fails { typo.Error } {
+    let enterprise = domain(input)
+    if !typo.text.trim(input).is_empty() && enterprise.is_none() {
+        fail typo.Error.new("Invalid GitHub Enterprise URL/domain")
+    }
+    let site: str = match enterprise { .Some(name) => name.clone(), .None => "github.com" }
+    let term = typo.terminal.Terminal.open(.DialogInput)?
+    let result = try sign_in(site, enterprise, mut term)
+    term.dispose()
+    match result {
+        .Ok(value) => Option.Some(value.clone())
+        .Err(e) => {
+            if e.message == "Login cancelled" { return Option.None }
+            fail e.clone()
+        }
+    }
+}

@@ -1,14 +1,38 @@
 namespace typo.freepi.import
 
+/// Explicit, read-only import of selected local coding-agent histories.
+const MAX_FILES: u64 = 100_000
+// The most an OpenCode export may hold. History files are read line by line and have no limit.
+const MAX_FILE: u64 = 8 * 1024 * 1024
+const MAX_LINE: u64 = 1_000_000
+const MAX_EVENTS: u64 = 5_000
+const MAX_TEXT: u64 = 4_000
+
 @derive(Copy, Eq, Show) pub enum Source {
     Claude
     Codex
     OpenCode
 }
 
-pub fn Source.parse(s: str) -> Option<typo.freepi.import.Source> { typo.todo() }
+pub fn Source.parse(s: str) -> Option<typo.freepi.import.Source> {
+    if std.text.eq_ignore_ascii_case(s, "claude") {
+        .Some(Source.Claude)
+    } else if std.text.eq_ignore_ascii_case(s, "codex") {
+        .Some(Source.Codex)
+    } else if std.text.eq_ignore_ascii_case(s, "opencode") {
+        .Some(Source.OpenCode)
+    } else {
+        .None
+    }
+}
 
-pub fn Source.label(move this: typo.freepi.import.Source) -> str { typo.todo() }
+pub fn Source.label(move this: typo.freepi.import.Source) -> str {
+    match this {
+        .Claude => "Claude Code"
+        .Codex => "Codex"
+        .OpenCode => "OpenCode"
+    }
+}
 
 @derive(Show) pub struct SessionRef {
     source: typo.freepi.import.Source
@@ -31,12 +55,456 @@ pub struct Events {
     left_out: u64
 }
 
-pub fn redact(text: str) -> str needs { typo.Sys } { typo.todo() }
+priv fn err(message: str) -> typo.Error { typo.Error.of("InvalidInput", message.clone()) }
+
+pub fn redact(text: str) -> str needs { typo.Sys } {
+    let patterns: Vec<str> = [
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\sA-Za-z0-9+/=\\]{20,20000}",
+        r"\b(?:sk-ant-|sk-or-v1-|sk-)[A-Za-z0-9_-]{20,255}",
+        r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}",
+        r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+        r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,512}",
+        r#"(?i)(?:api[_-]?key|secret|token|password)\s*[:=]\s*(?:"[^"]+"|'[^']+'|[^\s,;]{8,})"#,
+    ]
+    let out: str = text.clone()
+    for pattern in patterns {
+        out = typo.rx.replace_all(typo.rx.cached(pattern), out, "[REDACTED]")
+    }
+    out
+}
+
+priv fn canonical(path: str) -> Option<str> needs { std.os.Libc } {
+    if path.is_empty() { return .None }
+    (try typo.rt.canonicalize(path)).ok()
+}
+
+/// A regular file; a link is not one.
+priv fn safe_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(m) => m.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+priv fn home_dir(home: str, name: str) -> str { std.path.join(home, name) }
+
+priv fn session_cwd(v: typo.json.Value) -> Option<str> {
+    if v.at("cwd").as_str() is .Some(s) { return .Some(s.clone()) }
+    if v.at("payload").at("cwd").as_str() is .Some(s) { return .Some(s.clone()) }
+    if v.at("directory").as_str() is .Some(s) { return .Some(s.clone()) }
+    v.at("path").at("cwd").as_str()
+}
+
+/// The lines of a history: a file read in pieces, or bytes already in memory.
+struct History {
+    file: typo.rt.File
+    buf: Vec<u8> = []
+    at: u64 = 0
+    /// Bytes still to be read from the file.
+    left: u64 = 0
+    ended: bool = false
+}
+
+fn History.memory(move bytes: Vec<u8>) -> History { History { file: typo.rt.File { fd: -1 }, buf: move bytes, ended: true } }
+
+/// Whether unread bytes are at hand.
+priv fn History.fill(mut this: History) -> bool needs { std.os.Libc } fails { typo.Error } {
+    if this.at < this.buf.len() { return true }
+    if this.ended { return false }
+    let want = std.num.min(this.left, 65536)
+    let part: Vec<u8> = []
+    if want > 0 { part = this.file.read(want)? }
+    if part.is_empty() {
+        this.ended = true
+        return false
+    }
+    this.left -= part.len()
+    this.buf = part
+    this.at = 0
+    true
+}
+
+/// `read_until(b'\n')` over at most `max` bytes, keeping them in `line` when `keep`.
+priv fn History.read_line(mut this: History, mut line: Vec<u8>, max: u64, keep: bool) -> u64 needs { std.os.Libc } fails { typo.Error } {
+    let taken: u64 = 0
+    while taken < max && this.fill()? {
+        let stop = std.num.min(this.buf.len(), std.u64.saturating_add(this.at, max - taken))
+        let end = this.at
+        let found = false
+        while end < stop && !found {
+            found = this.buf[end] == '\n'
+            end += 1
+        }
+        if keep {
+            let piece = this.buf[this.at..end].to_vec()
+            line.append_move(move piece)
+        }
+        taken += end - this.at
+        this.at = end
+        if found { break }
+    }
+    taken
+}
+
+priv fn safe_open(path: str, limit: u64) -> History needs { typo.Sys } fails { typo.Error } {
+    History { file: typo.rt.File.open(path)?, left: limit }
+}
+
+priv fn metadata(source: typo.freepi.import.Source, path: str) -> (str, str) needs { typo.Sys } fails { typo.Error } {
+    if !safe_file(path) { fail err("History file is unsafe.") }
+    // Claude Code transcripts can open with records that have no cwd, or with a
+    // pasted image far longer than the records that follow.
+    let lines = safe_open(path, MAX_FILE)?
+    defer lines.file.close()
+    let line: Vec<u8> = []
+    let id = ""
+    let cwd = ""
+    let first = true
+    while (id.is_empty() || cwd.is_empty()) && ((try next_line(mut lines, mut line)).ok() ?? false) {
+        let v = parse_line(line)
+        let was_first = first
+        first = false
+        if was_first && source == Source.Codex && !v.at("type").is("session_meta") {
+            fail err("Not a Codex session metadata record.")
+        }
+        if id.is_empty() {
+            id = match v.at("sessionId").as_str() {
+                .Some(s) => s.clone()
+                .None => match v.at("id").as_str() {
+                    .Some(s) => s.clone()
+                    .None => v.at("payload").at("id").as_str() ?? ""
+                }
+            }
+        }
+        if cwd.is_empty() { cwd = session_cwd(v) ?? "" }
+    }
+    (id, cwd)
+}
+
+/// The line as JSON, or null when it is not UTF-8 or not JSON.
+priv fn parse_line(line: Vec<u8>) -> typo.json.Value {
+    let .Ok(text) = try typo.rt.utf8(line.clone()) else { return typo.json.Value.Null }
+    typo.json.parse(text) ?? typo.json.Value.Null
+}
+
+priv fn find_opencode() -> Option<str> needs { typo.Sys } {
+    let path = typo.rt.var("PATH") ?? ""
+    for dir in path.split(":") {
+        let candidate = if dir.is_empty() { "opencode" } else { std.path.join(dir, "opencode") }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))) is .Ok(m) && m.kind == std.sys.FileKind.File {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+priv fn run_opencode(move args: Vec<str>, limit: u64) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let .Some(bin) = find_opencode() else { fail err("OpenCode CLI is not installed.") }
+    let c = typo.media_file.command(bin.clone())
+    c.args.append_move(move args)
+    c.stdin = .Null
+    c.stdout = .Piped
+    c.stderr = .Null
+    let child = c.spawn()?
+    let .Some(out) = child.stdout else { fail err("OpenCode output unavailable.") }
+    child.stdout = .None
+    defer out.close()
+    let bytes: Vec<u8> = []
+    let reading = true
+    let start = typo.rt.Instant.now()
+    while true {
+        if start.elapsed() > typo.rt.secs(30) {
+            child.kill()
+            let _ = try child.wait()
+            fail err("OpenCode export timed out.")
+        }
+        // Past the limit nothing more is read, so the program cannot fill memory.
+        while reading && bytes.len() <= limit && out.wait_readable(0) {
+            match try out.read(65536) {
+                .Ok(part) => {
+                    reading = !part.is_empty()
+                    bytes.append_move(move part)
+                }
+                .Err(_) => reading = false
+            }
+        }
+        if child.try_wait()? is .Some(status) {
+            while reading && bytes.len() <= limit {
+                match try out.read(65536) {
+                    .Ok(part) => {
+                        reading = !part.is_empty()
+                        bytes.append_move(move part)
+                    }
+                    .Err(_) => reading = false
+                }
+            }
+            if !status.success() || bytes.len() > limit {
+                fail err("OpenCode could not export the selected local session.")
+            }
+            return bytes
+        }
+        if reading && bytes.len() <= limit {
+            let _ = out.wait_readable(20_000_000)
+        } else {
+            typo.rt.sleep(typo.rt.millis(20))
+        }
+    }
+    bytes
+}
+
+/// When an OpenCode session was last used: milliseconds since 1970 in its listing.
+priv fn opencode_time(v: typo.json.Value) -> typo.rt.SystemTime {
+    let ms = match v.at("updated").as_u64() {
+        .Some(n) => n
+        .None => v.at("time").at("updated").as_u64() ?? 0
+    }
+    typo.rt.SystemTime { ns: std.num.min(ms, 9_223_372_036_854).to_i64() * 1_000_000 }
+}
+
+priv fn first_message(source: typo.freepi.import.Source, path: str) -> str needs { typo.Sys } {
+    // ponytail: only the start of the file, so a huge history does not slow the list.
+    // The rest is read only when the start holds no message, as after a pasted image.
+    match asked(source, path, 256 * 1024) {
+        .Some(text) => text
+        .None => asked(source, path, MAX_FILE) ?? ""
+    }
+}
+
+priv fn asked(source: typo.freepi.import.Source, path: str, limit: u64) -> Option<str> needs { typo.Sys } {
+    let .Ok(history) = try safe_open(path, limit) else { return .None }
+    let file = history.file
+    defer file.close()
+    let .Ok(events) = try json_events(source, mut history) else { return .None }
+    // Text in angle brackets is what the other tool added, not the user.
+    for i in 0..events.kept.len() {
+        if events.kept.get(i) is .Some(e) && e.role == "user" && !typo.text.trim_start(e.text).starts_with("<") {
+            return .Some(e.text.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// The folder Claude Code keeps a project's histories in: the path with every other character as `-`.
+priv fn claude_folder(path: str) -> str {
+    let out: str = ""
+    for c in path.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { out.push_char(c) } else { out.push("-") }
+    }
+    out
+}
+
+priv struct Found {
+    path: str
+    modified: typo.rt.SystemTime
+}
 
 /// Enumerate sessions only from the explicitly selected source and current project.
-pub fn list(move source: typo.freepi.import.Source, cwd: str, home: str) -> Vec<typo.freepi.import.SessionRef> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn list(move source: typo.freepi.import.Source, cwd: str, home: str) -> Vec<typo.freepi.import.SessionRef> needs { typo.Sys } fails { typo.Error } {
+    let .Some(wanted) = canonical(cwd) else { fail err("Project folder is unavailable.") }
+    let refs: Vec<SessionRef> = []
+    if source == Source.OpenCode {
+        let data = run_opencode(["session", "list", "--format", "json", "--max-count", "100"], MAX_FILE)?
+        let parsed = typo.json.parse(typo.rt.utf8(data)?)?
+        let items = if parsed.is_array() { parsed.members() } else { parsed.at("items").members() }
+        for v in items {
+            let id = v.at("id").as_str() ?? ""
+            let dir = session_cwd(v) ?? ""
+            if id.is_empty() || !is_id(id) || canonical(dir) != .Some(wanted.clone()) { continue }
+            refs.push(SessionRef {
+                source,
+                path: "opencode:$id",
+                id: id.clone(),
+                cwd: wanted.clone(),
+                modified: opencode_time(v),
+                first: redact(v.at("title").as_str() ?? ""),
+            })
+        }
+        return refs
+    }
+    let root: str = match source {
+        .Claude => std.path.join(home_dir(home, ".claude/projects"), claude_folder(wanted))
+        .Codex => home_dir(home, ".codex/sessions")
+        .OpenCode => typo.unreachable()
+    }
+    let .Some(root) = canonical(root) else { fail err("No ${source.label()} histories found for this project.") }
+    let stack: Vec<(str, u64)> = [(root.clone(), 0u64)]
+    let files: Vec<Found> = []
+    let scanned: u64 = 0
+    while !stack.is_empty() {
+        let .Ok((dir, depth)) = try stack.pop() else { break }
+        if depth > 4 || scanned >= MAX_FILES { continue }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        for ent in entries {
+            scanned += 1
+            if scanned > MAX_FILES { break }
+            let p = std.path.join(dir, ent.name)
+            let .Ok(meta) = try std.sys.Fs.stat(p) else { continue }
+            if meta.kind == std.sys.FileKind.Symlink { continue }
+            if meta.kind == std.sys.FileKind.Dir {
+                stack.push((p.clone(), depth + 1))
+            } else if ent.name.len() > 6 && ent.name.ends_with(".jsonl") && safe_file(p) {
+                files.push(Found { path: p.clone(), modified: typo.rt.SystemTime { ns: meta.modified.ns } })
+            }
+        }
+    }
+    files.sort_by { a, b => b.modified.cmp(a.modified) }
+    for file in files {
+        if refs.len() == 100 { break }
+        let .Ok((id, recorded)) = try metadata(source, file.path) else { continue }
+        if id.is_empty() || canonical(recorded) != .Some(wanted.clone()) { continue }
+        let first = first_message(source, file.path)
+        refs.push(SessionRef { source, path: file.path.clone(), id: id.clone(), cwd: wanted.clone(), modified: file.modified, first })
+    }
+    refs
+}
+
+priv fn content_text(v: typo.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    let parts: Vec<str> = []
+    for b in v.members() {
+        if b.at("text").as_str() is .Some(s) { parts.push(s.clone()) }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn add_event(mut events: Events, role: str, text: str) needs { typo.Sys } {
+    if !typo.text.trim(text).is_empty() {
+        if events.kept.len() == MAX_EVENTS {
+            let _ = events.kept.pop_front()
+            events.left_out += 1
+        }
+        events.kept.push_back(Event { role: role.clone(), text: typo.text.take_chars(redact(text), MAX_TEXT) })
+    }
+}
+
+/// The next line of a history into `line`; `false` at the end.
+/// A line longer than `MAX_LINE` is skipped without being held.
+priv fn next_line(mut history: History, mut line: Vec<u8>) -> bool needs { std.os.Libc } fails { typo.Error } {
+    while true {
+        line.clear()
+        if history.read_line(mut line, MAX_LINE + 1, true)? == 0 { return false }
+        if line.len() <= MAX_LINE || line[line.len() - 1] == '\n' { return true }
+        let _ = history.read_line(mut line, std.u64.MAX, false)?
+    }
+    false
+}
+
+priv fn new_events() -> Events { Events { kept: std.VecDeque.new(), left_out: 0 } }
+
+priv fn json_events(source: typo.freepi.import.Source, mut history: History) -> Events needs { typo.Sys } fails { typo.Error } {
+    let out = new_events()
+    let line: Vec<u8> = []
+    while next_line(mut history, mut line)? {
+        let v = parse_line(line)
+        match source {
+            .Claude => {
+                if v.at("isSidechain").as_bool() == .Some(true) || v.at("isMeta").as_bool() == .Some(true) { continue }
+                let user = v.at("type").is("user")
+                if !user && !v.at("type").is("assistant") { continue }
+                let role: str = if user { "user" } else { "assistant" }
+                if v.at("message").at("content").as_str() is .Some(s) {
+                    add_event(mut out, role, s)
+                } else {
+                    for b in v.at("message").at("content").members() {
+                        if b.at("type").is("text") && b.at("text").as_str() is .Some(s) { add_event(mut out, role, s) }
+                    }
+                }
+            }
+            .Codex => {
+                if !v.at("type").is("response_item") || !v.at("payload").at("type").is("message") { continue }
+                let user = v.at("payload").at("role").is("user")
+                if !user && !v.at("payload").at("role").is("assistant") { continue }
+                let role: str = if user { "user" } else { "assistant" }
+                let text = content_text(v.at("payload").at("content").value())
+                if user && typo.text.trim_start(text).starts_with("# AGENTS.md instructions") { continue }
+                add_event(mut out, role, text)
+            }
+            .OpenCode => {}
+        }
+    }
+    out
+}
+
+priv fn opencode_events(raw: str) -> Events needs { typo.Sys } {
+    let out = new_events()
+    let .Ok(v) = try typo.json.parse(raw) else { return out }
+    let msgs = if v.at("messages").is_array() { v.at("messages").members() } else { v.at("data").at("messages").members() }
+    for m in msgs {
+        let r: Option<str> = match m.at("info").at("role").as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => m.at("role").as_str()
+        }
+        let role: str = match r {
+            .Some(s) => if s == "user" { "user" } else if s == "assistant" { "assistant" } else { continue }
+            .None => continue
+        }
+        let text: str = ""
+        if m.at("parts").is_array() {
+            let parts: Vec<str> = []
+            for p in m.at("parts").members() {
+                if (p.at("type").is("text") || p.at("type").is("text-delta")) && p.at("text").as_str() is .Some(s) {
+                    parts.push(s.clone())
+                }
+            }
+            text = std.text.join(parts, "\n")
+        } else {
+            text = content_text(m.at("content").value())
+        }
+        add_event(mut out, role, text)
+    }
+    out
+}
 
 /// Import one exact picker selection into a brand new native Typo session. Also returns how many
 /// of its oldest messages were left out.
-pub fn import(reference: typo.freepi.import.SessionRef, cwd: str, directory: str) -> (typo.session.Session, u64) needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
+pub fn import(reference: typo.freepi.import.SessionRef, cwd: str, directory: str) -> (typo.session.Session, u64) needs { typo.Sys } fails { typo.Error } {
+    let .Some(root) = canonical(cwd) else { fail err("Project folder is unavailable.") }
+    if root != reference.cwd { fail err("Selected history belongs to a different project.") }
+    let events = if reference.source == Source.OpenCode {
+        if !is_id(reference.id) { fail err("Invalid OpenCode session id.") }
+        let raw = run_opencode(["export", reference.id.clone(), "--sanitize"], MAX_FILE)?
+        let exported = typo.json.parse(typo.rt.utf8(raw.clone())?)?
+        let recorded: Option<str> = match session_cwd(exported.at("info").value()) {
+            .Some(s) => .Some(s.clone())
+            .None => session_cwd(exported)
+        }
+        let matches = match recorded {
+            .Some(p) => canonical(p) == .Some(root.clone())
+            .None => false
+        }
+        if !matches { fail err("OpenCode export does not belong to the selected project.") }
+        opencode_events(typo.rt.utf8(raw)?)
+    } else {
+        let (id, recorded) = metadata(reference.source, reference.path)?
+        if id != reference.id || canonical(recorded) != .Some(root.clone()) {
+            fail err("Selected history changed or belongs to a different project.")
+        }
+        let history = safe_open(reference.path, std.u64.MAX)?
+        let file = history.file
+        defer file.close()
+        json_events(reference.source, mut history)?
+    }
+    if events.kept.is_empty() { fail err("Selected history contains no readable user or assistant messages.") }
+    let session = typo.session.Session.fresh(.None, root, .Some(directory.clone()), .None)?
+    let info = typo.json.object()
+    info.put("type", "session_info")
+    info.put("name", "Imported ${reference.source.label()} session ${reference.id}")
+    session.append_entry(move info)?
+    for i in 0..events.kept.len() {
+        if events.kept.get(i) is .Some(e) {
+            let msg = typo.json.object()
+            msg.put("role", e.role.clone())
+            msg.put("content", e.text.clone())
+            session.record(msg)?
+        }
+    }
+    (session, events.left_out)
+}

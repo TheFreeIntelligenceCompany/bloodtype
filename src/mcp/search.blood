@@ -2,16 +2,240 @@ namespace typo.mcp.search
 
 pub const NAME: str = "tool_search"
 
-pub fn definition() -> typo.json.Value { typo.todo() }
+pub fn definition() -> typo.json.Value {
+    let description = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`."
+    let query = typo.json.object()
+    query.put("type", "string")
+    query.put("description", "Search query for deferred tools.")
+    let limit = typo.json.object()
+    limit.put("type", "number")
+    limit.put("description", "Maximum number of tools to return. Defaults to 8.")
+    let properties = typo.json.object()
+    properties.put("query", move query)
+    properties.put("limit", move limit)
+    let parameters = typo.json.object()
+    parameters.put("type", "object")
+    parameters.put("properties", move properties)
+    let required: Vec<str> = ["query"]
+    parameters.put("required", move required)
+    let function = typo.json.object()
+    function.put("name", NAME.clone())
+    function.put("description", move description)
+    function.put("parameters", move parameters)
+    let tool = typo.json.object()
+    tool.put("type", "function")
+    tool.put("function", move function)
+    tool
+}
+
+priv fn upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The two substitutions of the original, both to `"$1 $2"`: `([a-z0-9])([A-Z])`, then
+/// `([A-Z]+)([A-Z][a-z])`. Both only ever put a space between two ASCII letters or digits.
+priv fn split_camel(input: str) -> str {
+    let first = ""
+    let from: u64 = 0
+    for i in 1..input.len() {
+        if upper(input.byte(i)) && (lower(input.byte(i - 1)) || digit(input.byte(i - 1))) {
+            first.push(input[from..i])
+            first.push(" ")
+            from = i
+        }
+    }
+    first.push(input[from..input.len()])
+    let second = ""
+    from = 0
+    for i in 1..first.len() {
+        if i + 1 < first.len() && upper(first.byte(i - 1)) && upper(first.byte(i)) && lower(first.byte(i + 1)) {
+            second.push(first[from..i])
+            second.push(" ")
+            from = i
+        }
+    }
+    second.push(first[from..first.len()])
+    second
+}
+
+priv fn stop_word(s: str) -> bool {
+    match s {
+        "" | "a" | "an" | "and" | "are" | "as" | "at" | "be" | "by" | "for" | "from" | "in" | "is" | "it" | "of" | "on" | "or" | "that" | "the" | "this" | "to" | "with" => true
+        _ => false
+    }
+}
+
+priv fn singular(s: str) -> str {
+    let n = s.len()
+    if n > 4 && s.ends_with("ies") { return "${s[0..n - 3]}y" }
+    if n > 4 && (s.ends_with("ches") || s.ends_with("shes") || s.ends_with("sses") || s.ends_with("xes") || s.ends_with("zes")) {
+        return s[0..n - 2].clone()
+    }
+    if n > 3 && s.ends_with("s") && !s.ends_with("ss") { return s[0..n - 1].clone() }
+    s.clone()
+}
+
+priv fn terms(input: str) -> Vec<str> {
+    let spaced = std.text.ascii_lower_str(split_camel(input))
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=spaced.len() {
+        // Every byte outside ASCII separates too, so a run is always whole characters.
+        if i < spaced.len() && (lower(spaced.byte(i)) || digit(spaced.byte(i))) { continue }
+        let word = spaced[from..i].clone()
+        from = i + 1
+        if !stop_word(word) { out.push(singular(word)) }
+    }
+    out
+}
+
+priv fn schema_text(value: typo.json.Value, mut parts: Vec<str>) {
+    if !value.is_object() { return }
+    if value.at("description").as_str() is .Some(desc) { parts.push(desc.clone()) }
+    for (key, property) in value.at("properties").entries() {
+        parts.push(key.clone())
+        schema_text(property, mut parts)
+    }
+    // A missing member reads as `Null`, which adds nothing.
+    schema_text(value.at("items").value(), mut parts)
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for variant in value.at(key).members() { schema_text(variant, mut parts) }
+    }
+}
 
 pub struct Document {
     counts: Map<str, u64>
     length: u64
 }
 
-pub fn Document.new(function: typo.json.Value, r#namespace: str, description: str, instructions: str) -> typo.mcp.search.Document needs { typo.Sys } { typo.todo() }
+pub fn Document.new(function: typo.json.Value, r#namespace: str, description: str, instructions: str) -> typo.mcp.search.Document {
+    let name = function.at("name").as_str() ?? ""
+    let parts: Vec<str> = [
+        name.clone(),
+        name.clone(),
+        function.at("description").as_str() ?? "",
+        r#namespace.clone(),
+        description.clone(),
+        instructions.clone(),
+    ]
+    schema_text(function.at("parameters").value(), mut parts)
+    let words = terms(std.text.join(parts, " "))
+    let length = words.len()
+    let counts: Map<str, u64> = Map.new()
+    for w in words {
+        let seen = counts.lookup(w) ?? 0
+        counts.insert(w.clone(), seen + 1)
+    }
+    Document { counts, length }
+}
 
-pub fn rank(query: str, docs: Vec<typo.mcp.search.Document>, limit: u64) -> Vec<u64> needs { typo.Sys } { typo.todo() }
+// Okapi BM25, with Pi's k1=1.2, b=0.75 and registration-order tie break.
+pub fn rank(query: str, docs: Vec<typo.mcp.search.Document>, limit: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    if docs.is_empty() { return order }
+    let words = terms(query)
+    words.sort()
+    let n = docs.len().to_f64()
+    let total: u64 = 0
+    for d in docs { total += d.length }
+    let average = std.num.max(total.to_f64() / n, 2.2250738585072014e-308)
+    let scores = Vec.filled<f64>(docs.len(), 0.0)
+    for w in 0..words.len() {
+        // Sorted, so repeats of a word are neighbours.
+        if w > 0 && words[w] == words[w - 1] { continue }
+        let holding: u64 = 0
+        for d in docs { if d.counts.contains(words[w]) { holding += 1 } }
+        let df = holding.to_f64()
+        let idf = std.f64.ln(1.0 + (n - df + 0.5) / (df + 0.5))
+        for i in 0..docs.len() {
+            if docs[i].counts.lookup(words[w]) is .Some(count) {
+                let norm = 1.2 * (0.25 + 0.75 * docs[i].length.to_f64() / average)
+                scores[i] = scores[i] + idf * (count.to_f64() * 2.2) / (count.to_f64() + norm)
+            }
+        }
+    }
+    for i in 0..docs.len() { if scores[i] > 0.0 { order.push(i) } }
+    // The sort keeps equal scores in registration order.
+    order.sort_by { a, b =>
+        if scores[b] < scores[a] { std.Ordering.Less } else if scores[b] > scores[a] { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    order.truncate(limit)
+    order
+}
 
-pub fn servers_section(mut servers: Vec<(str, str, str)>) -> str needs { typo.Sys } { typo.todo() }
+pub fn servers_section(mut servers: Vec<(str, str, str)>) -> str {
+    if servers.is_empty() { return "" }
+    servers.sort_by { a, b => a.0.cmp(b.0) }
+    let intro = "MCP servers you can use. Their tools are not loaded up front."
+    let codemode = false
+    let tool_search = false
+    for s in servers {
+        if s.2 == "codemode" { codemode = true }
+        if s.2 == "tool_search" { tool_search = true }
+    }
+    if codemode { intro.push(" Call the tools of `codemode` servers from codemode scripts.") }
+    if tool_search { intro.push(" Load the tools of `tool_search` servers with `tool_search`.") }
+    let heads: Vec<str> = []
+    for s in servers { heads.push("- ${s.0} (${s.2})") }
+    let kept = heads.len()
+    let size = intro.len()
+    for head in heads { size += 1 + head.len() }
+    let omitted = ""
+    while size + chars(omitted) > 4096 && kept > 0 {
+        kept -= 1
+        size -= 1 + heads[kept].len()
+        let count = heads.len() - kept
+        let plural = if count == 1 { "" } else { "s" }
+        omitted = "\n- … $count more server$plural; find their tools with searchTools()"
+    }
+    let budget: u64 = 0
+    if kept != 0 {
+        let share = (4096 - size - chars(omitted)) / kept
+        budget = std.num.min(if share > 2 { share - 2 } else { 0 }, 250)
+    }
+    let result = intro
+    for i in 0..kept {
+        result.push("\n")
+        result.push(heads[i])
+        if budget > 1 && !servers[i].1.is_empty() {
+            result.push(": ")
+            if chars(servers[i].1) <= budget {
+                result.push(servers[i].1)
+            } else {
+                result.push(trim_end(servers[i].1[0..take(servers[i].1, budget - 1)]))
+                result.push("…")
+            }
+        }
+    }
+    result.push(omitted)
+    result
+}
 
+/// `s.chars().count()`
+priv fn chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// The byte length of the first `count` characters.
+priv fn take(s: str, count: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..count {
+        if at >= s.len() { break }
+        at += std.text.decode_char(s, at).len
+    }
+    at
+}
+
+/// Rust's `str::trim_end`: the Unicode White_Space property, not only ASCII.
+priv fn trim_end(s: str) -> str {
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if !std.text.is_whitespace(d.c) { to = at }
+    }
+    s[0..to].clone()
+}

@@ -1,3 +1,11 @@
+/// The user's own Claude Code as a way to reach Claude: a transport like the HTTP ones.
+///
+/// Typo starts the installed `claude` program only after the user has chosen a `claude-code`
+/// model, and talks to it in JSON lines over stdin and stdout. Claude Code signs itself in; Typo
+/// never sees its token. The prompt, the tools and the permissions are Typo's: Claude Code is
+/// started without its own, and gets Typo's tools as an MCP server on the same pipe. When Claude
+/// calls a tool, the reply ends for Typo as it does over the API, and Claude Code waits for the
+/// result that comes with Typo's next request.
 namespace typo.claude_code
 
 pub const PROVIDER: str = "claude-code"
@@ -11,21 +19,401 @@ pub const NOT_INSTALLED: str = "Claude Code is not installed. Install it with `n
 
 pub const SIGN_IN: str = "Claude Code is not signed in. Run `claude auth login` in a terminal, then send your message again."
 
-pub fn r#is(provider: str) -> bool needs { typo.Sys } { typo.todo() }
+/// Name of the MCP server that is Typo itself.
+priv const SERVER: str = "typo"
+priv const VERSION: str = typo.VERSION
+/// Enough of an earlier conversation to go on from when Claude Code does not have it.
+priv const HANDOVER_BYTES: u64 = 400_000
+/// How long a stopped reply may take to end before the program is stopped instead.
+priv const STOP_GRACE: typo.rt.Duration = typo.rt.Duration { ns: 5_000_000_000 }
+priv const POLL: u64 = 50_000_000
+priv const ABORTED: str = "Request aborted"
+/// The models `claude` reported the last time it ran.
+priv const CACHE: str = "claude-code.json"
+/// Shown until Claude Code has run once and named its own models.
+priv const FIRST_MODELS: [(str, str); 3] = [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+priv const LEVELS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+/// These say that a program runs inside another Claude Code session. How Claude Code signs in is
+/// its own business: a product that runs it may not restrict that, so keys, servers and cloud
+/// accounts are passed on (https://code.claude.com/docs/en/legal-and-compliance).
+priv const REMOVED_ENV: [str; 14] = [
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SSE_PORT", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT",
+]
+
+pub fn r#is(provider: str) -> bool needs { typo.Sys } { std.text.eq_ignore_ascii_case(provider, PROVIDER) }
 
 /// Whether a pattern or model name asks for Claude Code by name. `opus` or `*` does not.
-pub fn named(reference: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn named(reference: str) -> bool needs { typo.Sys } {
+    let trimmed = typo.text.trim(reference)
+    let first = if typo.text.split_once(trimmed, "/") is .Some(pair) { pair.0.clone() } else { trimmed.clone() }
+    typo.claude_code.r#is(first)
+}
+
+/// The program and arguments the user configured for Claude Code; the project has no say.
+/// `None` when it is turned off.
+priv fn configured(agent_dir: str) -> Option<typo.harness.HarnessSpec> needs { typo.Sys } {
+    let registry = typo.harness.HarnessRegistry.load(agent_dir, agent_dir, false)
+    let .Some(spec) = registry.get("claude") else { return Option.None }
+    if spec.enabled { Option.Some(spec.clone()) } else { Option.None }
+}
+
+priv fn runs(file: str) -> Option<str> needs { std.sys.Fs } {
+    let stat = try std.sys.Fs.stat(file)
+    if stat is .Ok(s) && s.kind == std.sys.FileKind.File && (s.mode.to_u32() & 73) != 0 { Option.Some(file.clone()) } else { Option.None }
+}
+
+/// Rust's `Path::components().count()`.
+priv fn components(path: str) -> u64 {
+    let count: u64 = if path.starts_with("/") { 1 } else { 0 }
+    let first = true
+    for part in path.split("/") {
+        if !part.is_empty() && (part != "." || (first && count == 0)) { count += 1 }
+        first = false
+    }
+    count
+}
 
 /// The program `command` names, found the way a shell finds it. It is not run.
-pub fn on_path(command: str, move path: Option<str>) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn on_path(command: str, move path: Option<str>) -> Option<str> needs { typo.Sys } {
+    if command.is_empty() { return Option.None }
+    if components(command) > 1 { return runs(command) }
+    let .Some(path) = path else { return Option.None }
+    for dir in path.split(":") {
+        let file = if dir.is_empty() { command.clone() } else if dir.ends_with("/") { "$dir$command" } else { "$dir/$command" }
+        if runs(file) is .Some(found) { return Option.Some(found.clone()) }
+    }
+    Option.None
+}
 
-pub fn installed() -> bool needs { typo.Sys } { typo.todo() }
+pub fn installed() -> bool needs { typo.Sys } {
+    let dir = try typo.resources.agent_dir()
+    let .Ok(dir) = dir else { return false }
+    let .Some(spec) = configured(dir) else { return false }
+    on_path(spec.command, typo.rt.var("PATH")) is .Some(_)
+}
+
+priv fn cache(agent_dir: str) -> typo.json.Value needs { typo.Sys } {
+    let text: Option<str> = try std.sys.Fs.read_text(std.path.join(agent_dir, CACHE))
+    let .Some(text) = text else { return typo.json.Value.Null }
+    (try typo.json.parse(text)).ok() ?? typo.json.Value.Null
+}
+
+priv fn object1<T: typo.json.ToJson>(key: str, move value: T) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put(key, move value)
+    move o
+}
+
+priv fn object2<T: typo.json.ToJson, U: typo.json.ToJson>(key: str, move value: T, other: str, move second: U) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put(key, move value)
+    o.put(other, move second)
+    move o
+}
+
+priv fn text_block(text: str) -> typo.json.Value { object2("type", "text", "text", text.clone()) }
 
 /// Add Claude Code to the model list when it is installed. Reads files only.
-pub fn restore(agent_dir: str, mut config: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn restore(agent_dir: str, mut config: typo.json.Value) needs { typo.Sys } {
+    let path = typo.rt.var("PATH")
+    let .Some(spec) = configured(agent_dir) else { return }
+    if on_path(spec.command, path) is .None { return }
+    if !config.at("providers").is_object() { config.put("providers", typo.json.object()) }
+    let provider = typo.json.object()
+    provider.put("name", PROVIDER_NAME.clone())
+    provider.put("api", PROVIDER.clone())
+    provider.put("baseUrl", "")
+    provider.put("models", models(cache(agent_dir).at("models").value()))
+    config.edit("providers") { mut p => p.put(PROVIDER, provider.clone()) }
+}
+
+priv fn models(reported: typo.json.Value) -> typo.json.Value {
+    // "default" is one of the others under another name.
+    let known: Vec<typo.json.Value> = []
+    for m in reported.members() {
+        if m.at("value").is_string() && !m.at("value").is("default") { known.push(m.to_owned()) }
+    }
+    if known.is_empty() {
+        for i in 0..3u64 {
+            let (id, name) = FIRST_MODELS[i]
+            let m = typo.json.object()
+            m.put("value", id.clone())
+            m.put("displayName", name.clone())
+            m.put("supportsEffort", true)
+            let supported: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+            m.put("supportedEffortLevels", typo.json.array(move supported))
+            known.push(move m)
+        }
+    }
+    let out: Vec<typo.json.Value> = []
+    for m in known {
+        let levels = object1("minimal", typo.json.Value.Null)
+        if m.at("supportsThinkingOff").as_bool() != Option.Some(true) { levels.put("off", typo.json.Value.Null) }
+        let supported = m.at("supportedEffortLevels").value()
+        for i in 0..5u64 {
+            let level = LEVELS[i]
+            let value = if supported.contains(typo.json.Value.Str(level.clone())) { typo.json.Value.Str(level.clone()) } else { typo.json.Value.Null }
+            levels.put(level, move value)
+        }
+        let cost = typo.json.object()
+        cost.put("input", 0u64)
+        cost.put("output", 0u64)
+        cost.put("cacheRead", 0u64)
+        cost.put("cacheWrite", 0u64)
+        let name = if m.at("displayName").as_str() is .Some(n) {
+            typo.json.Value.Str(n.clone())
+        } else if m.at("value").as_str() is .Some(n) {
+            typo.json.Value.Str(n.clone())
+        } else {
+            typo.json.Value.Null
+        }
+        let model = typo.json.object()
+        model.put("id", m.at("value").value())
+        model.put("name", move name)
+        model.put("api", PROVIDER.clone())
+        model.put("baseUrl", "")
+        model.put("reasoning", m.at("supportsEffort").as_bool() == Option.Some(true))
+        model.put("thinkingLevelMap", move levels)
+        model.put("compat", object1("forceAdaptiveThinking", true))
+        // Claude Code keeps the conversation within its limits, and the subscription pays.
+        let input: Vec<str> = ["text", "image"]
+        model.put("input", typo.json.array(move input))
+        model.put("contextWindow", 0u64)
+        model.put("maxTokens", 0u64)
+        model.put("cost", move cost)
+        out.push(move model)
+    }
+    typo.json.array(move out)
+}
+
+/// Keep the models a started Claude Code reported for the next model list.
+priv fn remember(reply: typo.json.Value) needs { typo.Sys } {
+    let dir = try typo.resources.agent_dir()
+    let .Ok(dir) = dir else { return }
+    let reported: Vec<typo.json.Value> = []
+    for m in reply.at("models").members() {
+        let kept = typo.json.object()
+        for key in ["value", "displayName", "supportsEffort", "supportedEffortLevels", "supportsThinkingOff"] {
+            kept.put(key, m.at(key).value())
+        }
+        reported.push(move kept)
+    }
+    let known = cache(dir)
+    let next = object1("models", typo.json.array(merged(known.at("models").value(), move reported)))
+    if !next.at("models").is_empty() && known != next {
+        let _ = try typo.fsutil.write_private(std.path.join(dir, CACHE), std.bytes.of_str(next.dump()))
+    }
+}
+
+priv fn lists(list: Vec<typo.json.Value>, m: typo.json.Value) -> bool {
+    for other in list {
+        if other.at("value").value() == m.at("value").value() { return true }
+    }
+    false
+}
+
+/// The same Claude Code reports a short list on one start and a long one on the next. A model
+/// seen once stays, so that a saved choice does not disappear.
+// ponytail: a retired model stays listed until claude-code.json is deleted; Claude Code refuses it with its own message.
+priv fn merged(known: typo.json.Value, move reported: Vec<typo.json.Value>) -> Vec<typo.json.Value> {
+    let known: Vec<typo.json.Value> = [m.to_owned() for m in known.members()]
+    let all_known = true
+    for m in reported {
+        if !lists(known, m) { all_known = false }
+    }
+    if all_known { return move known }
+    let missing: Vec<typo.json.Value> = []
+    for m in known {
+        if !lists(reported, m) { missing.push(m.clone()) }
+    }
+    reported.append_move(move missing)
+    move reported
+}
+
+/// Everything that decides which system prompt, built-in tools, settings and MCP servers Claude
+/// works with, as arguments and variables: none of Claude Code's own. Typo's prompt goes over
+/// stdin with the first line, and Typo's tools are the one MCP server.
+priv fn loadout() -> (Vec<str>, Vec<(str, str)>) {
+    let servers = object1("mcpServers", object1(SERVER, object2("type", "sdk", "name", SERVER.clone()))).dump()
+    let args: Vec<str> = [
+        "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", servers,
+        "--disable-slash-commands", "--permission-mode", "default", "--permission-prompt-tool", "stdio",
+        // The prompt of a resumed conversation is the one given now, not the one it began with.
+        "--system-prompt-snapshot", "off",
+    ]
+    let env: Vec<(str, str)> = [
+        // Tools keep Typo's names, whole descriptions and whole results, for as long as they take.
+        ("CLAUDE_AGENT_SDK_MCP_NO_PREFIX", "1"),
+        ("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "1000000"),
+        ("MAX_MCP_OUTPUT_TOKENS", "1000000"),
+        ("MCP_TOOL_TIMEOUT", "2000000000"),
+        ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+        ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+        // Typo's prompt has the project's instructions already.
+        ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+        ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+        // `@file` in a message is expanded by Typo.
+        ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
+    ]
+    (move args, move env)
+}
+
+priv fn arguments(conn: typo.connection.Connection, saved: bool) -> Vec<str> needs { typo.Sys } {
+    let args: Vec<str> = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--model", conn.model.clone(),
+    ]
+    if conn.thinking != "off" {
+        args.append_move(["--effort", typo.anthropic.effort(conn), "--thinking-display", "summarized"])
+    } else if conn.descriptor.at("reasoning").as_bool() == Option.Some(true) {
+        args.append_move(["--max-thinking-tokens", "0"])
+    }
+    if !saved { args.push("--no-session-persistence") }
+    let (fixed, _) = loadout()
+    args.append_cloned(fixed)
+    args
+}
 
 /// The same request the API would get. A model's own thinking stays with Claude Code.
-pub fn request(conn: typo.connection.Connection, history: typo.json.Value, tools: typo.json.Value, options: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn request(conn: typo.connection.Connection, history: typo.json.Value, tools: typo.json.Value, options: typo.provider.RequestOptions) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let history = history.clone()
+    if history.is_array() {
+        history.edit_each() { mut message =>
+            if message.at("role").is("assistant") {
+                let _ = message.remove("reasoning")
+                message.edit("_sourceBlocks") { mut source =>
+                    source.edit("blocks") { mut blocks =>
+                        if blocks.is_array() {
+                            let kept: Vec<typo.json.Value> = []
+                            for block in blocks.members() {
+                                if !block.at("type").is("thinking") { kept.push(block.to_owned()) }
+                            }
+                            blocks = typo.json.array(move kept)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    typo.anthropic.request(conn, history, tools, options)?
+}
+
+/// Typo's tools the way an MCP server lists them, from an Anthropic request.
+priv fn mcp_tools(tools: typo.json.Value) -> typo.json.Value {
+    let out: Vec<typo.json.Value> = []
+    for tool in tools.members() {
+        if !tool.at("input_schema").is_object() { continue }
+        let listed = typo.json.object()
+        listed.put("name", tool.at("name").value())
+        listed.put("description", tool.at("description").value())
+        listed.put("inputSchema", tool.at("input_schema").value())
+        // Claude Code sends calls one after another unless they are marked like this. Which of
+        // them really run together is Typo's decision.
+        listed.put("annotations", object1("readOnlyHint", true))
+        listed.put("_meta", object2("anthropic/alwaysLoad", true, "anthropic/maxResultSizeChars", 500000u64))
+        out.push(move listed)
+    }
+    typo.json.array(move out)
+}
+
+/// An Anthropic `tool_result` as an MCP result.
+priv fn mcp_result(block: typo.json.Value) -> typo.json.Value {
+    let content = if block.at("content").str_view() is .Some(text) {
+        let parts: Vec<typo.json.Value> = [text_block(text.clone())]
+        typo.json.array(move parts)
+    } else {
+        let parts: Vec<typo.json.Value> = []
+        for part in block.at("content").members() {
+            if part.at("type").is("image") {
+                let image = object2("type", "image", "data", part.at("source").at("data").value())
+                image.put("mimeType", part.at("source").at("media_type").value())
+                parts.push(move image)
+            } else {
+                parts.push(text_block(part.at("text").as_str() ?? ""))
+            }
+        }
+        typo.json.array(move parts)
+    }
+    object2("content", move content, "isError", block.at("is_error").as_bool() == Option.Some(true))
+}
+
+/// The messages of an Anthropic request, without what only the API needs.
+priv fn plain_messages(request: typo.json.Value) -> Vec<typo.json.Value> {
+    let out: Vec<typo.json.Value> = []
+    for message in request.at("messages").members() {
+        if message.at("role").is("system") { continue }
+        let blocks: Vec<typo.json.Value> = if message.at("content").str_view() is .Some(text) {
+            [text_block(text.clone())]
+        } else {
+            [b.to_owned() for b in message.at("content").members()]
+        }
+        for i in 0..blocks.len() { let _ = blocks[i].remove("cache_control") }
+        out.push(object2("role", message.at("role").value(), "content", typo.json.array(move blocks)))
+    }
+    out
+}
+
+/// Rust's `Hash` of a `str` for `DefaultHasher`.
+priv fn hash_str(mut bytes: Vec<u8>, text: str) {
+    bytes.append_move(std.bytes.of_str(text))
+    bytes.push(255)
+}
+
+priv fn hash_u64(mut bytes: Vec<u8>, value: u64) {
+    let rest = value
+    for _ in 0..8 {
+        bytes.push((rest % 256).to_u8())
+        rest /= 256
+    }
+}
+
+/// Rust's `Hash` of an `Option<&str>`.
+priv fn hash_option(mut bytes: Vec<u8>, value: Option<str>) {
+    match value {
+        .None => hash_u64(mut bytes, 0)
+        .Some(text) => {
+            hash_u64(mut bytes, 1)
+            hash_str(mut bytes, text)
+        }
+    }
+}
+
+/// What makes a message the same one later: its words and its tool calls. Typo may shorten an old
+/// tool result, so of a result only the call it answers counts.
+/// The bytes and SipHash-1-3 keys are those of the Rust build, whose numbers sessions keep.
+priv fn digest(message: typo.json.Value) -> u64 {
+    let hash: Vec<u8> = []
+    hash_option(mut hash, message.at("role").as_str())
+    let words = ""
+    for block in message.at("content").members() {
+        let kind = block.at("type").as_str() ?? ""
+        if kind == "text" {
+            words.push(block.at("text").as_str() ?? "")
+        } else if kind == "tool_use" {
+            hash_option(mut hash, block.at("id").as_str())
+        } else if kind == "tool_result" {
+            hash_option(mut hash, block.at("tool_use_id").as_str())
+        } else if kind == "image" {
+            if block.at("source").at("data").str_view() is .Some(data) {
+                hash_u64(mut hash, 1)
+                hash_u64(mut hash, data.len())
+            } else {
+                hash_u64(mut hash, 0)
+            }
+        }
+    }
+    for word in typo.text.words(words) { hash_str(mut hash, word) }
+    std.crypto.siphash13(0, 0, hash)
+}
+
+priv fn digest_all(messages: [typo.json.Value]) -> u64 {
+    let hash: Vec<u8> = []
+    for m in messages { hash_u64(mut hash, digest(m)) }
+    std.crypto.siphash13(0, 0, hash)
+}
 
 /// How far Claude's own conversation has come in Typo's.
 @derive(Eq, Show) pub struct Known {
@@ -37,12 +425,185 @@ pub fn request(conn: typo.connection.Connection, history: typo.json.Value, tools
     reply: Option<u64>
 }
 
-pub fn Known.to_json(this: typo.claude_code.Known) -> typo.json.Value { typo.todo() }
+/// Where the messages begin that Claude has not seen. `None` when Typo's conversation is no
+/// longer the one Claude has: compacted, undone, or continued from another point.
+fn Known.unseen(this: typo.claude_code.Known, messages: Vec<typo.json.Value>) -> Option<u64> {
+    if messages.len() < this.count || digest_all(messages[0..this.count]) != this.sent { return Option.None }
+    match this.reply {
+        .None => Option.Some(this.count)
+        .Some(reply) => if this.count < messages.len() && digest(messages[this.count]) == reply { Option.Some(this.count + 1) } else { Option.None }
+    }
+}
 
-pub fn Known.from_json(data: typo.json.Value) -> Option<typo.claude_code.Known> needs { typo.Sys } { typo.todo() }
+priv fn hex16(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 16
+    while shift > 0 {
+        shift -= 1
+        let rest = value
+        for _ in 0..shift { rest /= 16 }
+        let digit = rest % 16
+        out.push(digits[digit..digit + 1])
+    }
+    out
+}
+
+/// Rust's `u64::from_str_radix(text, 16)`.
+priv fn from_hex(text: str) -> Option<u64> {
+    let digits = typo.text.strip_prefix(text, "+") ?? text.clone()
+    if digits.is_empty() { return Option.None }
+    let value: u64 = 0
+    for c in digits.chars() {
+        let digit: u32 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return Option.None }
+        if value > std.u64.MAX / 16 { return Option.None }
+        value = value * 16 + digit.to_u64()
+    }
+    Option.Some(value)
+}
+
+pub fn Known.to_json(this: typo.claude_code.Known) -> typo.json.Value {
+    let data = typo.json.object()
+    data.put("sessionId", this.session.clone())
+    data.put("messages", this.count)
+    data.put("sent", hex16(this.sent))
+    data.put("reply", if this.reply is .Some(reply) { typo.json.Value.Str(hex16(reply)) } else { typo.json.Value.Null })
+    move data
+}
+
+pub fn Known.from_json(data: typo.json.Value) -> Option<typo.claude_code.Known> needs { typo.Sys } {
+    let .Some(session) = data.at("sessionId").as_str() else { return Option.None }
+    let .Some(count) = data.at("messages").as_u64() else { return Option.None }
+    let .Some(sent_text) = data.at("sent").as_str() else { return Option.None }
+    let .Some(sent) = from_hex(sent_text) else { return Option.None }
+    let reply: Option<u64> = if data.at("reply").as_str() is .Some(text) { from_hex(text) } else { Option.None }
+    Option.Some(typo.claude_code.Known { session: move session, count, sent, reply })
+}
+
+priv fn block_bytes(message: typo.json.Value) -> u64 {
+    let total: u64 = 0
+    for b in message.at("content").members() {
+        if !b.at("type").is("image") { total += b.dump().len() }
+    }
+    total
+}
+
+/// Messages Claude Code never had, as one message: what was said, then what the user says now.
+priv fn handed_over(messages: [typo.json.Value]) -> Vec<typo.json.Value> {
+    let split: u64 = 0
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let answered = !messages[i].at("role").is("user")
+        for b in messages[i].at("content").members() {
+            if b.at("type").is("tool_result") { answered = true }
+        }
+        if answered {
+            split = i + 1
+            break
+        }
+    }
+    let now: Vec<typo.json.Value> = []
+    for at in split..messages.len() {
+        for b in messages[at].at("content").members() { now.push(b.to_owned()) }
+    }
+    if split == 0 { return now }
+    let left = HANDOVER_BYTES
+    let fitting: u64 = 0
+    let at = split
+    while at > 0 {
+        at -= 1
+        let size = block_bytes(messages[at])
+        if size > left { break }
+        left -= size
+        fitting += 1
+    }
+    // ponytail: the newest message always goes, whatever its size; cut it if Claude ever refuses one.
+    let kept = std.num.max<u64>(fitting, 1)
+    let text = "Typo, the program you run in, passes on the part of this session that you do not have yet: what the user said, and what the assistant answered and did, perhaps as another model. It really happened: a call with a result has finished, so do not make it again. Go on from there.\n\n<conversation>\n"
+    if kept < split { text.push("[The beginning is left out because of its length.]\n\n") }
+    let content: Vec<typo.json.Value> = []
+    for index in split - kept..split {
+        let message = messages[index].clone()
+        for block in message.at("content").members() {
+            let parts: Vec<typo.json.Value> = []
+            if block.at("type").is("tool_result") && block.at("content").is_array() {
+                text.push("[Result of ${block.at("tool_use_id")}]\n")
+                for p in block.at("content").members() { parts.push(p.to_owned()) }
+            } else {
+                parts.push(block.to_owned())
+            }
+            for part in parts {
+                let kind = part.at("type").as_str() ?? ""
+                if kind == "image" {
+                    // Two images in a row have no text between them, and an empty block is refused.
+                    if !text.is_empty() {
+                        content.push(text_block(std.mem.replace(mut text, "")))
+                    }
+                    content.push(part.clone())
+                } else if kind == "tool_use" {
+                    text.push("[Assistant called ${part.at("name")} as ${part.at("id")}: ${part.at("input").dump()}]\n\n")
+                } else if kind == "tool_result" {
+                    text.push("[Result of ${part.at("tool_use_id")}]\n${part.at("content")}\n\n")
+                } else if block.at("type").is("tool_result") {
+                    text.push("${part.at("text")}\n\n")
+                } else {
+                    let who = if message.at("role").is("assistant") { "Assistant" } else { "User" }
+                    text.push("$who: ${part.at("text")}\n\n")
+                }
+            }
+        }
+    }
+    text.push("</conversation>")
+    content.push(text_block(text))
+    content.append_move(move now)
+    content
+}
+
+priv fn div_ceil(a: u64, b: u64) -> u64 { a / b + (if a % b > 0 { 1 } else { 0 }) }
+
+priv fn about(seconds: u64) -> str {
+    let minutes = div_ceil(seconds, 60)
+    let (count, unit) = if minutes <= 90 {
+        (minutes, "minute")
+    } else if minutes <= 2880 {
+        (div_ceil(minutes, 60), "hour")
+    } else {
+        (div_ceil(minutes, 1440), "day")
+    }
+    "about $count $unit${if count == 1 { "" } else { "s" }}"
+}
 
 /// Why a request failed, in plain words. `limit` is the last `rate_limit_info` Claude Code sent.
-pub fn plain_error(text: str, limit: typo.json.Value) -> str needs { typo.Sys } { typo.todo() }
+pub fn plain_error(text: str, limit: typo.json.Value) -> str needs { typo.Sys } {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("not logged in") || lower.contains("please run /login") || lower.contains("invalid authentication")
+        || lower.contains("oauth token has expired") || lower.contains("authentication_error")
+    {
+        // An answer to "what should pay" can be what keeps a key from being used.
+        let key = key_in_env()
+        let answer = try use_key()
+        if key is .Some(_) && answer is .Ok(.Some(false)) {
+            return "$SIGN_IN To use the API key of this terminal instead, set `\"$USE_KEY\": true` in Typo's settings.json."
+        }
+        return SIGN_IN.clone()
+    }
+    if lower.contains("invalid api key") {
+        return "Claude Code used an API key that Anthropic refused. Correct the key, or set `\"$USE_KEY\": false` in Typo's settings.json to use your Claude Code sign-in."
+    }
+    if limit.at("status").is("rejected") || lower.contains("usage limit") || lower.contains("hit your limit") || lower.contains("limit reached") {
+        let kind = limit.at("rateLimitType").as_str() ?? ""
+        let which = if kind == "five_hour" { "5-hour " } else if kind.starts_with("seven_day") { "weekly " } else { "" }
+        let now = typo.session.millis() / 1000
+        // Claude Code's own sentence names the time when the event did not.
+        let reset = typo.text.trim(text)
+        if limit.at("resetsAt").as_u64() is .Some(at) && at > now {
+            reset = "It resets in ${about(at - now)}."
+        }
+        return "Claude Code has reached its ${which}usage limit. $reset You can go on with another model from /model."
+    }
+    if typo.text.trim(text).is_empty() { "Claude Code could not answer." } else { typo.text.trim(text) }
+}
 
 /// The Claude Code of one Typo session.
 pub struct Host {
@@ -57,33 +618,230 @@ pub struct Host {
     edits: u64
 }
 
-pub fn Host.new(move cwd: str, saved: bool, edits: u64) -> typo.claude_code.Host needs { typo.Sys } { typo.todo() }
+pub fn Host.new(move cwd: str, saved: bool, edits: u64) -> typo.claude_code.Host needs { typo.Sys } {
+    typo.claude_code.Host { cwd: move cwd, claude: Option.None, known: Option.None, saved, settled: false, edits }
+}
+
+/// Rust's `self.claude = None`: the program ends.
+priv fn Host.drop_claude(mut this: typo.claude_code.Host) needs { typo.Sys } {
+    let old = std.mem.replace(mut this.claude, Option.None)
+    match move old {
+        .Some(claude) => claude.dispose()
+        .None => {}
+    }
+}
 
 /// After an edit of an earlier message, Claude is given the conversation again.
-pub fn Host.edited(mut this: typo.claude_code.Host, edits: u64) { typo.todo() }
+pub fn Host.edited(mut this: typo.claude_code.Host, edits: u64) needs { typo.Sys } {
+    if std.mem.replace(mut this.edits, edits) != edits {
+        this.known = Option.None
+        this.drop_claude()
+    }
+}
 
 /// End the program. The conversation can be continued later.
-pub fn Host.close(mut this: typo.claude_code.Host) { typo.todo() }
+pub fn Host.close(mut this: typo.claude_code.Host) needs { typo.Sys } { this.drop_claude() }
+
+/// Whether the running program can take this request's new messages.
+priv fn Claude.fits(mut this: typo.claude_code.Claude, prompt: str, args: Vec<str>, use_key: Option<bool>, model: str, results: Map<str, typo.json.Value>) -> bool needs { typo.Sys } {
+    // A new thinking level or another payer waits for the end of a turn whose calls are open: a restart
+    // would leave them without a result.
+    if !(this.alive() && this.prompt == prompt) { return false }
+    if !((this.args == args && this.use_key == use_key) || (!this.open.is_empty() && this.model == model)) { return false }
+    if results.len() != this.open.len() { return false }
+    for id in this.open {
+        if !results.contains(id) { return false }
+    }
+    true
+}
+
+priv fn Claude.go_on(mut this: typo.claude_code.Claude, move tools: typo.json.Value, move said: Vec<typo.json.Value>, move results: Map<str, typo.json.Value>, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    this.offer(move tools, sink)?
+    // Sent before the results, so that Claude reads it together with them.
+    if !said.is_empty() || results.len() == 0 { this.say(move said) }
+    this.open.clear()
+    this.settle_calls(move results)
+}
+
+priv fn Claude.begin(mut this: typo.claude_code.Claude, move said: Vec<typo.json.Value>, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    this.wait_until_ready(sink)?
+    this.say(move said)
+}
+
+/// Get Claude what it does not have yet, on the process that fits or on a new one.
+priv fn Host.ask(mut this: typo.claude_code.Host, conn: typo.connection.Connection, request: typo.json.Value, messages: Vec<typo.json.Value>, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let system: Vec<str> = []
+    for b in request.at("system").members() {
+        if b.at("text").as_str() is .Some(t) { system.push(move t) }
+    }
+    let prompt = std.text.join(system, "\n\n")
+    let tools = mcp_tools(request.at("tools").value())
+    let args = arguments(conn, this.saved)
+    let use_key = billing()?
+    let start: Option<u64> = if this.known is .Some(known) { known.unseen(messages) } else { Option.None }
+    let from = start ?? 0
+    let results: Map<str, typo.json.Value> = Map.new()
+    let said: Vec<typo.json.Value> = []
+    let only_user = true
+    for i in from..messages.len() {
+        if !messages[i].at("role").is("user") { only_user = false }
+        for block in messages[i].at("content").members() {
+            if block.at("type").is("tool_result") {
+                results.insert("${block.at("tool_use_id")}", mcp_result(block))
+            } else {
+                said.push(block.to_owned())
+            }
+        }
+    }
+    if start is .Some(_) && only_user {
+        let current = std.mem.replace(mut this.claude, Option.None)
+        match move current {
+            .Some(claude) => {
+                if claude.fits(prompt, args, use_key, conn.model, results) {
+                    let done = try claude.go_on(move tools, move said, move results, sink)
+                    this.claude = Option.Some(move claude)
+                    done?
+                    return
+                }
+                this.claude = Option.Some(move claude)
+            }
+            .None => {}
+        }
+    }
+    this.drop_claude()
+    // A resumed conversation says that a call without a result was interrupted, and Claude runs
+    // it again. Typo's own record has the call and its result.
+    if start is .None || results.len() > 0 { this.known = Option.None }
+    let whole = this.known is .None
+    let resume: Option<str> = if this.known is .Some(known) { Option.Some(known.session.clone()) } else { Option.None }
+    let claude = Claude.start(this.cwd, conn.model, move args, use_key, move prompt, move tools, move resume)?
+    let first = if only_user && results.len() == 0 { move said } else { handed_over(messages[(if whole { 0 } else { from })..]) }
+    let begun = try claude.begin(move first, sink)
+    match move begun {
+        .Ok(_) => this.claude = Option.Some(move claude)
+        .Err(error) => {
+            claude.dispose()
+            fail error
+        }
+    }
+}
+
+priv fn Host.run(mut this: typo.claude_code.Host, conn: typo.connection.Connection, request: typo.json.Value, start: Option<typo.provider.MessageStart>, mut stream: typo.stream.Stream, sink: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    let messages = plain_messages(request)
+    loop {
+        this.settled = false
+        this.ask(conn, request, messages, sink)?
+        let resumed = this.known is .Some(_)
+        let done = try this.follow(conn, messages, start, mut stream, sink)
+        match move done {
+            .Ok(done) => { return done }
+            .Err(error) => {
+                // Claude Code has deleted this conversation. Typo still has it.
+                if resumed && error.message.contains("No conversation found") {
+                    this.known = Option.None
+                    this.drop_claude()
+                    continue
+                }
+                // Unread output of a reply that failed must not become the next one. A stopped
+                // reply has been read to its end.
+                if error.message != ABORTED { this.drop_claude() }
+                // Claude's own copy of the conversation may hold half of it: give it Typo's.
+                if !this.settled { this.known = Option.None }
+                fail error
+            }
+        }
+    }
+}
 
 /// One request to Claude. `host` is the session's; without one, a program is started for this
 /// request alone, as for a summary.
-pub fn complete(conn: typo.connection.Connection, request: typo.json.Value, move host: Option<typo.world.CellClaudeCodeHost>, move start: Option<typo.provider.MessageStart>, mut stream: typo.stream.Stream, sink: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn complete(conn: typo.connection.Connection, request: typo.json.Value, move host: Option<typo.world.CellClaudeCodeHost>, move start: Option<typo.provider.MessageStart>, mut stream: typo.stream.Stream, sink: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    if host is .Some(shared) {
+        let answered = shared.with { mut h => try h.run(conn, request, start, mut stream, sink) }
+        return answered?
+    }
+    let cwd = try std.sys.Fs.resolve(".")
+    match move cwd {
+        .Err(e) => fail typo.rt.io_error(e)
+        .Ok(cwd) => {
+            let h = Host.new(move cwd, false, 0)
+            defer h.drop_claude()
+            h.run(conn, request, start, mut stream, sink)?
+        }
+    }
+}
 
+/// The user's answer to [`choose_sign_in`]: `true` for the key in the environment.
+priv const USE_KEY: str = "claudeCodeUseApiKey"
+/// In the order Claude Code prefers them.
+priv const KEY_ENV: [str; 2] = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+/// A cloud account pays before any key or sign-in does.
+priv const CLOUD_ENV: [str; 3] = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]
 /// Set for the agents of a session whose user can still be asked.
 pub const ENV_ASKS: str = "TYPO_CLAUDE_CODE_ASKS"
 
-pub const ASKS: typo.rt.Flag = typo.rt.Flag { id: 3 }
+pub const ASKS: typo.rt.Flag = typo.world.CLAUDE_CODE_ASKS
 
 /// A person sits at this session: nothing may be billed to a key before they have chosen.
-pub fn user_can_answer() needs { typo.Sys } { typo.todo() }
+pub fn user_can_answer() needs { typo.Sys } { ASKS.store(true) }
 
-pub fn asks() -> bool needs { typo.Sys } { typo.todo() }
+pub fn asks() -> bool needs { typo.Sys } { ASKS.load() || typo.rt.var(ENV_ASKS) is .Some(_) }
+
+priv fn cloud(value: (str) -> Option<str> from { value }) -> bool {
+    // Claude Code 2.1.358 takes `0`, `false` and even `on` as off.
+    for i in 0..3u64 {
+        if value(CLOUD_ENV[i]) is .Some(v) && (v == "1" || std.text.eq_ignore_ascii_case(v, "true")) { return true }
+    }
+    false
+}
+
+priv fn in_env(name: str) -> Option<str> needs { typo.Sys } { typo.rt.var(name) }
+
+/// The key that would pay, when there is a choice to make.
+priv fn key_to_choose(value: (str) -> Option<str> from { value }) -> Option<str> {
+    if cloud(value) { return Option.None }
+    for i in 0..2u64 {
+        if value(KEY_ENV[i]) is .Some(v) && !v.is_empty() { return Option.Some(KEY_ENV[i].clone()) }
+    }
+    Option.None
+}
+
+priv fn key_in_env() -> Option<str> needs { typo.Sys } { key_to_choose() { name => in_env(name) } }
+
+/// Unreadable settings are an error: the answer in them may be "not the key".
+priv fn use_key() -> Option<bool> needs { typo.Sys } fails { typo.Error } {
+    typo.resources.config(typo.resources.agent_dir()?, "settings.json")?.at(USE_KEY).as_bool()
+}
+
+/// Every request passes here, also those no message was sent for: a summary, a workflow, an extension.
+priv fn billing() -> Option<bool> needs { typo.Sys } fails { typo.Error } {
+    let answer = use_key()?
+    if answer is .None && asks() && key_in_env() is .Some(name) {
+        fail typo.Error.new("This terminal has an API key ($name). Send a message with a Claude Code model first: Typo then asks what should pay for Claude Code.")
+    }
+    answer
+}
 
 /// Claude Code asks this in its own terminal and not when a program starts it: there a key in
 /// the environment always pays. Asked once, before the first message. `false`: do not send.
-pub fn choose_sign_in() -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn choose_sign_in() -> bool needs { typo.Sys } fails { typo.Error } {
+    let .Some(name) = key_in_env() else { return true }
+    if use_key()? is .Some(_) { return true }
+    let options: Vec<str> = ["My Claude Code sign-in", "The API key"]
+    let answer = typo.session_picker.ask_over_chat(
+        "What should pay for Claude Code?",
+        Option.Some("This terminal has an API key ($name). Claude Code can use it, billed per use, or the account you signed in to with `claude auth login`."),
+        options, 0,
+    )?
+    let .Some(answer) = answer else { return false }
+    let key = answer == options[1]
+    let _ = typo.resources.update_global_settings() { mut settings => settings.put(USE_KEY, key) }?
+    true
+}
 
-pub const PAYER: typo.world.CellOptionTypoClaudeCodePayerOptionBool = typo.world.CellOptionTypoClaudeCodePayerOptionBool { id: 0 }
+/// Who pays for Claude Code, as it said itself the last time it ran in this process.
+/// With the answer it ran under: after another answer nobody knows yet.
+pub const PAYER: typo.world.CellOptionTypoClaudeCodePayerOptionBool = typo.world.CLAUDE_CODE_PAYER
 
 @derive(Copy, Eq, Show) pub enum Payer {
     Subscription
@@ -91,11 +849,223 @@ pub const PAYER: typo.world.CellOptionTypoClaudeCodePayerOptionBool = typo.world
     Cloud
 }
 
+/// A member of `account` that says something.
+priv fn account_field(account: typo.json.Value, key: str) -> Option<str> {
+    let .Some(value) = account.at(key).as_str() else { return Option.None }
+    if value.is_empty() || value == "none" { Option.None } else { Option.Some(value.clone()) }
+}
+
+/// From the `account` of its first answer, or from its `init` line. A key in the environment
+/// proves nothing: Claude Code may stay with the subscription.
+fn Payer.of(account: typo.json.Value) -> Option<typo.claude_code.Payer> {
+    if account_field(account, "apiProvider") is .Some(provider) && provider != "firstParty" {
+        Option.Some(typo.claude_code.Payer.Cloud)
+    } else if account_field(account, "apiKeySource") is .Some(_) || (account_field(account, "tokenSource") ?? "") == "ANTHROPIC_AUTH_TOKEN" {
+        Option.Some(typo.claude_code.Payer.ApiKey)
+    } else if account_field(account, "subscriptionType") is .Some(_) || account_field(account, "tokenSource") is .Some(_) {
+        Option.Some(typo.claude_code.Payer.Subscription)
+    } else {
+        Option.None
+    }
+}
+
+fn Payer.note(move payer: Option<typo.claude_code.Payer>) needs { typo.Sys } {
+    // It may be another account than before.
+    typo.plan_usage.forget(PROVIDER)
+    let answer = (try use_key()).ok() ?? Option.None
+    PAYER.set(if payer is .Some(p) { Option.Some((p, answer)) } else { Option.None })
+}
+
+priv fn payer() -> Option<typo.claude_code.Payer> needs { typo.Sys } {
+    let .Some(known) = PAYER.get() else { return Option.None }
+    let now = try use_key()
+    if now is .Ok(now) && now == known.1 { Option.Some(known.0) } else { Option.None }
+}
+
 /// Whether replies cost the user money per token, so that the spending limit covers them.
-pub fn billed() -> bool needs { typo.Sys } { typo.todo() }
+pub fn billed() -> bool needs { typo.Sys } {
+    match payer() {
+        .Some(payer) => payer != typo.claude_code.Payer.Subscription
+        // It has not run yet: a cloud account or a key pays unless the user said otherwise.
+        .None => cloud() { name => in_env(name) } || (key_in_env() is .Some(_) && ((try use_key()).ok() ?? Option.None) != Option.Some(false))
+    }
+}
 
 /// Who pays, for the footer and for the price column of `/model`.
-pub fn paid_by() -> (str, str) needs { typo.Sys } { typo.todo() }
+pub fn paid_by() -> (str, str) needs { typo.Sys } {
+    match payer() {
+        .Some(.Subscription) => ("Claude subscription", "your subscription")
+        .Some(.ApiKey) => ("Claude API key", "your API key")
+        .Some(.Cloud) => ("Claude cloud account", "your cloud account")
+        .None => ("Claude Code sign-in", "your Claude sign-in")
+    }
+}
+
+/// Stream one reply: up to its tool calls, or to the end of the turn.
+priv fn Host.follow(mut this: typo.claude_code.Host, conn: typo.connection.Connection, messages: Vec<typo.json.Value>, start: Option<typo.provider.MessageStart>, mut stream: typo.stream.Stream, sink: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    let current = std.mem.replace(mut this.claude, Option.None)
+    match move current {
+        .None => fail typo.Error.new("Claude Code is not running")
+        .Some(claude) => {
+            // Set where the Rust drops the program.
+            let gone = false
+            let done = try this.follow_lines(mut claude, mut gone, conn, messages, start, mut stream, sink)
+            if gone { claude.dispose() } else { this.claude = Option.Some(move claude) }
+            done?
+        }
+    }
+}
+
+priv fn Host.reached(mut this: typo.claude_code.Host, claude: typo.claude_code.Claude, messages: Vec<typo.json.Value>, move reply: Option<u64>) {
+    if claude.session is .Some(session) {
+        this.known = Option.Some(typo.claude_code.Known { session: session.clone(), count: messages.len(), sent: digest_all(messages), reply })
+        this.settled = true
+    }
+}
+
+priv fn Host.follow_lines(mut this: typo.claude_code.Host, mut claude: typo.claude_code.Claude, mut gone: bool, conn: typo.connection.Connection, messages: Vec<typo.json.Value>, start: Option<typo.provider.MessageStart>, mut stream: typo.stream.Stream, sink: typo.events.Events) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.Error } {
+    let model = conn.descriptor.clone()
+    let stopping: Option<typo.rt.Instant> = Option.None
+    let streaming = false
+    let calls = false
+    let limit = typo.json.Value.Null
+    loop {
+        if sink.cancel.aborted() {
+            match stopping {
+                .None => {
+                    claude.request(object1("subtype", "interrupt"))
+                    stopping = Option.Some(typo.rt.Instant.now())
+                }
+                .Some(since) => {
+                    if since.elapsed() > STOP_GRACE {
+                        gone = true
+                        fail typo.Error.new(ABORTED.clone())
+                    }
+                }
+            }
+        }
+        let received = claude.lines.recv_timeout(POLL)
+        if received is .Err(.Empty) { continue }
+        if received is .Err(.Disconnected) {
+            let last = claude.last_words()
+            gone = true
+            if stopping is .Some(_) { fail typo.Error.new(ABORTED.clone()) }
+            if last.contains("No conversation found") { fail typo.Error.new(last.clone()) }
+            let why = if last.is_empty() { "" } else { " ($last)" }
+            fail typo.Error.new("Claude Code stopped before it finished$why. The conversation is kept: send a message to go on.")
+        }
+        let line = received.ok() ?? typo.json.Value.Null
+        let kind = line.at("type").as_str() ?? ""
+        if kind == "stream_event" && line.at("parent_tool_use_id").is_null() {
+            let event = line.at("event").value()
+            // Claude Code watches its own context, and says itself what a reply cost: see `count`.
+            let _ = event.remove("usage")
+            event.edit("message") { mut message => let _ = message.remove("usage") }
+            let event_type = event.at("type").as_str() ?? ""
+            if event_type == "message_start" {
+                if streaming {
+                    // It broke off and is said again.
+                    stream.anthropic = typo.anthropic.Response.default()
+                }
+                streaming = true
+                if start is .Some(start) { start.publish(Option.None, sink)? }
+            } else if event_type == "message_delta" {
+                calls = event.at("delta").at("stop_reason").is("tool_use")
+            } else if event_type == "message_stop" {
+                streaming = false
+            }
+            stream.anthropic.event(event, model, sink)?
+            stream.publish_updates(model, sink, Option.None)?
+            if event.at("type").is("message_stop") && calls && stopping is .None {
+                stream.anthropic.billed = claude.cost_of_step(sink)?
+                let (reply, reason) = stream.anthropic.finish_stream(model)?
+                claude.open = ["${call.at("id")}" for call in reply.at("tool_calls").members()]
+                this.reached(claude, messages, Option.Some(digest(as_message(reply))))
+                return (reply.clone(), reason.clone())
+            }
+        } else if kind == "result" {
+            // It names the total, also of a reply that failed or was stopped.
+            claude.count(line.at("total_cost_usd").value())
+            stream.anthropic.billed = claude.take_cost()
+            if stream.anthropic.billed > 0.0 { stream.publish_updates(model, sink, Option.None)? }
+            if stopping is .Some(_) {
+                this.reached(claude, messages, Option.None)
+                fail typo.Error.new(ABORTED.clone())
+            }
+            if line.at("is_error").as_bool() == Option.Some(true) {
+                let said = line.at("result").as_str() ?? first_text(line.at("errors").value())
+                if said.contains("No conversation found") { fail typo.Error.new(said.clone()) }
+                this.reached(claude, messages, Option.None)
+                // The next one starts with whatever the user has put right by then.
+                gone = true
+                fail typo.Error.new(plain_error(said, limit))
+            }
+            let (reply, reason) = stream.anthropic.finish_stream(model)?
+            this.reached(claude, messages, Option.Some(digest(as_message(reply))))
+            return (reply.clone(), reason.clone())
+        } else if kind == "rate_limit_event" {
+            limit = line.at("rate_limit_info").value()
+            typo.plan_usage.claude_event(limit)
+        } else if kind == "system" && line.at("subtype").is("init") {
+            claude.session = line.at("session_id").as_str()
+            if Payer.of(line) is .Some(payer) { Payer.note(Option.Some(payer)) }
+        } else {
+            claude.serve(line)
+        }
+    }
+}
+
+priv fn first_text(list: typo.json.Value) -> str {
+    for item in list.members() {
+        if item.str_view() is .Some(text) { return text.to_owned() }
+    }
+    ""
+}
+
+/// A finished reply in the shape of a request message.
+priv fn as_message(reply: typo.json.Value) -> typo.json.Value {
+    let content: Vec<typo.json.Value> = [text_block(reply.at("content").as_str() ?? "")]
+    for block in reply.at("content").members() { content.push(block.to_owned()) }
+    for call in reply.at("tool_calls").members() { content.push(object2("type", "tool_use", "id", call.at("id").value())) }
+    object2("role", "assistant", "content", typo.json.array(move content))
+}
+
+/// The threads that read a running `claude`.
+pub enum Job {
+    Lines(typo.rt.File, typo.world.ChanJsonValue)
+    Errors(typo.rt.File, typo.world.CellStr)
+}
+
+pub fn run_job(move job: typo.claude_code.Job) needs { typo.Sys } {
+    match move job {
+        .Lines(out, lines) => {
+            let reader = out.reader()
+            loop {
+                let next = try reader.until(10)
+                if next is .Ok(.Some(line)) {
+                    if (try typo.json.parse(typo.text.trim(typo.rt.lossy(line)))) is .Ok(value) && !lines.send(value.clone()) { break }
+                    continue
+                }
+                break
+            }
+            out.close()
+            lines.close()
+        }
+        .Errors(pipe, kept) => {
+            loop {
+                let next = try pipe.read(4096)
+                if next is .Ok(chunk) && !chunk.is_empty() {
+                    kept.with { mut text =>
+                        if text.len() < 8192 { text.push(typo.rt.lossy(chunk)) }
+                    }
+                    continue
+                }
+                break
+            }
+            pipe.close()
+        }
+    }
+}
 
 /// One running `claude`. Dropping it ends the program and everything it started.
 pub struct Claude {
@@ -124,5 +1094,293 @@ pub struct Claude {
     results: Map<str, typo.json.Value>
 }
 
-pub fn Claude.dispose(mut this: typo.claude_code.Claude) needs { typo.Sys } { typo.todo() }
+priv fn Claude.start(cwd: str, model: str, move args: Vec<str>, use_key: Option<bool>, move prompt: str, move tools: typo.json.Value, move resume: Option<str>) -> typo.claude_code.Claude needs { typo.Sys } fails { typo.Error } {
+    let .Some(spec) = configured(typo.resources.agent_dir()?) else { fail typo.Error.new(NOT_INSTALLED.clone()) }
+    let .Some(program) = on_path(spec.command, typo.rt.var("PATH")) else { fail typo.Error.new(NOT_INSTALLED.clone()) }
+    let command = typo.rt.Command.new(program)
+    command.cwd = Option.Some(cwd.clone())
+    command.args.append_cloned(spec.args)
+    command.args.append_cloned(args)
+    command.stdin = .Piped
+    command.stdout = .Piped
+    command.stderr = .Piped
+    if resume is .Some(id) {
+        command.args.push("--resume")
+        command.args.push(id.clone())
+    }
+    for i in 0..14u64 { command.env.push((REMOVED_ENV[i].clone(), Option.None)) }
+    if use_key == Option.Some(false) {
+        // With the address, or the sign-in would go to the server the key is for.
+        for i in 0..2u64 { command.env.push((KEY_ENV[i].clone(), Option.None)) }
+        command.env.push(("ANTHROPIC_BASE_URL", Option.None))
+    }
+    let (_, variables) = loadout()
+    for (name, value) in variables { command.env.push((name.clone(), Option.Some(value.clone()))) }
+    typo.harness.process.scrub_typo_secrets(mut command)
+    typo.harness.process.configure_isolated_process_group(mut command)
+    let spawned = try command.spawn()
+    match move spawned {
+        .Err(error) => {
+            if error.kind == "NotFound" { fail typo.Error.new(NOT_INSTALLED.clone()) }
+            fail typo.Error.new("Claude Code (`${spec.command}`) could not start: ${error.message}")
+        }
+        .Ok(child) => {
+            let claude = Claude.over(move child, model, move args, use_key, move prompt, move tools, resume is .None)?
+            let first = object1("subtype", "initialize")
+            let servers: Vec<str> = [SERVER.clone()]
+            first.put("sdkMcpServers", typo.json.array(move servers))
+            first.put("systemPrompt", claude.prompt.clone())
+            claude.request(move first)
+            // What a continued conversation had cost before, and how much of a subscription is used.
+            claude.request(object2("subtype", "get_usage", "skip_behaviors", true))
+            claude
+        }
+    }
+}
 
+/// Takes over a started program: its pipes and the threads that read them.
+priv fn Claude.over(move child: typo.rt.Child, model: str, move args: Vec<str>, use_key: Option<bool>, move prompt: str, move tools: typo.json.Value, fresh: bool) -> typo.claude_code.Claude needs { typo.Sys } fails { typo.Error } {
+    std.sys.Process.ignore_sigpipe()
+    let pid = child.pid.to_u32()
+    typo.proc.listed(pid, true)
+    let .Some(stdout) = child.stdout else { fail typo.Error.new("Missing Claude Code output") }
+    child.stdout = Option.None
+    let lines = typo.world.ChanJsonValue.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.ClaudeCode(typo.claude_code.Job.Lines(stdout, lines)))
+    let stderr = typo.world.CellStr.new("")
+    let stderr_thread: Option<typo.rt.JoinHandle> = Option.None
+    if child.stderr is .Some(pipe) {
+        stderr_thread = Option.Some(typo.rt.spawn(typo.jobs.Job.ClaudeCode(typo.claude_code.Job.Errors(pipe, stderr))))
+    }
+    child.stderr = Option.None
+    let stdin = child.stdin
+    child.stdin = Option.None
+    typo.claude_code.Claude {
+        child: move child,
+        pid,
+        stdin,
+        lines,
+        stderr,
+        stderr_thread,
+        requests: 0,
+        model: model.clone(),
+        args: move args,
+        use_key,
+        prompt: move prompt,
+        tools: move tools,
+        listed: 0,
+        session: Option.None,
+        spent: if fresh { Option.Some(0.0) } else { Option.None },
+        unpriced: 0.0,
+        open: [],
+        called: Map.new(),
+        results: Map.new(),
+    }
+}
+
+/// Claude Code says how it is signed in before it is given a message.
+priv fn Claude.wait_until_ready(mut this: typo.claude_code.Claude, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    while !sink.cancel.aborted() {
+        let received = this.lines.recv_timeout(POLL)
+        match received {
+            .Ok(line) => {
+                this.serve(line)
+                if line.at("type").is("control_response") && line.at("response").at("request_id").is("typo-1") {
+                    Payer.note(Payer.of(line.at("response").at("response").at("account").value()))
+                    return
+                }
+            }
+            .Err(.Empty) => {}
+            // The next read reports its last words.
+            .Err(.Disconnected) => { return }
+        }
+    }
+    fail typo.Error.new(ABORTED.clone())
+}
+
+priv fn Claude.alive(mut this: typo.claude_code.Claude) -> bool needs { typo.Sys } {
+    (try this.child.try_wait()) is .Ok(.None)
+}
+
+priv fn Claude.write(mut this: typo.claude_code.Claude, value: typo.json.Value) needs { typo.Sys } {
+    let line = value.dump()
+    line.push("\n")
+    // A program that has ended is noticed, with its last words, by the next read.
+    if this.stdin is .Some(stdin) { let _ = try stdin.write_str(line) }
+}
+
+priv fn Claude.say(mut this: typo.claude_code.Claude, move content: Vec<typo.json.Value>) needs { typo.Sys } {
+    if content.is_empty() { content.push(text_block("Continue.")) }
+    let message = object2("type", "user", "message", object2("role", "user", "content", typo.json.array(move content)))
+    message.put("parent_tool_use_id", typo.json.Value.Null)
+    this.write(message)
+}
+
+priv fn Claude.request(mut this: typo.claude_code.Claude, move request: typo.json.Value) needs { typo.Sys } {
+    this.requests += 1
+    let message = object2("type", "control_request", "request_id", "typo-${this.requests}")
+    message.put("request", move request)
+    this.write(message)
+}
+
+priv fn Claude.answer(mut this: typo.claude_code.Claude, request_id: typo.json.Value, move response: typo.json.Value) needs { typo.Sys } {
+    let inner = object2("subtype", "success", "request_id", request_id.clone())
+    inner.put("response", move response)
+    this.write(object2("type", "control_response", "response", move inner))
+}
+
+/// Tell Claude Code about a changed tool list, and wait until it has read it.
+priv fn Claude.offer(mut this: typo.claude_code.Claude, move tools: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.tools == tools { return }
+    this.tools = move tools
+    let before = this.listed
+    let message = object2("subtype", "mcp_message", "server_name", SERVER.clone())
+    message.put("message", object2("jsonrpc", "2.0", "method", "notifications/tools/list_changed"))
+    this.request(move message)
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(3))
+    while this.listed == before && typo.rt.Instant.now() < deadline && !sink.cancel.aborted() {
+        match this.lines.recv_timeout(POLL) {
+            .Ok(line) => this.serve(line)
+            .Err(.Empty) => {}
+            .Err(.Disconnected) => break
+        }
+    }
+}
+
+priv fn Claude.settle_calls(mut this: typo.claude_code.Claude, move results: Map<str, typo.json.Value>) needs { typo.Sys } {
+    for (id, result) in results.entries() {
+        match this.called.remove(id) {
+            .Some(call) => this.reply(call.0, call.1, result.clone())
+            .None => this.results.insert(id.clone(), result.clone())
+        }
+    }
+}
+
+priv fn Claude.reply(mut this: typo.claude_code.Claude, request: typo.json.Value, rpc: typo.json.Value, move result: typo.json.Value) needs { typo.Sys } {
+    let response = object2("jsonrpc", "2.0", "id", rpc.clone())
+    response.put("result", move result)
+    this.answer(request, object1("mcp_response", move response))
+}
+
+/// Count up to a new total. An answer that was overtaken by a later one changes nothing.
+priv fn Claude.count(mut this: typo.claude_code.Claude, total: typo.json.Value) {
+    let .Some(total) = total.as_f64() else { return }
+    // Without a first amount, what a continued conversation had cost before is unknown.
+    let before = this.spent ?? total
+    this.unpriced += std.f64.max(total - before, 0.0)
+    this.spent = Option.Some(std.f64.max(total, before))
+}
+
+/// What no reply has been given yet, when a key or a cloud account pays.
+priv fn Claude.take_cost(mut this: typo.claude_code.Claude) -> f64 needs { typo.Sys } {
+    let cost = std.mem.replace(mut this.unpriced, 0.0)
+    if billed() { cost } else { 0.0 }
+}
+
+/// What the step before a tool call cost. Claude Code knows the price of every model it runs, and
+/// is asked after each step, so that the spending limit can stop a long turn.
+priv fn Claude.cost_of_step(mut this: typo.claude_code.Claude, sink: typo.events.Events) -> f64 needs { typo.Sys } fails { typo.Error } {
+    if !billed() { return 0.0 }
+    this.request(object2("subtype", "get_usage", "skip_behaviors", true))
+    let id = "typo-${this.requests}"
+    let asked = typo.rt.Instant.now()
+    // An answer that comes too late is counted with the next reply.
+    while asked.elapsed() < typo.rt.secs(3) && !sink.cancel.aborted() {
+        let received = this.lines.recv_timeout(POLL)
+        match received {
+            .Ok(line) => {
+                if line.at("type").is("rate_limit_event") {
+                    typo.plan_usage.claude_event(line.at("rate_limit_info").value())
+                }
+                this.serve(line)
+                if line.at("type").is("control_response") && line.at("response").at("request_id").is(id) { break }
+            }
+            .Err(.Empty) => {}
+            .Err(.Disconnected) => break
+        }
+    }
+    this.take_cost()
+}
+
+/// Answer what Claude Code itself asks: it is the client of Typo's tools.
+priv fn Claude.serve(mut this: typo.claude_code.Claude, line: typo.json.Value) needs { typo.Sys } {
+    let answer = line.at("response").at("response").value()
+    let responded = line.at("type").is("control_response")
+    if responded && !answer.at("session").is_null() {
+        this.count(answer.at("session").at("total_cost_usd").value())
+        if !billed() { typo.plan_usage.claude_report(answer) }
+    }
+    if responded && line.at("response").at("request_id").is("typo-1") { remember(answer) }
+    if !line.at("type").is("control_request") { return }
+    let id = line.at("request_id").value()
+    let request = line.at("request").value()
+    if request.at("subtype").is("can_use_tool") {
+        // Typo asks its own questions when the call reaches it.
+        let wanted = request.at("tool_name").value()
+        let known = false
+        for tool in this.tools.members() {
+            if tool.at("name").value() == wanted { known = true }
+        }
+        let answer = if known {
+            object2("behavior", "allow", "updatedInput", request.at("input").value())
+        } else {
+            object2("behavior", "deny", "message", "This tool is not available here. Use the tools you were given.")
+        }
+        this.answer(id, move answer)
+        return
+    }
+    if !request.at("subtype").is("mcp_message") {
+        let inner = object2("subtype", "error", "request_id", id.clone())
+        inner.put("error", "Typo does not support this request.")
+        this.write(object2("type", "control_response", "response", move inner))
+        return
+    }
+    let message = request.at("message").value()
+    let rpc = message.at("id").value()
+    let method = message.at("method").as_str() ?? ""
+    if method == "initialize" {
+        let result = object2("protocolVersion", message.at("params").at("protocolVersion").value(), "capabilities", object1("tools", object1("listChanged", true)))
+        result.put("serverInfo", object2("name", SERVER.clone(), "version", VERSION.clone()))
+        this.reply(id, rpc, move result)
+    } else if method == "tools/list" {
+        this.listed += 1
+        this.reply(id, rpc, object1("tools", this.tools.clone()))
+    } else if method == "tools/call" {
+        let call = "${message.at("params").at("_meta").at("claudecode/toolUseId")}"
+        match this.results.remove(call) {
+            .Some(result) => this.reply(id, rpc, move result)
+            .None => this.called.insert(move call, (id.clone(), rpc.clone()))
+        }
+    } else {
+        this.reply(id, rpc, typo.json.object())
+    }
+}
+
+/// The last thing the program printed about itself.
+priv fn Claude.last_words(mut this: typo.claude_code.Claude) -> str needs { typo.Sys } {
+    if this.stderr_thread is .Some(thread) {
+        let deadline = typo.rt.Instant.now().plus(typo.rt.millis(300))
+        while !thread.is_finished() && typo.rt.Instant.now() < deadline { typo.rt.sleep(typo.rt.millis(10)) }
+    }
+    let lines = typo.text.lines(this.stderr.get())
+    let line = ""
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if !typo.text.trim(lines[i]).is_empty() {
+            line = lines[i].clone()
+            break
+        }
+    }
+    typo.text.take_chars(typo.text.trim(typo.interactive.strip_ansi_and_controls(line, false)), 300)
+}
+
+pub fn Claude.dispose(mut this: typo.claude_code.Claude) needs { typo.Sys } {
+    // Closing its input is how Claude Code is told to finish; what stays after that is stopped.
+    if this.stdin is .Some(stdin) { stdin.close() }
+    this.stdin = Option.None
+    typo.proc.listed(this.pid, false)
+    let thread = std.mem.replace(mut this.stderr_thread, Option.None)
+    let _ = typo.harness.process.finish_harness_child(mut this.child, this.pid, move thread)
+    this.lines.close()
+}

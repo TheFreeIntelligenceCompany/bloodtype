@@ -1,0 +1,234 @@
+namespace typo.freepi.jobs
+
+priv fn text_of(result: typo.json.Value) -> str { result.at("content").idx(0).at("text").as_str() ?? "" }
+
+priv fn json(text: str) -> typo.json.Value { typo.json.parse(text) ?? typo.json.Value.Null }
+
+priv fn job_args(id: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("job_id", id.clone())
+    o
+}
+
+priv fn temp_dir() -> str needs { typo.Sys } { typo.rt.var("TMPDIR") ?? "/tmp" }
+
+/// Starts a background shell and gives its id.
+priv fn spawn(command: str) -> str needs { typo.Sys } {
+    let settings = typo.shell.test_settings(temp_dir(), .None, .None, [])
+    let started = try typo.background_shells.manager().spawn(false, settings, command, .None)
+    assert started is .Ok(_)
+    if started is .Ok(snap) { return snap.id.clone() }
+    ""
+}
+
+priv fn wait_for_exit(id: str) -> typo.background_shells.ShellStatus needs { typo.Sys } {
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(10))
+    while true {
+        let found = typo.background_shells.manager().get(id)
+        assert found is .Some(_)
+        if found is .Some(snap) {
+            if !snap.status.is_running() || typo.rt.Instant.now() >= deadline { return snap.status.clone() }
+        }
+        typo.rt.sleep(typo.rt.millis(20))
+    }
+    typo.background_shells.ShellStatus.Running
+}
+
+/// Runs a tool that must succeed as a call.
+priv fn run(tool: str, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let done = try execute(tool, args, typo.provider.Cancellation.new())
+    assert done is .Ok(_)
+    if done is .Ok(value) { return value.clone() }
+    typo.json.Value.Null
+}
+
+priv fn jobs_command(arg: str) -> str needs { typo.Sys } {
+    let done = try command(arg)
+    assert done is .Ok(_)
+    if done is .Ok(text) { return text.clone() }
+    ""
+}
+
+test "background_shell_result_can_be_passed_to_bg_output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let settings = typo.shell.test_settings(temp_dir(), .None, .None, [])
+        let cancel = typo.provider.Cancellation.new()
+        let model = typo.json.object()
+        model.put("provider", typo.freepi.PROVIDER_ID.clone())
+        let done = try typo.tools.execute("bash", json(r#"{"command":"printf 'ready\\n'","background":true}"#), cancel, model, true, settings)
+        assert done is .Ok(_)
+        if done is .Ok(result) {
+            let id = result.at("details").at("shellId").as_str() ?? ""
+            assert !id.is_empty()
+            assert wait_for_exit(id) == typo.background_shells.ShellStatus.Exited(0)
+            assert result.at("details").at("jobId").is(id)
+            assert result.at("structuredContent").at("job_id").is(id)
+            let output = run(BG_OUTPUT_TOOL_NAME, result.at("structuredContent").value())
+            assert text_of(output).contains("ready")
+        }
+    } }
+}
+
+test "definitions_match_freepi_tool_schemas" {
+    let defs = definitions()
+    let names: Vec<str> = []
+    for d in defs {
+        if d.at("function").at("name").as_str() is .Some(name) { names.push(name.clone()) }
+    }
+    names.sort()
+    assert names == ["bg_list", "bg_output", "bg_stop"]
+    for def in defs {
+        assert def.at("type").is("function")
+        assert def.at("function").at("parameters").at("type").is("object")
+    }
+    let out = params_of(defs, BG_OUTPUT_TOOL_NAME)
+    assert is_required(out, "job_id")
+    assert out.at("properties").at("offset").at("type").is("number")
+    assert out.at("properties").at("tail_lines").at("type").is("integer")
+    assert is_required(params_of(defs, BG_STOP_TOOL_NAME), "job_id")
+    let list = params_of(defs, BG_LIST_TOOL_NAME)
+    assert list.at("required").members().is_empty()
+    assert list.at("properties").entries().is_empty()
+}
+
+priv fn params_of(defs: Vec<typo.json.Value>, name: str) -> typo.json.Value {
+    for d in defs {
+        if d.at("function").at("name").is(name) { return d.at("function").at("parameters").value() }
+    }
+    assert false
+    typo.json.Value.Null
+}
+
+priv fn is_required(params: typo.json.Value, name: str) -> bool {
+    let found = false
+    for m in params.at("required").members() {
+        if m.is(name) { found = true }
+    }
+    found
+}
+
+test "execute_maps_tool_names_and_flags_unknown_jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // bg_list dispatches and succeeds without arguments.
+        let listed = run(BG_LIST_TOOL_NAME, typo.json.object())
+        assert listed.at("isError").as_bool() == .Some(false)
+        assert !text_of(listed).is_empty()
+        // Unknown job ids are in-band `isError` results naming bg_list.
+        unknown(BG_OUTPUT_TOOL_NAME, r#"{"job_id":"sh-999999"}"#)
+        unknown(BG_OUTPUT_TOOL_NAME, r#"{"job_id":"sh-999999","tail_lines":5}"#)
+        unknown(BG_STOP_TOOL_NAME, r#"{"job_id":"sh-999999"}"#)
+        // Missing job_id is also an in-band error.
+        let res = run(BG_OUTPUT_TOOL_NAME, typo.json.object())
+        assert res.at("isError").as_bool() == .Some(true)
+        // Unknown tool names are wiring errors, not job errors.
+        assert (try execute("bg_nope", typo.json.object(), typo.provider.Cancellation.new())) is .Err(_)
+    } }
+}
+
+priv fn unknown(tool: str, args: str) needs { typo.Sys } {
+    let res = run(tool, json(args))
+    assert res.at("isError").as_bool() == .Some(true)
+    let text = text_of(res)
+    assert text.contains("Unknown background job \"sh-999999\"")
+    assert text.contains(BG_LIST_TOOL_NAME)
+}
+
+test "non_latin_output_and_tail_lines_round_trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let id = spawn("printf 'café 世界 🚀\\nsecond line\\nthird line\\n'")
+        assert wait_for_exit(id) == typo.background_shells.ShellStatus.Exited(0)
+
+        // tail_lines mode returns only the last N lines.
+        let args = job_args(id)
+        args.put("tail_lines", 2u64)
+        let res = run(BG_OUTPUT_TOOL_NAME, args)
+        assert res.at("isError").as_bool() == .Some(false)
+        let text = text_of(res)
+        assert text.contains("[sh-")
+        assert text.contains("exited (code 0)")
+        assert text.contains("second line")
+        assert text.contains("third line")
+        assert !text.contains("café")
+        assert res.at("details").at("jobId").is(id)
+        assert res.at("details").at("status").is("exited")
+        assert res.at("details").at("exitCode").as_i64() == .Some(0)
+
+        // Offset 0 reads the whole retained buffer: non-Latin UTF-8 survives.
+        let whole = job_args(id)
+        whole.put("offset", 0u64)
+        assert text_of(run(BG_OUTPUT_TOOL_NAME, whole)).contains("café 世界 🚀")
+
+        // Incremental reads deliver everything once, then "(no new output)".
+        assert text_of(run(BG_OUTPUT_TOOL_NAME, job_args(id))).contains("café 世界 🚀")
+        let again = run(BG_OUTPUT_TOOL_NAME, job_args(id))
+        assert text_of(again).contains("(no new output)")
+        assert again.at("details").at("hasMore").as_bool() == .Some(false)
+    } }
+}
+
+test "stop_terminates_a_running_job_and_reports_already_stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let id = spawn("sleep 60")
+        let res = run(BG_STOP_TOOL_NAME, job_args(id))
+        assert res.at("isError").as_bool() == .Some(false)
+        assert text_of(res).contains("Stopped background job $id")
+        assert res.at("details").at("status").is("stopped")
+        assert res.at("details").at("alreadyStopped").as_bool() == .Some(false)
+
+        let again = run(BG_STOP_TOOL_NAME, job_args(id))
+        assert text_of(again).contains("already stopped")
+        assert again.at("details").at("alreadyStopped").as_bool() == .Some(true)
+    } }
+}
+
+test "command_lists_jobs_and_reports_unknown_ids" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let id = spawn("printf 'jöbs-märker-デニソン-42\\n'")
+        let _ = wait_for_exit(id)
+
+        let out = jobs_command("")
+        assert out.contains(id)
+        assert out.contains("jöbs-märker-デニソン-42")
+        assert out.contains("exited (code 0)")
+
+        let shown = jobs_command("output $id")
+        assert shown.contains(id)
+        assert shown.contains("jöbs-märker-デニソン-42")
+
+        assert jobs_command("stop sh-999999").contains("Unknown background job")
+        assert (try command("output")) is .Err(_)
+        assert (try command("bogus")) is .Err(_)
+        assert format_jobs_list([]).contains("No background jobs")
+    } }
+}
+
+test "clear_removes_finished_jobs_and_spares_running_ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done = spawn("printf 'parity-clear-check\\n'")
+        assert wait_for_exit(done) == typo.background_shells.ShellStatus.Exited(0)
+        let running = spawn("sleep 60")
+
+        // /jobs clear drops finished entries but never touches running ones.
+        let out = jobs_command("clear")
+        assert out.starts_with("Cleared ")
+        assert out.contains("finished background job")
+        let mgr = typo.background_shells.manager()
+        assert mgr.get(done).is_none()
+        let still = mgr.get(running)
+        assert still is .Some(snap) && snap.status.is_running()
+
+        // Once stopped the same job becomes clearable too.
+        assert jobs_command("stop $running").contains("Stopped")
+        assert jobs_command("clear").contains("finished background job")
+        assert mgr.get(running).is_none()
+    } }
+}
+
+test "utf8_boundaries_never_split_multibyte" {
+    let s = "aé世" // 1 + 2 + 3 bytes
+    assert ceil_char_boundary(s, 2) == 3
+    assert ceil_char_boundary(s, 4) == 6
+    assert floor_char_boundary(s, 2) == 1
+    assert floor_char_boundary(s, 4) == 3
+    assert floor_char_boundary(s, s.len()) == s.len()
+}

@@ -88,4 +88,5 @@ def extension_modules():
 catalog("data/chat-models.jsonl", "CHAT")
 catalog("data/additional-models.jsonl", "ADDITIONAL")
 extension_modules()
+lines.extend(["/// The bytes of a base64 constant above.", "pub fn bytes(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }", ""])
 pathlib.Path("src/assets.blood").write_text("\n".join(lines))

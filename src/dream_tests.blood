@@ -1,0 +1,150 @@
+namespace typo.dream
+
+test "since_rejects_multibyte_units_and_saturates_huge_windows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert (try parse_since("7д")) is .Err(_)
+        assert (try parse_since("1000000000000d")) is .Ok(v) && v == .Some(std.u64.MAX)
+    } }
+}
+
+/// A call: tool, argument, output, failed.
+priv fn session(calls: Vec<(str, str, str, bool)>) -> str {
+    let lines: Vec<str> = [r#"{"type":"session","timestamp":"2026-12-01T10:00:00.000Z"}"#]
+    lines.push(r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"do it"}]}}"#)
+    for i in 0..calls.len() {
+        let id = "c$i"
+        let tool = calls[i].0.clone()
+        let arguments = typo.json.object()
+        // "path@offset" is a read of a window of the file.
+        let argument = calls[i].1.clone()
+        let offset: Option<u64> = .None
+        if typo.text.split_once(argument, "@") is .Some((path, at)) {
+            offset = (try std.num.parse_u64(at)).ok()
+            argument = path.clone()
+        }
+        arguments.put(if tool == "bash" { "command" } else { "path" }, argument)
+        if offset is .Some(at) { arguments.put("offset", at) }
+        let call = typo.json.object()
+        call.put("type", "toolCall")
+        call.put("id", id.clone())
+        call.put("name", tool.clone())
+        call.put("arguments", move arguments)
+        let usage = typo.json.object()
+        usage.put("input", 100u64)
+        usage.put("output", 10u64)
+        let message = typo.json.object()
+        message.put("role", "assistant")
+        message.put("stopReason", "toolUse")
+        message.put("usage", move usage)
+        let calls_made: Vec<typo.json.Value> = [call]
+        message.put("content", typo.json.array(move calls_made))
+        lines.push(line(move message))
+        let block = typo.json.object()
+        block.put("type", "text")
+        block.put("text", calls[i].2.clone())
+        let result = typo.json.object()
+        result.put("role", "toolResult")
+        result.put("toolCallId", id.clone())
+        result.put("toolName", tool.clone())
+        result.put("isError", calls[i].3)
+        let blocks: Vec<typo.json.Value> = [block]
+        result.put("content", typo.json.array(move blocks))
+        lines.push(line(move result))
+    }
+    lines.push(r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"No, don't do that"}]}}"#)
+    std.text.join(lines, "\n")
+}
+
+priv fn line(move message: typo.json.Value) -> str {
+    let value = typo.json.object()
+    value.put("type", "message")
+    value.put("message", move message)
+    value.dump()
+}
+
+priv fn count(map: Map<str, u64>, key: str) -> u64 {
+    map.lookup(key) ?? 0
+}
+
+test "the_digest_finds_repeats_failures_and_corrections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let text = session([
+            ("bash", "cd app && git status", "clean", false),
+            ("read", "/a/b.rs", "x", false),
+            ("read", "/a/b.rs", "x", false),
+            ("read", "/a/b.rs", "x", false),
+            ("bash", "cargo test 12", "error: test 3 failed", true),
+            ("bash", "cargo test 12", "error: test 7 failed", true),
+            ("bash", "cargo test 12", "error: test 9 failed", true),
+        ])
+        let digest = new_digest()
+        analyze("one.jsonl", text, .None, mut digest)
+        assert digest.sessions == 1 && digest.calls == 7 && digest.errors == 3
+        assert count(digest.commands, "git status") == 1
+        assert count(digest.commands, "cargo test") == 3
+        assert count(digest.exact, "cargo test 12") == 3
+        assert digest.rereads.len() == 1 && digest.rereads[0].0 == 3 && digest.rereads[0].1 == "/a/b.rs" && digest.rereads[0].2 == "one.jsonl"
+        // The two failures differ only in a number, so they group as one.
+        assert digest.failures.len() == 1
+        let grouped: Vec<u64> = []
+        digest.failures.for_each { _key, found => grouped.push(found.0) }
+        assert grouped[0] == 3
+        assert count(digest.retries, "bash") == 2
+        assert digest.corrections.len() == 1
+        let report = render(digest, "/s", 8)
+        for expected in ["Failures that repeat", "The same part of a file read three or more times", "The user corrected the agent", "`cargo test` ×3", "Same tool called again right after it failed"] {
+            assert report.contains(expected)
+        }
+    } }
+}
+
+test "reads_of_different_parts_of_a_file_are_not_repeats" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let windows = session([("read", "/a/b.rs@1", "x", false), ("read", "/a/b.rs@200", "x", false), ("read", "/a/b.rs@400", "x", false)])
+        let digest = new_digest()
+        analyze("windows.jsonl", windows, .None, mut digest)
+        assert digest.rereads.is_empty()
+        let same = session([("read", "/a/b.rs@1", "x", false), ("read", "/a/b.rs@1", "x", false), ("read", "/a/b.rs@1", "x", false)])
+        analyze("same.jsonl", same, .None, mut digest)
+        assert digest.rereads.len() == 1
+    } }
+}
+
+test "old_sessions_and_other_files_are_skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let text = session([("bash", "ls", "a", false)])
+        let digest = new_digest()
+        let cutoff = typo.session.parse_timestamp("2026-12-02T00:00:00Z")
+        analyze("old.jsonl", text, cutoff, mut digest)
+        assert digest.sessions == 0 && digest.calls == 0
+        assert render(digest, "/s", 8).starts_with("No sessions found")
+        analyze("junk.jsonl", "not json\n{\"type\":\"message\"}", .None, mut digest)
+        assert digest.sessions == 0
+    } }
+}
+
+test "shell_lines_reduce_to_commands_and_failures_to_the_line_before_the_status" {
+    assert command_parts("cd app && git status | rg x; cargo test -p y") == ["git status", "rg", "cargo test"]
+    assert command_parts("# note\npython3 - <<'EOF'\nfrom x import y\nEOF") == ["python3"]
+    assert failure_key("out\nModuleNotFoundError: No module named 'PIL'\n\n\nCommand exited with code 1") == "ModuleNotFoundError: No module named 'PIL' (Command exited with code N)"
+    assert failure_key("Command timed out after 10 seconds") == "Command timed out after N seconds"
+    assert failure_key("ENOENT: no such file '/a/b'\nmore") == "ENOENT: no such file '/a/b'"
+}
+
+test "corrections_need_a_whole_opening_word" {
+    for yes in ["No, use the other one", "Don't touch that", "stop", "undo that"] {
+        assert is_correction(yes)
+    }
+    for no in ["Nobody asked", "Now add tests", "note the change", "I think so"] {
+        assert !is_correction(no)
+    }
+}
+
+test "since_accepts_hours_days_and_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert (try parse_since("all")) is .Ok(v) && v.is_none()
+        assert (try parse_since("24h")) is .Ok(h) && h == .Some(24 * 3_600_000)
+        assert (try parse_since("7d")) is .Ok(d) && d == .Some(7 * DAY_MS)
+        assert (try parse_since("soon")) is .Err(_) && (try parse_since("0d")) is .Err(_) && (try parse_since("d")) is .Err(_)
+    } }
+}

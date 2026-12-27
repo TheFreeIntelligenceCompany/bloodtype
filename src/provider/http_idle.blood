@@ -2,24 +2,102 @@ namespace typo.provider.http_idle
 
 pub const DEFAULT: u64 = 300_000
 
-// TODO const LABELS: Vec<str> = & ["30 sec" , "1 min" , "2 min" , "5 min" , "disabled"]
+pub const LABELS: [str; 5] = ["30 sec", "1 min", "2 min", "5 min", "disabled"]
+const VALUES: [u64; 5] = [30000, 60000, 120000, 300000, 0]
 
-pub fn parse(value: typo.json.Value) -> Option<u64> needs { typo.Sys } { typo.todo() }
+pub fn parse(value: typo.json.Value) -> Option<u64> needs { typo.Sys } {
+    let ms: f64 = match value.as_str() {
+        .Some(text) => {
+            let t = trim_white_space(text)
+            if std.text.eq_ignore_ascii_case(t, "disabled") { return .Some(0) }
+            (try std.num.parse_f64(t)).ok()?
+        }
+        .None => value.as_f64()?
+    }
+    // Finite and not negative; `to_u64` saturates, as `as u64` does.
+    if ms == ms && ms - ms == 0.0 && ms >= 0.0 { .Some(ms.to_u64()) } else { .None }
+}
 
-pub fn label(ms: u64) -> str needs { typo.Sys } { typo.todo() }
+/// `str::trim`: Unicode `White_Space`.
+pub fn trim_white_space(s: str) -> str {
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c = d.c
+        let space = (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+        if !space {
+            if from.is_none() { from = .Some(at) }
+            to = at + d.len
+        }
+        at += d.len
+    }
+    match from {
+        .Some(start) => s[start..to]
+        .None => ""
+    }
+}
 
-pub fn choice(label: str) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn label(ms: u64) -> str needs { typo.Sys } {
+    for i in 0..5 { if VALUES[i] == ms { return LABELS[i].clone() } }
+    // Rust prints `ms as f64 / 1000.` with no trailing ".0" and no exponent.
+    let part = ms % 1000
+    if part == 0 { return "${ms / 1000} sec" }
+    let digits = "${1000 + part}"
+    let end: u64 = 4
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    "${ms / 1000}.${digits[1..end]} sec"
+}
+
+pub fn choice(label: str) -> u64 needs { typo.Sys } {
+    for i in 0..5 { if LABELS[i] == label { return VALUES[i] } }
+    // "known HTTP timeout choice"
+    assert false
+    0
+}
 
 @derive(Copy) pub struct Timeouts {
     idle: u64
     provider: Option<u64>
 }
 
-pub fn Timeouts.load(settings: typo.json.Value) -> typo.provider.http_idle.Timeouts needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Timeouts.load(settings: typo.json.Value) -> typo.provider.http_idle.Timeouts needs { typo.Sys } fails { typo.Error } {
+    let idle = if settings.has_key("httpIdleTimeoutMs") {
+        let value = settings.at("httpIdleTimeoutMs").value()
+        match parse(value) {
+            .Some(ms) => ms
+            .None => {
+                let shown = value.as_str() ?? value.dump()
+                fail typo.Error.new("Invalid httpIdleTimeoutMs setting: $shown")
+            }
+        }
+    } else {
+        DEFAULT
+    }
+    Timeouts { idle, provider: settings.at("retry").at("provider").at("timeoutMs").as_u64() }
+}
 
-pub fn Timeouts.for_provider(move this: typo.provider.http_idle.Timeouts, provider: str) -> typo.provider.http_idle.Timeouts needs { typo.Sys } { typo.todo() }
+pub fn Timeouts.for_provider(move this: typo.provider.http_idle.Timeouts, provider: str) -> typo.provider.http_idle.Timeouts needs { typo.Sys } {
+    let out = this
+    if provider == typo.freepi.PRIVATE_PROVIDER_ID {
+        // A one-piece answer is silent until it is finished, and the request is paid then.
+        if out.idle != 0 { out.idle = std.num.max(out.idle, 900_000) }
+        if out.provider is .Some(ms) { out.provider = .Some(std.num.max(ms, 900_000)) }
+    } else if typo.freepi.is_freepi_provider(provider) && out.idle == DEFAULT {
+        // Freepi CLI 0.6.33: 15-minute idle timeout so multi-million-token Savant 1.4
+        // prompts do not time out waiting for their first token.
+        out.idle = 900_000
+    } else if provider == typo.timp.ID && out.idle != 0 {
+        // `timp` may pay on the blockchain before the first word, and the request is paid then.
+        out.idle = std.num.max(out.idle, DEFAULT)
+    }
+    out
+}
 
-pub fn Timeouts.request_ms(move this: typo.provider.http_idle.Timeouts) -> u64 { typo.todo() }
+pub fn Timeouts.request_ms(move this: typo.provider.http_idle.Timeouts) -> u64 {
+    this.provider ?? (if this.idle == 0 { 2147483647 } else { this.idle })
+}
 
 @derive(Copy) pub enum Phase {
     Idle
@@ -46,21 +124,178 @@ pub struct State {
     eof: bool
 }
 
+/// `Instant::checked_add` of milliseconds.
+priv fn after(at: typo.rt.Instant, ms: u64) -> Option<typo.rt.Instant> {
+    if ms > (std.u64.MAX - at.ns) / 1_000_000 { .None } else { .Some(typo.rt.Instant { ns: at.ns + ms * 1_000_000 }) }
+}
+
+priv fn state_deadline(state: typo.provider.http_idle.State) -> Option<typo.provider.http_idle.Deadline> {
+    let idle: Option<Deadline> = if state.idle > 0 && (state.reading || state.awaiting_headers) {
+        match after(state.last, state.idle) {
+            .Some(at) => .Some(Deadline { at, ms: state.idle, kind: .Idle })
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if state.absolute is .Some(d) {
+        let first = match idle {
+            .Some(i) => d.at.ns <= i.at.ns
+            .None => true
+        }
+        if first { return .Some(d) }
+    }
+    idle
+}
+
+/// Wakes the timer: it waits on this between deadlines.
+pub const WAKE: typo.rt.Signal = typo.world.PROVIDER_HTTP_IDLE_WAKE
+/// The watched requests, and whether the timer thread runs.
+pub const TIMER: typo.world.CellVecProviderHttpIdleStateBool = typo.world.PROVIDER_HTTP_IDLE_TIMER
+
+priv fn register(state: typo.world.CellProviderHttpIdleState) needs { typo.Sys } {
+    let start = TIMER.with { mut q =>
+        q.0.push(state)
+        let start = !q.1
+        q.1 = true
+        start
+    }
+    if start { let _ = typo.rt.spawn(typo.jobs.Job.HttpIdleTimer) }
+    WAKE.notify()
+}
+
+/// The one thread that ends requests past their deadline. It stops when nothing is left to
+/// watch, so a finished program or test does not wait for it; `register` starts it again.
+pub fn run_timer() needs { typo.Sys } {
+    while true {
+        let seen = WAKE.epoch()
+        let (running, next) = TIMER.with { mut q =>
+            let next: Option<typo.rt.Instant> = .None
+            let kept: Vec<typo.world.CellProviderHttpIdleState> = []
+            for handle in q.0 {
+                let (keep, at) = check_one(handle)
+                if keep { kept.push(handle) }
+                if at is .Some(a) {
+                    next = .Some(match next {
+                        .Some(n) => if a.ns < n.ns { a } else { n }
+                        .None => a
+                    })
+                }
+            }
+            q.0 = kept
+            q.1 = !q.0.is_empty()
+            (q.1, next)
+        }
+        if !running { return }
+        match next {
+            .Some(n) => { let _ = WAKE.wait(seen, n.since(typo.rt.Instant.now()).ns) }
+            .None => { let _ = WAKE.wait(seen, typo.rt.FOREVER) }
+        }
+    }
+}
+
+/// Whether to keep watching, and the deadline to wait for.
+priv fn check_one(handle: typo.world.CellProviderHttpIdleState) -> (bool, Option<typo.rt.Instant>) needs { typo.Sys } {
+    handle.with { mut state =>
+        state.wake_on_read = !state.reading && !state.awaiting_headers && state.idle > 0
+        match state_deadline(state) {
+            // Nothing can set a deadline again: the watch is gone.
+            .None => (state.idle > 0 || state.absolute.is_some(), Option.None)
+            .Some(deadline) => if deadline.at.ns <= typo.rt.Instant.now().ns {
+                let kind = match deadline.kind {
+                    .Idle => "HTTP provider idle timeout"
+                    .Headers => "HTTP response headers timed out"
+                    .Request => "Provider request timed out"
+                }
+                state.failure = .Some("$kind after ${deadline.ms}ms")
+                state.child.with { mut c => c.kill() }
+                (false, Option.None)
+            } else {
+                (true, Option.Some(deadline.at))
+            }
+        }
+    }
+}
+
 pub struct Watch {
     v0: typo.world.CellProviderHttpIdleState
 }
 
-pub fn Watch.new(move child: typo.world.CellRtChild, move settings: typo.provider.http_idle.Timeouts, api: str) -> typo.provider.http_idle.Watch needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Watch.new(move child: typo.world.CellRtChild, move settings: typo.provider.http_idle.Timeouts, api: str) -> typo.provider.http_idle.Watch needs { typo.Sys } fails { typo.Error } {
+    let start = typo.rt.Instant.now()
+    let deadline = settings.request_ms()
+    let kind: Option<Phase> = match api {
+        // One answer rather than a stream: the limit covers the whole request.
+        "mistral-conversations" | "llama-cpp-classify" | "typesafe-system-one" | "cloudflare-workers-ai-system-one" => .Some(.Request)
+        "openai-completions" | "openai-responses" | "azure-openai-responses" | "openai-codex-responses" | "anthropic-messages" => .Some(.Headers)
+        // Every other chat API keeps a limit the user set; without one, only the idle limit.
+        _ => if settings.provider.is_some() {
+            if api == "openrouter-images" { .Some(.Request) } else { .Some(.Headers) }
+        } else {
+            .None
+        }
+    }
+    let absolute: Option<Deadline> = match kind {
+        .Some(k) => if deadline > 0 || k is .Request {
+            match after(start, deadline) {
+                .Some(at) => .Some(Deadline { at, kind: k, ms: deadline })
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let state = State {
+        child,
+        idle: settings.idle,
+        last: start,
+        awaiting_headers: true,
+        reading: false,
+        wake_on_read: false,
+        absolute,
+        failure: .None,
+        eof: false,
+    }
+    let watched = state_deadline(state).is_some()
+    let cell = typo.world.CellProviderHttpIdleState.new(move state)
+    if watched { register(cell) }
+    Watch { v0: cell }
+}
 
-pub fn Watch.headers_received(this: typo.provider.http_idle.Watch) needs { typo.Sys } { typo.todo() }
+pub fn Watch.headers_received(this: typo.provider.http_idle.Watch) needs { typo.Sys } {
+    this.v0.with { mut state =>
+        state.awaiting_headers = false
+        state.last = typo.rt.Instant.now()
+        if state.absolute is .Some(d) && d.kind is .Headers { state.absolute = .None }
+    }
+}
 
-pub fn Watch.failure(this: typo.provider.http_idle.Watch) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn Watch.failure(this: typo.provider.http_idle.Watch) -> Option<str> needs { typo.Sys } {
+    this.v0.with { mut state => state.failure.clone() }
+}
 
-pub fn Watch.reached_eof(this: typo.provider.http_idle.Watch) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Watch.reached_eof(this: typo.provider.http_idle.Watch) -> bool needs { typo.Sys } {
+    this.v0.with { mut state => state.eof }
+}
 
-pub fn Watch.reader(this: typo.provider.http_idle.Watch, move stdout: typo.rt.File) -> typo.rt.Reader needs { typo.Sys } { typo.todo() }
+pub fn Watch.reader(this: typo.provider.http_idle.Watch, move stdout: typo.rt.File) -> typo.rt.Reader needs { typo.Sys } {
+    typo.rt.Reader {
+        source: .Fd(stdout.fd),
+        watched: .Some(Reader { stdout, state: this.v0, left: MAX_ANSWER }),
+    }
+}
 
-pub fn Watch.dispose(mut this: typo.provider.http_idle.Watch) needs { typo.Sys } { typo.todo() }
+pub fn Watch.dispose(mut this: typo.provider.http_idle.Watch) needs { typo.Sys } {
+    this.v0.with { mut state =>
+        state.absolute = .None
+        state.idle = 0
+    }
+    WAKE.notify()
+}
+
+/// Far above any real answer; stops a broken server from filling the memory.
+const MAX_ANSWER: u64 = 536_870_912
 
 pub struct Reader {
     stdout: typo.rt.File
@@ -68,5 +303,30 @@ pub struct Reader {
     state: typo.world.CellProviderHttpIdleState
 }
 
-pub fn Reader.read(mut this: typo.provider.http_idle.Reader, mut buf: Vec<u8>) -> u64 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Reader.read(mut this: typo.provider.http_idle.Reader, mut buf: Vec<u8>) -> u64 needs { std.os.Libc, typo.rt.Rt, std.sys.Clock } fails { typo.Error } {
+    let wake = this.state.with { mut state =>
+        state.reading = true
+        if !state.awaiting_headers { state.last = typo.rt.Instant.now() }
+        std.mem.replace(mut state.wake_on_read, false)
+    }
+    if wake { WAKE.notify() }
+    let n = loop {
+        match try std.os.Libc.read(this.stdout.fd, mut buf) {
+            .Ok(n) => break n.to_u64()
+            .Err(e) => if e.code != std.os.EINTR { fail typo.Error.os(e.code) }
+        }
+    }
+    if n > this.left {
+        fail typo.Error.new("The provider's answer is larger than ${MAX_ANSWER / 1_048_576} MB, so Typo stopped reading it.")
+    }
+    this.left -= n
+    this.state.with { mut state =>
+        // Parsing, extension callbacks, and a blocked consumer do not represent network inactivity.
+        // Keep the timer armed at EOF until the child is reaped.
+        state.reading = n == 0
+        state.eof = state.eof || n == 0
+        if !state.awaiting_headers { state.last = typo.rt.Instant.now() }
+    }
+    n
+}
 

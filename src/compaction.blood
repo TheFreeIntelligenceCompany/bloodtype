@@ -8,64 +8,846 @@ pub const MANUAL_PROMPT_BLOCKED: str = "Cannot submit a prompt while compaction 
     cancelled_by_extension: bool
 }
 
-pub fn Failure.display(this: typo.compaction.Failure) -> str { typo.todo() }
+pub fn Failure.display(this: typo.compaction.Failure) -> str { this.message.clone() }
 
-pub fn Failure.from_error(move error: typo.Error) -> typo.compaction.Failure needs { typo.Sys } { typo.todo() }
+pub fn Failure.from_error(move error: typo.Error) -> typo.compaction.Failure needs { typo.Sys } {
+    typo.compaction.Failure { message: error.display(), from_extension: false, cancelled_by_extension: false }
+}
 
-pub fn Failure.aborted(this: typo.compaction.Failure, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Failure.aborted(this: typo.compaction.Failure, cancel: typo.provider.Cancellation) -> bool needs { typo.Sys } {
+    cancel.aborted() || this.cancelled_by_extension
+}
 
-pub fn Failure.event(this: typo.compaction.Failure, reason: str, aborted: bool, will_retry: bool) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Failure.event(this: typo.compaction.Failure, reason: str, aborted: bool, will_retry: bool) -> typo.json.Value needs { typo.Sys } {
+    let event = typo.json.object()
+    event.put("type", "session_compact_failed")
+    event.put("reason", reason.clone())
+    event.put("aborted", aborted)
+    event.put("willRetry", will_retry)
+    event.put("fromExtension", this.from_extension)
+    if !aborted {
+        let prefix = match reason {
+            "overflow" => "Context overflow recovery failed",
+            "threshold" => "Auto-compaction failed",
+            _ => "Compaction failed",
+        }
+        event.put("errorMessage", "${prefix}: ${this.message}")
+    }
+    event
+}
 
 pub struct Settings {
     compaction: typo.json.Value
     context_budget: typo.json.Value
 }
 
-pub fn Settings.new(move compaction: typo.json.Value, move context_budget: typo.json.Value) -> typo.compaction.Settings { typo.todo() }
+pub fn Settings.new(move compaction: typo.json.Value, move context_budget: typo.json.Value) -> typo.compaction.Settings {
+    typo.compaction.Settings { compaction, context_budget }
+}
 
-pub fn Settings.resolve_policy(this: typo.compaction.Settings, connection: typo.connection.Connection) -> typo.context_budget.ResolvedPolicy needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Settings.resolve_policy(this: typo.compaction.Settings, connection: typo.connection.Connection) -> typo.context_budget.ResolvedPolicy needs { typo.Sys } fails { typo.Error } {
+    let model = "${connection.provider}/${connection.model}"
+    typo.context_budget.resolve(this.context_budget, this.compaction, model, connection.descriptor)?
+}
 
-pub fn Settings.tokens(this: typo.compaction.Settings, field: str, connection: typo.connection.Connection) -> u64 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Settings.tokens(this: typo.compaction.Settings, field: str, connection: typo.connection.Connection) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let policy = this.resolve_policy(connection)?
+    if field == "reserveTokens" { policy.reserve_tokens } else { policy.keep_recent_tokens }
+}
+
+fn Settings.model_tokens(this: typo.compaction.Settings, field: str, model: str, descriptor: typo.json.Value) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let policy = typo.context_budget.resolve(this.context_budget, this.compaction, model, descriptor)?
+    if field == "reserveTokens" { policy.reserve_tokens } else { policy.keep_recent_tokens }
+}
+
+priv fn event_of(kind: str) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", kind.clone())
+    event
+}
+
+priv fn chat_message(role: str, content: str) -> typo.json.Value {
+    let message = typo.json.object()
+    message.put("role", role.clone())
+    message.put("content", content.clone())
+    message
+}
+
+priv fn max_tokens(descriptor: typo.json.Value) -> u64 { std.num.max(descriptor.at("maxTokens").as_u64() ?? 16384, 1) }
+
+priv fn summarize(connection: typo.connection.Connection, prompt: str, limit: u64, cancel: typo.provider.Cancellation, route: (typo.connection.Connection, typo.json.Value) -> Result<typo.connection.Connection, typo.Error> from { route }, label: str, retry: Option<typo.compaction.SummaryRetry>, notify: (typo.json.Value) -> () from { notify }) -> (str, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let system_text = typo.text.trim_end(typo.assets.ASSETS_COMPACTION_SYSTEM_TXT)
+    let limit_to = std.num.min(std.num.max(limit, 1), max_tokens(connection.descriptor))
+    let context_window = connection.descriptor.at("contextWindow").as_u64() ?? 0
+    let fitted_prompt = typo.context_budget.fit_summarization_prompt(system_text, prompt.clone(), limit_to, context_window)
+    let items: Vec<typo.json.Value> = [chat_message("system", system_text), chat_message("user", fitted_prompt)]
+    let messages = typo.json.array(items)
+    let routed = route(connection, messages)?
+    let stream = typo.stream.Stream.default()
+    let events = typo.events.Events.new(false)
+    events.cancel = cancel.clone()
+    let options = typo.provider.RequestOptions {
+        observer: Option.None,
+        message_start: Option.None,
+        output_limit: std.num.min(limit_to, max_tokens(routed.descriptor)),
+        block_images: true,
+        cache_retention: .Some("none"),
+        cache_session: Option.None,
+        sdk_hooks: Option.None,
+        request_metadata: Option.None,
+    }
+    let attempt: u32 = 0
+    let no_tools: Vec<typo.json.Value> = []
+    let definitions = typo.json.array(no_tools)
+    let (reply, reason): (typo.json.Value, str) = loop {
+        let error: str = match try typo.provider.complete(routed, messages, definitions, options, mut stream, events) {
+            .Ok(done) => {
+                if attempt > 0 && retry.is_some() { notify(event_of("summarization_retry_finished")) }
+                break (done.0.clone(), done.1.clone())
+            },
+            .Err(e) => e.display(),
+        }
+        if retry is .Some(active) {
+            let timp_unknown = stream.timp_unknown
+            let delay: Option<u64> = if cancel.aborted() { Option.None } else { active.policy.delay(attempt, error) }
+            let proceed = false
+            if delay is .Some(wait) {
+                attempt += 1
+                cancel.begin_retry()
+                let scheduled = event_of("summarization_retry_scheduled")
+                scheduled.put("attempt", attempt)
+                scheduled.put("maxAttempts", active.policy.max)
+                scheduled.put("delayMs", wait)
+                scheduled.put("errorMessage", error.clone())
+                notify(scheduled)
+                proceed = cancel.wait_for_retry(wait)
+            }
+            if !proceed {
+                if attempt > 0 { notify(event_of("summarization_retry_finished")) }
+                fail typo.Error.new("${label} failed: ${error}")
+            }
+            let started = active.source.clone()
+            started.put("type", "summarization_retry_attempt_start")
+            notify(started)
+            stream = typo.stream.Stream.default()
+            stream.timp_unknown = timp_unknown
+        } else {
+            fail typo.Error.new(error)
+        }
+    }
+    if reason == "length" { fail typo.Error.new("${label} failed: generation hit the token cap and the summary is incomplete") }
+    if !reply.at("tool_calls").is_empty() { fail typo.Error.new("${label} attempted to call a tool") }
+    if reason != "stop" && reason != "end" { fail typo.Error.new("${label} failed: ${reason}") }
+    // Pi accepts a successful summary reply that carries no text.
+    let text = reply.at("content").as_str() ?? ""
+    let msg = typo.json.object()
+    msg.put("usage", typo.session_message.normalized_usage(typo.json.Value.Null, routed.descriptor))
+    stream.finish_message(mut msg, routed.descriptor)
+    (text, msg.at("usage").value())
+}
+
+priv const FREEPI_RECOVERY_MAX_TOKENS: u64 = 6553
+priv const FREEPI_RECOVERY_MAX_CHUNKS: u64 = 3
+priv const FREEPI_BRIEF_INSTRUCTIONS: str = "Write the shortest accurate summary that preserves the active request, decisions, current state, blockers, and file changes. Omit minor details and long quotes."
 
 @derive(Copy) pub enum SummaryKind {
     History
     TurnPrefix
 }
 
-pub fn serialize_conversation(move messages: Vec<typo.json.Value>) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn freepi_recovery_eligible(provider: str, reason: str, error: str) -> bool needs { typo.Sys } {
+    let lower = std.text.ascii_lower_str(error)
+    if !typo.freepi.is_freepi_provider(provider)
+        || !(reason == "threshold" || reason == "overflow")
+        || lower.contains("cancel")
+        || lower.contains("abort") {
+        return false
+    }
+    for term in ["unauthorized", "forbidden", "billing", "credit", "quota", "policy", "permission", "user denied", "user declined", "not approved", "secret", "privacy", "credential", "shield"] {
+        if lower.contains(term) { return false }
+    }
+    overflow_error(error, provider)
+        || lower.contains("token cap")
+        || lower.contains("summarization returned an empty summary")
+        || lower.contains("summarization attempted to call a tool")
+}
 
-/// The configured retry policy and a receiver for `summarization_retry_*` events.
+/// Half-open `(start, end)` ranges.
+priv fn weighted_chunk_ranges(weights: Vec<u64>, max_chunks: u64) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    if weights.is_empty() || max_chunks == 0 { return ranges }
+    let count = std.num.min(max_chunks, weights.len())
+    // ponytail: saturating u64 where Rust sums in u128; token counts never come near either.
+    let total: u64 = 0
+    for weight in weights { total = total.saturating_add(std.num.max(weight, 1)) }
+    let target = total / count + if total % count == 0 { 0 } else { 1 }
+    let start: u64 = 0
+    let current: u64 = 0
+    for index in 0..weights.len() {
+        current = current.saturating_add(std.num.max(weights[index], 1))
+        let remaining_items = weights.len() - index - 1
+        let remaining_chunks = count - ranges.len() - 1
+        if remaining_chunks > 0 && current >= target && remaining_items >= remaining_chunks {
+            ranges.push((start, index + 1))
+            start = index + 1
+            current = 0
+        }
+    }
+    if start < weights.len() { ranges.push((start, weights.len())) }
+    ranges
+}
+
+priv fn summary_prompt(rows: Vec<(typo.json.Value, typo.json.Value)>, kind: typo.compaction.SummaryKind, previous: Option<str>, instructions: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let transcript = conversation(rows)?
+    let prompt = match kind {
+        .History => {
+            let history = "<conversation>\n${transcript}\n</conversation>\n\n"
+            if previous is .Some(before) {
+                history.push("<previous-summary>\n${before}\n</previous-summary>\n\nThe messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\n")
+                history.push(typo.text.trim_end(typo.assets.ASSETS_COMPACTION_UPDATE_TXT))
+            } else {
+                history.push(typo.text.trim_end(typo.assets.ASSETS_COMPACTION_SUMMARY_TXT))
+            }
+            history
+        },
+        .TurnPrefix => "# Conversation\n${transcript}\n\n# Instructions\n${typo.text.trim_end(typo.assets.ASSETS_COMPACTION_PREFIX_TXT)}",
+    }
+    if !instructions.is_empty() {
+        prompt.push("\n\nAdditional focus: ")
+        prompt.push(instructions)
+    }
+    prompt
+}
+
+priv fn summary_text(message: typo.json.Value) -> str {
+    let content = message.at("content")
+    if content.as_str() is .Some(text) { return text.clone() }
+    let parts: Vec<str> = []
+    for part in content.members() {
+        if part.at("type").is("text") {
+            if part.at("text").as_str() is .Some(text) { parts.push(text.clone()) }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn deterministic_checkpoint(rows: Vec<(typo.json.Value, typo.json.Value)>, previous: Option<str>) -> str {
+    let sections: Vec<str> = []
+    if previous is .Some(before) {
+        let trimmed = typo.text.trim(before)
+        if !trimmed.is_empty() { sections.push("## Previous summary\n${typo.text.take_chars(trimmed, 1500)}") }
+    }
+    let requests: Vec<str> = []
+    for i in 0..rows.len() {
+        let message = rows[rows.len() - 1 - i].1.clone()
+        if !message.at("role").is("user") { continue }
+        let text = std.text.join(typo.text.words(summary_text(message)), " ")
+        if text.is_empty() { continue }
+        requests.push(typo.text.take_chars(text, 220))
+        if requests.len() == 3 { break }
+    }
+    if !requests.is_empty() {
+        let lines: Vec<str> = []
+        for i in 0..requests.len() { lines.push("- ${requests[requests.len() - 1 - i]}") }
+        sections.push("## Recent requests\n${std.text.join(lines, "\n")}")
+    }
+    sections.push("## Checkpoint\nThe model could not produce a usable summary. ${rows.len()} earlier messages were dropped to keep the session active.")
+    std.text.join(sections, "\n\n")
+}
+
+priv fn summarize_text(connection: typo.connection.Connection, prompt: str, limit: u64, cancel: typo.provider.Cancellation, route: (typo.connection.Connection, typo.json.Value) -> Result<typo.connection.Connection, typo.Error> from { route }, label: str, retry: Option<typo.compaction.SummaryRetry>, notify: (typo.json.Value) -> () from { notify }) -> (str, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let (text, usage) = summarize(connection, prompt, limit, cancel, route, label, retry, notify)?
+    if typo.text.trim(text).is_empty() { fail typo.Error.new("Summarization returned an empty summary") }
+    (text, usage)
+}
+
+priv fn summarize_segment(connection: typo.connection.Connection, rows: Vec<(typo.json.Value, typo.json.Value)>, kind: typo.compaction.SummaryKind, previous: Option<str>, instructions: str, limit: u64, label: str, reason: str, cancel: typo.provider.Cancellation, route: (typo.connection.Connection, typo.json.Value) -> Result<typo.connection.Connection, typo.Error> from { route }, retry: Option<typo.compaction.SummaryRetry>, notify: (typo.json.Value) -> () from { notify }) -> (str, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+    let prompt = summary_prompt(rows, kind, previous, instructions)?
+    let initial = try summarize(connection, prompt.clone(), limit, cancel, route, label, retry, notify)
+    if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+    let initial_error: typo.Error = match initial {
+        .Ok(result) => {
+            let text = result.0.clone()
+            let usage = result.1.clone()
+            if !typo.text.trim(text).is_empty() { return (text, usage) }
+            let error = "Summarization returned an empty summary"
+            if !freepi_recovery_eligible(connection.provider, reason, error) { return (text, usage) }
+            typo.Error.new(error)
+        },
+        .Err(error) => error.clone(),
+    }
+    let initial_message = initial_error.display()
+    if cancel.aborted() || !freepi_recovery_eligible(connection.provider, reason, initial_message) { fail initial_error }
+
+    let tight_limit = std.num.max(std.num.min(limit.saturating_mul(3) / 4, FREEPI_RECOVERY_MAX_TOKENS), 1)
+    let context_overflow = overflow_error(initial_message, connection.provider)
+    if !context_overflow {
+        if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+        let tight_prompt = prompt.clone()
+        tight_prompt.push("\n\n")
+        tight_prompt.push(FREEPI_BRIEF_INSTRUCTIONS)
+        match try summarize_text(connection, tight_prompt, tight_limit, cancel, route, "Brief summarization", retry, notify) {
+            .Ok(result) => {
+                if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+                return (result.0.clone(), result.1.clone())
+            },
+            .Err(error) => {
+                if cancel.aborted() || !freepi_recovery_eligible(connection.provider, reason, error.display()) { fail error.clone() }
+            },
+        }
+    }
+
+    let weights: Vec<u64> = []
+    for pair in rows { weights.push(typo.context.message_tokens(pair.1)) }
+    let ranges = weighted_chunk_ranges(weights, FREEPI_RECOVERY_MAX_CHUNKS)
+    if ranges.len() < 2 {
+        if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+        return (deterministic_checkpoint(rows, previous), typo.session_message.normalized_usage(typo.json.Value.Null, connection.descriptor))
+    }
+
+    summarize_chunks(connection, rows, ranges, previous, instructions, tight_limit, reason, cancel, route, retry, notify)?
+}
+
+priv fn summarize_chunks(connection: typo.connection.Connection, rows: Vec<(typo.json.Value, typo.json.Value)>, ranges: Vec<(u64, u64)>, previous: Option<str>, instructions: str, tight_limit: u64, reason: str, cancel: typo.provider.Cancellation, route: (typo.connection.Connection, typo.json.Value) -> Result<typo.connection.Connection, typo.Error> from { route }, retry: Option<typo.compaction.SummaryRetry>, notify: (typo.json.Value) -> () from { notify }) -> (str, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let rolling: Option<str> = match previous {
+        .Some(text) => .Some(text.clone()),
+        .None => Option.None,
+    }
+    let usage = typo.session_message.normalized_usage(typo.json.Value.Null, connection.descriptor)
+    for range in 0..ranges.len() {
+        let (from, to) = ranges[range]
+        if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+        let part = summary_prompt(rows_between(rows, from, to), .History, rolling, instructions)?
+        if !summarize_chunk(connection, part, tight_limit, reason, cancel, route, retry, notify, mut rolling, mut usage)? {
+            return (deterministic_checkpoint(rows, rolling), usage)
+        }
+    }
+    if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+    let summary: str = match rolling {
+        .Some(text) => text.clone(),
+        .None => deterministic_checkpoint(rows, previous),
+    }
+    (summary, usage)
+}
+
+/// One chunk of a chunked summary. `false` means the model cannot go on and a checkpoint is needed.
+priv fn summarize_chunk(connection: typo.connection.Connection, part: str, tight_limit: u64, reason: str, cancel: typo.provider.Cancellation, route: (typo.connection.Connection, typo.json.Value) -> Result<typo.connection.Connection, typo.Error> from { route }, retry: Option<typo.compaction.SummaryRetry>, notify: (typo.json.Value) -> () from { notify }, mut rolling: Option<str>, mut usage: typo.json.Value) -> bool needs { typo.Sys } fails { typo.Error } {
+    match try summarize_text(connection, part, tight_limit, cancel, route, "Chunked summarization", retry, notify) {
+        .Ok(result) => {
+            if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+            rolling = .Some(result.0.clone())
+            let part_usage = result.1.clone()
+            for field in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
+                let sum = (usage.at(field).as_u64() ?? 0).saturating_add(part_usage.at(field).as_u64() ?? 0)
+                usage.put(field, sum)
+            }
+            typo.timp.add_unknown(mut usage, part_usage)
+            for field in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+                let sum = (usage.at("cost").at(field).as_f64() ?? 0.0) + (part_usage.at("cost").at(field).as_f64() ?? 0.0)
+                usage.edit("cost") { mut cost => cost.put(field, sum) }
+            }
+            true
+        },
+        .Err(error) => {
+            if cancel.aborted() || !freepi_recovery_eligible(connection.provider, reason, error.display()) { fail error.clone() }
+            false
+        },
+    }
+}
+
+priv fn rows_between(rows: Vec<(typo.json.Value, typo.json.Value)>, from: u64, to: u64) -> Vec<(typo.json.Value, typo.json.Value)> {
+    let out: Vec<(typo.json.Value, typo.json.Value)> = []
+    for i in from..to { out.push((rows[i].0.clone(), rows[i].1.clone())) }
+    out
+}
+
+priv fn messages_between(rows: Vec<(typo.json.Value, typo.json.Value)>, from: u64, to: u64) -> Vec<typo.json.Value> {
+    let out: Vec<typo.json.Value> = []
+    for i in from..to { out.push(rows[i].1.clone()) }
+    out
+}
+
+priv fn conversation(rows: Vec<(typo.json.Value, typo.json.Value)>) -> str needs { typo.Sys } fails { typo.Error } {
+    serialize_conversation(messages_between(rows, 0, rows.len()))?
+}
+
+pub fn serialize_conversation(move messages: Vec<typo.json.Value>) -> str needs { typo.Sys } fails { typo.Error } {
+    let parts: Vec<str> = []
+    for message in messages {
+        let .Some(wire) = typo.session_message.decode(message)? else { continue }
+        if wire.at("reasoning").as_str() is .Some(reasoning) { parts.push("[Assistant thinking]: ${reasoning}") }
+        let role = wire.at("role").as_str() ?? ""
+        let label: str = match role {
+            "user" => "User",
+            "assistant" => "Assistant",
+            "tool" => "Tool result",
+            _ => continue,
+        }
+        let text = ""
+        if wire.at("content").as_str() is .Some(content) {
+            text = content.clone()
+        } else {
+            for part in wire.at("content").members() {
+                if part.at("text").as_str() is .Some(piece) { text.push(piece) }
+            }
+        }
+        if label == "Tool result" {
+            let units = std.utf16.utf8_to_utf16(text)
+            if units.len() > 2000 {
+                let count = units.len() - 2000
+                text = "${std.utf16.utf16_to_utf8_lossy(units.view_of()[..2000])}\n\n[... ${count} more characters truncated]"
+            }
+        }
+        if !text.is_empty() { parts.push("[${label}]: ${text}") }
+        let calls: Vec<str> = []
+        for b in message.at("content").members() {
+            if !b.at("type").is("toolCall") { continue }
+            let args: Vec<str> = []
+            for (k, v) in b.at("arguments").entries() { args.push("${k}=${v.dump()}") }
+            calls.push("${b.at("name")}(${std.text.join(args, ", ")})")
+        }
+        if !calls.is_empty() { parts.push("[Assistant tool calls]: ${std.text.join(calls, "; ")}") }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// The configured retry policy and the source of `summarization_retry_*` events.
 /// `source` holds the fields that identify the summary in attempt-start events.
+/// Their receiver is the `notify` argument of the function that takes this.
 pub struct SummaryRetry {
     policy: typo.retry.Retry
     source: typo.json.Value
-    notify: typo.rt.Callback
 }
 
 /// Turn a successful summary reply into the entry appended to the session.
 /// Only the summary, its details and its usage are persisted, as in Pi.
-pub fn branch_summary_entry(value: typo.json.Value, r#from: typo.json.Value, from_hook: bool) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
-
-pub fn branch_summary(entries: Vec<typo.json.Value>, connection: typo.connection.Connection, instructions: str, replace: bool, reserve: u64, cancel: typo.provider.Cancellation, route: (typo.connection.Connection, typo.json.Value) -> typo.connection.Connection from { route } fails E, move retry: typo.compaction.SummaryRetry) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
-
-pub struct Hooks<Start, Before, Route> {
-    idle: bool
-    retry: Option<typo.compaction.SummaryRetry>
-    on_start: Start
-    before: Option<Before>
-    route: Route
+pub fn branch_summary_entry(value: typo.json.Value, r#from: typo.json.Value, from_hook: bool) -> Option<typo.json.Value> needs { typo.Sys } {
+    let summary = value.at("summary").as_str()?
+    if summary.is_empty() { return Option.None }
+    let entry = typo.json.object()
+    entry.put("type", "branch_summary")
+    entry.put("fromId", r#from.as_str() ?? "root")
+    entry.put("summary", value.at("summary").value())
+    for key in ["details", "usage"] {
+        if value.has_key(key) { entry.put(key, value.at(key).value()) }
+    }
+    entry.put("fromHook", from_hook)
+    .Some(entry)
 }
 
-pub fn checkpoint(session: typo.session.Session, move connection: Option<typo.connection.Connection>, settings: typo.compaction.Settings, instructions: str, cancel: typo.provider.Cancellation, move hooks: typo.compaction.Hooks<typo.rt.Callback, typo.rt.Callback, typo.rt.Callback>) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn insert_strings(mut set: Set<str>, list: typo.json.Ref) {
+    for value in list.members() {
+        if value.as_str() is .Some(text) { set.insert(text.clone()) }
+    }
+}
+
+/// A set in the order of Rust's `BTreeSet`, without the members of `without`.
+priv fn sorted_without(set: Set<str>, without: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in set.items_view() {
+        if !without.contains(item) { out.push(item.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn append_file_tags(mut summary: str, read: Vec<str>, modified: Vec<str>) {
+    if !read.is_empty() { summary.push("\n\n<read-files>\n${std.text.join(read, "\n")}\n</read-files>") }
+    if !modified.is_empty() { summary.push("\n\n<modified-files>\n${std.text.join(modified, "\n")}\n</modified-files>") }
+}
+
+priv fn file_lists(read: Vec<str>, modified: Vec<str>) -> typo.json.Value {
+    let details = typo.json.object()
+    details.put("readFiles", typo.json.array(read.clone()))
+    details.put("modifiedFiles", typo.json.array(modified.clone()))
+    details
+}
+
+pub fn branch_summary(entries: Vec<typo.json.Value>, connection: typo.connection.Connection, instructions: str, replace: bool, reserve: u64, cancel: typo.provider.Cancellation, route: (typo.connection.Connection, typo.json.Value) -> Result<typo.connection.Connection, typo.Error> from { route }, move retry: typo.compaction.SummaryRetry, notify: (typo.json.Value) -> () from { notify }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let rows: Vec<(typo.json.Value, typo.json.Value)> = []
+    let read: Set<str> = Set.new()
+    let modified: Set<str> = Set.new()
+    for e in entries {
+        if e.at("type").is("branch_summary") && e.at("fromHook").as_bool() != Option.Some(true) {
+            insert_strings(mut read, e.at("details").at("readFiles"))
+            insert_strings(mut modified, e.at("details").at("modifiedFiles"))
+        }
+    }
+    let budget = (connection.descriptor.at("contextWindow").as_u64() ?? 128000).saturating_sub(reserve)
+    let total: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[entries.len() - 1 - i].clone()
+        let one: Vec<typo.json.Value> = [e.clone()]
+        let projected = typo.session_message.project_with_sources(one)
+        if projected.is_empty() { continue }
+        let message = projected[projected.len() - 1].1.clone()
+        for call in message.at("content").members() {
+            if !call.at("type").is("toolCall") { continue }
+            if call.at("arguments").at("path").as_str() is .Some(path) {
+                let name = call.at("name").as_str() ?? ""
+                if name == "read" {
+                    read.insert(path.clone())
+                } else if name == "edit" || name == "write" {
+                    modified.insert(path.clone())
+                }
+            }
+        }
+        let cost = typo.context.message_tokens(message)
+        if budget > 0 && total.saturating_add(cost) > budget {
+            if (e.at("type").is("compaction") || e.at("type").is("branch_summary")) && total < budget.saturating_mul(9) / 10 {
+                rows.push((e, message))
+            }
+            break
+        }
+        rows.push((e, message))
+        total = total.saturating_add(cost)
+    }
+    if rows.is_empty() {
+        let nothing = typo.json.object()
+        nothing.put("summary", "No content to summarize")
+        return nothing
+    }
+    let ordered: Vec<(typo.json.Value, typo.json.Value)> = []
+    for i in 0..rows.len() {
+        let k = rows.len() - 1 - i
+        ordered.push((rows[k].0.clone(), rows[k].1.clone()))
+    }
+    let prompt = "<conversation>\n${conversation(ordered)?}\n</conversation>\n\n"
+    if replace && !instructions.is_empty() {
+        prompt.push(instructions)
+    } else {
+        prompt.push(typo.text.trim_end(typo.assets.ASSETS_COMPACTION_BRANCH_TXT))
+        if !instructions.is_empty() { prompt.push("\n\nAdditional focus: ${instructions}") }
+    }
+    let (reply, usage) = summarize(connection, prompt, 4096, cancel, route, "Branch summarization", .Some(retry), notify)?
+    let summary = "The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n${reply}"
+    let none: Set<str> = Set.new()
+    let read_files = sorted_without(read, modified)
+    let modified_files = sorted_without(modified, none)
+    append_file_tags(mut summary, read_files, modified_files)
+    let result = typo.json.object()
+    result.put("summary", summary)
+    result.put("usage", usage.clone())
+    result.put("details", file_lists(read_files, modified_files))
+    result
+}
+
+priv fn starts_turn(message: typo.json.Value) -> bool {
+    let role = message.at("role").as_str() ?? ""
+    role == "user" || role == "custom" || role == "bashExecution" || role == "branchSummary" || role == "compactionSummary"
+}
+
+/// The position of the last row before `end` that starts a turn.
+priv fn last_turn_start(rows: Vec<(typo.json.Value, typo.json.Value)>, end: u64) -> Option<u64> {
+    for i in 0..end {
+        if starts_turn(rows[end - 1 - i].1) { return .Some(end - 1 - i) }
+    }
+    Option.None
+}
+
+priv fn position_of(entries: Vec<typo.json.Value>, wanted: typo.json.Value) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i] == wanted { return .Some(i) }
+    }
+    Option.None
+}
+
+/// `has_before` stands for Rust's `before: Option<_>`; without it `before` is never called.
+pub fn checkpoint(session: typo.session.Session, move connection: Option<typo.connection.Connection>, settings: typo.compaction.Settings, instructions: str, cancel: typo.provider.Cancellation, idle: bool, move retry: Option<typo.compaction.SummaryRetry>, notify: (typo.json.Value) -> () from { notify }, on_start: () -> Result<(), typo.Error> from { on_start }, has_before: bool, before: (typo.json.Value, Vec<typo.json.Value>) -> Result<Option<typo.json.Value>, typo.Error> from { before }, route: (typo.connection.Connection, typo.json.Value) -> Result<typo.connection.Connection, typo.Error> from { route }) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let branch = session.branch_entries()
+    branch.reverse()
+    if !branch.is_empty() && branch[branch.len() - 1].at("type").is("compaction") { fail typo.Error.new("Already compacted") }
+    let projection = typo.session_message.project_with_sources(branch.clone())
+    let model = "unknown/unknown"
+    let descriptor = typo.json.Value.Null
+    if connection is .Some(c) {
+        model = "${c.provider}/${c.model}"
+        descriptor = c.descriptor.clone()
+    }
+    let keep = settings.model_tokens("keepRecentTokens", model, descriptor)?
+    let reserve = settings.model_tokens("reserveTokens", model, descriptor)?
+    let tokens_before = typo.context.projected_usage(branch, projection).tokens
+    // Projected entries in context order, for the cut-point scan over
+    // context-invisible entries (upstream findProjectedCutPoint).
+    let context_entries = typo.session_message.context_entries(branch.clone())
+    let previous: Option<typo.json.Value> = Option.None
+    if !projection.is_empty() && projection[0].0.at("type").is("compaction") { previous = .Some(projection[0].0.clone()) }
+    let rows: Vec<(typo.json.Value, typo.json.Value)> = []
+    let skipping = true
+    for i in 0..projection.len() {
+        let (entry, m) = projection[i]
+        if skipping && entry.at("type").is("compaction") { continue }
+        skipping = false
+        if idle && m.at("role").is("bashExecution") && m.at("excludeFromContext").as_bool() == Option.Some(true) { continue }
+        if m.at("role").is("system") { continue }
+        rows.push((entry.clone(), m.clone()))
+    }
+    let candidates: Vec<u64> = []
+    for i in 0..rows.len() {
+        if starts_turn(rows[i].1) || rows[i].1.at("role").is("assistant") { candidates.push(i) }
+    }
+    if candidates.is_empty() { fail typo.Error.new("Nothing to compact (session too small)") }
+    let cut = candidates[0]
+    let tokens: u64 = 0
+    for back in 0..rows.len() {
+        let i = rows.len() - 1 - back
+        let size = typo.context.message_tokens(rows[i].1)
+        if size == 0 { continue }
+        tokens = tokens.saturating_add(size)
+        if tokens >= keep {
+            cut = candidates[candidates.len() - 1]
+            for n in candidates {
+                if n >= i {
+                    cut = n
+                    break
+                }
+            }
+            break
+        }
+    }
+    let raw_index: u64 = 0
+    while branch[raw_index].at("id").value() != rows[cut].0.at("id").value() { raw_index += 1 }
+    let suffix: Vec<typo.json.Value> = []
+    for i in raw_index + 1..branch.len() { suffix.push(branch[i].clone()) }
+    // An oversized final user message can itself be summarized when the only following
+    // messages are failed attempts explicitly removed from the projection.
+    let omitted: Set<str> = Set.new()
+    for e in suffix {
+        if e.at("type").is("context_edit") && e.at("replacement").is_null() {
+            if e.at("targetId").as_str() is .Some(id) { omitted.insert(id.clone()) }
+        }
+    }
+    let closed = tokens >= keep && cut + 1 == rows.len() && has_omitted_reply(suffix, omitted) && only_omissions(suffix, omitted)
+    let kept_entry = if closed { suffix[0].clone() } else { rows[cut].0.clone() }
+    let original_cut = cut
+    if closed { cut += 1 }
+    let first_kept = kept_entry.at("id").value()
+    // Scan backwards over adjacent context-invisible entries, as upstream
+    // findProjectedCutPoint does, so a label or other metadata entry directly
+    // before the first kept message becomes the boundary (regression #8989).
+    // Rust compares entries by address; here they are copies, and their ids make them unique.
+    let boundary_moved = false
+    if position_of(context_entries, kept_entry) is .Some(found) {
+        let context_index = found
+        let boundary: u64 = 0
+        if previous is .Some(entry) {
+            if position_of(context_entries, entry) is .Some(index) { boundary = index + 1 }
+        }
+        while context_index > boundary {
+            let prev = context_entries[context_index - 1].clone()
+            if prev.at("type").is("compaction") || is_projected(projection, prev) { break }
+            context_index -= 1
+            boundary_moved = true
+        }
+        if boundary_moved { first_kept = context_entries[context_index].at("id").value() }
+    }
+    if cut == 0 { fail typo.Error.new("Nothing to compact (session too small)") }
+    // A local summary is capped at 6 KiB. Only replace a materially larger
+    // prefix. The normal cut point already honors keepRecentTokens and tools.
+    if idle {
+        let removed: u64 = 0
+        for i in 0..cut { removed += typo.context.message_tokens(rows[i].1) }
+        if removed < 4096 { fail typo.Error.new("Nothing to compact (session too small)") }
+    }
+    on_start()?
+    if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+    let prefix = cut
+    if closed || (cut < rows.len() && rows[cut].1.at("role").is("assistant")) { prefix = last_turn_start(rows, cut) ?? cut }
+    if boundary_moved && !closed {
+        // The entry now kept first is context-invisible, so upstream treats the
+        // cut as splitting the turn that starts before it.
+        if last_turn_start(rows, original_cut) is .Some(earlier) { prefix = earlier }
+    }
+    let read: Set<str> = Set.new()
+    let written: Set<str> = Set.new()
+    let edited: Set<str> = Set.new()
+    let modified: Set<str> = Set.new()
+    if previous is .Some(e) {
+        if e.at("fromHook").as_bool() != Option.Some(true) {
+            insert_strings(mut read, e.at("details").at("readFiles"))
+            insert_strings(mut edited, e.at("details").at("modifiedFiles"))
+            insert_strings(mut modified, e.at("details").at("modifiedFiles"))
+        }
+    }
+    for i in 0..cut {
+        let message = rows[i].1.clone()
+        let calls: Vec<typo.json.Value> = []
+        if message.at("role").is("assistant") {
+            for c in message.at("content").members() {
+                if c.at("type").is("toolCall") { calls.push(c.to_owned()) }
+            }
+        }
+        if message.at("role").is("toolResult") {
+            for c in message.at("nestedCalls").at("calls").members() { calls.push(c.to_owned()) }
+        }
+        for call in calls {
+            let .Some(path) = call.at("arguments").at("path").as_str() else { continue }
+            if path.is_empty() { continue }
+            let name = call.at("name").as_str() ?? ""
+            if name == "read" {
+                read.insert(path.clone())
+            } else if name == "write" {
+                written.insert(path.clone())
+                modified.insert(path.clone())
+            } else if name == "edit" {
+                edited.insert(path.clone())
+                modified.insert(path.clone())
+            }
+        }
+    }
+    let previous_text: Option<str> = match previous {
+        .Some(p) => p.at("summary").as_str(),
+        .None => Option.None,
+    }
+    let none: Set<str> = Set.new()
+    if has_before {
+        let ops = typo.json.object()
+        ops.put("read", typo.json.array(sorted_without(read, none)))
+        ops.put("written", typo.json.array(sorted_without(written, none)))
+        ops.put("edited", typo.json.array(sorted_without(edited, none)))
+        let kept = typo.json.object()
+        kept.put("reserveTokens", reserve)
+        kept.put("keepRecentTokens", keep)
+        let preparation = typo.json.object()
+        preparation.put("firstKeptEntryId", first_kept.clone())
+        preparation.put("messagesToSummarize", typo.json.array(messages_between(rows, 0, prefix)))
+        preparation.put("turnPrefixMessages", typo.json.array(messages_between(rows, prefix, cut)))
+        preparation.put("isSplitTurn", prefix < cut)
+        preparation.put("tokensBefore", tokens_before)
+        preparation.put("fileOps", ops)
+        preparation.put("settings", kept)
+        if previous_text is .Some(text) { preparation.put("previousSummary", text.clone()) }
+        if before(preparation, branch)? is .Some(found) {
+            let result = found.clone()
+            if idle {
+                let (_, document) = typo.idle_handoff.build(previous_text.clone(), rows_between(rows, 0, cut), rows_between(rows, cut, rows.len()))
+                result.put("workDocument", document.clone())
+            }
+            return result
+        }
+        if cancel.aborted() { fail typo.Error.new("Compaction cancelled") }
+    }
+    if idle {
+        let (summary, document) = typo.idle_handoff.build(previous_text.clone(), rows_between(rows, 0, cut), rows_between(rows, cut, rows.len()))
+        let result = typo.json.object()
+        result.put("summary", summary.clone())
+        result.put("firstKeptEntryId", first_kept.clone())
+        result.put("tokensBefore", tokens_before)
+        result.put("workDocument", document.clone())
+        result.put("details", file_lists(sorted_without(read, modified), sorted_without(modified, none)))
+        return result
+    }
+    let .Some(selected) = connection else { fail typo.Error.new("No model selected") }
+    let summary: str = match previous_text {
+        .Some(text) => text.clone(),
+        .None => "No prior history.",
+    }
+    let usage = typo.session_message.normalized_usage(typo.json.Value.Null, selected.descriptor)
+    let reason = ""
+    if retry is .Some(summary_retry) { reason = summary_retry.source.at("reason").as_str() ?? "" }
+    if prefix > 0 {
+        let (text, spent) = summarize_segment(selected, rows_between(rows, 0, prefix), .History, previous_text, instructions, reserve.saturating_mul(4) / 5, "Summarization", reason, cancel, route, retry, notify)?
+        summary = text.clone()
+        usage = spent.clone()
+    }
+    if prefix < cut {
+        let (text, extra) = summarize_segment(selected, rows_between(rows, prefix, cut), .TurnPrefix, Option.None, "", reserve / 2, "Turn prefix summarization", reason, cancel, route, retry, notify)?
+        summary.push("\n\n---\n\n**Turn Context (split turn):**\n\n${text}")
+        for name in extra.keys() {
+            if extra.at(name).as_u64() is .Some(n) {
+                let sum = (usage.at(name).as_u64() ?? 0).saturating_add(n)
+                usage.put(name.clone(), sum)
+            }
+        }
+        for name in extra.at("cost").keys() {
+            let sum = (usage.at("cost").at(name).as_f64() ?? 0.0) + (extra.at("cost").at(name).as_f64() ?? 0.0)
+            usage.edit("cost") { mut cost => cost.put(name.clone(), sum) }
+        }
+    }
+    let read_files = sorted_without(read, modified)
+    let modified_files = sorted_without(modified, none)
+    append_file_tags(mut summary, read_files, modified_files)
+    let result = typo.json.object()
+    result.put("summary", summary)
+    result.put("firstKeptEntryId", first_kept.clone())
+    result.put("tokensBefore", tokens_before)
+    result.put("usage", usage)
+    result.put("details", file_lists(read_files, modified_files))
+    result
+}
+
+priv fn is_omitted(id: typo.json.Ref, omitted: Set<str>) -> bool {
+    if id.as_str() is .Some(text) { omitted.contains(text) } else { false }
+}
+
+priv fn has_omitted_reply(suffix: Vec<typo.json.Value>, omitted: Set<str>) -> bool {
+    for e in suffix {
+        if e.at("message").at("role").is("assistant") && is_omitted(e.at("id"), omitted) { return true }
+    }
+    false
+}
+
+priv fn only_omissions(suffix: Vec<typo.json.Value>, omitted: Set<str>) -> bool {
+    for e in suffix {
+        let kind = e.at("type").as_str() ?? ""
+        let fine = if kind == "context_edit" {
+            e.at("replacement").is_null() || is_omitted(e.at("targetId"), omitted)
+        } else if kind == "message" || kind == "custom_message" || kind == "branch_summary" {
+            is_omitted(e.at("id"), omitted)
+        } else {
+            kind != "compaction"
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+priv fn is_projected(projection: Vec<(typo.json.Value, typo.json.Value)>, entry: typo.json.Value) -> bool {
+    for pair in projection {
+        if pair.0 == entry { return true }
+    }
+    false
+}
 
 /// Match Pi's context-limit errors, excluding throttling messages with similar wording.
-pub fn overflow_error(error: str, provider: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn overflow_error(error: str, provider: str) -> bool needs { typo.Sys } {
+    if typo.timp.keep_request(error) { return false }
+    let lower = std.text.ascii_lower_str(error)
+    if lower.starts_with("throttling error:")
+        || lower.starts_with("service unavailable:")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests") {
+        return false
+    }
+    typo.rx.cached_lite(OVERFLOW_PATTERN).is_match(error)
+        || (provider == "cerebras" && typo.rx.cached_lite(CEREBRAS_BODYLESS).is_match(error))
+}
+
+priv const OVERFLOW_PATTERN: str = r"(?i)prompt (?:is )?too long|prompt exceeds max length|request_too_large|input is too long for requested model|exceeds the context window|exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))|input token count.*exceeds the maximum|maximum prompt length is \d+|reduce the length of the messages|maximum context length is \d+ tokens|exceeds (?:the )?maximum allowed input length of [\d,]+ tokens?|input \(\d+ tokens\) is longer than the model'?s context length \(\d+ tokens\)|exceeds the limit of \d+|exceeds the available context size|exceed_context_size_error|greater than the context length|context window exceeds limit|exceeded model token limit|too large for model with \d+ maximum context length|prompt has [\d,]+ tokens?, but the configured context size is [\d,]+ tokens?|model_context_window_exceeded|prompt too long; exceeded (?:max )?context length|range of input length should be|context[_ ]length[_ ]exceeded|too many tokens|token limit exceeded"
+priv const CEREBRAS_BODYLESS: str = r"(?i)^4(?:00|13)\s*(?:status code)?\s*\(no body\)"
 
 /// Match Pi's `isContextOverflow` for error messages, silent usage overflow, and
 /// length stops where the provider filled the context window with no output.
-pub fn is_context_overflow(message: typo.json.Value, move context_window: Option<u64>) -> bool needs { typo.Sys } { typo.todo() }
+pub fn is_context_overflow(message: typo.json.Value, move context_window: Option<u64>) -> bool needs { typo.Sys } {
+    let stop = message.at("stopReason").as_str() ?? ""
+    if stop == "error" {
+        if message.at("errorMessage").as_str() is .Some(error) {
+            if overflow_error(error, message.at("provider").as_str() ?? "") { return true }
+        }
+    }
+    let .Some(window) = context_window else { return false }
+    if window == 0 { return false }
+    let input = (message.at("usage").at("input").as_u64() ?? 0).saturating_add(message.at("usage").at("cacheRead").as_u64() ?? 0)
+    if stop == "stop" { return input > window }
+    stop == "length"
+        && message.at("usage").at("output").as_u64() == Option.Some(0)
+        && input.to_f64() >= window.to_f64() * 0.99
+}
 
 /// Match Pi's `isRecoverableLength`: a length stop below the caller's desired
 /// output limit may recover with one bounded compact-and-retry attempt.
-pub fn is_recoverable_length(message: typo.json.Value, desired_max_output: u64) -> bool needs { typo.Sys } { typo.todo() }
-
+pub fn is_recoverable_length(message: typo.json.Value, desired_max_output: u64) -> bool needs { typo.Sys } {
+    if !message.at("stopReason").is("length") || desired_max_output == 0 { return false }
+    if message.at("usage").at("output").as_u64() is .Some(output) { output < desired_max_output } else { false }
+}

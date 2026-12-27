@@ -1,0 +1,162 @@
+namespace typo.stdin_buffer
+
+priv fn text(events: Vec<typo.stdin_buffer.Event>) -> Vec<(bool, str)> {
+    [match event { .Data(d) => (false, d.clone()), .Paste(d) => (true, d.clone()) } for event in events]
+}
+
+priv fn pair_lookup(pairs: [(str, str)], name: str) -> Option<str> {
+    for (key, value) in pairs { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+test "abandoned_bracketed_paste_recovers_without_submitting_its_contents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let input = StdinBuffer.new(Options {})
+        assert input.process_str("\u{1b}[200~中文", 0).is_empty()
+        assert input.process_str("\r\n", 900_000).is_empty()
+        assert input.advance(1_500_000).is_empty()
+        assert text(input.advance(2_400_000)) == [(true, "中文\r\n")]
+        assert text(input.process_str("x", 2_500_000)) == [(false, "x")]
+    } }
+}
+
+test "scans_complete_and_partial_sequences_like_pi" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for (input, expected) in [
+            ("\u{1b}", Scan.Incomplete)
+            ("\u{1b}[", Scan.Incomplete)
+            ("\u{1b}[<35", Scan.Incomplete)
+            ("\u{1b}[<35;20;5m", Scan.Complete(11))
+            ("\u{1b}[A", Scan.Complete(3))
+            ("\u{1b}[11~", Scan.Complete(5))
+            ("\u{1b}O", Scan.Incomplete)
+            ("\u{1b}OA", Scan.Complete(3))
+            ("\u{1b}]0;title\u{7}", Scan.Complete(10))
+            ("\u{1b}]0;title\u{1b}\\", Scan.Complete(11))
+            ("\u{1b}P>|x\u{1b}\\", Scan.Complete(7))
+            ("\u{1b}_Gx\u{1b}\\", Scan.Complete(6))
+            ("\u{1b}[M abc", Scan.Complete(6))
+            ("\u{1b}a", Scan.Complete(2))
+        ] {
+            assert scan_escape(std.bytes.of_str(input)) == expected
+        }
+    } }
+}
+
+test "reassembles_chunks_and_flushes_lone_escape" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options { timeout: .Some(10), escape_timeout: .None })
+        assert buffer.process_str("\u{1b}", 0).is_empty()
+        assert buffer.get_buffer() == "\u{1b}"
+        assert text(buffer.advance(10_000)) == [(false, "\u{1b}")]
+        assert buffer.get_buffer() == ""
+    } }
+}
+
+test "merges_escape_and_carriage_return_with_longer_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options { timeout: .None, escape_timeout: .Some(100) })
+        assert buffer.process_str("\u{1b}", 0).is_empty()
+        assert text(buffer.process_str("\r", 20_000)) == [(false, "\u{1b}\r")]
+    } }
+}
+
+test "pastes_without_data_events" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options {})
+        assert text(buffer.process_str("\u{1b}[200~hi\u{1b}[201~", 0)) == [(true, "hi")]
+    } }
+}
+
+/// Read operations must not rescan the entire accumulated OSC for every
+/// chunk: upstream's naive loop is quadratic, and a long title or DCS reply
+/// arriving in small reads makes the terminal unresponsive.
+test "incomplete_osc_resumes_instead_of_rescanning" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options {})
+        let _ = buffer.process_str("\u{1b}]0;", 0)
+        scan_calls().store(0)
+        let chunks: u64 = 2_000
+        for _ in 0..chunks {
+            assert buffer.process_str("0123456789", 0).is_empty()
+        }
+        let calls = scan_calls().load()
+        // One check per appended byte is linear; a per-chunk rescan of the
+        // whole buffer would be quadratic (~20,000,000 checks here).
+        assert calls <= (chunks * 10 + chunks + 8).to_i64()
+        assert buffer.flush().len() == 1
+    } }
+}
+
+test "multi_chunk_paste_keeps_content_and_terminator_across_chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options {})
+        assert buffer.process_str("\u{1b}[200~hello ", 0).is_empty()
+        assert buffer.process_str("world", 0).is_empty()
+        assert buffer.process_str("\u{1b}[20", 0).is_empty()
+        assert text(buffer.process_str("1~tail", 0)) == [
+            (true, "hello world")
+            (false, "t")
+            (false, "a")
+            (false, "i")
+            (false, "l")
+        ]
+    } }
+}
+
+test "split_csi_mouse_resumes_and_completes_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options {})
+        assert buffer.process_str("\u{1b}[<35", 0).is_empty()
+        assert text(buffer.process_str(";20;5m", 0)) == [(false, "\u{1b}[<35;20;5m")]
+    } }
+}
+
+test "osc_with_multibyte_payload_across_chunks_is_not_split_mid_character" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options {})
+        assert buffer.process_str("\u{1b}]0;abc", 0).is_empty()
+        // The resumed prefix offset must round to a UTF-8 boundary; slicing
+        // it raw would panic inside the first byte of the new character.
+        assert text(buffer.process_str("世\u{7}", 0)) == [(false, "\u{1b}]0;abc世\u{7}")]
+    } }
+}
+
+test "multibyte_text_before_a_split_paste_opener_does_not_panic" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options {})
+        // Leave an incomplete OSC ending in multi-byte text, then append a
+        // paste opener. The retained opener-search hint can land inside the
+        // final code point.
+        assert buffer.process_str("\u{1b}]0;😀世", 0).is_empty()
+        assert buffer.process_str("\u{1b}[200~pasted", 0).is_empty()
+        assert text(buffer.process_str("\u{1b}[201~", 0)) == [(true, "pasted")]
+    } }
+}
+
+test "multibyte_paste_content_across_chunks_keeps_exact_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let buffer = StdinBuffer.new(Options {})
+        assert buffer.process_str("\u{1b}[200~😀世", 0).is_empty()
+        assert buffer.process_str("界", 0).is_empty()
+        assert buffer.process_str("\u{1b}[201", 0).is_empty()
+        assert text(buffer.process_str("~", 0)) == [(true, "😀世界")]
+    } }
+}
+
+test "escape_timeout_matches_pi_environment_resolution" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert resolve_escape_timeout_ms({ name => pair_lookup([("PI_TUI_ESC_TIMEOUT", "80")], name) }) == 80
+        assert resolve_escape_timeout_ms({ name => pair_lookup([("PI_TUI_ESC_TIMEOUT", "80"), ("SSH_TTY", "/dev/pts/1")], name) }) == 80
+        let cases: Vec<(str, u64)> = [("0x20", 32), ("0.5", 1), ("1e30", 1), ("7.9", 7)]
+        for (configured, delay) in cases {
+            assert resolve_escape_timeout_ms({ name => pair_lookup([("PI_TUI_ESC_TIMEOUT", configured.clone())], name) }) == delay
+        }
+        for invalid in ["abc", "0", "-5", ""] {
+            assert resolve_escape_timeout_ms({ name => pair_lookup([("PI_TUI_ESC_TIMEOUT", invalid.clone())], name) }) == 10
+        }
+        assert resolve_escape_timeout_ms({ name => pair_lookup([("SSH_CONNECTION", "10.0.0.1 22")], name) }) == 100
+        assert resolve_escape_timeout_ms({ name => pair_lookup([("SSH_TTY", "/dev/pts/1")], name) }) == 100
+        assert resolve_escape_timeout_ms({ name => pair_lookup([], name) }) == 10
+    } }
+}

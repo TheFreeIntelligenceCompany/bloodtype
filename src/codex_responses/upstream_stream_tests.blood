@@ -1,0 +1,1484 @@
+/// Production regressions for the upstream `openai-codex-stream` suite.
+///
+/// The upstream suite mocks `fetch` and `WebSocket`. These tests use the same public wire surfaces
+/// instead: a loopback HTTP/1.1 server for Codex SSE and a loopback WebSocket server for the cached
+/// socket transport (both in one Python script, which records each request). Requests are inspected
+/// after they leave the production code (including zstd bodies), and responses are fed back through
+/// the normal provider path.
+namespace typo.codex_responses.upstream_stream_tests
+
+priv const TOKEN: str = "eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJhY2N0LXRlc3QifX0.sig"
+priv const OTHER_TOKEN: str = "eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJvdGhlci1hY2NvdW50In19.sig"
+
+/// argv: the config and the log. Replies are served by request order (the last one repeats). Each
+/// WebSocket request is answered by the first rule that matches it.
+priv const SERVER: str = r#"
+import base64, hashlib, json, os, socket, sys, threading, time
+
+config = json.loads(sys.argv[1])
+log = open(sys.argv[2], 'a')
+lock = threading.Lock()
+count = {'http': 0, 'connections': 0}
+used = {}
+
+def record(event):
+    with lock:
+        log.write(json.dumps(event) + '\n')
+        log.flush()
+
+REASONS = {200: 'OK', 201: 'Created', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found', 429: 'Too Many Requests', 500: 'Internal Server Error', 502: 'Bad Gateway', 503: 'Service Unavailable'}
+
+def http(conn):
+    conn.settimeout(5)
+    data = b''
+    while b'\r\n\r\n' not in data:
+        chunk = conn.recv(4096)
+        if not chunk or len(data) > 1 << 20: return
+        data += chunk
+    end = data.index(b'\r\n\r\n') + 4
+    lines = data[:end].decode().split('\r\n')
+    method, path = lines[0].split()[:2]
+    headers = {}
+    for line in lines[1:]:
+        if ':' in line:
+            name, value = line.split(':', 1)
+            headers[name.strip().lower()] = value.strip()
+    if headers.get('expect', '').lower() == '100-continue':
+        conn.sendall(b'HTTP/1.1 100 Continue\r\n\r\n')
+    length = int(headers.get('content-length', 0))
+    while len(data) < end + length:
+        chunk = conn.recv(4096)
+        if not chunk: break
+        data += chunk
+    record({'k': 'http', 'method': method, 'path': path, 'headers': headers, 'body': base64.b64encode(data[end:end + length]).decode()})
+    with lock:
+        index = count['http']
+        count['http'] += 1
+    replies = config['replies']
+    reply = replies[min(index, len(replies) - 1)] if replies else {'status': 500, 'headers': [], 'body': '{}'}
+    if reply.get('withhold'):
+        conn.settimeout(None)
+        conn.recv(1)
+        return
+    body = reply['body'].encode()
+    head = 'HTTP/1.1 %d %s\r\n' % (reply['status'], REASONS.get(reply['status'], 'Error'))
+    for name, value in reply['headers']:
+        head += '%s: %s\r\n' % (name, value)
+    head += 'content-length: %d\r\nconnection: close\r\n\r\n' % len(body)
+    conn.sendall(head.encode())
+    at = reply.get('split')
+    if at is not None:
+        at = min(at, len(body))
+        conn.sendall(body[:at])
+        time.sleep(reply['hold'] / 1000)
+        conn.sendall(body[at:])
+    else:
+        conn.sendall(body)
+    if reply.get('hold'):
+        time.sleep(reply['hold'] / 1000)
+
+def frame(first, body):
+    n = len(body)
+    if n < 126: head = bytes([first, n])
+    elif n < 65536: head = bytes([first, 126]) + n.to_bytes(2, 'big')
+    else: head = bytes([first, 127]) + n.to_bytes(8, 'big')
+    return head + body
+
+def websocket(conn):
+    time.sleep(config.get('ws_delay', 0) / 1000)
+    conn.settimeout(20)
+    with lock:
+        ident = count['connections']
+        count['connections'] += 1
+    f = conn.makefile('rb')
+    f.readline()
+    headers = {}
+    while True:
+        line = f.readline().decode().strip()
+        if not line: break
+        name, value = line.split(':', 1)
+        headers[name.lower()] = value.strip()
+    record({'k': 'connect', 'id': ident, 'headers': headers})
+    accept = base64.b64encode(hashlib.sha1((headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+    conn.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n' % accept).encode())
+    conn.settimeout(None)
+    closing = False
+    while True:
+        head = f.read(2)
+        if len(head) < 2: return
+        opcode, n = head[0] & 15, head[1] & 127
+        if n == 126: n = int.from_bytes(f.read(2), 'big')
+        elif n == 127: n = int.from_bytes(f.read(8), 'big')
+        mask = f.read(4)
+        body = bytes(x ^ mask[i & 3] for i, x in enumerate(f.read(n)))
+        if opcode == 8:
+            record({'k': 'closed', 'id': ident})
+            if not closing: conn.sendall(frame(0x88, body[:2]))
+            return
+        if opcode == 9:
+            conn.sendall(frame(0x8a, body))
+        if opcode != 1: continue
+        text = body.decode()
+        request = json.loads(text)
+        record({'k': 'ws', 'id': ident, 'body': text})
+        for index, rule in enumerate(config.get('rules', [])):
+            if 'conn' in rule and rule['conn'] != ident: continue
+            if 'previous' in rule and rule['previous'] != (request.get('previous_response_id') is not None): continue
+            with lock:
+                if 'times' in rule and used.get(index, 0) >= rule['times']: continue
+                used[index] = used.get(index, 0) + 1
+            if 'wait' in rule:
+                while not os.path.exists(rule['wait']): time.sleep(0.005)
+            for event in rule.get('send', []):
+                conn.sendall(frame(0x81, event.encode()))
+            if rule.get('close'):
+                conn.sendall(frame(0x88, b''))
+                closing = True
+            break
+
+def serve(conn):
+    try:
+        conn.settimeout(5)
+        first = b''
+        while len(first) < 4:
+            first = conn.recv(4, socket.MSG_PEEK)
+            if not first: return
+        (websocket if first == b'GET ' else http)(conn)
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen(16)
+print(listener.getsockname()[1], flush=True)
+listener.settimeout(60)
+while True:
+    conn, _ = listener.accept()
+    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+"#
+
+priv fn list(move items: Vec<typo.json.Value>) -> typo.json.Value { typo.json.array(move items) }
+
+priv struct Reply {
+    status: u16
+    headers: Vec<(str, str)>
+    body: str
+    withhold_headers: bool = false
+    split: Option<u64> = .None
+    /// Milliseconds.
+    hold: u64 = 0
+}
+
+priv fn Reply.sse(move body: str) -> typo.codex_responses.upstream_stream_tests.Reply {
+    Reply { status: 200, headers: [("content-type", "text/event-stream")], body }
+}
+
+priv fn Reply.status(status: u16, move body: str) -> typo.codex_responses.upstream_stream_tests.Reply {
+    Reply { status, headers: [("content-type", "application/json")], body }
+}
+
+priv fn Reply.header(move this: typo.codex_responses.upstream_stream_tests.Reply, name: str, value: str) -> typo.codex_responses.upstream_stream_tests.Reply {
+    let reply = move this
+    reply.headers.push((name.clone(), value.clone()))
+    reply
+}
+
+priv fn Reply.without_headers(move this: typo.codex_responses.upstream_stream_tests.Reply) -> typo.codex_responses.upstream_stream_tests.Reply {
+    let reply = move this
+    reply.withhold_headers = true
+    reply
+}
+
+priv fn Reply.split(move this: typo.codex_responses.upstream_stream_tests.Reply, at: u64, hold: u64) -> typo.codex_responses.upstream_stream_tests.Reply {
+    let reply = move this
+    reply.split = .Some(at)
+    reply.hold = hold
+    reply
+}
+
+priv fn Reply.json(this: typo.codex_responses.upstream_stream_tests.Reply) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("status", this.status)
+    let headers: Vec<typo.json.Value> = []
+    for (name, value) in this.headers { headers.push(list([typo.json.of(name.clone()), typo.json.of(value.clone())])) }
+    o.put("headers", typo.json.array(move headers))
+    o.put("body", this.body.clone())
+    o.put("withhold", this.withhold_headers)
+    if this.split is .Some(at) { o.put("split", at) }
+    o.put("hold", this.hold)
+    o
+}
+
+priv struct Request {
+    method: str
+    path: str
+    headers: typo.json.Value
+    body: Vec<u8>
+}
+
+priv fn Request.header(this: typo.codex_responses.upstream_stream_tests.Request, name: str) -> Option<str> {
+    this.headers.at(name).as_str()
+}
+
+priv fn Request.json(this: typo.codex_responses.upstream_stream_tests.Request) -> typo.json.Value {
+    let bytes: Vec<u8> = this.body.clone()
+    if this.header("content-encoding") is .Some(encoding) && encoding.contains("zstd") {
+        let decoded = try std.compress.zstd.decompress(this.body.view_of(), 16_777_216)
+        assert decoded is .Ok(_)
+        if decoded is .Ok(out) { bytes = out.clone() }
+    }
+    parsed(std.sys.decode_utf8_lossy(bytes))
+}
+
+priv fn parsed(text: str) -> typo.json.Value {
+    let value = try typo.json.parse(text)
+    assert value is .Ok(_)
+    match value {
+        .Ok(v) => v.clone()
+        .Err(_) => typo.json.Value.Null
+    }
+}
+
+/// The running script. `stop` is Rust's `Drop`.
+priv struct Server {
+    child: typo.rt.Child
+    url: str
+    dir: str
+}
+
+priv fn start(replies: Vec<typo.codex_responses.upstream_stream_tests.Reply>, move rules: Vec<typo.json.Value>, ws_delay: u64) -> typo.codex_responses.upstream_stream_tests.Server needs { typo.Sys } {
+    let dir = typo.rt.var("TMPDIR") ?? "/tmp/"
+    let now = std.sys.Clock.now()
+    let port: u64 = 0
+    let folder = std.path.join(dir, "typo-codex-$now")
+    assert (try std.sys.Fs.make_dir_all(folder)) is .Ok(_)
+    let config = typo.json.object()
+    let listed: Vec<typo.json.Value> = []
+    for reply in replies { listed.push(reply.json()) }
+    config.put("replies", typo.json.array(move listed))
+    config.put("rules", typo.json.array(move rules))
+    config.put("ws_delay", ws_delay)
+    let python = if std.sys.Fs.exists("/opt/homebrew/bin/python3") ?? false { "/opt/homebrew/bin/python3" } else { "python3" }
+    let command = typo.rt.Command.new(python)
+    command.args = ["-c", SERVER.clone(), config.dump(), std.path.join(folder, "log")]
+    command.stdout = .Piped
+    let spawned = try command.spawn()
+    assert spawned is .Ok(_)
+    let child = match spawned {
+        .Ok(c) => c.clone()
+        .Err(_) => typo.rt.Child { pid: -1, stdin: .None, stdout: .None, stderr: .None }
+    }
+    let pipe = child.stdout ?? typo.rt.File { fd: -1 }
+    let out = pipe.reader()
+    let line: str = match try out.line() {
+        .Ok(.Some(text)) => text.clone()
+        _ => ""
+    }
+    let number: Option<u64> = try std.num.parse_u64(line.trim())
+    if number is .Some(n) { port = n }
+    assert port != 0
+    Server { child, url: "http://127.0.0.1:$port/codex/responses", dir: folder }
+}
+
+priv fn Server.stop(mut this: typo.codex_responses.upstream_stream_tests.Server) needs { typo.Sys } {
+    this.child.kill()
+    let _ = try this.child.wait()
+}
+
+priv fn HttpServer(replies: Vec<typo.codex_responses.upstream_stream_tests.Reply>) -> typo.codex_responses.upstream_stream_tests.Server needs { typo.Sys } {
+    start(replies, [], 0)
+}
+
+priv fn Server.events(this: typo.codex_responses.upstream_stream_tests.Server, kind: str) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(this.dir, "log"))
+    let text: str = read ?? ""
+    let found: Vec<typo.json.Value> = []
+    for line in typo.text.lines(text) {
+        if (try typo.json.parse(line)) is .Ok(event) && event.at("k").is(kind) { found.push(event.clone()) }
+    }
+    found
+}
+
+priv fn Server.http_requests(this: typo.codex_responses.upstream_stream_tests.Server) -> Vec<typo.codex_responses.upstream_stream_tests.Request> needs { typo.Sys } {
+    let requests: Vec<typo.codex_responses.upstream_stream_tests.Request> = []
+    for event in this.events("http") {
+        let body = try std.enc.base64_decode_vec(std.bytes.of_str(event.at("body").as_str() ?? "").view_of(), .Standard)
+        requests.push(Request {
+            method: event.at("method").as_str() ?? "",
+            path: event.at("path").as_str() ?? "",
+            headers: event.at("headers").value(),
+            body: match body { .Ok(b) => b.clone(), .Err(_) => [] },
+        })
+    }
+    requests
+}
+
+/// The WebSocket requests.
+priv fn Server.requests(this: typo.codex_responses.upstream_stream_tests.Server) -> Vec<typo.json.Value> needs { typo.Sys } {
+    [parsed(event.at("body").as_str() ?? "null") for event in this.events("ws")]
+}
+
+priv fn Server.request_records(this: typo.codex_responses.upstream_stream_tests.Server) -> Vec<(u64, typo.json.Value)> needs { typo.Sys } {
+    [(event.at("id").as_u64() ?? 0, parsed(event.at("body").as_str() ?? "null")) for event in this.events("ws")]
+}
+
+priv fn Server.connected_headers(this: typo.codex_responses.upstream_stream_tests.Server) -> Vec<typo.json.Value> needs { typo.Sys } {
+    [event.at("headers").value() for event in this.events("connect")]
+}
+
+priv fn Server.connections(this: typo.codex_responses.upstream_stream_tests.Server) -> u64 needs { typo.Sys } { this.events("connect").len() }
+
+priv fn Server.closed(this: typo.codex_responses.upstream_stream_tests.Server) -> u64 needs { typo.Sys } { this.events("closed").len() }
+
+priv fn Server.wait_closed(this: typo.codex_responses.upstream_stream_tests.Server, expected: u64) needs { typo.Sys } {
+    let started = typo.rt.Instant.now()
+    while this.closed() < expected && started.elapsed().ns < 2_000_000_000 { typo.rt.sleep(typo.rt.millis(10)) }
+}
+
+priv fn item_added() -> typo.json.Value {
+    parsed(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}"#)
+}
+
+priv fn output_item(text: str) -> typo.json.Value {
+    let part = typo.json.object()
+    part.put("type", "output_text")
+    part.put("text", text.clone())
+    let item = typo.json.object()
+    item.put("type", "message")
+    item.put("id", "msg_1")
+    item.put("role", "assistant")
+    item.put("content", list([move part]))
+    item
+}
+
+priv fn text_delta(text: str) -> typo.json.Value {
+    let o = parsed(r#"{"type":"response.output_text.delta","output_index":0,"content_index":0}"#)
+    o.put("delta", text.clone())
+    o
+}
+
+priv fn item_done(text: str) -> typo.json.Value {
+    let o = parsed(r#"{"type":"response.output_item.done","output_index":0}"#)
+    o.put("item", output_item(text))
+    o
+}
+
+priv fn text_events(text: str) -> Vec<typo.json.Value> {
+    [
+        item_added(),
+        parsed(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#),
+        text_delta(text),
+        item_done(text),
+    ]
+}
+
+priv fn completed(text: str, move tier: Option<str>, move usage: typo.json.Value) -> typo.json.Value {
+    let response = parsed(r#"{"id":"resp_1","status":"completed"}"#)
+    response.put("service_tier", tier ?? "default")
+    response.put("end_turn", true)
+    response.put("output", list([output_item(text)]))
+    response.put("usage", move usage)
+    let o = parsed(r#"{"type":"response.completed"}"#)
+    o.put("response", move response)
+    o
+}
+
+priv fn default_usage() -> typo.json.Value { parsed(r#"{"input_tokens":5,"output_tokens":2,"total_tokens":7}"#) }
+
+priv fn sse(events: Vec<typo.json.Value>) -> str {
+    let out = ""
+    for event in events { out.push("data: ${event.dump()}\n\n") }
+    out
+}
+
+priv fn completion_sse(text: str, move tier: Option<str>, move usage: typo.json.Value) -> str {
+    let events = text_events(text)
+    events.push(completed(text, move tier, move usage))
+    sse(events)
+}
+
+priv fn hello_sse() -> typo.codex_responses.upstream_stream_tests.Reply { Reply.sse(completion_sse("Hello", Option.None, default_usage())) }
+
+priv fn model(id: str) -> typo.json.Value {
+    let o = parsed(r#"{"api":"openai-codex-responses","provider":"openai-codex","baseUrl":"http://127.0.0.1","reasoning":true,"input":["text"],"cost":{"input":1.0,"output":2.0,"cacheRead":0.0,"cacheWrite":0.0},"contextWindow":400000,"maxTokens":128000}"#)
+    o.put("id", id.clone())
+    o.put("name", id.clone())
+    o
+}
+
+priv fn user(text: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("role", "user")
+    o.put("content", text.clone())
+    o.put("timestamp", 1u64)
+    o
+}
+
+priv fn transcript(move system: Option<str>, text: str) -> typo.json.Value {
+    let messages: Vec<typo.json.Value> = []
+    if move system is .Some(system) {
+        let o = typo.json.object()
+        o.put("role", "system")
+        o.put("content", move system)
+        o.put("timestamp", 0u64)
+        messages.push(move o)
+    }
+    messages.push(user(text))
+    typo.json.array(move messages)
+}
+
+priv fn assistant_message(model: typo.json.Value, text: str, id: str) -> typo.json.Value {
+    let signature = typo.json.object()
+    signature.put("v", 1u64)
+    signature.put("id", id.clone())
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", text.clone())
+    block.put("textSignature", signature.dump())
+    let o = typo.json.object()
+    o.put("role", "assistant")
+    o.put("content", list([move block]))
+    o.put("api", model.at("api").value())
+    o.put("provider", model.at("provider").value())
+    o.put("model", model.at("id").value())
+    o.put("stopReason", "stop")
+    o.put("timestamp", 1u64)
+    o
+}
+
+priv struct Run {
+    session: Option<str> = .None
+    retention: Option<str> = .None
+    transport: str = "sse"
+    tier: Option<str> = .None
+    timeout: Option<u64> = .None
+    connect_timeout: Option<u64> = .None
+    max_retries: Option<u32> = .None
+    max_delay: Option<u64> = .None
+    thinking: str = "off"
+    tool_choice: Option<typo.json.Value> = .None
+    system: Option<str> = .Some("You are a helpful assistant.")
+    key: str = TOKEN
+}
+
+/// `Connection::for_upstream_test`: no credential or configuration.
+priv fn test_connection(entry: typo.json.Value, move thinking: str, move operation_tool_choice: Option<typo.json.Value>) -> typo.connection.Connection needs { typo.Sys } {
+    let provider = entry.at("provider").as_str() ?? "test"
+    let id = entry.at("id").as_str() ?? "test"
+    let base = entry.at("baseUrl").as_str() ?? "https://example.invalid/v1"
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let timeouts = try typo.provider.http_idle.Timeouts.load(typo.json.Value.Null)
+    assert timeouts is .Ok(_)
+    let http_timeouts = match timeouts { .Ok(t) => t, .Err(_) => typo.provider.http_idle.Timeouts { idle: 0, provider: .None } }
+    typo.connection.Connection {
+        stream_host: .None,
+        registration: typo.json.Value.Null,
+        extension: false,
+        supplied_key: true,
+        sdk_call: false,
+        operation_transport: .None,
+        sdk_has_chatgpt_token: .None,
+        fallback_template: .None,
+        copilot_oauth: false,
+        copilot_enterprise: .None,
+        native: false,
+        oauth: .None,
+        provider,
+        model: id,
+        url: "$base/chat/completions",
+        descriptor: entry.clone(),
+        thinking,
+        transport: "auto",
+        http_timeouts,
+        websocket_connect_timeout_ms: .None,
+        provider_retries: typo.provider.RetrySettings.load(typo.json.Value.Null),
+        request_cap: .None,
+        model_default_thinking: .None,
+        kept_thinking: .None,
+        global_thinking: .None,
+        thinking_budgets: typo.json.Value.Null,
+        sdk_thinking: .None,
+        sdk_temperature: .None,
+        sdk_interleaved: true,
+        key: "test",
+        key_source: typo.connection.KeySource.Literal,
+        auth_header: false,
+        credential_env: typo.json.Value.Null,
+        operation_tool_choice,
+        operation_service_tier: .None,
+        default_service_tier: .None,
+        vertex_credentials: .None,
+        headers: [],
+        operation_headers: typo.json.Value.Null,
+    }
+}
+
+priv struct Done {
+    result: Result<(typo.json.Value, str), str>
+    events: typo.events.Events
+}
+
+priv fn options(run: typo.codex_responses.upstream_stream_tests.Run, move observer: Option<typo.extensions.ProviderObserver>) -> typo.provider.RequestOptions {
+    typo.provider.RequestOptions {
+        message_start: .None,
+        observer,
+        output_limit: 0,
+        block_images: false,
+        cache_retention: run.retention.clone(),
+        cache_session: run.session.clone(),
+        sdk_hooks: .None,
+        request_metadata: .None,
+    }
+}
+
+priv fn completion(connection: typo.connection.Connection, messages: typo.json.Value, definitions: typo.json.Value, move request: typo.provider.RequestOptions, events: typo.events.Events) -> Result<(typo.json.Value, str), str> needs { typo.Sys } {
+    let stream = typo.stream.Stream.default()
+    match try typo.provider.complete(connection, messages, definitions, request, mut stream, events) {
+        .Ok((message, stop)) => .Ok((message.clone(), stop.clone()))
+        .Err(error) => .Err(error.message.clone())
+    }
+}
+
+priv fn wire(context: typo.json.Value, model: typo.json.Value) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } {
+    let made = try typo.provider.wire_context(context, model)
+    assert made is .Ok(_)
+    match made {
+        .Ok((messages, definitions)) => (messages.clone(), definitions.clone())
+        .Err(_) => (typo.json.Value.Null, typo.json.Value.Null)
+    }
+}
+
+priv fn run_context(url: str, model: typo.json.Value, context: typo.json.Value, run: typo.codex_responses.upstream_stream_tests.Run, move observer: Option<typo.extensions.ProviderObserver>) -> typo.codex_responses.upstream_stream_tests.Done needs { typo.Sys } {
+    let connection = test_connection(model, run.thinking.clone(), run.tool_choice.clone())
+    connection.key = run.key.clone()
+    connection.url = url.clone()
+    connection.transport = run.transport.clone()
+    connection.http_timeouts.provider = run.timeout
+    connection.websocket_connect_timeout_ms = run.connect_timeout
+    if run.tier is .Some(tier) { connection.operation_service_tier = .Some(typo.json.of(tier.clone())) }
+    if run.max_retries is .Some(retries) {
+        let settings = typo.json.object()
+        settings.put("maxRetries", retries)
+        settings.put("maxRetryDelayMs", run.max_delay ?? 60_000)
+        connection.provider_retries.apply(settings)
+    }
+    let (messages, definitions) = wire(context, model)
+    let events = typo.events.Events.new(false)
+    let result = completion(connection, messages, definitions, options(run, move observer), events)
+    Done { result, events }
+}
+
+priv fn execute(url: str, model: typo.json.Value, text: str, run: typo.codex_responses.upstream_stream_tests.Run) -> typo.codex_responses.upstream_stream_tests.Done needs { typo.Sys } {
+    run_context(url, model, transcript(run.system.clone(), text), run, Option.None)
+}
+
+priv fn text_of(message: typo.json.Value) -> str {
+    if message.at("content").as_str() is .Some(text) { return text.clone() }
+    let out = ""
+    for block in message.at("content").members() {
+        if block.at("text").as_str() is .Some(text) { out.push(text) }
+    }
+    out
+}
+
+/// `result.unwrap()`: the message and stop reason of a request that succeeded.
+priv fn unwrapped(done: typo.codex_responses.upstream_stream_tests.Done) -> (typo.json.Value, str) {
+    assert done.result is .Ok(_)
+    match done.result {
+        .Ok((message, stop)) => (message.clone(), stop.clone())
+        .Err(_) => (typo.json.Value.Null, "")
+    }
+}
+
+priv fn unwrap_err(done: typo.codex_responses.upstream_stream_tests.Done) -> str {
+    assert done.result is .Err(_)
+    match done.result {
+        .Ok(_) => ""
+        .Err(message) => message.clone()
+    }
+}
+
+priv fn request_body(server: typo.codex_responses.upstream_stream_tests.Server, index: u64) -> typo.json.Value needs { typo.Sys } {
+    let requests = server.http_requests()
+    assert index < requests.len()
+    requests[index].json()
+}
+
+priv fn listener() -> Option<typo.extensions.ProviderObserver> {
+    let listened: Set<str> = Set.new()
+    let _ = listened.insert("provider_stream_event")
+    .Some(typo.extensions.ProviderObserver { events: listened, context: .None })
+}
+
+/// What `ProviderObserver::for_capture` collects. The port of `extensions` has no capture hook, so
+/// nothing is collected and the assertions on the captured events fail.
+priv fn captured_events() -> Vec<typo.json.Value> { [] }
+
+test "upstream_codex_streams_sse_events_and_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let events: Vec<typo.json.Value> = [
+            parsed(r#"{"type":"response.output_item.added","item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}"#),
+            parsed(r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#),
+            parsed(r#"{"type":"response.output_text.delta","delta":"Hello"}"#),
+            parsed(r#"{"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello"}]}}"#),
+            parsed(r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8,"input_tokens_details":{"cached_tokens":0}}}}"#),
+        ]
+        let server = HttpServer([Reply.sse(sse(events))])
+        let done = run_context(server.url, model("gpt-5.1-codex"), transcript(Run {}.system.clone(), "Say hello"), Run {}, listener())
+        let (message, stop) = unwrapped(done)
+        assert stop == "stop"
+        assert text_of(message) == "Hello"
+        let requests = server.http_requests()
+        assert requests[0].header("authorization") == .Some("Bearer $TOKEN")
+        assert requests[0].header("chatgpt-account-id") == .Some("acct-test")
+        assert requests[0].header("openai-beta") == .Some("responses=experimental")
+        assert requests[0].header("originator") == .Some("pi")
+        assert requests[0].header("user-agent") == .Some(typo.connection.user_agent())
+        assert requests[0].header("accept") == .Some("text/event-stream")
+        assert requests[0].header("x-api-key").is_none()
+        let captured = captured_events()
+        assert captured.len() == events.len()
+        assert [event.at("data").at("type").as_str() ?? "" for event in captured] == [event.at("type").as_str() ?? "" for event in events]
+        for i in 0..captured.len() {
+            assert captured[i].at("type").is("provider_stream_event")
+            assert captured[i].at("provider").is("openai-codex")
+            assert captured[i].at("api").is("openai-codex-responses")
+            assert captured[i].at("model").is("gpt-5.1-codex")
+            assert captured[i].at("data").value() == events[i]
+        }
+        server.stop()
+    } }
+}
+
+test "upstream_codex_streams_auto_websocket_events_and_end_turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let done_event = parsed(r#"{"type":"response.done","response":{"status":"completed","end_turn":false}}"#)
+        done_event.edit("response") { mut response => response.put("usage", default_usage()) }
+        let frames: Vec<typo.json.Value> = [
+            parsed(r#"{"type":"response.output_item.added","item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}"#),
+            parsed(r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#),
+            parsed(r#"{"type":"response.output_text.delta","delta":"Hello"}"#),
+            parsed(r#"{"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello"}]}}"#),
+            move done_event,
+        ]
+        let server = start([], [rule(frames)], 0)
+        let run = Run { transport: "auto", session: .Some("session-auto") }
+        let done = run_context(server.url, model("gpt-5.1-codex"), transcript(Option.Some("system"), "Say hello"), run, listener())
+        let (message, stop) = unwrapped(done)
+        assert stop == "stop"
+        assert text_of(message) == "Hello"
+        assert message.at("endTurn").as_bool() == .Some(false)
+        assert server.connections() == 1
+        assert server.http_requests().len() == 0
+        let headers = server.connected_headers()
+        assert headers[0].at("session-id").is("session-auto")
+        assert headers[0].at("x-client-request-id").is("session-auto")
+        assert headers[0].at("openai-beta").is("responses_websockets=2026-02-06")
+        assert !headers[0].has_key("session_id")
+        let requests = server.requests()
+        assert requests.len() == 1
+        assert requests[0].at("previous_response_id").is_null()
+        let captured = captured_events()
+        assert [event.at("data").at("type").as_str() ?? "" for event in captured] == [
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_item.done",
+            "response.done",
+        ]
+        for event in captured {
+            assert event.at("type").is("provider_stream_event") && event.at("provider").is("openai-codex") && event.at("api").is("openai-codex-responses") && event.at("model").is("gpt-5.1-codex")
+        }
+        server.stop()
+    } }
+}
+
+/// A rule that answers every request with `events`.
+priv fn rule(events: Vec<typo.json.Value>) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("send", typo.json.array([event.dump() for event in events]))
+    o
+}
+
+priv fn on_connection(move rule: typo.json.Value, id: u64) -> typo.json.Value {
+    let o = move rule
+    o.put("conn", id)
+    o
+}
+
+priv fn with_previous(move rule: typo.json.Value, previous: bool) -> typo.json.Value {
+    let o = move rule
+    o.put("previous", previous)
+    o
+}
+
+priv fn closing(move rule: typo.json.Value) -> typo.json.Value {
+    let o = move rule
+    o.put("close", true)
+    o
+}
+
+test "upstream_codex_accepts_terminal_sse_event_without_trailing_blank_line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let events = text_events("Hello")
+        let body = "data: ${events[2].dump()}\n\ndata: ${events[3].dump()}\n\ndata: ${completed("Hello", Option.None, default_usage()).dump()}"
+        let server = HttpServer([Reply.sse(body)])
+        let (message, stop) = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run {}))
+        assert stop == "stop"
+        assert text_of(message) == "Hello"
+        server.stop()
+    } }
+}
+
+test "upstream_codex_stops_reading_after_response_completed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let events = text_events("Hello")
+        let complete = completed("Hello", Option.None, default_usage())
+        complete.edit("response") { mut response => response.put("end_turn", false) }
+        events.push(move complete)
+        let body = "${sse(events)}data: [DONE]\n\n"
+        let server = HttpServer([Reply.sse(body).split(std.u64.MAX, 2000)])
+        let started = typo.rt.Instant.now()
+        let (message, stop) = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run {}))
+        assert stop == "stop"
+        assert text_of(message) == "Hello"
+        assert message.at("endTurn").as_bool() == .Some(false)
+        assert started.elapsed().ns < 1_500_000_000
+        server.stop()
+    } }
+}
+
+test "upstream_codex_maps_response_incomplete_to_length" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let events = text_events("Hello")
+        let response = parsed(r#"{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}"#)
+        response.put("output", list([output_item("Hello")]))
+        response.put("usage", default_usage())
+        let incomplete = parsed(r#"{"type":"response.incomplete"}"#)
+        incomplete.put("response", move response)
+        events.push(move incomplete)
+        let server = HttpServer([Reply.sse(sse(events)).split(std.u64.MAX, 2000)])
+        let started = typo.rt.Instant.now()
+        let (message, stop) = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run {}))
+        assert stop == "length"
+        assert text_of(message) == "Hello"
+        assert started.elapsed().ns < 1_500_000_000
+        server.stop()
+    } }
+}
+
+test "upstream_codex_times_out_while_waiting_for_response_headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse().without_headers()])
+        let error = unwrap_err(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { timeout: .Some(1000) }))
+        assert error == "Codex SSE response headers timed out after 1000ms"
+        assert server.http_requests().len() == 1
+        server.stop()
+    } }
+}
+
+test "upstream_codex_aborts_while_reading_the_response_body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let events = text_events("one")
+        events.push(text_delta("two"))
+        let body = sse(events)
+        let split: u64 = typo.text.find(body, "delta\":\"two") ?? 0
+        assert split != 0
+        let server = HttpServer([Reply.sse(body).split(split, 2000)])
+        let channel = typo.world.ChanRpcInput.new()
+        let entry = model("gpt-5.1-codex")
+        let connection = test_connection(entry, "off", Option.None)
+        connection.key = TOKEN.clone()
+        connection.url = server.url.clone()
+        connection.transport = "sse"
+        let (messages, _) = wire(transcript(Option.Some("system"), "Say hello"), entry)
+        let events_sink = typo.events.Events.new(false)
+        events_sink.channel = .Some(channel)
+        let state = events_sink.cancel.v0
+        let signal = events_sink.cancel.v1
+        let deadline = events_sink.cancel.v2
+        let seen = typo.world.CellSetStr.new(Set.new())
+        scope {
+            let watcher = fork {
+                let aborted = false
+                while channel.recv_timeout(3_000_000_000) is .Ok(input) {
+                    if input is .Event(event) && event.at("type").is("message_update") {
+                        if event.at("assistantMessageEvent").at("delta").as_str() is .Some(delta) {
+                            seen.with { mut all => let _ = all.insert(delta.clone()) }
+                            if delta == "one" && !aborted {
+                                aborted = true
+                                typo.provider.Cancellation { v0: state, v1: signal, v2: deadline }.abort()
+                            }
+                        }
+                    }
+                }
+            }
+            let result = completion(connection, messages, typo.json.array(Vec.new<typo.json.Value>()), options(Run {}, Option.None), events_sink)
+            channel.close()
+            std.tasks.Task.join_ok(move watcher)
+            assert result is .Err(message) && message == "Request was aborted"
+        }
+        assert server.http_requests().len() == 1
+        assert seen.with { mut all => all.contains("one") }
+        assert !seen.with { mut all => all.contains("two") }
+        server.stop()
+    } }
+}
+
+test "upstream_codex_sends_session_and_cache_headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let session = "session-abc"
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { session: .Some(session.clone()) }))
+        let requests = server.http_requests()
+        assert requests[0].header("session-id") == .Some(session.clone())
+        assert requests[0].header("x-client-request-id") == .Some(session.clone())
+        assert requests[0].header("session_id").is_none()
+        let body = requests[0].json()
+        assert body.at("prompt_cache_key").is(session)
+        server.stop()
+    } }
+}
+
+test "upstream_codex_omits_cache_affinity_when_retention_is_none" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { session: .Some("session-abc"), retention: .Some("none") }))
+        let requests = server.http_requests()
+        assert requests[0].header("session-id").is_none()
+        assert requests[0].header("x-client-request-id").is_none()
+        let body = requests[0].json()
+        assert body.at("prompt_cache_key").is_null()
+        server.stop()
+    } }
+}
+
+test "upstream_codex_clamps_prompt_cache_key_to_64_characters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let long = std.text.repeat("x", 67)
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { session: .Some(long.clone()) }))
+        assert request_body(server, 0).at("prompt_cache_key").is(std.text.repeat("x", 64))
+        server.stop()
+    } }
+}
+
+test "upstream_codex_clamps_session_id_header_to_64_characters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let long = std.text.repeat("x", 67)
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { session: .Some(long.clone()) }))
+        let requests = server.http_requests()
+        assert requests[0].header("session-id") == .Some(std.text.repeat("x", 64))
+        assert requests[0].header("x-client-request-id") == .Some(std.text.repeat("x", 64))
+        server.stop()
+    } }
+}
+
+test "upstream_codex_honors_xhigh_reasoning_for_gpt_5_5" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let entry = model("gpt-5.5")
+        entry.put("thinkingLevelMap", parsed(r#"{"xhigh":"xhigh"}"#))
+        let thinking = typo.thinking.clamp(entry, "xhigh")
+        assert thinking == "xhigh"
+        let _ = unwrapped(execute(server.url, entry, "Say hello", Run { thinking: thinking.clone() }))
+        let body = request_body(server, 0)
+        assert body.at("reasoning").at("effort").is("xhigh")
+        assert body.at("reasoning").at("summary").is("auto")
+        server.stop()
+    } }
+}
+
+test "upstream_codex_sends_required_tool_choice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { tool_choice: .Some(typo.json.of("required")) }))
+        assert request_body(server, 0).at("tool_choice").is("required")
+        server.stop()
+    } }
+}
+
+test "upstream_codex_sends_strict_tools_and_constrained_sampling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let entry = model("gpt-5.5")
+        let connection = test_connection(entry, "off", Option.None)
+        connection.key = TOKEN.clone()
+        connection.url = server.url.clone()
+        connection.transport = "sse"
+        let (messages, _) = wire(transcript(Option.Some("system"), "Say hello"), entry)
+        let definitions = typo.provider.tool_declarations(parsed(r#"[{"name":"optional","description":"Optional","parameters":{"type":"object","properties":{"value":{"type":"string"}}},"constrainedSampling":false},{"name":"strict","description":"Strict","parameters":{"type":"object","properties":{"value":{"type":"string"}},"additionalProperties":false},"constrainedSampling":{"type":"json_schema","strict":"prefer"}}]"#))
+        let events = typo.events.Events.new(false)
+        assert completion(connection, messages, definitions, options(Run {}, Option.None), events) is .Ok(_)
+        let body = request_body(server, 0)
+        assert body.at("tools").idx(0).at("type").is("function")
+        assert body.at("tools").idx(0).at("name").is("optional")
+        assert body.at("tools").idx(0).at("strict").is_null()
+        assert body.at("tools").idx(1).at("type").is("function")
+        assert body.at("tools").idx(1).at("name").is("strict")
+        assert body.at("tools").idx(1).at("strict").as_bool() == .Some(true)
+        assert body.at("tool_choice").is("auto")
+        assert body.at("parallel_tool_calls").as_bool() == .Some(true)
+        server.stop()
+    } }
+}
+
+test "upstream_codex_clamps_minimal_reasoning_for_gpt_5_3_codex" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (effort, summary) = upstream_codex_minimal_clamp("gpt-5.3-codex")
+        assert effort == "low"
+        assert summary == "auto"
+    } }
+}
+
+test "upstream_codex_clamps_minimal_reasoning_for_gpt_5_4" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (effort, summary) = upstream_codex_minimal_clamp("gpt-5.4")
+        assert effort == "low"
+        assert summary == "auto"
+    } }
+}
+
+test "upstream_codex_clamps_minimal_reasoning_for_gpt_5_5" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (effort, summary) = upstream_codex_minimal_clamp("gpt-5.5")
+        assert effort == "low"
+        assert summary == "auto"
+    } }
+}
+
+priv fn upstream_codex_minimal_clamp(id: str) -> (str, str) needs { typo.Sys } {
+    let server = HttpServer([hello_sse()])
+    let entry = model(id)
+    entry.put("thinkingLevelMap", parsed(r#"{"minimal":"low"}"#))
+    let thinking = typo.thinking.clamp(entry, "minimal")
+    let _ = unwrapped(execute(server.url, entry, "Say hello", Run { thinking: thinking.clone() }))
+    let body = request_body(server, 0)
+    server.stop()
+    (body.at("reasoning").at("effort").as_str() ?? "", body.at("reasoning").at("summary").as_str() ?? "")
+}
+
+priv fn service_tier_case(id: str, tier: str, input: f64, output: f64) -> bool needs { typo.Sys } {
+    let server = HttpServer([Reply.sse(completion_sse("Hello", Option.Some("default"), parsed(r#"{"input_tokens":1000000,"output_tokens":1000000,"total_tokens":2000000}"#)))])
+    let done = execute(server.url, model(id), "Say hello", Run { tier: .Some(tier.clone()) })
+    let (_, stop) = unwrapped(done)
+    assert stop == "stop"
+    assert request_body(server, 0).at("service_tier").is(tier)
+    let usage = done.events.test_usage()
+    assert usage.at("cost").at("input").as_f64() == .Some(input)
+    assert usage.at("cost").at("output").as_f64() == .Some(output)
+    assert usage.at("cost").at("total").as_f64() == .Some(input + output)
+    server.stop()
+    true
+}
+
+test "upstream_codex_applies_flex_service_tier_pricing_for_gpt_5_1_codex" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert service_tier_case("gpt-5.1-codex", "flex", 0.5, 1.0)
+    } }
+}
+
+test "upstream_codex_applies_priority_service_tier_pricing_for_gpt_5_1_codex" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert service_tier_case("gpt-5.1-codex", "priority", 2.0, 4.0)
+    } }
+}
+
+test "upstream_codex_applies_flex_service_tier_pricing_for_gpt_5_5" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert service_tier_case("gpt-5.5", "flex", 0.5, 1.0)
+    } }
+}
+
+test "upstream_codex_applies_priority_service_tier_pricing_for_gpt_5_5" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert service_tier_case("gpt-5.5", "priority", 2.5, 5.0)
+    } }
+}
+
+test "upstream_codex_omits_session_headers_when_session_is_absent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run {}))
+        let requests = server.http_requests()
+        assert requests[0].header("session-id").is_none()
+        assert requests[0].header("x-client-request-id").is_none()
+        assert requests[0].json().at("prompt_cache_key").is_null()
+        server.stop()
+    } }
+}
+
+// Cached WebSocket transport
+
+priv fn ws_completion(text: str, response_id: str) -> Vec<typo.json.Value> {
+    let created = parsed(r#"{"type":"response.created","response":{"status":"in_progress","output":[]}}"#)
+    created.edit("response") { mut response => response.put("id", response_id.clone()) }
+    let response = parsed(r#"{"status":"completed","end_turn":true}"#)
+    response.put("id", response_id.clone())
+    response.put("output", list([output_item(text)]))
+    response.put("usage", default_usage())
+    let done = parsed(r#"{"type":"response.completed"}"#)
+    done.put("response", move response)
+    [move created, item_added(), text_delta(text), item_done(text), move done]
+}
+
+priv fn completion_rule(text: str, response_id: str) -> typo.json.Value { rule(ws_completion(text, response_id)) }
+
+priv fn ws_error(code: str, message: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", "error")
+    o.put("code", code.clone())
+    o.put("message", message.clone())
+    o
+}
+
+test "upstream_codex_scopes_cached_websockets_by_account" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = start([], [completion_rule("Hello", "resp_1")], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { transport: "websocket", session: .Some("shared") }
+        let _ = unwrapped(execute(server.url, entry, "First", run))
+        let _ = unwrapped(execute(server.url, entry, "Second", Run { transport: "websocket", session: .Some("shared"), key: OTHER_TOKEN }))
+        let _ = unwrapped(execute(server.url, entry, "Third", run))
+        assert server.connections() == 2
+        let headers = server.connected_headers()
+        assert headers[0].at("chatgpt-account-id").is("acct-test")
+        assert headers[1].at("chatgpt-account-id").is("other-account")
+        assert headers[0].at("authorization").is("Bearer $TOKEN")
+        assert headers[1].at("authorization").is("Bearer $OTHER_TOKEN")
+        assert server.requests().len() == 3
+        assert server.http_requests().len() == 0
+        server.stop()
+    } }
+}
+
+test "upstream_codex_closes_one_shot_websockets_when_cache_is_disabled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = start([], [completion_rule("Hello", "resp_1")], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { transport: "websocket", session: .Some("one-shot"), retention: .Some("none") }
+        let _ = unwrapped(execute(server.url, entry, "First", run))
+        let _ = unwrapped(execute(server.url, entry, "Second", run))
+        assert server.connections() == 2
+        server.wait_closed(2)
+        assert server.closed() == 2
+        assert server.http_requests().len() == 0
+        for body in server.requests() { assert body.at("prompt_cache_key").is_null() }
+        server.stop()
+    } }
+}
+
+test "upstream_codex_opens_a_fresh_cached_websocket_before_the_age_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = start([], [completion_rule("Hello", "resp_1")], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { transport: "websocket-cached", session: .Some("aged-session") }
+        let conversation = transcript(run.system.clone(), "First")
+        let _ = unwrapped(run_context(server.url, entry, conversation, run, Option.None))
+        assert conversation.push(assistant_message(entry, "Hello", "msg_1"))
+        assert conversation.push(user("Now finish"))
+        typo.codex_responses.websocket.age_session_cache_for_test("openai-codex", "acct-test", "aged-session", typo.rt.secs(56 * 60))
+        let _ = unwrapped(run_context(server.url, entry, conversation, run, Option.None))
+        assert server.connections() == 2
+        let stats = typo.codex_responses.stats.snapshot("aged-session") ?? typo.json.Value.Null
+        assert stats.at("connectionsCreated").as_u64() == .Some(2)
+        assert stats.at("connectionsReused").as_u64() == .Some(0)
+        let records = server.request_records()
+        assert [id for (id, _) in records] == [0, 1]
+        for (_, body) in records { assert body.at("previous_response_id").is_null() }
+        server.stop()
+    } }
+}
+
+test "upstream_codex_falls_back_to_sse_when_websocket_connect_times_out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = start([hello_sse()], [completion_rule("late", "resp_late")], 300)
+        let run = Run { transport: "auto", session: .Some("connect-timeout"), connect_timeout: .Some(30) }
+        let (message, stop) = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", run))
+        assert stop == "stop"
+        assert text_of(message) == "Hello"
+        assert server.http_requests().len() == 1
+        server.stop()
+    } }
+}
+
+test "upstream_codex_reconnects_once_when_websocket_hits_the_connection_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = start([], [on_connection(rule([ws_error("websocket_connection_limit_reached", "limit")]), 0), completion_rule("Recovered", "resp_2")], 0)
+        let (message, stop) = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { transport: "websocket", session: .Some("limit") }))
+        assert stop == "stop"
+        assert text_of(message) == "Recovered"
+        assert server.connections() == 2
+        server.stop()
+    } }
+}
+
+test "upstream_codex_falls_back_to_sse_when_websocket_is_idle_before_first_event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Accept the upgrade and deliberately send no events.
+        let server = start([hello_sse()], [], 0)
+        let run = Run { transport: "auto", session: .Some("idle-before"), timeout: .Some(1000) }
+        let (message, stop) = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", run))
+        assert stop == "stop"
+        assert text_of(message) == "Hello"
+        assert server.http_requests().len() == 1
+        server.stop()
+    } }
+}
+
+test "upstream_codex_reports_websocket_idle_timeout_after_stream_starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Leave the started stream open, just like the pinned mock WebSocket.
+        let server = start([], [rule([item_added()])], 0)
+        let run = Run { transport: "auto", session: .Some("idle-after"), timeout: .Some(1000) }
+        let error = unwrap_err(execute(server.url, model("gpt-5.1-codex"), "Say hello", run))
+        assert error == "WebSocket idle timeout after 1000ms"
+        assert server.http_requests().len() == 0
+        server.stop()
+    } }
+}
+
+test "upstream_codex_sends_only_input_deltas_on_cached_websocket_continuations" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = start([], [with_previous(completion_rule("Done", "resp_1"), false), completion_rule("Done", "resp_2")], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { transport: "websocket-cached", session: .Some("delta") }
+        let conversation = transcript(run.system.clone(), "First")
+        let _ = unwrapped(run_context(server.url, entry, conversation, run, Option.None))
+        let _ = conversation.push(assistant_message(entry, "Done", "msg_1"))
+        let _ = conversation.push(user("Second"))
+        let _ = unwrapped(run_context(server.url, entry, conversation, run, Option.None))
+        let requests = server.requests()
+        assert requests.len() == 2
+        assert server.connections() == 1
+        assert requests[1].at("previous_response_id").is("resp_1")
+        let input = requests[1].at("input")
+        assert input.members().len() == 1
+        assert input.idx(0).at("role").is("user")
+        assert input.idx(0).at("content").idx(0).at("text").is("Second")
+        server.stop()
+    } }
+}
+
+test "upstream_codex_recovers_from_previous_response_not_found_on_websocket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let once = with_previous(completion_rule("Hello", "resp_1"), false)
+        once.put("times", 1u64)
+        let server = start([], [move once, with_previous(completion_rule("Recovered", "resp_1"), false), rule([ws_error("previous_response_not_found", "not found")])], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { transport: "websocket-cached", session: .Some("recover-ws") }
+        let conversation = transcript(run.system.clone(), "First")
+        let _ = unwrapped(run_context(server.url, entry, conversation, run, Option.None))
+        let _ = conversation.push(assistant_message(entry, "Hello", "msg_1"))
+        let _ = conversation.push(user("Second"))
+        let done = run_context(server.url, entry, conversation, run, Option.None)
+        // The production transport retries the full request on a new socket, so the scripted server
+        // can distinguish the recovered completion from the first.
+        let (message, stop) = unwrapped(done)
+        assert stop == "stop"
+        assert text_of(message) == "Recovered"
+        assert server.http_requests().len() == 0
+        assert server.requests().len() == 3
+        assert server.connections() == 2
+        let records = server.request_records()
+        assert [id for (id, _) in records] == [0, 0, 1]
+        assert records[0].1.at("previous_response_id").is_null()
+        assert records[1].1.at("previous_response_id").is("resp_1")
+        assert records[1].1.at("input").members().len() == 1
+        assert records[2].1.at("previous_response_id").is_null()
+        assert records[2].1.at("input").members().len() == 3
+        assert records[2].1.at("input").idx(2).at("role").is("user")
+        assert records[2].1.at("input").idx(2).at("content").idx(0).at("text").is("Second")
+        server.stop()
+    } }
+}
+
+test "upstream_codex_recovers_a_missing_continuation_with_a_full_retry_then_sse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = start([hello_sse()], [
+            on_connection(with_previous(completion_rule("Hello", "resp_1"), false), 0),
+            on_connection(rule([ws_error("previous_response_not_found", "not found")]), 0),
+            closing(rule([])),
+        ], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { transport: "websocket-cached", session: .Some("missing-continuation-sse") }
+        let conversation = transcript(run.system.clone(), "First")
+        let _ = unwrapped(run_context(server.url, entry, conversation, run, Option.None))
+        let _ = conversation.push(assistant_message(entry, "Hello", "msg_1"))
+        let _ = conversation.push(user("Second"))
+        let (message, stop) = unwrapped(run_context(server.url, entry, conversation, run, Option.None))
+        assert stop == "stop"
+        assert text_of(message) == "Hello"
+        assert server.connections() == 2
+        assert server.requests().len() == 3
+        let records = server.request_records()
+        assert [id for (id, _) in records] == [0, 0, 1]
+        assert records[1].1.at("previous_response_id").is("resp_1")
+        assert records[1].1.at("input").members().len() == 1
+        assert records[2].1.at("previous_response_id").is_null()
+        assert records[2].1.at("input").members().len() == 3
+        assert server.http_requests().len() == 1
+        server.stop()
+    } }
+}
+
+// HTTP retries
+
+test "upstream_codex_honors_retry_after_milliseconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert typo.provider.classifier_http.server_delay_at(parsed(r#"{"retry-after-ms":"1500"}"#), 1_800_000_000) == .Some(1500.0)
+        let server = HttpServer([Reply.status(429, r#"{"error":"rate limited"}"#).header("retry-after-ms", "10"), hello_sse()])
+        let started = typo.rt.Instant.now()
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { max_retries: .Some(1), max_delay: .Some(60_000) }))
+        assert server.http_requests().len() == 2
+        assert started.elapsed().ns >= 10_000_000
+        server.stop()
+    } }
+}
+
+test "upstream_codex_parses_retry_after_seconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let now: u64 = 1_800_000_000
+        assert typo.provider.classifier_http.server_delay_at(parsed(r#"{"retry-after":"60"}"#), now) == .Some(60000.0)
+        assert typo.provider.classifier_http.server_delay_at(typo.json.Value.Null, now).is_none()
+    } }
+}
+
+priv fn delay_for_date(seconds: i64, now: u64) -> Option<f64> needs { typo.Sys } {
+    let headers = typo.json.object()
+    headers.put("retry-after", httpdate(seconds))
+    typo.provider.classifier_http.server_delay_at(headers, now)
+}
+
+test "upstream_codex_parses_retry_after_http_date" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let now = typo.session.parse_timestamp("2026-05-13T00:00:00Z") ?? 0
+        assert now != 0
+        let seconds = (now / 1000).to_i64()
+        assert delay_for_date(seconds + 45, now) == .Some(45000.0)
+        assert delay_for_date(seconds, now) == .Some(0.0)
+        assert delay_for_date(seconds - 45, now) == .Some(0.0)
+    } }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// RFC 7231 IMF-fixdate, using a tiny civil-from-days conversion. For times after 1970.
+priv fn httpdate(seconds: i64) -> str {
+    let days = seconds / 86_400
+    let rem = seconds % 86_400
+    let hour = rem / 3600
+    let minute = (rem % 3600) / 60
+    let second = rem % 60
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${weekdays[(days % 7).to_u64()]}, ${two(d)} ${months[(m - 1).to_u64()]} $year ${two(hour)}:${two(minute)}:${two(second)} GMT"
+}
+
+priv fn rejects_retry_after(status: u16) -> bool needs { typo.Sys } {
+    let server = HttpServer([Reply.status(status, "{}").header("retry-after", "2"), hello_sse()])
+    let error = unwrap_err(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { max_retries: .Some(3), max_delay: .Some(1000) }))
+    assert error == "Server requested 2s retry delay (max: 1s)"
+    assert server.http_requests().len() == 1
+    server.stop()
+    true
+}
+
+test "upstream_codex_rejects_retry_after_above_the_configured_maximum" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert rejects_retry_after(429)
+    } }
+}
+
+test "upstream_codex_rejects_retry_after_above_the_configured_maximum_for_503" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert rejects_retry_after(503)
+    } }
+}
+
+test "upstream_codex_compresses_sse_request_bodies_with_zstd" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let server = HttpServer([hello_sse()])
+        let system = std.text.repeat("You are a helpful assistant with a long prompt. ", 200)
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { system: .Some(system) }))
+        let requests = server.http_requests()
+        assert requests[0].header("content-encoding") == .Some("zstd")
+        assert requests[0].json().at("input").idx(0).at("content").idx(0).at("text").is("Say hello")
+
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "hi", Run {}))
+        let after = server.http_requests()
+        assert after[1].header("content-encoding") == .Some("zstd")
+        assert after[1].json().at("input").idx(0).at("content").idx(0).at("text").is("hi")
+        server.stop()
+    } }
+}
+
+test "upstream_codex_uses_exponential_backoff_without_retry_after" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let limited = r#"{"error":"rate limited"}"#
+        let server = HttpServer([Reply.status(429, limited.clone()), Reply.status(429, limited.clone()), Reply.status(429, limited.clone()), hello_sse()])
+        let started = typo.rt.Instant.now()
+        let _ = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", Run { max_retries: .Some(3), max_delay: .Some(60_000) }))
+        assert typo.provider.codex_backoff_delay(0) == 1000
+        assert typo.provider.codex_backoff_delay(1) == 2000
+        assert typo.provider.codex_backoff_delay(2) == 4000
+        assert typo.provider.codex_backoff_delay(3) == 8000
+        assert server.http_requests().len() == 4
+        assert started.elapsed().ns >= 6_500_000_000
+        server.stop()
+    } }
+}
+
+priv fn wait_until(condition: () -> bool from { condition }) needs { typo.Sys } {
+    let started = typo.rt.Instant.now()
+    while !condition() && started.elapsed().ns < 2_000_000_000 { typo.rt.sleep(typo.rt.millis(5)) }
+    assert condition()
+}
+
+test "upstream_codex_closes_an_idle_cached_websocket_without_a_later_request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let session = "idle-without-request"
+        typo.codex_responses.websocket.clear_fallback_for_test(session)
+        let server = start([], [completion_rule("idle reply", "resp_idle")], 0)
+        // Rust sets the test-only `websocket_cache_idle` to 150 ms here. The port of `connection`
+        // has no such field, so the socket keeps the normal idle time and the close never comes.
+        let run = Run { session: .Some(session.clone()), transport: "auto" }
+        let (message, _) = unwrapped(execute(server.url, model("gpt-5.1-codex"), "Say hello", run))
+        assert text_of(message) == "idle reply"
+        assert server.connections() == 1
+        assert server.requests().len() == 1
+        assert server.closed() == 0
+        server.wait_closed(1)
+        assert server.closed() == 1
+        assert server.connections() == 1
+        assert server.requests().len() == 1
+        wait_until() { typo.codex_responses.websocket.cached_entry_count_for_test(session) == 0 }
+        server.stop()
+    } }
+}
+
+test "upstream_codex_replaces_a_server_closed_cached_websocket_instead_of_falling_back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let session = "server-closed-cache"
+        typo.codex_responses.websocket.clear_fallback_for_test(session)
+        let server = start([], [closing(completion_rule("closed reply", "resp_closed"))], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { session: .Some(session.clone()), transport: "auto" }
+
+        let (first, _) = unwrapped(execute(server.url, entry, "first", run))
+        assert text_of(first) == "closed reply"
+        assert server.connections() == 1
+        assert server.requests().len() == 1
+
+        // The server closed the cached socket after its response. Reusing it would fail and force
+        // SSE fallback; Pi must notice the pending close first.
+        let (second, _) = unwrapped(execute(server.url, entry, "second", run))
+        assert text_of(second) == "closed reply"
+        assert server.connections() == 2
+        assert server.requests().len() == 2
+        assert server.http_requests().len() == 0
+        assert !typo.codex_responses.websocket.fallback_active_for_test(session)
+        server.wait_closed(1)
+        typo.codex_responses.websocket.clear_fallback_for_test(session)
+        server.stop()
+    } }
+}
+
+test "upstream_codex_concurrent_accounts_keep_their_own_cached_connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let session = "concurrent-accounts"
+        typo.codex_responses.websocket.clear_fallback_for_test(session)
+        let release = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp/", "typo-codex-release-${std.sys.Clock.now()}")
+        let held = on_connection(completion_rule("account A", "resp_account"), 0)
+        held.put("wait", release.clone())
+        let server = start([], [move held, completion_rule("account B", "resp_account")], 0)
+        let entry = model("gpt-5.1-codex")
+        let run_a = Run { session: .Some(session.clone()), transport: "auto", key: TOKEN }
+        let run_b = Run { session: .Some(session.clone()), transport: "auto", key: OTHER_TOKEN }
+        // A forked thread takes only handles: the address goes to it in a cell.
+        let address = typo.world.CellJsonValue.new(typo.json.of(server.url.clone()))
+
+        scope {
+            let first_a = fork {
+                let url = address.get().as_str() ?? ""
+                let run = Run { session: .Some("concurrent-accounts"), transport: "auto", key: TOKEN }
+                let (message, _) = unwrapped(execute(url, model("gpt-5.1-codex"), "a1", run))
+                assert text_of(message) == "account A"
+            }
+            wait_until() { server.requests().len() == 1 }
+            assert server.connections() == 1
+
+            let first_b = fork {
+                let url = address.get().as_str() ?? ""
+                let run = Run { session: .Some("concurrent-accounts"), transport: "auto", key: OTHER_TOKEN }
+                let (message, _) = unwrapped(execute(url, model("gpt-5.1-codex"), "b1", run))
+                assert text_of(message) == "account B"
+            }
+            std.tasks.Task.join_ok(move first_b)
+            assert server.connections() == 2
+            assert server.requests().len() == 2
+
+            assert (try std.sys.write_text(release, "")) is .Ok(_)
+            std.tasks.Task.join_ok(move first_a)
+
+            let (third, _) = unwrapped(execute(server.url, entry, "a2", run_a))
+            assert text_of(third) == "account A"
+            let (fourth, _) = unwrapped(execute(server.url, entry, "b2", run_b))
+            assert text_of(fourth) == "account B"
+        }
+
+        assert [id for (id, _) in server.request_records()] == [0, 1, 0, 1]
+        assert server.connections() == 2
+        let headers = server.connected_headers()
+        assert headers[0].at("chatgpt-account-id").is("acct-test")
+        assert headers[1].at("chatgpt-account-id").is("other-account")
+        server.stop()
+    } }
+}
+
+test "upstream_codex_fallback_survives_without_any_cached_socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let session = "fallback-without-socket"
+        typo.codex_responses.websocket.clear_fallback_for_test(session)
+        let server = start([Reply.sse(completion_sse("fallback reply", Option.None, default_usage()))], [closing(rule([]))], 0)
+        let entry = model("gpt-5.1-codex")
+        let run = Run { session: .Some(session.clone()), transport: "auto" }
+
+        let (first, _) = unwrapped(execute(server.url, entry, "first", run))
+        assert text_of(first) == "fallback reply"
+        assert typo.codex_responses.websocket.fallback_active_for_test(session)
+        assert server.connections() == 1
+        assert server.http_requests().len() == 1
+        assert typo.codex_responses.websocket.cached_entry_count_for_test(session) == 0
+
+        let (second, _) = unwrapped(execute(server.url, entry, "second", run))
+        assert text_of(second) == "fallback reply"
+        assert server.connections() == 1
+        assert server.requests().len() == 1
+        assert server.http_requests().len() == 2
+
+        typo.codex_responses.websocket.close_session(session)
+        assert typo.codex_responses.websocket.cached_entry_count_for_test(session) == 0
+        assert typo.codex_responses.websocket.fallback_active_for_test(session)
+        let (third, _) = unwrapped(execute(server.url, entry, "third", run))
+        assert text_of(third) == "fallback reply"
+        assert server.connections() == 1
+        assert server.requests().len() == 1
+        assert server.http_requests().len() == 3
+        typo.codex_responses.websocket.clear_fallback_for_test(session)
+        server.stop()
+    } }
+}

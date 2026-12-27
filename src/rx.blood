@@ -1,7 +1,298 @@
-/// Regular expressions with the behaviour of the Rust `regex` crate.
+/// Regular expressions with the behaviour of the Rust crates typo uses: `regex` 1.13 and
+/// `regex-lite` 0.1.8 — leftmost-first, byte offsets, Unicode scalars, no look-around or
+/// backreferences — on top of `pkg/regex`.
+///
+/// typo's `regex` crate is built with `unicode-case` but not `unicode-perl`, so `compile`
+/// gives `(?i)` Unicode simple folding while `\w`, `\d`, `\s`, `\b` and `\p{...}` stay ASCII
+/// (`\p` itself is accepted, where Rust's build would refuse it). `compile_lite` is pure
+/// ASCII like `regex-lite`, whose `(?i)` folds `A-Z` only. Both reject the constructs those
+/// crates reject; Blood's dialect also accepts a few things they do not (`\h`, `\K`, named
+/// class escapes), so patterns compile that Rust would refuse — the ported patterns differ
+/// nowhere.
 namespace typo.rx
 
-pub struct Regex { source: str }
+/// One compiled pattern, the `regex::Regex` / `regex_lite::Regex` value.
+/// Cloning shares no mutable state.
+pub struct Regex {
+    /// The pattern as written, like `Regex::as_str` (no `(?i)` prefix the builder adds).
+    source: str
+    m: regex.Matcher
+}
+
+/// The `RegexBuilder` options typo uses. `case_insensitive` is implemented as a `(?i)`
+/// prefix, which is what the builders do. `regex`'s `size_limit` has no counterpart: the
+/// Runtime budget the matchers are built with stands in for `size_limit(usize::MAX)`.
+@derive(Copy) pub struct Options { case_insensitive: bool = false }
+
+/// Byte offsets of one match, as `Match::range` gives them.
+@derive(Copy, Eq, Show) pub struct Span { lo: u64, hi: u64 }
+
+/// One match together with the haystack it was found in, like Rust's `Match`.
+pub struct Match { sp: Span, hay: [u8] }
+
+/// The group spans of one match, like Rust's `Captures`; holds the haystack so the groups'
+/// text is still reachable.
+pub struct Captures { c: regex.Captures, hay: [u8] }
+
+priv fn span_of(sp: regex.Span) -> Span { Span { lo: sp.lo, hi: sp.hi } }
+priv fn match_of(sp: regex.Span, hay: [u8]) -> Match { Match { sp: span_of(sp), hay } }
+
+/// `regex::Regex::new(pattern)`: Unicode case folding, ASCII `\w \d \s \b`.
+pub fn compile(pattern: str) -> Regex fails { typo.Error } { compile_impl(pattern, pattern, false)? }
+
+/// `regex_lite::Regex::new(pattern)`: everything ASCII.
+pub fn compile_lite(pattern: str) -> Regex fails { typo.Error } { compile_impl(pattern, pattern, true)? }
+
+/// `regex::RegexBuilder`: `case_insensitive` and `size_limit` are the options typo sets.
+pub fn compile_with(pattern: str, o: Options) -> Regex fails { typo.Error } {
+    compile_impl(pattern, flagged(pattern, o), false)?
+}
+
+/// `regex_lite::RegexBuilder`, which offers `case_insensitive` and nothing else.
+pub fn compile_lite_with(pattern: str, o: Options) -> Regex fails { typo.Error } {
+    compile_impl(pattern, flagged(pattern, o), true)?
+}
+
+priv fn flagged(pattern: str, o: Options) -> str {
+    if o.case_insensitive { "(?i)$pattern" } else { pattern.clone() }
+}
+
+priv fn compile_impl(source: str, pattern: str, lite: bool) -> Regex fails { typo.Error } {
+    let tables = if lite { regex.ascii() } else { folded_ascii() }
+    let m = try { regex.Matcher.compile_with_unicode(pattern, tables, OPTS)? } catch {
+        regex.Refused { from, to, why } => fail typo.Error.of(
+            if lite { "regex_lite::Error" } else { "regex::Error" },
+            "regex parse error at bytes ${from}..${to}: $why",
+        )
+    }
+    Regex { source: source.clone(), m }
+}
+
+priv const OPTS: regex.CompileOptions = regex.CompileOptions { budget: .Runtime }
+
+/// `static LazyLock<Regex>` for a `regex`-crate pattern: compiles each pattern once and
+/// keeps it in the shared state; every call returns its own `Regex` before matching.
+pub fn cached(pattern: str) -> Regex needs { typo.rt.Rt } { cached_impl("R", pattern, false) }
+
+/// The same for a `regex-lite` pattern.
+pub fn cached_lite(pattern: str) -> Regex needs { typo.rt.Rt } { cached_impl("L", pattern, true) }
+
+priv fn cached_impl(mark: str, pattern: str, lite: bool) -> Regex needs { typo.rt.Rt } {
+    let key = "${mark}$pattern"
+    typo.rt.with_world { mut w =>
+        match try w.rx.get_str(key) {
+            .Ok(re) => re,
+            .Err(_) => {
+                let re = compile_impl(pattern, pattern, lite) ?? typo.unreachable()
+                w.rx.insert(key.clone(), re.clone())
+                re
+            }
+        }
+    }
+}
+
+/// `regex::escape` / `regex_lite::escape` — identical in both crates: every metacharacter
+/// `\.+*?()|[]{}^$#&-~` gets a backslash.
+pub fn escape(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if is_meta(c) { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn is_meta(c: std.text.Char) -> bool {
+    c == 92 || c == 46 || c == 43 || c == 42 || c == 63 || c == 40 || c == 41 || c == 124
+        || c == 91 || c == 93 || c == 123 || c == 125 || c == 94 || c == 36 || c == 35
+        || c == 38 || c == 45 || c == 126
+}
+
+/// `Regex::is_match` — whether the pattern matches anywhere in `text`.
+pub fn Regex.is_match(re: Regex, text: str) -> bool { re.m.captures_at(text, 0) is .Some(_) }
+
+/// `Regex::find` — the first leftmost-first match's byte span.
+pub fn find(re: Regex, text: str) -> Option<Span> { find_at(re, text, 0) }
+
+/// `Regex::find_at` — the first match starting at or after byte `from`; a `from` inside a
+/// multi-byte scalar is rounded up to the next boundary.
+pub fn find_at(re: Regex, text: str, from: u64) -> Option<Span> {
+    match re.m.captures_at(text, from) {
+        .Some(c) => match c.get(0) {
+            .Some(sp) => .Some(span_of(sp)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// `Regex::find_iter` — every non-overlapping match's span. An empty match adjacent to the
+/// previous match's end is skipped and the scan steps one scalar, as in Rust.
+pub fn find_iter(re: Regex, text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let caps = re.m.captures_all(text)
+    for c in caps {
+        if c.get(0) is .Some(sp) { out.push(span_of(sp)) }
+    }
+    out
+}
+
+/// `Regex::captures` — the first match's groups; group 0 is the whole match.
+pub fn captures(re: Regex, text: str) -> Option<Captures> {
+    match re.m.captures(text) {
+        .Some(c) => .Some(Captures { c, hay: text }),
+        .None => .None,
+    }
+}
+
+/// `Regex::captures_iter` — every non-overlapping match's groups.
+pub fn captures_iter(re: Regex, text: str) -> Vec<Captures> {
+    let out: Vec<Captures> = []
+    let hay: [u8] = text
+    let caps = re.m.captures_all(text)
+    for c in move caps { out.push(Captures { c: move c, hay }) }
+    out
+}
+
+/// `Regex::replace` — the first match replaced by the `$1`/`$name`/`$$` template.
+pub fn replace(re: Regex, text: str, rep: str) -> str {
+    match re.m.captures(text) {
+        .Some(c) => match c.get(0) {
+            .Some(sp) => {
+                let tb: [u8] = text
+                let out = std.bytes.Bytes.with_capacity(text.len())
+                out.push_bytes(tb[0..sp.lo])
+                regex.expand_template_into(rep, tb, c, mut out)
+                out.push_bytes(tb[sp.hi..tb.len])
+                out.into_str_lossy()
+            }
+            .None => text.clone(),
+        },
+        .None => text.clone(),
+    }
+}
 
 /// `Regex::replace_all` — every non-overlapping match replaced by the template.
-pub fn replace_all(re: typo.rx.Regex, text: str, rep: str) -> str { typo.todo() }
+pub fn replace_all(re: Regex, text: str, rep: str) -> str {
+    let caps = re.m.captures_all(text)
+    if caps.len() == 0 { return text.clone() }
+    let tb: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let last: u64 = 0
+    for c in caps {
+        if c.get(0) is .Some(sp) {
+            out.push_bytes(tb[last..sp.lo])
+            regex.expand_template_into(rep, tb, c, mut out)
+            last = sp.hi
+        }
+    }
+    out.push_bytes(tb[last..tb.len])
+    out.into_str_lossy()
+}
+
+/// `Regex::replace_all` with a closure over the match's `Captures`.
+pub fn replace_all_with(re: Regex, text: str, f: (Captures) -> str from { f }) -> str {
+    let caps = re.m.captures_all(text)
+    if caps.len() == 0 { return text.clone() }
+    let hay: [u8] = text
+    let out: str = ""
+    let last: u64 = 0
+    for c in move caps {
+        if c.get(0) is .Some(sp) {
+            out.push(text[last..sp.lo])
+            out.push(f(Captures { c: move c, hay }))
+            last = sp.hi
+        }
+    }
+    out.push(text[last..])
+    out
+}
+
+/// `Regex::split` — the text between successive matches, including the leading and
+/// trailing pieces.
+pub fn split(re: Regex, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let last: u64 = 0
+    let spans = find_iter(re, text)
+    for sp in spans {
+        out.push(text[last..sp.lo].clone())
+        last = sp.hi
+    }
+    out.push(text[last..].clone())
+    out
+}
+
+/// `Match::start` — the match's first byte.
+pub fn Match.start(m: Match) -> u64 { m.sp.lo }
+/// `Match::end` — one past the match's last byte.
+pub fn Match.end(m: Match) -> u64 { m.sp.hi }
+/// `Match::len` in bytes.
+pub fn Match.len(m: Match) -> u64 { m.sp.hi - m.sp.lo }
+/// `Match::is_empty`.
+pub fn Match.is_empty(m: Match) -> bool { m.sp.lo == m.sp.hi }
+/// `Match::range`.
+pub fn Match.range(m: Match) -> Span { m.sp }
+/// `Match::as_str` — the matched text.
+pub fn Match.as_str(m: Match) -> str { std.text.from_utf8_lossy(m.hay[m.sp.lo..m.sp.hi]) }
+
+/// `Captures::len` — one more than the last group index.
+pub fn Captures.len(this: Captures) -> u64 { this.c.len() }
+
+/// `Captures::get` — group `idx`'s match, `None` when the group took no part.
+pub fn Captures.get(this: Captures, idx: u64) -> Option<Match> {
+    match this.c.get(idx) {
+        .Some(sp) => .Some(match_of(sp, this.hay)),
+        .None => .None,
+    }
+}
+
+/// `Captures::name` — the named group's match.
+pub fn Captures.name(this: Captures, name: str) -> Option<Match> {
+    match this.c.name(name) {
+        .Some(sp) => .Some(match_of(sp, this.hay)),
+        .None => .None,
+    }
+}
+
+/// `captures[idx]` in Rust: the group's text, trapping when the group took no part.
+pub fn Captures.at(this: Captures, idx: u64) -> str {
+    match this.get(idx) {
+        .Some(m) => m.as_str(),
+        .None => { assert false; "" },
+    }
+}
+
+/// `Captures::expand` — the `$1`/`$name`/`$$` template with this match's groups.
+pub fn Captures.expand(this: Captures, tpl: str) -> str {
+    std.text.from_utf8_lossy(regex.expand_template(tpl, this.hay, this.c).view_of())
+}
+
+/// `regex`'s table set: `regex.ascii()`'s ASCII classes plus the full UCD simple-fold
+/// pairs, which is typo's `regex` build (`unicode-case`, no `unicode-perl`).
+priv fn folded_ascii() -> regex.Unicode {
+    let u = regex.ascii()
+    u.folding = full_folding()
+    u
+}
+
+/// `CaseFolding.txt`'s `C` records for every pair `regex.ucd.simple_folds` carries, in the
+/// text form `pat_pairs` reads back into the same `Fold` list.
+priv fn full_folding() -> buf<u8> {
+    let s: str = ""
+    let folds = regex.ucd.simple_folds()
+    for i in 0..folds.len() {
+        let f = folds.get(i)
+        push_hex(mut s, f.plain)
+        s.push("; C; ")
+        push_hex(mut s, f.folded)
+        s.push(";\n")
+    }
+    let b = std.buf.filled<u8>(s.len(), 0)
+    b.copy_from_str(0, s, 0, s.len())
+    b
+}
+
+priv fn push_hex(mut s: str, v: u64) {
+    if v >= 16 { push_hex(mut s, v >> 4) }
+    s.push(std.text.from_scalar(std.enc.hex_digit_upper(v).to_u32()))
+}

@@ -1,4 +1,15 @@
+/// Session accounting includes all branches, tool usage, and summarization requests.
 namespace typo.usage
+
+priv fn token(usage: typo.json.Ref, name: str) -> u64 { usage.at(name).as_u64() ?? 0 }
+priv fn cost(usage: typo.json.Ref, name: str) -> f64 { usage.at("cost").at(name).as_f64() ?? 0.0 }
+priv fn key(message: typo.json.Value, routed: bool) -> str {
+    let model: Option<str> = .None
+    if routed { model = message.at("responseModel").as_str() }
+    if model is .None { model = message.at("model").as_str() }
+    let provider = message.at("provider").as_str() ?? "undefined"
+    "$provider/${model ?? "undefined"}"
+}
 
 pub struct ModelUsage {
     name: str
@@ -13,12 +24,82 @@ pub struct Report {
     misses: u64
 }
 
-pub fn Report.from_entries(entries: Vec<typo.json.Value>, cache_read_price: (str, str) -> f64 from { cache_read_price }) -> typo.usage.Report needs { typo.Sys } { typo.todo() }
+/// Adds one request's usage to the row named `name`.
+priv fn count(mut report: Report, mut indices: Map<str, u64>, move name: str, usage: typo.json.Ref) {
+    if !usage.is_object() { return }
+    let input = token(usage, "input")
+    let read = token(usage, "cacheRead")
+    let write = token(usage, "cacheWrite")
+    let prompt = input.saturating_add(read).saturating_add(write)
+    let index = indices.lookup(name) ?? report.models.len()
+    if index == report.models.len() {
+        indices.insert(name.clone(), index)
+        report.models.push(ModelUsage { name, tokens: 0, cost: 0.0 })
+    }
+    report.models[index].tokens = report.models[index].tokens.saturating_add(prompt).saturating_add(token(usage, "output"))
+    report.models[index].cost += cost(usage, "total")
+}
 
-pub fn format_count(n: u64) -> str needs { typo.Sys } { typo.todo() }
+pub fn Report.from_entries(entries: Vec<typo.json.Value>, cache_read_price: (str, str) -> f64 from { cache_read_price }) -> typo.usage.Report needs { typo.Sys } {
+    let report = Report { models: [], missed_tokens: 0, missed_cost: 0.0, misses: 0 }
+    let indices: Map<str, u64> = Map.new()
+    let history = typo.cache_stats.CacheHistory { previous: .None }
+    for entry in entries {
+        let kind = entry.at("type").as_str() ?? ""
+        let assistant = kind == "message" && entry.at("message").at("role").is("assistant")
+        if assistant {
+            if history.miss(entry.at("message").value(), cache_read_price) is .Some(miss) {
+                report.misses += 1
+                report.missed_tokens = report.missed_tokens.saturating_add(miss.missed_tokens)
+                report.missed_cost += miss.missed_cost
+            }
+        }
+        history.observe(entry)
+        if assistant {
+            count(mut report, mut indices, key(entry.at("message").value(), true), entry.at("message").at("usage"))
+        } else if kind == "message" && entry.at("message").at("role").is("toolResult") {
+            count(mut report, mut indices, "Tools/summaries", entry.at("message").at("usage"))
+        } else if kind == "compaction" || kind == "branch_summary" {
+            count(mut report, mut indices, "Tools/summaries", entry.at("usage"))
+        } else if kind == "usage" {
+            count(mut report, mut indices, key(entry, false), entry.at("usage"))
+        }
+    }
+    report.models.retain { r => r.tokens > 0 || r.cost > 0.0 }
+    report.models.sort_by { a, b =>
+        if a.cost > b.cost { std.Ordering.Less } else if a.cost < b.cost { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    report
+}
 
-pub fn format_tokens(n: u64) -> str { typo.todo() }
+pub fn format_count(n: u64) -> str needs { typo.Sys } {
+    let digits = "$n"
+    let result = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { result.push(",") }
+        result.push(digits[i..i + 1])
+    }
+    result
+}
+
+/// JS toFixed(1) rounds an exact quarter up. Rounding to even would not.
+priv fn tenth(n: u64, unit: u64, suffix: str) -> str {
+    if (n % unit) * 4 == unit {
+        "${n / unit}.3$suffix"
+    } else {
+        "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / unit.to_f64(), 1)}$suffix"
+    }
+}
+
+pub fn format_tokens(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 10000 { return tenth(n, 1000, "k") }
+    if n < 1000000 { return "${(n + 500) / 1000}k" }
+    if n < 10000000 { return tenth(n, 1000000, "M") }
+    "${n.saturating_add(500000) / 1000000}M"
+}
 
 /// A cost as every screen shows it.
-pub fn money(cost: f64) -> str needs { typo.Sys } { typo.todo() }
-
+pub fn money(cost: f64) -> str needs { typo.Sys } {
+    if cost > 0.0 && cost < 0.001 { "<$$0.001" } else { "$$${std.text.fmt_f64_fixed_ties_even(cost, 3)}" }
+}

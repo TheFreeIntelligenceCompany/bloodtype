@@ -1,0 +1,604 @@
+namespace typo.compaction
+
+priv fn j(text: str) -> typo.json.Value {
+    match try typo.json.parse(text) {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            typo.json.Value.Null
+        },
+    }
+}
+
+priv fn from_compaction(move compaction: typo.json.Value) -> typo.compaction.Settings {
+    typo.compaction.Settings { compaction, context_budget: typo.json.Value.Null }
+}
+
+priv fn new_cancel() -> typo.provider.Cancellation needs { typo.Sys } { typo.provider.Cancellation.new() }
+
+priv fn memory() -> typo.session.Session needs { typo.Sys } fails { typo.Error } { typo.session.Session.memory(Option.None)? }
+
+priv fn message_of(role: str, content: str) -> typo.json.Value {
+    let message = typo.json.object()
+    message.put("role", role.clone())
+    message.put("content", content.clone())
+    message
+}
+
+priv fn record(mut session: typo.session.Session, content: str) needs { typo.Sys } {
+    assert (try session.record(message_of("user", content))) is .Ok(_)
+}
+
+priv fn appended(mut session: typo.session.Session, move entry: typo.json.Value) -> str needs { typo.Sys } {
+    assert (try session.append_entry(entry)) is .Ok(_)
+    let branch = session.branch_entries()
+    branch[0].at("id").as_str() ?? ""
+}
+
+priv fn appended_message(mut session: typo.session.Session, move message: typo.json.Value) -> str needs { typo.Sys } {
+    let entry = typo.json.object()
+    entry.put("type", "message")
+    entry.put("message", message)
+    appended(mut session, entry)
+}
+
+priv fn user(mut session: typo.session.Session, content: str) -> str needs { typo.Sys } { appended_message(mut session, message_of("user", content)) }
+
+priv fn assistant(mut session: typo.session.Session, content: str) -> str needs { typo.Sys } {
+    let part = typo.json.object()
+    part.put("type", "text")
+    part.put("text", content.clone())
+    let parts: Vec<typo.json.Value> = [part]
+    let message = typo.json.object()
+    message.put("role", "assistant")
+    message.put("content", typo.json.array(parts))
+    message.put("stopReason", "stop")
+    appended_message(mut session, message)
+}
+
+priv fn custom_message(kind: str, content: str, display: bool) -> typo.json.Value {
+    let entry = typo.json.object()
+    entry.put("type", "custom_message")
+    entry.put("customType", kind.clone())
+    entry.put("content", content.clone())
+    entry.put("display", display)
+    entry
+}
+
+priv fn omission(target: str) -> typo.json.Value {
+    let entry = j(r#"{"type":"context_edit","targetId":"","replacement":null}"#)
+    entry.put("targetId", target.clone())
+    entry
+}
+
+priv fn bookkeeping() -> typo.json.Value { j(r#"{"type":"custom","customType":"bookkeeping","data":{"source":"test"}}"#) }
+
+priv fn capture(session: typo.session.Session, keep: u64) -> typo.json.Value needs { typo.Sys } {
+    let captured: Vec<typo.json.Value> = []
+    let cancel = new_cancel()
+    let settings = typo.json.object()
+    settings.put("keepRecentTokens", keep)
+    settings.put("reserveTokens", 16u64)
+    let result = try checkpoint(session, Option.None, from_compaction(settings), "", cancel, false, Option.None, { _ => {} }, { => .Ok(()) }, true, { preparation, _ =>
+        captured.push(preparation.clone())
+        let answer = typo.json.object()
+        answer.put("summary", "captured")
+        answer.put("firstKeptEntryId", preparation.at("firstKeptEntryId").value())
+        answer.put("tokensBefore", preparation.at("tokensBefore").value())
+        .Ok(.Some(answer))
+    }, { _, _ =>
+        // routed model during capture
+        .Err(typo.Error.new("routed model during capture"))
+    })
+    assert result is .Ok(_)
+    captured[captured.len() - 1].clone()
+}
+
+priv fn summarized(preparation: typo.json.Value) -> str {
+    "${preparation.at("messagesToSummarize").dump()}${preparation.at("turnPrefixMessages").dump()}"
+}
+
+priv fn build_custom(mut session: typo.session.Session) -> (str, str) needs { typo.Sys } {
+    user(mut session, "hi")
+    assistant(mut session, "hello")
+    let custom = appended(mut session, custom_message("test", "x".repeat(4000), true))
+    let last = assistant(mut session, "ok")
+    (custom, last)
+}
+
+priv fn tokens_of(cfg: typo.compaction.Settings, field: str, model: str) -> Option<u64> needs { typo.Sys } {
+    (try cfg.model_tokens(field, model, typo.json.Value.Null)).ok()
+}
+
+priv fn error_message(error: str, provider: str) -> typo.json.Value {
+    let message = j(r#"{"role":"assistant","content":[],"api":"openai-completions","provider":"","model":"qwen3.5:35b","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","errorMessage":"","timestamp":0}"#)
+    message.put("provider", provider.clone())
+    message.put("errorMessage", error.clone())
+    message
+}
+
+priv fn stop_message(stop: str, input: u64, cache_read: u64, cache_write: u64, output: u64, api: str, provider: str, model: str) -> typo.json.Value {
+    let message = j(r#"{"role":"assistant","content":[],"api":"","provider":"","model":"","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"","timestamp":0}"#)
+    message.put("api", api.clone())
+    message.put("provider", provider.clone())
+    message.put("model", model.clone())
+    message.edit("usage") { mut usage =>
+        usage.put("input", input)
+        usage.put("output", output)
+        usage.put("cacheRead", cache_read)
+        usage.put("cacheWrite", cache_write)
+        usage.put("totalTokens", input + cache_read + cache_write + output)
+    }
+    message.put("stopReason", stop.clone())
+    message
+}
+
+priv fn length_stop(input: u64, cache_read: u64, output: u64) -> typo.json.Value {
+    stop_message("length", input, cache_read, 0, output, "openai-completions", "test-provider", "test-model")
+}
+
+test "failure_text_does_not_determine_whether_compaction_was_cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let cancel = new_cancel()
+        let failure = typo.compaction.Failure { message: "Compaction cancelled", from_extension: false, cancelled_by_extension: false }
+        assert !failure.aborted(cancel)
+        assert failure.event("threshold", failure.aborted(cancel), false).at("errorMessage").is("Auto-compaction failed: Compaction cancelled")
+        failure.cancelled_by_extension = true
+        assert failure.aborted(cancel)
+        failure.cancelled_by_extension = false
+        cancel.abort()
+        assert failure.aborted(cancel)
+    } }
+}
+
+test "idle_checkpoint_preserves_recent_messages_without_a_model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            let old = "Inspect the original work. ".repeat(1200)
+            record(mut session, old)
+            record(mut session, "Keep this recent question")
+            let recent = session.leaf_id().clone()
+            let outcome = try checkpoint(session, Option.None, from_compaction(j(r#"{"keepRecentTokens":1}"#)), "", new_cancel(), true, Option.None, { _ => {} }, { => .Ok(()) }, false, { _, _ => .Ok(Option.None) }, { conn, _ => .Ok(conn.clone()) })
+            assert outcome is .Ok(_)
+            if outcome is .Ok(result) {
+                assert result.at("firstKeptEntryId").value() == recent
+                assert (result.at("summary").as_str() ?? "").contains("Inspect the original work")
+                assert !(result.at("summary").as_str() ?? "").contains("Keep this recent question")
+                assert (result.at("workDocument").as_str() ?? "").contains("Keep this recent question")
+            }
+            assert session.leaf_id().clone() == recent
+        }
+    } }
+}
+
+test "checkpoint_stops_before_hooks_when_cancelled_at_start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            for content in ["old question", "keep this"] { record(mut session, content) }
+            let cancel = new_cancel()
+            let outcome = try checkpoint(session, Option.None, from_compaction(j(r#"{"keepRecentTokens":1}"#)), "", cancel, false, Option.None, { _ => {} }, { =>
+                cancel.abort()
+                .Ok(())
+            }, true, { _, _ =>
+                // called hook after cancellation
+                .Err(typo.Error.new("called hook after cancellation"))
+            }, { _, _ =>
+                // routed model after cancellation
+                .Err(typo.Error.new("routed model after cancellation"))
+            })
+            assert outcome is .Err(e) && e.display() == "Compaction cancelled"
+        }
+    } }
+}
+
+test "cut_moves_back_over_context_invisible_label" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            let old = user(mut session, "old request")
+            assistant(mut session, "old answer")
+            let entry = j(r#"{"type":"label","targetId":"","label":"checkpoint"}"#)
+            entry.put("targetId", old.clone())
+            let label = appended(mut session, entry)
+            appended(mut session, j(r#"{"type":"model_change","provider":"fixture","modelId":"small"}"#))
+            user(mut session, "kept request")
+            assistant(mut session, "kept answer")
+            let preparation = capture(session, 5)
+            assert preparation.at("firstKeptEntryId").is(label)
+            assert preparation.at("isSplitTurn").as_bool() == Option.Some(true)
+            assert preparation.at("messagesToSummarize").is_empty()
+            let prefix = preparation.at("turnPrefixMessages").dump()
+            assert prefix.contains("old request") && prefix.contains("old answer")
+            assert !prefix.contains("kept request")
+        }
+    } }
+}
+
+test "cut_budgets_custom_messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            let (_, last) = build_custom(mut session)
+            let preparation = capture(session, 1)
+            assert preparation.at("firstKeptEntryId").is(last)
+            assert preparation.at("isSplitTurn").as_bool() == Option.Some(true)
+            assert preparation.at("turnPrefixMessages").len() == 1
+        }
+        let again = try memory()
+        assert again is .Ok(_)
+        if move again is .Ok(session) {
+            let (custom, _) = build_custom(mut session)
+            let preparation = capture(session, 2)
+            assert preparation.at("firstKeptEntryId").is(custom)
+            assert preparation.at("isSplitTurn").as_bool() == Option.Some(false)
+            assert preparation.at("turnPrefixMessages").is_empty()
+        }
+    } }
+}
+
+test "cut_keeps_tool_call_before_oversized_tool_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            user(mut session, "old history")
+            assistant(mut session, "old answer")
+            user(mut session, "read the large file")
+            let call = appended_message(mut session, j(r#"{"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"read","arguments":{"path":"big.txt"}}],"stopReason":"toolUse"}"#))
+            let output = j(r#"{"role":"toolResult","toolCallId":"call-1","toolName":"read","content":[{"type":"text","text":""}],"isError":false}"#)
+            output.edit("content") { mut content => content.edit_at(0) { mut block => block.put("text", "x".repeat(8000)) } }
+            appended_message(mut session, output)
+            let preparation = capture(session, 1000)
+            assert preparation.at("firstKeptEntryId").is(call)
+            assert preparation.at("isSplitTurn").as_bool() == Option.Some(true)
+            assert preparation.at("messagesToSummarize").len() == 2
+            assert preparation.at("turnPrefixMessages").len() == 1
+            assert preparation.at("turnPrefixMessages").dump().contains("read the large file")
+        }
+    } }
+}
+
+test "cut_advances_past_input_for_omitted_assistant_suffix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            user(mut session, "recovery input ".repeat(100))
+            let attempt = assistant(mut session, "failed attempt")
+            appended(mut session, omission(attempt))
+            appended(mut session, bookkeeping())
+            let preparation = capture(session, 1)
+            assert preparation.at("firstKeptEntryId").is(attempt)
+            assert preparation.at("tokensBefore").as_u64() == Option.Some(375)
+            assert preparation.at("messagesToSummarize").is_empty()
+            assert preparation.at("turnPrefixMessages").len() == 1
+            assert preparation.at("turnPrefixMessages").dump().contains("recovery input")
+        }
+    } }
+}
+
+test "cut_does_not_advance_past_replaced_or_unsent_input" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            user(mut session, "old request")
+            assistant(mut session, "old answer")
+            let replaced = user(mut session, "original input")
+            let attempt = assistant(mut session, "answered original input")
+            let edit = j(r#"{"type":"context_edit","targetId":"","replacement":{"content":""}}"#)
+            edit.put("targetId", replaced.clone())
+            edit.edit("replacement") { mut r => r.put("content", "NEW-INSTRUCTION ".repeat(100)) }
+            appended(mut session, edit)
+            appended(mut session, omission(attempt))
+            appended(mut session, bookkeeping())
+            let preparation = capture(session, 1)
+            assert preparation.at("firstKeptEntryId").is(replaced)
+            assert !summarized(preparation).contains("NEW-INSTRUCTION")
+        }
+        let again = try memory()
+        assert again is .Ok(_)
+        if move again is .Ok(session) {
+            user(mut session, "old request")
+            assistant(mut session, "old answer")
+            let instruction = appended(mut session, custom_message("next-work", "UNSENT-INSTRUCTION ".repeat(100), false))
+            appended(mut session, bookkeeping())
+            let preparation = capture(session, 1)
+            assert preparation.at("firstKeptEntryId").is(instruction)
+            assert !summarized(preparation).contains("UNSENT-INSTRUCTION")
+        }
+    } }
+}
+
+test "omitted_custom_message_alone_has_nothing_to_compact" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try memory()
+        assert made is .Ok(_)
+        if move made is .Ok(session) {
+            user(mut session, "unanswered input ".repeat(100))
+            let custom = appended(mut session, custom_message("temporary", "temporary context", false))
+            appended(mut session, omission(custom))
+            let outcome = try checkpoint(session, Option.None, from_compaction(j(r#"{"keepRecentTokens":1}"#)), "", new_cancel(), false, Option.None, { _ => {} }, { => .Ok(()) }, true, { _, _ =>
+                // called hook with nothing to compact
+                .Err(typo.Error.new("called hook with nothing to compact"))
+            }, { _, _ =>
+                // routed model with nothing to compact
+                .Err(typo.Error.new("routed model with nothing to compact"))
+            })
+            assert outcome is .Err(e) && e.display() == "Nothing to compact (session too small)"
+        }
+    } }
+}
+
+test "model_token_settings_validate_both_levels_and_accept_integral_json_numbers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let cfg = from_compaction(j(r#"{"reserveTokens":4.2e2,"modelOverrides":{"a/b":{"reserveTokens":3e2}}}"#))
+        assert tokens_of(cfg, "reserveTokens", "a/b") == Option.Some(300)
+        assert tokens_of(cfg, "reserveTokens", "a/c") == Option.Some(420)
+        assert tokens_of(cfg, "keepRecentTokens", "a/b") == Option.Some(20000)
+        for text in [r#"{"reserveTokens":-1,"modelOverrides":{"a/b":{"reserveTokens":10}}}"#, r#"{"modelOverrides":{"a/b":null}}"#, r#"{"modelOverrides":{"a/b":{"reserveTokens":0.1}}}"#, r#"{"reserveTokens":9007199254740992}"#] {
+            assert tokens_of(from_compaction(j(text)), "reserveTokens", "a/b").is_none()
+        }
+    } }
+}
+
+test "overflow_detects_explicit_ollama_prompt_too_long_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("400 `prompt too long; exceeded max context length by 100918 tokens`", "ollama"), .Some(32768))
+    } }
+}
+
+test "overflow_detects_z_ai_prompt_too_long_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("400 {\"code\":\"1261\",\"message\":\"Prompt too long\"}", "zai"), .Some(1048576))
+    } }
+}
+
+test "a_timp_request_that_may_be_paid_is_not_compacted_and_sent_again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for start in [typo.timp.FINAL, typo.timp.BROKE_OFF] {
+            let message = error_message("${start}prompt is too long", "timp")
+            assert !is_context_overflow(message, .Some(131072))
+        }
+    } }
+}
+
+test "overflow_detects_z_ai_cn_endpoint_prompt_exceeds_max_length_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("400 {\"code\":\"1261\",\"message\":\"Prompt exceeds max length\"}", "zai"), .Some(1048576))
+    } }
+}
+
+test "overflow_detects_together_ai_context_length_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("400 The input (516368 tokens) is longer than the model's context length (262144 tokens).", "ollama"), .Some(262144))
+    } }
+}
+
+test "overflow_detects_litellm_wrapped_openai_maximum_context_length_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("Error: 503 litellm.ServiceUnavailableError: litellm.MidStreamFallbackError: litellm.APIConnectionError: APIConnectionError: OpenAIException - Requested token count exceeds the model's maximum context length of 131072 tokens.", "ollama"), .Some(131072))
+    } }
+}
+
+test "overflow_detects_openai_compatible_parenthesized_maximum_context_length_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("Error: 400 Input length (265330) exceeds model's maximum context length (262144).", "ollama"), .Some(262144))
+    } }
+}
+
+test "overflow_detects_openrouter_poolside_maximum_allowed_input_length_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("Provider returned error: Input length 131393 exceeds the maximum allowed input length of 131040 tokens.", "ollama"), .Some(131072))
+    } }
+}
+
+test "overflow_detects_ds4_configured_context_size_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_context_overflow(error_message("400 Prompt has 256468 tokens, but the configured context size is 256000 tokens", "ollama"), .Some(256000))
+        assert is_context_overflow(error_message("Prompt has 5,958,968 tokens, but the configured context size is 256,000 tokens", "ollama"), .Some(256000))
+    } }
+}
+
+test "overflow_does_not_treat_generic_non_overflow_ollama_errors_as_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_context_overflow(error_message("500 `model runner crashed unexpectedly`", "ollama"), .Some(32768))
+    } }
+}
+
+test "overflow_only_treats_bodyless_400_and_413_errors_as_overflow_for_cerebras" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for error in ["400 status code (no body)", "413 status code (no body)", "413\tSTATUS CODE  (no body)", "400(no body)"] {
+            assert is_context_overflow(error_message(error, "cerebras"), .Some(131072))
+            assert !is_context_overflow(error_message(error, "opencode-go"), .Some(1000000))
+        }
+        for error in ["500 (no body)", "prefix: 413 (no body)", "400 status (no body)"] {
+            assert !overflow_error(error, "cerebras")
+        }
+    } }
+}
+
+test "overflow_does_not_treat_bedrock_throttling_too_many_tokens_as_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_context_overflow(error_message("Throttling error: Too many tokens, please wait before trying again.", "ollama"), .Some(200000))
+    } }
+}
+
+test "overflow_does_not_treat_bedrock_service_unavailable_as_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_context_overflow(error_message("Service unavailable: The service is temporarily unavailable.", "ollama"), .Some(200000))
+    } }
+}
+
+test "overflow_does_not_treat_generic_rate_limit_errors_as_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_context_overflow(error_message("Rate limit exceeded, please retry after 30 seconds.", "ollama"), .Some(200000))
+    } }
+}
+
+test "overflow_does_not_treat_http_429_style_errors_as_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_context_overflow(error_message("Too many requests. Please slow down.", "ollama"), .Some(200000))
+    } }
+}
+
+test "overflow_detects_xiaomi_style_length_stop_with_zero_output_and_filled_context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let message = stop_message("length", 58, 1048512, 0, 0, "openai-completions", "xiaomi", "mimo-v2.5-pro")
+        assert is_context_overflow(message, .Some(1048576))
+    } }
+}
+
+test "recoverable_length_accepts_a_length_stop_below_the_desired_output_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let message = stop_message("length", 3, 253584, 25554, 16, "openai-responses", "openai", "gpt-5.6-sol")
+        assert is_recoverable_length(message, 128000)
+    } }
+}
+
+test "recoverable_length_rejects_a_length_stop_that_reached_the_desired_output_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_recoverable_length(length_stop(4062, 0, 1024), 1024)
+    } }
+}
+
+test "recoverable_length_accepts_zero_output_length_stops_without_context_metadata" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert is_recoverable_length(length_stop(100, 0, 0), 128000)
+    } }
+}
+
+test "overflow_does_not_treat_normal_length_stops_with_output_as_context_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_context_overflow(length_stop(1000, 0, 4096), .Some(200000))
+    } }
+}
+
+test "overflow_does_not_treat_zero_output_length_stops_far_below_context_as_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert !is_context_overflow(length_stop(100, 0, 0), .Some(200000))
+    } }
+}
+
+test "overflow_detects_silent_successful_usage_above_the_context_window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let at_window = stop_message("stop", 90, 10, 0, 1, "openai-completions", "zai", "glm-5.2")
+        assert !is_context_overflow(at_window, .Some(100))
+        let above_window = stop_message("stop", 90, 11, 0, 1, "openai-completions", "zai", "glm-5.2")
+        assert is_context_overflow(above_window, .Some(100))
+        assert !is_context_overflow(above_window, Option.None)
+        assert !is_context_overflow(above_window, .Some(0))
+    } }
+}
+
+test "overflow_detects_each_context_overflow_suite_error_shape" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let cases: Vec<(u64, str, str)> = [
+            (97, "anthropic", "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 213462 tokens > 200000 maximum\"}}"),
+            (109, "anthropic", "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 213462 tokens > 200000 maximum\"}}"),
+            (127, "github-copilot", "400: {\"message\":\"prompt token count of 213462 exceeds the limit of 200000\",\"type\":\"invalid_request_error\"}"),
+            (143, "github-copilot", "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt token count of 213462 exceeds the limit of 200000\"}}"),
+            (164, "openai", "400: {\"message\":\"Requested token count exceeds the model's maximum context length of 128000 tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}"),
+            (177, "openai", "OpenAI API error (400): {\"message\":\"Your input exceeds the context window of this model\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}"),
+            (189, "azure-openai-responses", "Azure OpenAI API error (400): {\"message\":\"Your input exceeds the context window of this model\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}"),
+            (206, "google", "{\"error\":{\"code\":400,\"message\":\"The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)\",\"status\":\"INVALID_ARGUMENT\"}}"),
+            (230, "openai-codex", "OpenAI API error (400): {\"message\":\"Your input exceeds the context window of this model\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}"),
+            (250, "amazon-bedrock", "Validation error: Input is too long for requested model"),
+            (266, "xai", "xai API error (400): {\"message\":\"This model's maximum prompt length is 131072 but the request contains 537812 tokens\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}"),
+            (283, "groq", "400: {\"message\":\"Please reduce the length of the messages.\",\"type\":\"invalid_request_error\"}"),
+            (300, "cerebras", "400 status code (no body)"),
+            (325, "huggingface", "400: {\"message\":\"This model's maximum context length is 262144 tokens. However, your request has 265330 input tokens.\",\"type\":\"invalid_request_error\"}"),
+            (341, "together", "400: {\"message\":\"The input (265330 tokens) is longer than the model's context length (262144 tokens).\",\"type\":\"invalid_request_error\"}"),
+            (388, "mistral", "Mistral API error (400): {\"object\": \"error\", \"message\": \"Prompt contains 300000 tokens, which is too large for model with 262144 maximum context length\", \"type\": \"invalid_request_error\"}"),
+            (405, "minimax", "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid params, context window exceeds limit\"}}"),
+            (471, "qwen-token-plan", "400: {\"message\":\"Range of input length should be [1, 131072]\",\"type\":\"invalid_request_error\"}"),
+            (483, "qwen-token-plan-individual", "400: {\"message\":\"Range of input length should be [1, 131072]\",\"type\":\"invalid_request_error\"}"),
+            (495, "qwen-token-plan-cn", "400: {\"message\":\"Range of input length should be [1, 131072]\",\"type\":\"invalid_request_error\"}"),
+            (511, "kimi-coding", "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your request exceeded model token limit: 262144 (requested: 300000)\"}}"),
+            (526, "vercel-ai-gateway", "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"This endpoint's maximum context length is 1048576 tokens. However, you requested about 1058576 tokens.\"}}"),
+            (543, "openrouter", "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"This endpoint's maximum context length is 200000 tokens. However, you requested about 210000 tokens.\"}}"),
+            (554, "openrouter", "400: {\"message\":\"This endpoint's maximum context length is 200000 tokens. However, you requested about 210000 tokens.\",\"type\":\"invalid_request_error\"}"),
+            (565, "openrouter", "400: {\"message\":\"This endpoint's maximum context length is 200000 tokens. However, you requested about 210000 tokens.\",\"type\":\"invalid_request_error\"}"),
+            (576, "openrouter", "400: {\"message\":\"This endpoint's maximum context length is 200000 tokens. However, you requested about 210000 tokens.\",\"type\":\"invalid_request_error\"}"),
+            (587, "openrouter", "400: {\"message\":\"This endpoint's maximum context length is 200000 tokens. However, you requested about 210000 tokens.\",\"type\":\"invalid_request_error\"}"),
+            (675, "ollama", "400: {\"message\":\"prompt too long; exceeded max context length by 10000 tokens\",\"type\":\"invalid_request_error\"}"),
+            (708, "lm-studio", "400: {\"message\":\"tokens to keep from the initial prompt is greater than the context length\",\"type\":\"invalid_request_error\"}"),
+            (749, "llama.cpp", "400: {\"message\":\"the request exceeds the available context size, try increasing it\",\"type\":\"invalid_request_error\"}"),
+        ]
+        for (line, provider, error) in cases {
+            if !is_context_overflow(error_message(error, provider), .Some(1000000)) {
+                dbg(line)
+                assert false
+            }
+        }
+    } }
+}
+
+test "overflow_detects_suite_silent_and_length_stop_signals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let zai = stop_message("stop", 2000000, 0, 0, 1, "openai-completions", "zai", "glm-5.2")
+        assert is_context_overflow(zai, .Some(1000000))
+        for provider in ["xiaomi", "xiaomi-token-plan-cn", "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp"] {
+            let message = stop_message("length", 2000000, 0, 0, 0, "openai-completions", provider, "mimo-v2.5-pro")
+            assert is_context_overflow(message, .Some(1048576))
+        }
+    } }
+}
+
+test "recoverable_length_rejects_non_length_and_unknown_output_messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let normal = stop_message("stop", 1, 0, 0, 0, "openai-completions", "test-provider", "test-model")
+        assert !is_recoverable_length(normal, 128000)
+        let unknown_output = j(r#"{"stopReason":"length","usage":{}}"#)
+        assert !is_recoverable_length(unknown_output, 128000)
+        assert !is_recoverable_length(length_stop(1, 0, 0), 0)
+    } }
+}
+
+test "freepi_recovery_is_limited_to_summary_capacity_failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert freepi_recovery_eligible("free-pi", "threshold", "Summarization failed: generation hit the token cap and the summary is incomplete")
+        assert freepi_recovery_eligible("free-pi", "overflow", "Summarization failed: prompt is too long")
+        assert freepi_recovery_eligible("free-pi", "threshold", "Summarization returned an empty summary")
+        assert freepi_recovery_eligible("free-pi", "threshold", "Summarization attempted to call a tool")
+
+        let cases: Vec<(str, str, str)> = [
+            ("openai", "threshold", "generation hit the token cap"),
+            ("free-pi", "manual", "generation hit the token cap"),
+            ("free-pi", "threshold", "Request cancelled"),
+            ("free-pi", "threshold", "provider request aborted"),
+            ("free-pi", "threshold", "401 unauthorized"),
+            ("free-pi", "threshold", "429 insufficient credits"),
+            ("free-pi", "threshold", "user denied the request"),
+            ("free-pi", "threshold", "secret shield privacy failure"),
+            ("free-pi", "threshold", "503 service unavailable"),
+            ("free-pi", "threshold", "connection reset by peer"),
+            ("free-pi", "threshold", "summarization failed: unknown stop reason"),
+        ]
+        for (provider, reason, error) in cases {
+            assert !freepi_recovery_eligible(provider, reason, error)
+        }
+    } }
+}
+
+test "weighted_chunks_are_bounded_nonempty_and_preserve_order" {
+    let weights: Vec<u64> = [9, 1, 4, 8, 2, 6, 3]
+    let ranges = weighted_chunk_ranges(weights, 3)
+    assert ranges.len() == 3
+    for (from, to) in ranges { assert from < to }
+    assert ranges[0].0 == 0
+    assert ranges[ranges.len() - 1].1 == weights.len()
+    for i in 1..ranges.len() { assert ranges[i - 1].1 == ranges[i].0 }
+
+    let none: Vec<u64> = []
+    assert weighted_chunk_ranges(none, 3).is_empty()
+    assert weighted_chunk_ranges(weights, 0).is_empty()
+    let two: Vec<u64> = [9, 1]
+    assert weighted_chunk_ranges(two, 3).len() == 2
+}

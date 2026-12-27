@@ -1,15 +1,410 @@
 namespace typo.freepi.dream.history
 
-pub fn complete(agent_dir: str, cwd: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const STATE_FILE: str = "dream-state.json"
+priv const MAX_SESSION_FILE_BYTES: u64 = 10 * 1024 * 1024
+priv const MAX_TOTAL_SESSION_READ_BYTES: u64 = 20 * 1024 * 1024
+priv const MAX_SESSION_FILES: u64 = 4096
+priv const MAX_SESSIONS: u64 = 10
+priv const MIN_MESSAGES: u64 = 4
+priv const PER_SESSION_CAP: u64 = 5_000
+priv const TOTAL_CAP: u64 = 40_000
+priv const MIN_NUDGE_SESSIONS: u64 = 5
+priv const AGED_NUDGE_SESSIONS: u64 = 3
+priv const AGED_DAYS: u64 = 7
+priv const NUDGE_COOLDOWN: u64 = 48 * 60 * 60 * 1000
+priv const NUDGE_BACKOFF: u64 = 7 * 24 * 60 * 60 * 1000
 
-pub fn reset(agent_dir: str, cwd: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn invalid(message: str) -> typo.Error { typo.Error.of("InvalidData", message.clone()) }
+
+priv fn repo_key(cwd: str) -> str needs { typo.Sys } {
+    let path = match try typo.rt.canonicalize(cwd) {
+        .Ok(p) => p
+        .Err(_) => if cwd.starts_with("/") { cwd.clone() } else { std.path.join(typo.rt.current_dir() ?? "", cwd) }
+    }
+    let hash = std.crypto.sha256(std.bytes.of_str(path).view_of())
+    std.enc.hex_str(hash[0..8])
+}
+
+priv fn state_path(agent_dir: str) -> str { std.path.join(agent_dir, STATE_FILE) }
+
+priv fn read_state(agent_dir: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let path = state_path(agent_dir)
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File { fail invalid("Dream state must be a regular file.") }
+            if st.len > 1024 * 1024 { fail invalid("Dream state is too large.") }
+            let raw = match try std.sys.Fs.read(path) {
+                .Ok(bytes) => typo.rt.utf8(bytes)?
+                .Err(e) => fail typo.rt.io_error(e)
+            }
+            let .Ok(state) = try typo.json.parse(raw) else { fail invalid("Dream state is malformed.") }
+            if !state.is_object() { fail invalid("Dream state must be an object.") }
+            state
+        }
+        .Err(e) => {
+            let error = typo.rt.io_error(e)
+            if error.kind != "NotFound" { fail error }
+            typo.json.object()
+        }
+    }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { typo.Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+
+priv fn write_temp(temp: str, path: str, text: str) needs { typo.Sys } fails { typo.Error } {
+    let flags = std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.O_CLOEXEC
+    let file = match try std.os.Libc.open(temp, flags, 0o600u32) {
+        .Ok(fd) => typo.rt.File { fd }
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    defer file.close()
+    file.write_str(text)?
+    file.write_str("\n")?
+    if (try std.os.Libc.fsync(file.fd)) is .Err(e) { fail typo.Error.os(e.code) }
+    if (try std.sys.Fs.rename(temp, path)) is .Err(e) { fail typo.rt.io_error(e.clone()) }
+}
+
+priv fn write_state(agent_dir: str, state: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    make_dirs(agent_dir)?
+    let path = state_path(agent_dir)
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == std.sys.FileKind.Symlink {
+        fail invalid("Refusing to replace linked Dream state.")
+    }
+    let temp = std.path.join(agent_dir, ".$STATE_FILE.${typo.freepi.new_uuid()}.tmp")
+    let result = try write_temp(temp, path, state.pretty(2))
+    if result is .Err(error) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail error.clone()
+    }
+}
+
+priv fn now_ms() -> u64 needs { typo.Sys } { typo.session.millis() }
+
+priv fn timestamp_ms(value: Option<str>) -> Option<u64> needs { typo.Sys } {
+    let .Some(text) = value else { return .None }
+    typo.session.parse_timestamp(text)
+}
+
+pub fn complete(agent_dir: str, cwd: str) needs { typo.Sys } fails { typo.Error } {
+    make_dirs(agent_dir)?
+    let lock = typo.fsutil.lock(std.path.join(agent_dir, ".dream-state.lock"), true)?
+    defer unlock(lock)
+    let state = read_state(agent_dir)?
+    let key = repo_key(cwd)
+    let entry = typo.json.object()
+    entry.put("lastDreamAt", typo.session.timestamp(now_ms()))
+    entry.put("nudgedSinceDream", 0u64)
+    state.put(key, move entry)
+    write_state(agent_dir, state)?
+}
+
+priv fn unlock(lock: Option<typo.rt.File>) needs { typo.rt.Posix } {
+    if lock is .Some(file) { file.close() }
+}
+
+pub fn reset(agent_dir: str, cwd: str) needs { typo.Sys } fails { typo.Error } {
+    make_dirs(agent_dir)?
+    let lock = typo.fsutil.lock(std.path.join(agent_dir, ".dream-state.lock"), true)?
+    defer unlock(lock)
+    let state = read_state(agent_dir)?
+    let _ = state.remove(repo_key(cwd))
+    write_state(agent_dir, state)?
+}
 
 pub struct Parsed {
     id: str
     digest: str
 }
 
-pub fn digests(agent_dir: str, cwd: str, session_dir: str, current_id: str) -> Vec<str> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn clip(text: str, limit: u64) -> str {
+    let text = typo.text.trim(text.replace("\r\n", "\n"))
+    let chars: u64 = 0
+    for _c in text.chars() { chars += 1 }
+    if chars <= limit { text } else { "${typo.text.take_chars(text, limit - 1)}…" }
+}
 
-pub fn nudge(agent_dir: str, cwd: str, session_dir: str, current_id: str, friction: bool) -> bool needs { typo.Sys } { typo.todo() }
+priv fn redact(text: str) -> str needs { typo.Sys } {
+    let text = typo.freepi.import.redact(text)
+    typo.secret_command.redact(text) ?? text
+}
 
+priv fn text_content(content: typo.json.Ref) -> str {
+    if content.as_str() is .Some(text) { return text.clone() }
+    let out: Vec<str> = []
+    for part in content.members() {
+        if !part.at("type").is("text") { continue }
+        if part.at("text").as_str() is .Some(text) && !typo.text.trim(text).is_empty() { out.push(text.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// `File::open(path)?.take(max).read_to_end(..)`.
+priv fn read_prefix(path: str, max: u64) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let file = typo.rt.File.open(path)?
+    defer file.close()
+    let raw: Vec<u8> = []
+    while raw.len() < max {
+        let part = file.read(std.num.min<u64>(65536, max - raw.len()))?
+        if part.is_empty() { break }
+        raw.append_move(move part)
+    }
+    raw
+}
+
+/// The file name without its `.jsonl`.
+priv fn file_stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    typo.text.strip_suffix(name, ".jsonl") ?? name.clone()
+}
+
+priv fn starts_dream_command(text: str) -> bool {
+    if !text.starts_with("/dream") { return false }
+    for c in text[6..].chars() { return std.text.is_whitespace(c) }
+    true
+}
+
+priv fn parse_session(path: str, modified: u64, cwd: str, mut remaining_read_bytes: u64) -> Option<Parsed> needs { typo.Sys } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return .None }
+    if st.kind != std.sys.FileKind.File || st.len == 0 || st.len > MAX_SESSION_FILE_BYTES || st.len > remaining_read_bytes { return .None }
+    let read_limit = std.num.min<u64>(remaining_read_bytes, MAX_SESSION_FILE_BYTES)
+    let .Ok(raw) = try read_prefix(path, read_limit + 1) else { return .None }
+    if raw.len() > read_limit { return .None }
+    remaining_read_bytes = std.u64.saturating_sub(remaining_read_bytes, raw.len())
+    let .Ok(raw) = try typo.rt.utf8(raw) else { return .None }
+    let entries: Vec<typo.json.Value> = []
+    let seen: u64 = 0
+    for line in typo.text.lines(raw) {
+        if seen == 100_000 { break }
+        seen += 1
+        if line.len() > 1_000_000 { continue }
+        if (try typo.json.parse(line)) is .Ok(entry) { entries.push(entry.clone()) }
+    }
+    let id = file_stem(path)
+    let session_cwd: Option<str> = .None
+    for entry in entries {
+        if entry.at("type").is("session") {
+            if entry.at("id").as_str() is .Some(value) { id = value.clone() }
+            session_cwd = entry.at("cwd").as_str()
+        }
+        if is_protected_entry(entry) { return .None }
+    }
+    let .Some(session_cwd) = session_cwd else { return .None }
+    if !same_project(session_cwd, cwd) { return .None }
+
+    let users: Vec<str> = []
+    let commands: Vec<str> = []
+    let files: Vec<str> = []
+    let errors: Vec<str> = []
+    let notes: Vec<str> = []
+    let compactions: u64 = 0
+    let tool_errors: u64 = 0
+    let messages: u64 = 0
+    for entry in entries {
+        if entry.at("type").is("compaction") {
+            compactions += 1
+            let summary = typo.text.trim(entry.at("summary").as_str() ?? "")
+            if !summary.is_empty() { notes.push("[compaction summary] ${clip(summary, 600)}") }
+            continue
+        }
+        if !entry.at("type").is("message") || !entry.at("message").is_object() { continue }
+        let role = entry.at("message").at("role").as_str() ?? ""
+        let text = typo.text.trim(text_content(entry.at("message").at("content")))
+        if role == "user" {
+            if text.is_empty() { continue }
+            if starts_dream_command(text) { return .None }
+            messages += 1
+            users.push(clip(text, 600))
+        } else if role == "assistant" {
+            messages += 1
+            for call in entry.at("message").at("content").members() {
+                if !call.at("type").is("toolCall") { continue }
+                let name = std.text.ascii_lower_str(call.at("name").as_str() ?? "")
+                if name == "bash" || name == "shell" || name == "powershell" {
+                    let command = call.at("arguments").at("command").as_str() ?? (call.at("arguments").at("cmd").as_str() ?? "")
+                    if !typo.text.trim(command).is_empty() { commands.push(clip(command, 200)) }
+                }
+                let file = call.at("arguments").at("path").as_str() ?? (call.at("arguments").at("file_path").as_str() ?? "")
+                if !typo.text.trim(file).is_empty() { files.push(clip(file, 160)) }
+            }
+            if !text.is_empty() { notes.push(clip(text, 350)) }
+        } else if role == "toolResult" && entry.at("message").at("isError").as_bool() == Option.Some(true) {
+            tool_errors += 1
+            let label = entry.at("message").at("toolName").as_str() ?? "tool"
+            errors.push("$label: ${clip(if text.is_empty() { "(error)" } else { text }, 260)}")
+        }
+    }
+    if messages < MIN_MESSAGES { return .None }
+
+    let date = typo.session.timestamp(modified / 1_000_000)
+    let compacted = if compactions > 0 { ", $compactions compactions" } else { "" }
+    let day = date[..16].clone().replace("T", " ")
+    let sections: Vec<str> = ["### Session ${clip(id, 12)} ($day UTC, $messages msgs, $tool_errors tool errors$compacted)"]
+    let picked: Vec<str> = []
+    if users.len() <= 7 {
+        picked = users.clone()
+    } else {
+        picked.push(users[0].clone())
+        for i in (users.len() - 6)..users.len() { picked.push(users[i].clone()) }
+    }
+    if !picked.is_empty() { sections.push("User messages:\n${bullets(picked)}") }
+    append_unique(mut sections, "Tool errors", errors, 8)
+    append_unique(mut sections, "Commands run", commands, 10)
+    let files = unique(files, 15)
+    if !files.is_empty() { sections.push("Files touched: ${std.text.join(files, ", ")}") }
+    let notes = unique(notes, std.u64.MAX)
+    if !notes.is_empty() {
+        let last = notes.slice(std.u64.saturating_sub(notes.len(), 2), notes.len())
+        sections.push("Closing notes:\n${bullets(last)}")
+    }
+    let digest = clip(redact(std.text.join(sections, "\n\n")), PER_SESSION_CAP)
+    .Some(Parsed { id, digest })
+}
+
+priv fn bullets(items: Vec<str>) -> str { std.text.join(["- $s" for s in items], "\n") }
+
+priv fn same_project(session_cwd: str, cwd: str) -> bool needs { typo.Sys } {
+    let left = typo.rt.canonicalize(session_cwd) ?? session_cwd.clone()
+    let right = typo.rt.canonicalize(cwd) ?? cwd.clone()
+    std.path.normalize(left) == std.path.normalize(right)
+}
+
+priv fn lower_of(value: Option<str>) -> str { std.text.ascii_lower_str(value ?? "") }
+
+priv fn is_protected_entry(entry: typo.json.Value) -> bool {
+    let kind = lower_of(entry.at("type").as_str())
+    if kind.contains("room") || kind.contains("private") { return true }
+    let custom = entry.at("customType").as_str() ?? ""
+    if entry.at("type").is("custom")
+        && entry.at("data").at("version").as_number() == Option.Some(typo.json.Number.from_i64(1))
+        && (custom == "hive_tainted" || custom == "remote_control")
+    {
+        return true
+    }
+    if has_protected_key(entry) { return true }
+    let provider = lower_of(match entry.at("provider").as_str() {
+        .Some(p) => .Some(p.clone())
+        .None => entry.at("message").at("provider").as_str()
+    })
+    let model = lower_of(match entry.at("model").as_str() {
+        .Some(m) => .Some(m.clone())
+        .None => match entry.at("model_id").as_str() {
+            .Some(m) => .Some(m.clone())
+            .None => entry.at("modelId").as_str()
+        }
+    })
+    provider.contains("private")
+        || provider == "free-pi-defense"
+        || model.starts_with("private/")
+        || entry.at("section").is("private")
+}
+
+priv fn has_protected_key(value: typo.json.Value) -> bool {
+    for (raw_key, item) in value.entries() {
+        let key = std.text.ascii_lower_str(raw_key.clone())
+        if (key.contains("room") && !item.is_null())
+            || (key.contains("private") && item.as_bool() == Option.Some(true))
+            || has_protected_key(item)
+        {
+            return true
+        }
+    }
+    for item in value.members() { if has_protected_key(item) { return true } }
+    false
+}
+
+priv fn unique(items: Vec<str>, limit: u64) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in items { if !result.contains(item) { result.push(item.clone()) } }
+    result.slice(std.u64.saturating_sub(result.len(), limit), result.len())
+}
+
+priv fn append_unique(mut sections: Vec<str>, title: str, items: Vec<str>, limit: u64) {
+    let items = unique(items, limit)
+    if !items.is_empty() { sections.push("$title:\n${bullets(items)}") }
+}
+
+priv struct Candidate { path: str, modified: u64 }
+
+/// `modified` is in nanoseconds since 1970.
+priv fn scan(session_dir: str, cwd: str, current_id: str, since: u64) -> Vec<Parsed> needs { typo.Sys } {
+    let .Ok(dir_meta) = try std.sys.Fs.lstat(session_dir) else { return [] }
+    if dir_meta.kind != std.sys.FileKind.Dir { return [] }
+    let .Ok(entries) = try std.sys.Fs.list(session_dir) else { return [] }
+    let candidates: Vec<Candidate> = []
+    for i in 0..std.num.min<u64>(entries.len(), MAX_SESSION_FILES) {
+        let name = entries[i].name.clone()
+        if !name.ends_with(".jsonl") || name.len() == 6 { continue }
+        let path = std.path.join(session_dir, name)
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { continue }
+        if st.kind != std.sys.FileKind.File { continue }
+        let modified: u64 = if st.modified.ns > 0 { st.modified.ns.to_u64() } else { 0 }
+        if since > 0 && modified / 1_000_000 <= since { continue }
+        candidates.push(Candidate { path, modified })
+    }
+    candidates.sort_by { a, b => std.Ord.cmp(b.modified, a.modified) }
+    let result: Vec<Parsed> = []
+    let remaining_read_bytes = MAX_TOTAL_SESSION_READ_BYTES
+    for candidate in candidates {
+        if result.len() >= MAX_SESSIONS { break }
+        if file_stem(candidate.path) == current_id { continue }
+        let .Some(parsed) = parse_session(candidate.path, candidate.modified, cwd, mut remaining_read_bytes) else { continue }
+        if parsed.id != current_id { result.push(Parsed { id: parsed.id.clone(), digest: parsed.digest.clone() }) }
+    }
+    result.reverse()
+    result
+}
+
+pub fn digests(agent_dir: str, cwd: str, session_dir: str, current_id: str) -> Vec<str> needs { typo.Sys } fails { typo.Error } {
+    let state = read_state(agent_dir)?
+    let since = timestamp_ms(state.at(repo_key(cwd)).at("lastDreamAt").as_str()) ?? 0
+    let selected = scan(session_dir, cwd, current_id, since)
+    let output: Vec<str> = []
+    let total: u64 = 0
+    for i in 0..selected.len() {
+        let item = selected[selected.len() - 1 - i].digest.clone()
+        let size: u64 = if output.is_empty() { 0 } else { 2 }
+        for _c in item.chars() { size += 1 }
+        if total + size > TOTAL_CAP { break }
+        total += size
+        output.push(item)
+    }
+    output.reverse()
+    output
+}
+
+pub fn nudge(agent_dir: str, cwd: str, session_dir: str, current_id: str, friction: bool) -> bool needs { typo.Sys } {
+    let .Ok(state) = try read_state(agent_dir) else { return false }
+    let key = repo_key(cwd)
+    let previous = state.at(key).value()
+    let now = now_ms()
+    let last_dream = timestamp_ms(previous.at("lastDreamAt").as_str())
+    if in_nudge_cooldown(previous, now) { return false }
+    let aged = match last_dream {
+        .Some(time) => std.u64.saturating_sub(now, time) >= AGED_DAYS * 24 * 60 * 60 * 1000
+        .None => false
+    }
+    let count = scan(session_dir, cwd, current_id, last_dream ?? 0).len()
+    let threshold = if friction || aged { AGED_NUDGE_SESSIONS } else { MIN_NUDGE_SESSIONS }
+    if count < threshold { return false }
+    if (try make_dirs(agent_dir)) is .Err(_) { return false }
+    let .Ok(lock) = try typo.fsutil.lock(std.path.join(agent_dir, ".dream-state.lock"), true) else { return false }
+    defer unlock(lock)
+    let .Ok(state) = try read_state(agent_dir) else { return false }
+    let current = state.at(key).value()
+    if current.at("lastDreamAt").value() != previous.at("lastDreamAt").value() || in_nudge_cooldown(current, now) { return false }
+    let updated = if previous.is_object() { current.clone() } else { typo.json.object() }
+    let nudges = std.u64.saturating_add(updated.at("nudgedSinceDream").as_u64() ?? 0, 1)
+    updated.put("lastNudgedAt", typo.session.timestamp(now))
+    updated.put("nudgedSinceDream", nudges)
+    let next = state.clone()
+    next.put(key, move updated)
+    (try write_state(agent_dir, next)) is .Ok(_)
+}
+
+priv fn in_nudge_cooldown(state: typo.json.Value, now: u64) -> bool needs { typo.Sys } {
+    let .Some(last_nudged) = timestamp_ms(state.at("lastNudgedAt").as_str()) else { return false }
+    let cooldown = if (state.at("nudgedSinceDream").as_u64() ?? 0) >= 2 { NUDGE_BACKOFF } else { NUDGE_COOLDOWN }
+    std.u64.saturating_sub(now, last_nudged) < cooldown
+}

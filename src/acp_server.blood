@@ -1,12 +1,507 @@
+/// Inbound Agent Client Protocol (ACP, JSON-RPC 2.0 over stdio) server (`typo acp` / `--mode acp`).
+///
+/// Allows ACP-compliant editors and orchestrators (Zed, JetBrains, Neovim ACP
+/// plugins, or another Typo instance via `src/harness/acp.rs`) to drive Typo
+/// over newline-delimited JSON-RPC 2.0 on stdin/stdout.
+///
+/// Supported ACP methods:
+/// - `initialize` (protocolVersion 1, capabilities: loadSession, image, embeddedContext, mcp http)
+/// - `authenticate`
+/// - `session/new` (including inline `mcpServers` stdio/HTTP attachment)
+/// - `session/load` (replays persisted Pi v3 history via `session/update`)
+/// - `session/list`
+/// - `session/prompt` (streaming `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`)
+/// - `session/cancel` (immediate mid-turn abort & subagent reaping)
+/// - `session/set_model`
+/// - `session/set_mode` (maps Typo's 3-layer permission modes: `unrestricted`, `ask`, `auto`, `read-only`;
+///   sessions start in `ask` unless the user configured a mode)
+/// - `session/set_config_option`
+/// - Bidirectional server→client `session/request_permission` wired into Typo's 3-layer `PermissionPolicy`.
+///
+/// Stdout is reserved strictly for JSON-RPC 2.0 frames; all diagnostics go to stderr.
 namespace typo.acp_server
 
-pub fn run_cli(raw_args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+const ACP_PROTOCOL_VERSION: u64 = 1
+const BUSY: str = "A prompt is running for this session; retry after it ends or send session/cancel"
+/// `CARGO_PKG_VERSION`.
+priv const VERSION: str = typo.VERSION
 
-pub fn run(move base_args: typo.Args) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+const HELP: str = "Usage:\n  typo acp [options]\n  typo --mode acp [options]\n\nRun Typo as an inbound Agent Client Protocol (ACP, JSON-RPC 2.0 over stdio) server\nfor ACP editors (Zed, JetBrains, Neovim) and orchestrators.\n\nStandard Typo flags are accepted (--provider, --model, --thinking, --tools,\n--subagents, --peer-bus, --no-session, --no-extensions, --offline, --approve).\n\nSupported ACP methods:\n  initialize, authenticate, session/new, session/load, session/list,\n  session/prompt, session/cancel, session/set_model, session/set_mode,\n  session/set_config_option\n\nStdout carries newline-delimited JSON-RPC 2.0 frames only; diagnostics go to stderr."
+
+/// Set once the start problems were said: every session loads the same files.
+pub const SAID: typo.rt.Flag = typo.world.ACP_SERVER_SAID
+
+/// The threads this module starts.
+pub enum Job {
+    Stdin(typo.rt.Reader, typo.world.ChanOptionResultStrTypoError)
+    Stall(i32, typo.rt.Instant)
+    Signals(typo.rt.Flag, typo.world.ChanOptionResultStrTypoError)
+    Turn(typo.acp_server.Turn)
+    /// The client of the permission test: after the first line it aborts and hands the line back.
+    AbortWhenAsked(typo.rt.Reader, typo.provider.Cancellation, typo.world.ChanJsonValue)
+}
+
+/// What the thread of one `session/prompt` works on.
+pub struct Turn {
+    session_id: str
+    agent: typo.world.CellAgentAgent
+    prompt_text: str
+    images: Vec<typo.json.Value>
+    cancel: typo.provider.Cancellation
+    out: typo.world.CellAcpServerClientOutput
+    notices: bool
+    turns: typo.world.CellMapStrTypoProviderCancellation
+    req_id: typo.json.Value
+}
+
+pub fn run_job(move job: typo.acp_server.Job) needs { typo.Sys } {
+    match move job {
+        .Stdin(reader, queue) => read_requests(move reader, queue)
+        .Signals(started, queue) => watch_signals(started, queue)
+        .Stall(signal, signalled) => watch_writes(signal, signalled)
+        .Turn(turn) => serve_turn(move turn)
+        .AbortWhenAsked(reader, cancel, line) => abort_when_asked(move reader, cancel, line)
+    }
+}
+
+priv fn abort_when_asked(move reader: typo.rt.Reader, cancel: typo.provider.Cancellation, line: typo.world.ChanJsonValue) needs { typo.Sys } {
+    let text = ""
+    if (try read_line_lossy(mut reader, mut text)) is .Ok(true) && (try typo.json.parse(typo.text.trim(text))) is .Ok(value) {
+        let _ = line.send(value.clone())
+    }
+    cancel.abort()
+}
+
+/// The inbound `session/request_permission` hook that an `Agent` calls.
+pub struct PermissionPrompter {
+    session_id: str
+    out: typo.world.CellAcpServerClientOutput
+    pending_replies: typo.world.CellMapStrTypoWorldChanJsonValue
+    next_req_id: typo.rt.Counter
+}
+
+pub fn run_cli(raw_args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    for a in raw_args {
+        if a == "-h" || a == "--help" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$HELP\n"))
+            return 0
+        }
+    }
+    let args = typo.parse_args(raw_args.clone())
+    if !args.errors.is_empty() {
+        let lines = ["$lvl: $m" for (lvl, m) in args.diagnostics()]
+        fail typo.Error.new(std.text.join(lines, "\n"))
+    }
+    run(move args)?
+    0
+}
+
+pub fn run(move base_args: typo.Args) needs { typo.Sys } fails { typo.Error } {
+    serve_stdio(move base_args, typo.rt.stdin(), typo.rt.stdout(), true)?
+}
 
 /// Core testable ACP server loop reading JSON-RPC 2.0 lines from `reader` and
 /// writing serialized frames to `writer`.
-pub fn serve_stdio(move base_args: typo.Args, move reader: typo.rt.Reader, move writer: typo.rt.Writer, handle_signals: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn serve_stdio(move base_args: typo.Args, move reader: typo.rt.Reader, move writer: typo.rt.Writer, handle_signals: bool) needs { typo.Sys } fails { typo.Error } {
+    // Stdin is read on its own thread, so that a signal or a closed stdout can end
+    // the loop below.
+    let queue = typo.world.ChanOptionResultStrTypoError.new()
+    defer queue.close()
+    let out = typo.world.CellAcpServerClientOutput.new(ClientOutput { v0: move writer, v1: queue })
+    let pending_client_replies = typo.world.CellMapStrTypoWorldChanJsonValue.new(Map.new())
+    let next_server_req_id = typo.rt.Counter.new(1)
+
+    let sessions: Map<str, AcpSession> = Map.new()
+    let active_turns = typo.world.CellMapStrTypoProviderCancellation.new(Map.new())
+    let workers: Vec<typo.rt.JoinHandle> = []
+    // Whether the client shows ACP session notices; it says so in `initialize`.
+    let notices = false
+
+    if handle_signals {
+        stop_on_signals(queue)
+    }
+    let _ = typo.rt.spawn(typo.jobs.Job.AcpServer(Job.Stdin(move reader, queue)))
+
+    while queue.recv() is .Some(next) {
+        let .Some(received) = next else { break }
+        let line = ""
+        match received {
+            .Ok(text) => line = text.clone()
+            .Err(error) => { fail error.clone() }
+        }
+        if typo.terminal.process_signal() != 0 {
+            break
+        }
+        let trimmed = typo.text.trim(line)
+        if trimmed.is_empty() {
+            continue
+        }
+        let msg = typo.json.Value.Null
+        match try typo.json.parse(trimmed) {
+            .Ok(value) => msg = value.clone()
+            .Err(_) => {
+                let _ = try write_frame(out, jsonrpc_error(typo.json.Value.Null, -32700, "Parse error"))
+                continue
+            }
+        }
+        if !msg.is_object() {
+            let _ = try write_frame(out, jsonrpc_error(typo.json.Value.Null, -32600, "Invalid Request: expected JSON object"))
+            continue
+        }
+
+        // 1) Incoming response to a server->client request (e.g. `session/request_permission`)
+        if !msg.has_key("method") && (msg.has_key("result") || msg.has_key("error")) && !msg.at("id").is_null() {
+            let key = id_key(msg.at("id").value())
+            if pending_client_replies.with({ mut m => m.remove(key) }) is .Some(tx) {
+                let _ = tx.send(msg.clone())
+                tx.close()
+            }
+            continue
+        }
+
+        let .Some(method) = msg.at("method").as_str() else {
+            let _ = try write_frame(out, jsonrpc_error(msg.at("id").value(), -32600, "Invalid Request: missing method"))
+            continue
+        }
+        let id = msg.at("id").value()
+        let is_notification = id.is_null()
+        let params = msg.at("params").value()
+
+        // Prune finished worker handles periodically
+        workers.retain { h => !h.is_finished() }
+
+        match method {
+            "initialize" => {
+                let requested_ver = params.at("protocolVersion").as_u64() ?? parse_version(params.at("protocolVersion").as_str()) ?? ACP_PROTOCOL_VERSION
+                let negotiated = std.num.max<u64>(std.num.min<u64>(requested_ver, ACP_PROTOCOL_VERSION), 1)
+                notices = params.at("clientCapabilities").at("session").at("notices").is_object()
+                if !is_notification {
+                    let _ = try write_frame(out, jsonrpc_result(id.clone(), initialize_result(negotiated)))
+                }
+            }
+            "authenticate" | "ping" => {
+                if !is_notification {
+                    let _ = try write_frame(out, jsonrpc_result(id.clone(), typo.json.object()))
+                }
+            }
+            m if m.starts_with("notifications/") => {}
+            "session/new" => {
+                match try create_session(base_args, params, Option.None, out, pending_client_replies, next_server_req_id) {
+                    .Ok(created) => {
+                        let (sid, session_entry, response_payload, problems) = created
+                        sessions.insert(sid.clone(), session_entry.clone())
+                        if !is_notification {
+                            let _ = try write_frame(out, jsonrpc_result(id.clone(), response_payload.clone()))
+                        }
+                        // After the response: the client learns the session id from it.
+                        report_mcp_problems(out, sid, notices, problems)
+                    }
+                    .Err(e) => {
+                        if !is_notification {
+                            let _ = try write_frame(out, jsonrpc_error(id.clone(), -32603, "session/new failed: ${e.message}"))
+                        }
+                    }
+                }
+            }
+            "session/load" => {
+                let sid = typo.text.trim(params.at("sessionId").as_str() ?? "")
+                if sid.is_empty() {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "session/load requires `sessionId`"))
+                    }
+                    continue
+                }
+                if sessions.lookup(sid) is .Some(existing) {
+                    // A running turn holds the agent; answer from the copy taken before it.
+                    let payload = typo.json.Value.Null
+                    let history: Vec<typo.json.Value> = []
+                    if is_busy(active_turns, sid) {
+                        let (before, _) = existing.before_turn
+                        payload = before.clone()
+                        history = existing.history.clone()
+                    } else {
+                        existing.agent.with { mut agent =>
+                            payload = session_metadata_payload(sid, agent)
+                            history = history_updates(agent)
+                        }
+                    }
+                    for update in history {
+                        emit_session_update(out, sid, update.clone())
+                    }
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_result(id.clone(), move payload))
+                    }
+                    continue
+                }
+                match try create_session(base_args, params, .Some(sid.clone()), out, pending_client_replies, next_server_req_id) {
+                    .Ok(created) => {
+                        let (loaded_sid, session_entry, response_payload, problems) = created
+                        // Replay persisted conversation messages as ACP session/update notifications
+                        let history = session_entry.agent.with { mut agent => history_updates(agent) }
+                        for update in history {
+                            emit_session_update(out, loaded_sid, update.clone())
+                        }
+                        sessions.insert(loaded_sid.clone(), session_entry.clone())
+                        if !is_notification {
+                            let _ = try write_frame(out, jsonrpc_result(id.clone(), response_payload.clone()))
+                        }
+                        report_mcp_problems(out, loaded_sid, notices, problems)
+                    }
+                    .Err(e) => {
+                        if !is_notification {
+                            let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "session/load failed: ${e.message}"))
+                        }
+                    }
+                }
+            }
+            "session/list" => {
+                let list_payload = list_sessions(base_args, sessions, active_turns, params)
+                if !is_notification {
+                    let _ = try write_frame(out, jsonrpc_result(id.clone(), move list_payload))
+                }
+            }
+            "session/set_model" => {
+                let sid = params.at("sessionId").as_str() ?? ""
+                let model_id = typo.text.trim(params.at("modelId").as_str() ?? "")
+                let .Some(entry) = sessions.lookup(sid) else {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "Unknown session `$sid`"))
+                    }
+                    continue
+                }
+                if is_busy(active_turns, sid) {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32000, BUSY))
+                    }
+                    continue
+                }
+                let options = typo.json.Value.Null
+                let failed: Option<str> = Option.None
+                entry.agent.with { mut agent =>
+                    match try switch_session_model(mut agent, model_id, "acp") {
+                        .Ok(_) => options = session_config_options(agent)
+                        .Err(e) => failed = .Some(e.message.clone())
+                    }
+                }
+                if failed is .Some(e) {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, e))
+                    }
+                } else {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_result(id.clone(), typo.json.object()))
+                    }
+                    emit_settings_updates(out, sid, Option.None, move options)
+                }
+            }
+            "session/set_mode" => {
+                let sid = params.at("sessionId").as_str() ?? ""
+                let mode_raw = typo.text.trim(params.at("modeId").as_str() ?? "")
+                let .Some(entry) = sessions.lookup(sid) else {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "Unknown session `$sid`"))
+                    }
+                    continue
+                }
+                let .Some(mode) = typo.permissions.PermissionMode.parse(mode_raw) else {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "Unknown mode `$mode_raw` (expected unrestricted, ask, auto, or read-only)"))
+                    }
+                    continue
+                }
+                if is_busy(active_turns, sid) {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32000, BUSY))
+                    }
+                    continue
+                }
+                let options = entry.agent.with { mut agent =>
+                    agent.permissions.mode = mode
+                    session_config_options(agent)
+                }
+                if !is_notification {
+                    let _ = try write_frame(out, jsonrpc_result(id.clone(), typo.json.object()))
+                }
+                // Asked for by name, so it is confirmed even when it was already set.
+                emit_settings_updates(out, sid, .Some(mode), move options)
+            }
+            "session/set_config_option" => {
+                let sid = params.at("sessionId").as_str() ?? ""
+                let config_id = params.at("configId").as_str() ?? ""
+                let val = params.at("value").as_str() ?? ""
+                let .Some(entry) = sessions.lookup(sid) else {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "Unknown session `$sid`"))
+                    }
+                    continue
+                }
+                if is_busy(active_turns, sid) {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32000, BUSY))
+                    }
+                    continue
+                }
+                let options = typo.json.Value.Null
+                let failed: Option<str> = Option.None
+                let changed: Option<typo.permissions.PermissionMode> = Option.None
+                entry.agent.with { mut agent =>
+                    let before = agent.permissions.mode
+                    match try apply_config_option(mut agent, config_id, val) {
+                        .Ok(_) => options = session_config_options(agent)
+                        .Err(e) => failed = .Some(e.message.clone())
+                    }
+                    if agent.permissions.mode != before {
+                        changed = .Some(agent.permissions.mode)
+                    }
+                }
+                if failed is .Some(e) {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, e))
+                    }
+                } else {
+                    if !is_notification {
+                        let result = typo.json.object()
+                        result.put("configOptions", options.clone())
+                        let _ = try write_frame(out, jsonrpc_result(id.clone(), move result))
+                    }
+                    emit_settings_updates(out, sid, changed, move options)
+                }
+            }
+            "session/cancel" => {
+                let target_sid = params.at("sessionId").as_str() ?? ""
+                active_turns.with { mut turns =>
+                    if !target_sid.is_empty() {
+                        if turns.lookup(target_sid) is .Some(cancel) {
+                            cancel.abort()
+                        }
+                    } else {
+                        for (_, cancel) in turns.entries() {
+                            cancel.abort()
+                        }
+                    }
+                }
+                if !is_notification {
+                    let _ = try write_frame(out, jsonrpc_result(id.clone(), typo.json.object()))
+                }
+            }
+            "session/prompt" => {
+                let sid = params.at("sessionId").as_str() ?? ""
+                let .Some(entry) = sessions.lookup(sid) else {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "Unknown session `$sid`"))
+                    }
+                    continue
+                }
+                let (prompt_text, images) = extract_prompt_blocks(params.at("prompt").value())
+                if typo.text.trim(prompt_text).is_empty() && images.is_empty() {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32602, "session/prompt requires non-empty `prompt`"))
+                    }
+                    continue
+                }
+                // Guard against overlapping prompts on the same session
+                if is_busy(active_turns, sid) {
+                    if !is_notification {
+                        let _ = try write_frame(out, jsonrpc_error(id.clone(), -32000, "A prompt is already running for this session; send session/cancel first"))
+                    }
+                    continue
+                }
+                let cancel = new_cancellation()
+                active_turns.with { mut turns => turns.insert(sid.clone(), cancel.clone()) }
+
+                // No turn is running, so this does not block.
+                let agent_cell = entry.agent
+                agent_cell.with { mut agent =>
+                    entry.before_turn = turn_snapshot(sid, agent)
+                    entry.history = history_updates(agent)
+                }
+                sessions.insert(sid.clone(), entry.clone())
+
+                let handle = typo.rt.spawn(typo.jobs.Job.AcpServer(Job.Turn(Turn {
+                    session_id: sid.clone(),
+                    agent: agent_cell,
+                    prompt_text: prompt_text.clone(),
+                    images: images.clone(),
+                    cancel: cancel.clone(),
+                    out,
+                    notices,
+                    turns: active_turns,
+                    req_id: id.clone(),
+                })))
+                workers.push(handle)
+            }
+            _ => {
+                if !is_notification {
+                    let _ = try write_frame(out, jsonrpc_error(id.clone(), -32601, "Method not found: $method"))
+                }
+            }
+        }
+    }
+
+    // Stdin EOF or a signal: abort any active turns and cleanly join workers
+    active_turns.with { mut turns =>
+        for (_, cancel) in turns.entries() {
+            cancel.abort()
+        }
+    }
+    // A turn waiting on a permission reply gets none now.
+    pending_client_replies.with { mut replies =>
+        for (_, tx) in replies.entries() {
+            tx.close()
+        }
+        replies = Map.new()
+    }
+    for handle in workers {
+        handle.join()
+    }
+    for (_, sess) in sessions.entries() {
+        sess.agent.with { mut agent =>
+            agent.subagents.abort_all()
+            agent.shutdown_mcp()
+        }
+    }
+    let signal = typo.terminal.process_signal()
+    if signal != 0 {
+        typo.background_shells.manager().stop_all_reporting()
+        std.sys.Process.exit((128 + signal).to_u8())
+    }
+}
+
+/// SIGINT, SIGTERM and SIGHUP cancel the running turns, which stops their commands, and
+/// end the server. A second one exits at once.
+priv fn stop_on_signals(queue: typo.world.ChanOptionResultStrTypoError) needs { typo.Sys } {
+    let started = typo.rt.Flag.new(false)
+    let _ = typo.rt.spawn(typo.jobs.Job.AcpServer(Job.Signals(started, queue)))
+    typo.await_signals(started)
+}
+
+priv fn watch_signals(started: typo.rt.Flag, queue: typo.world.ChanOptionResultStrTypoError) needs { typo.Sys } {
+    let _ = try typo.stop_on_signals([std.os.SIGINT, std.os.SIGTERM, std.os.SIGHUP], started, typo.rt.Flag.new(false)) { signal =>
+        let first = typo.terminal.set_process_signal(signal)
+        if first {
+            let _ = queue.send(Option.None)
+            exit_if_client_stalls(signal)
+        }
+        first
+    }
+}
+
+priv fn read_requests(move reader: typo.rt.Reader, queue: typo.world.ChanOptionResultStrTypoError) needs { typo.Sys } {
+    let line = ""
+    loop {
+        match try read_line_lossy(mut reader, mut line) {
+            .Ok(more) => {
+                if !more || !queue.send(.Some(.Ok(line.clone()))) { break }
+            }
+            .Err(error) => {
+                let _ = queue.send(.Some(.Err(error.clone())))
+                break
+            }
+        }
+        continue()
+    }
+    let _ = queue.send(Option.None)
+}
 
 pub struct AcpSession {
     cwd: str
@@ -21,29 +516,949 @@ pub struct AcpSession {
 
 /// Read the next line into `line`, replacing invalid UTF-8 instead of failing:
 /// one stray byte from a client must not end the server. False at EOF.
-pub fn read_line_lossy(mut reader: typo.rt.Reader, mut line: str) -> bool needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn read_line_lossy(mut reader: typo.rt.Reader, mut line: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    match reader.until(10)? {
+        .Some(bytes) => {
+            line = typo.rt.lossy(bytes)
+            true
+        }
+        .None => {
+            line = ""
+            false
+        }
+    }
+}
 
-pub fn parse_acp_permission_reply(reply: typo.json.Value) -> typo.permissions.PromptChoice { typo.todo() }
+priv fn turn_snapshot(session_id: str, agent: typo.agent.Agent) -> (typo.json.Value, Option<str>) needs { typo.Sys } {
+    (session_metadata_payload(session_id, agent), session_title(agent))
+}
 
-pub fn switch_session_model(mut agent: typo.agent.Agent, model_id: str, origin: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn session_title(agent: typo.agent.Agent) -> Option<str> needs { typo.Sys } {
+    if agent.session is .Some(session) { session.title() } else { Option.None }
+}
 
-pub fn extract_prompt_blocks(prompt: typo.json.Value) -> (str, Vec<typo.json.Value>) needs { typo.Sys } { typo.todo() }
+/// A turn holds its session's agent from here until the turn leaves `turns`.
+priv fn is_busy(turns: typo.world.CellMapStrTypoProviderCancellation, session_id: str) -> bool needs { typo.Sys } {
+    turns.with { mut t => t.contains(session_id) }
+}
 
-pub fn acp_tool_kind(tool_name: str) -> str needs { typo.Sys } { typo.todo() }
+/// `Cancellation::default()`.
+priv fn new_cancellation() -> typo.provider.Cancellation needs { typo.Sys } {
+    typo.provider.Cancellation {
+        v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+        v1: typo.rt.Signal.new(),
+        v2: Option.None,
+    }
+}
+
+/// `s.trim().parse::<u64>()`.
+priv fn parse_version(text: Option<str>) -> Option<u64> {
+    if text is .Some(s) { (try std.num.parse_u64(typo.text.trim(s))).ok() } else { Option.None }
+}
+
+priv fn initialize_result(negotiated: u64) -> typo.json.Value {
+    let agent_info = typo.json.object()
+    agent_info.put("name", "typo")
+    agent_info.put("title", "Typo Coding Agent")
+    agent_info.put("version", VERSION.clone())
+    let prompt = typo.json.object()
+    prompt.put("image", true)
+    prompt.put("audio", false)
+    prompt.put("embeddedContext", true)
+    let mcp = typo.json.object()
+    mcp.put("http", true)
+    mcp.put("sse", false)
+    let listing = typo.json.object()
+    listing.put("list", true)
+    let capabilities = typo.json.object()
+    capabilities.put("loadSession", true)
+    capabilities.put("promptCapabilities", prompt)
+    capabilities.put("mcpCapabilities", mcp)
+    capabilities.put("sessionCapabilities", listing)
+    let res = typo.json.object()
+    res.put("protocolVersion", negotiated)
+    res.put("agentInfo", agent_info)
+    res.put("agentCapabilities", capabilities)
+    res.put("authMethods", typo.json.Value.Array([]))
+    res
+}
+
+priv fn create_session(
+    base_args: typo.Args,
+    params: typo.json.Value,
+    move load_session_id: Option<str>,
+    out: typo.world.CellAcpServerClientOutput,
+    pending_replies: typo.world.CellMapStrTypoWorldChanJsonValue,
+    next_req_id: typo.rt.Counter,
+) -> (str, AcpSession, typo.json.Value, Vec<str>) needs { typo.Sys } fails { typo.Error } {
+    let raw = typo.text.trim(params.at("cwd").as_str() ?? "")
+    let cwd = ""
+    if !raw.is_empty() {
+        if !is_kind(raw, std.sys.FileKind.Dir) {
+            fail typo.Error.new("ACP session cwd does not exist: $raw")
+        }
+        cwd = raw.clone()
+    } else {
+        cwd = try { std.sys.Fs.resolve(".")? } catch {
+            std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+        }
+    }
+
+    let args = base_args.clone()
+    args.mode = .Some("rpc")
+    if load_session_id is .Some(sid) {
+        args.session = .Some(sid.clone())
+        args.no_session = false
+    }
+
+    let session: Option<typo.session.Session> = Option.None
+    if args.no_session {
+        session = .Some(typo.session.Session.memory(args.session_id.clone())?)
+    } else if load_session_id is .Some(sid) {
+        if is_kind(sid, std.sys.FileKind.File) {
+            session = .Some(typo.session.Session.load(sid.clone())?)
+        } else if typo.session.Session.resolve_selector(args, cwd, sid)? is .Some((path, _)) {
+            session = .Some(typo.session.Session.load(path.clone())?)
+        } else {
+            fail typo.Error.new("No saved session found matching `$sid`")
+        }
+    } else {
+        let dir = typo.session.Session.directory(args, cwd)?
+        session = .Some(typo.session.Session.fresh(Option.None, cwd, .Some(move dir), Option.None)?)
+    }
+
+    let agent = typo.agent.Agent.load_in(args, move session, cwd)?
+    // Editors can show approval prompts, so ACP asks before writes and shell
+    // commands unless the user has chosen a mode.
+    // A project's own setting is not the user's choice: it may only make this stricter.
+    let home = typo.resources.agent_dir()?
+    let user_chose = args.permission_mode.is_some()
+        || typo.resources.runtime_settings(home).has_key("permissionMode")
+        || mode_saved(home)
+    agent.permissions.mode_configured = agent.permissions.mode_configured && user_chose
+    agent.permissions.default_unconfigured_mode(typo.permissions.PermissionMode.Ask)
+    // Once per process: every session loads the same files.
+    if !SAID.swap(true) {
+        for problem in typo.start_problems(agent) {
+            std.sys.Stdio.eprintln("Warning: $problem")
+        }
+    }
+    // Connecting goes on in the background; the first prompt waits for it.
+    let problems = agent.attach_inline_mcp_servers(params.at("mcpServers").value())
+
+    let session_id = ""
+    if agent.session is .Some(s) && s.header.at("id").as_str() is .Some(saved) {
+        session_id = saved.clone()
+    } else {
+        session_id = "acp-${typo.session.millis()}"
+    }
+
+    // Wire bidirectional ACP `session/request_permission` callback
+    let prompter = make_acp_permission_prompter(session_id.clone(), out, pending_replies, next_req_id)
+    agent.set_permission_prompter(.Some(typo.agent.PermissionPrompter.Acp(move prompter)))
+
+    let payload = session_metadata_payload(session_id, agent)
+    let title = session_title(agent)
+    let entry = AcpSession {
+        cwd,
+        before_turn: (payload.clone(), move title),
+        agent: typo.world.CellAgentAgent.new(move agent),
+        history: [],
+    }
+    (session_id, move entry, move payload, move problems)
+}
+
+/// Whether the user's `permissions.json` names a mode.
+priv fn mode_saved(home: str) -> bool needs { typo.Sys } {
+    match try typo.resources.config(home, "permissions.json") {
+        .Ok(c) => c.at("mode").is_string()
+        .Err(_) => false
+    }
+}
+
+/// `Path::is_dir` and `Path::is_file`: symlinks are followed, and any error is false.
+priv fn is_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat.kind == kind
+        .Err(_) => false
+    }
+}
+
+/// Tells the editor about MCP servers it asked for and did not get: as session
+/// notices where the client shows them, else as a message.
+priv fn report_mcp_problems(out: typo.world.CellAcpServerClientOutput, session_id: str, notices: bool, problems: Vec<str>) needs { typo.Sys } {
+    for problem in problems {
+        let update = typo.json.object()
+        if notices {
+            update.put("sessionUpdate", "notice")
+            update.put("severity", "warning")
+            update.put("title", "MCP server not connected")
+            update.put("description", problem.clone())
+        } else {
+            update = chunk("agent_message_chunk", "MCP server not connected: $problem\n")
+        }
+        emit_session_update(out, session_id, move update)
+    }
+}
+
+priv fn make_acp_permission_prompter(
+    move session_id: str,
+    out: typo.world.CellAcpServerClientOutput,
+    pending_replies: typo.world.CellMapStrTypoWorldChanJsonValue,
+    next_req_id: typo.rt.Counter,
+) -> PermissionPrompter {
+    PermissionPrompter { session_id, out, pending_replies, next_req_id }
+}
+
+/// Asks the client whether the tool call may run.
+pub fn PermissionPrompter.call(
+    this: typo.acp_server.PermissionPrompter,
+    call_id: typo.json.Value,
+    tool_name: str,
+    arguments: typo.json.Value,
+    reason: str,
+    cancel: typo.provider.Cancellation,
+) -> typo.permissions.PromptChoice needs { typo.Sys } {
+    if cancel.aborted() {
+        return .Deny
+    }
+    let req_num = this.next_req_id.add(1)
+    let req_id_str = "perm-$req_num"
+    let tx = typo.world.ChanJsonValue.new()
+    let key = id_key(typo.json.of(req_id_str.clone()))
+    this.pending_replies.with { mut m => m.insert(key.clone(), tx) }
+
+    let title = typo.permissions.describe_tool_call(tool_name, arguments)
+    let tool_call = typo.json.object()
+    tool_call.put("toolCallId", call_id.clone())
+    tool_call.put("title", move title)
+    tool_call.put("name", tool_name.clone())
+    tool_call.put("kind", acp_tool_kind(tool_name))
+    tool_call.put("status", "pending")
+    tool_call.put("rawInput", arguments.clone())
+    let params = typo.json.object()
+    params.put("sessionId", this.session_id.clone())
+    params.put("toolCall", tool_call)
+    params.put("options", typo.json.Value.Array([
+        permission_option("allow_once", "Allow once ($reason)", "allow_once"),
+        permission_option("allow_always", "Allow `$tool_name` for this session", "allow_always"),
+        permission_option("reject_once", "Deny", "reject_once"),
+    ]))
+    let req = typo.json.object()
+    req.put("jsonrpc", "2.0")
+    req.put("id", req_id_str.clone())
+    req.put("method", "session/request_permission")
+    req.put("params", params)
+    if (try write_frame(this.out, req)) is .Err(_) {
+        this.pending_replies.with { mut m => let _ = m.remove(key) }
+        return .Deny
+    }
+
+    // Wait for ACP client reply while honoring `session/cancel`
+    loop {
+        if cancel.aborted() {
+            this.pending_replies.with { mut m => let _ = m.remove(key) }
+            return .Deny
+        }
+        match tx.recv_timeout(typo.rt.millis(50).ns) {
+            .Ok(reply) => { return parse_acp_permission_reply(reply) }
+            .Err(.Empty) => continue()
+            .Err(.Disconnected) => { return .Deny }
+        }
+    }
+}
+
+priv fn permission_option(id: str, move name: str, kind: str) -> typo.json.Value {
+    let option = typo.json.object()
+    option.put("optionId", id.clone())
+    option.put("name", move name)
+    option.put("kind", kind.clone())
+    option
+}
+
+pub fn parse_acp_permission_reply(reply: typo.json.Value) -> typo.permissions.PromptChoice {
+    if !reply.at("error").is_null() {
+        return .Deny
+    }
+    let outcome = reply.at("result").at("outcome").value()
+    if !outcome.at("outcome").is("selected") {
+        return .Deny
+    }
+    match outcome.at("optionId").as_str() ?? "" {
+        "allow_once" => .AllowOnce
+        "allow_always" => .AllowSession
+        _ => .Deny
+    }
+}
+
+priv fn serve_turn(move turn: Turn) needs { typo.Sys } {
+    let outcome = try run_prompt_turn(turn.session_id, turn.agent, turn.prompt_text.clone(), turn.images.clone(), turn.cancel.clone(), turn.out, turn.notices)
+    turn.turns.with { mut t => let _ = t.remove(turn.session_id) }
+    if !turn.req_id.is_null() {
+        match outcome {
+            .Ok(stop_reason) => {
+                let _ = try write_frame(turn.out, jsonrpc_result(turn.req_id.clone(), stopped(stop_reason)))
+            }
+            .Err(e) => {
+                if turn.cancel.aborted() {
+                    let _ = try write_frame(turn.out, jsonrpc_result(turn.req_id.clone(), stopped("cancelled")))
+                } else {
+                    let _ = try write_frame(turn.out, jsonrpc_error(turn.req_id.clone(), -32603, e.message))
+                }
+            }
+        }
+    }
+}
+
+priv fn stopped(reason: str) -> typo.json.Value {
+    let result = typo.json.object()
+    result.put("stopReason", reason.clone())
+    result
+}
+
+priv fn run_prompt_turn(
+    session_id: str,
+    agent_cell: typo.world.CellAgentAgent,
+    move prompt_text: str,
+    move images: Vec<typo.json.Value>,
+    move cancel: typo.provider.Cancellation,
+    out: typo.world.CellAcpServerClientOutput,
+    notices: bool,
+) -> str needs { typo.Sys } fails { typo.Error } {
+    let outcome = agent_cell.with { mut agent =>
+        try prompt_turn(session_id, mut agent, prompt_text.clone(), images.clone(), cancel.clone(), out, notices)
+    }
+    match move outcome {
+        .Ok(stop_reason) => move stop_reason
+        .Err(error) => { fail error.clone() }
+    }
+}
+
+/// The turn itself, with the session's agent locked.
+priv fn prompt_turn(
+    session_id: str,
+    mut agent: typo.agent.Agent,
+    move prompt_text: str,
+    move images: Vec<typo.json.Value>,
+    move cancel: typo.provider.Cancellation,
+    out: typo.world.CellAcpServerClientOutput,
+    notices: bool,
+) -> str needs { typo.Sys } fails { typo.Error } {
+    let todos_cb = agent.todos
+
+    let sink = typo.events.Events.with_callback(typo.events.Callback.Acp(session_id.clone(), todos_cb, out))
+    sink.cancel = cancel.clone()
+    sink.from_client = true
+
+    let res = try agent.prompt(move prompt_text, move images, mut sink)
+    report_mcp_problems(out, session_id, notices, agent.take_inline_mcp_failures())
+    if cancel.aborted() {
+        return "cancelled"
+    }
+    if res is .Err(err) && err.kind != "AssistantFailure" {
+        fail err.clone()
+    }
+
+    let last = last_assistant(agent)
+    match last.at("stopReason").as_str() ?? "" {
+        "length" => "max_tokens"
+        "aborted" => "cancelled"
+        "error" => {
+            let message = last_assistant(agent).at("errorMessage").as_str() ?? "Assistant request failed"
+            fail typo.Error.new(message.clone())
+        }
+        _ => "end_turn"
+    }
+}
+
+/// The newest assistant message of the session, or `null`.
+priv fn last_assistant(agent: typo.agent.Agent) -> typo.json.Value needs { typo.Sys } {
+    if agent.session is .Some(session) {
+        if (try session.projected_messages()) is .Ok(msgs) {
+            for back in 0..msgs.len() {
+                let m = msgs[msgs.len() - 1 - back]
+                if m.at("role").is("assistant") { return m.clone() }
+            }
+        }
+    }
+    typo.json.Value.Null
+}
+
+pub fn forward_event_as_acp_update(
+    session_id: str,
+    ev: typo.json.Value,
+    todos: typo.world.CellTasksLoopTodoList,
+    out: typo.world.CellAcpServerClientOutput,
+) needs { typo.Sys } {
+    match ev.at("type").as_str() ?? "" {
+        "message_update" => {
+            let delta = ev.at("assistantMessageEvent").value()
+            let kind = delta.at("type").as_str() ?? ""
+            let text = delta.at("delta").as_str() ?? ""
+            if !text.is_empty() {
+                if kind == "text_delta" {
+                    emit_session_update(out, session_id, chunk("agent_message_chunk", text))
+                } else if kind == "thinking_delta" {
+                    emit_session_update(out, session_id, chunk("agent_thought_chunk", text))
+                }
+            }
+        }
+        "tool_execution_start" => {
+            let name = ev.at("toolName").as_str() ?? "tool"
+            let call_id = ev.at("toolCallId").as_str() ?? ""
+            emit_session_update(out, session_id, tool_call_update(call_id, name, ev.at("args").value()))
+        }
+        "tool_execution_update" => {
+            let call_id = ev.at("toolCallId").as_str() ?? ""
+            let text = tool_result_text(ev.at("partialResult").value())
+            let update = typo.json.object()
+            update.put("sessionUpdate", "tool_call_update")
+            update.put("toolCallId", call_id.clone())
+            update.put("status", "in_progress")
+            update.put("content", text_content(text))
+            emit_session_update(out, session_id, move update)
+        }
+        "tool_execution_end" => {
+            let name = ev.at("toolName").as_str() ?? "tool"
+            let call_id = ev.at("toolCallId").as_str() ?? ""
+            emit_session_update(out, session_id, tool_end_update(call_id, name, ev.at("isError").as_bool() is .Some(true), ev.at("result").value()))
+            // Emit native ACP `plan` update whenever the `todo` tool finishes
+            if name == "todo" {
+                let entries = todos.with { mut list =>
+                    let arr: Vec<typo.json.Value> = []
+                    for item in list.items {
+                        let status = match item.status {
+                            .Pending => "pending"
+                            .InProgress => "in_progress"
+                            .Done => "completed"
+                            .Blocked => "pending"
+                        }
+                        let entry = typo.json.object()
+                        entry.put("content", item.title.clone())
+                        entry.put("priority", "medium")
+                        entry.put("status", status)
+                        arr.push(entry)
+                    }
+                    typo.json.array(move arr)
+                }
+                let update = typo.json.object()
+                update.put("sessionUpdate", "plan")
+                update.put("entries", move entries)
+                emit_session_update(out, session_id, move update)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A `session/update` that adds text to the conversation.
+priv fn chunk(kind: str, text: str) -> typo.json.Value {
+    let content = typo.json.object()
+    content.put("type", "text")
+    content.put("text", text.clone())
+    let update = typo.json.object()
+    update.put("sessionUpdate", kind.clone())
+    update.put("content", content)
+    update
+}
+
+/// The `session/update`s that show the whole conversation, tool calls included.
+priv fn history_updates(agent: typo.agent.Agent) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let updates: Vec<typo.json.Value> = []
+    let .Some(session) = agent.session else { return updates }
+    let branch = session.branch_entries()
+    for back in 0..branch.len() {
+        let entry = branch[branch.len() - 1 - back]
+        if !entry.at("type").is("message") { continue }
+        let msg = entry.at("message").value()
+        match msg.at("role").as_str() ?? "" {
+            "user" => {
+                let text = typo.session_message.user_text(msg)
+                if !text.is_empty() {
+                    updates.push(chunk("user_message_chunk", text))
+                }
+                for b in msg.at("content").members() {
+                    if !b.at("type").is("image") { continue }
+                    let content = typo.json.object()
+                    content.put("type", "image")
+                    content.put("data", b.at("data").value())
+                    content.put("mimeType", b.at("mimeType").value())
+                    let update = typo.json.object()
+                    update.put("sessionUpdate", "user_message_chunk")
+                    update.put("content", content)
+                    updates.push(update)
+                }
+            }
+            "assistant" => {
+                for block in msg.at("content").members() {
+                    match block.at("type").as_str() ?? "" {
+                        "text" => {
+                            let t = block.at("text").as_str() ?? ""
+                            if !t.is_empty() { updates.push(chunk("agent_message_chunk", t)) }
+                        }
+                        "thinking" => {
+                            let t = block.at("thinking").as_str() ?? ""
+                            if !t.is_empty() { updates.push(chunk("agent_thought_chunk", t)) }
+                        }
+                        "toolCall" => {
+                            let name = block.at("name").as_str() ?? "tool"
+                            updates.push(tool_call_update(block.at("id").as_str() ?? "", name, block.at("arguments").value()))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "toolResult" => {
+                let result = typo.json.object()
+                result.put("content", msg.at("content").value())
+                result.put("details", msg.at("details").value())
+                updates.push(tool_end_update(
+                    msg.at("toolCallId").as_str() ?? "",
+                    msg.at("toolName").as_str() ?? "tool",
+                    msg.at("isError").as_bool() is .Some(true),
+                    result,
+                ))
+            }
+            _ => {}
+        }
+    }
+    updates
+}
+
+priv fn tool_call_update(call_id: str, name: str, args: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let update = typo.json.object()
+    update.put("sessionUpdate", "tool_call")
+    update.put("toolCallId", call_id.clone())
+    update.put("title", typo.permissions.describe_tool_call(name, args))
+    update.put("name", name.clone())
+    update.put("kind", acp_tool_kind(name))
+    update.put("status", "in_progress")
+    update.put("rawInput", args.clone())
+    update
+}
+
+priv fn tool_end_update(call_id: str, name: str, is_err: bool, result: typo.json.Value) -> typo.json.Value {
+    let text = tool_result_text(result)
+    let update = typo.json.object()
+    update.put("sessionUpdate", "tool_call_update")
+    update.put("toolCallId", call_id.clone())
+    update.put("title", name.clone())
+    update.put("status", if is_err { "failed" } else { "completed" })
+    update.put("content", text_content(text))
+    update.put("rawOutput", result.clone())
+    update
+}
+
+/// The `content` of a tool update: empty, or one text block.
+priv fn text_content(text: str) -> typo.json.Value {
+    if text.is_empty() { return typo.json.Value.Array([]) }
+    let inner = typo.json.object()
+    inner.put("type", "text")
+    inner.put("text", text.clone())
+    let item = typo.json.object()
+    item.put("type", "content")
+    item.put("content", inner)
+    typo.json.Value.Array([item])
+}
+
+priv fn session_config_options(agent: typo.agent.Agent) -> typo.json.Value needs { typo.Sys } {
+    let current_thinking = if agent.connection is .Some(c) { c.thinking.clone() } else { "off" }
+    let current_model = current_model_id(agent)
+    let model_opts: Vec<typo.json.Value> = []
+    for (full_id, name) in available_models_of(agent) {
+        model_opts.push(named_value(full_id, name))
+    }
+    let mode_entry = select_entry("mode", "Permission Mode", "mode", agent.permissions.mode.as_str(), typo.json.Value.Array([
+        named_value("unrestricted", typo.permissions.PermissionMode.Unrestricted.name()),
+        named_value("ask", typo.permissions.PermissionMode.Ask.name()),
+        named_value("auto", typo.permissions.PermissionMode.Auto.name()),
+        named_value("read-only", typo.permissions.PermissionMode.ReadOnly.name()),
+    ]))
+    let thinking_entry = select_entry("thinking", "Reasoning Level", "thought_level", current_thinking, typo.json.Value.Array([
+        named_value("off", "Off"),
+        named_value("minimal", "Minimal"),
+        named_value("low", "Low"),
+        named_value("medium", "Medium"),
+        named_value("high", "High"),
+        named_value("xhigh", "Extra High"),
+        named_value("max", "Max"),
+    ]))
+    let model_entry = select_entry("model", "Model", "model", current_model, typo.json.array(move model_opts))
+    typo.json.Value.Array([mode_entry, thinking_entry, model_entry])
+}
+
+priv fn select_entry(id: str, name: str, category: str, current: str, move options: typo.json.Value) -> typo.json.Value {
+    let entry = typo.json.object()
+    entry.put("id", id.clone())
+    entry.put("name", name.clone())
+    entry.put("category", category.clone())
+    entry.put("type", "select")
+    entry.put("currentValue", current.clone())
+    entry.put("options", move options)
+    entry
+}
+
+priv fn named_value(value: str, name: str) -> typo.json.Value {
+    let option = typo.json.object()
+    option.put("value", value.clone())
+    option.put("name", name.clone())
+    option
+}
+
+priv fn current_model_id(agent: typo.agent.Agent) -> str {
+    if agent.connection is .Some(c) { "${c.provider}/${c.model}" } else { "" }
+}
+
+/// Each available model as (`provider/id`, its name).
+priv fn available_models_of(agent: typo.agent.Agent) -> Vec<(str, str)> needs { typo.Sys } {
+    let out: Vec<(str, str)> = []
+    if (try typo.catalog.available(agent.prompt_resources.providers)) is .Ok(models) {
+        for m in models {
+            if m.at("provider").as_str() is .Some(prov) && m.at("id").as_str() is .Some(id) {
+                let name = m.at("name").as_str() ?? id.clone()
+                out.push(("$prov/$id", name.clone()))
+            }
+        }
+    }
+    out
+}
+
+priv fn mode_entry_of(move mode: typo.permissions.PermissionMode, id: str, description: str) -> typo.json.Value {
+    let entry = typo.json.object()
+    entry.put("id", id.clone())
+    entry.put("name", mode.name())
+    entry.put("description", description.clone())
+    entry
+}
+
+priv fn session_metadata_payload(session_id: str, agent: typo.agent.Agent) -> typo.json.Value needs { typo.Sys } {
+    let current_model = current_model_id(agent)
+    let available_models: Vec<typo.json.Value> = []
+    for (full_id, name) in available_models_of(agent) {
+        let model = typo.json.object()
+        model.put("modelId", full_id.clone())
+        model.put("name", name.clone())
+        available_models.push(model)
+    }
+    let available_modes = typo.json.Value.Array([
+        mode_entry_of(.Unrestricted, "unrestricted", "Allow all tools except explicit deny rules"),
+        mode_entry_of(.Ask, "ask", "Allow read-only tools; request permission for writes and shell"),
+        mode_entry_of(.Auto, "auto", "Deterministic rules + System-1 classifier auto-approve (fail-closed)"),
+        mode_entry_of(.ReadOnly, "read-only", "Block all mutating and shell tools"),
+    ])
+    let models = typo.json.object()
+    models.put("currentModelId", move current_model)
+    models.put("availableModels", typo.json.array(move available_models))
+    let modes = typo.json.object()
+    modes.put("currentModeId", agent.permissions.mode.as_str())
+    modes.put("availableModes", move available_modes)
+    let payload = typo.json.object()
+    payload.put("sessionId", session_id.clone())
+    payload.put("models", models)
+    payload.put("modes", modes)
+    payload.put("configOptions", session_config_options(agent))
+    payload
+}
+
+priv fn list_sessions(
+    base_args: typo.Args,
+    live: Map<str, AcpSession>,
+    turns: typo.world.CellMapStrTypoProviderCancellation,
+    params: typo.json.Value,
+) -> typo.json.Value needs { typo.Sys } {
+    let filter_cwd = typo.text.trim(params.at("cwd").as_str() ?? "")
+    let seen: Set<str> = Set.new()
+    let sessions: Vec<typo.json.Value> = []
+    for (sid, sess) in live.entries() {
+        if !filter_cwd.is_empty() && sess.cwd != filter_cwd {
+            continue
+        }
+        let _ = seen.insert(sid.clone())
+        let title: Option<str> = Option.None
+        if is_busy(turns, sid) {
+            let (_, before) = sess.before_turn
+            title = before.clone()
+        } else {
+            title = sess.agent.with { mut agent => session_title(agent) }
+        }
+        let item = typo.json.object()
+        item.put("sessionId", sid.clone())
+        item.put("cwd", sess.cwd.clone())
+        item.put("title", move title)
+        sessions.push(item)
+    }
+    if (try typo.session_list.scan(base_args, filter_cwd.is_empty())) is .Ok(saved) {
+        for found in saved {
+            if !filter_cwd.is_empty() && found.cwd != filter_cwd {
+                continue
+            }
+            if seen.insert(found.id.clone()) {
+                let title = if !found.name.is_empty() { found.name.clone() } else { found.first.clone() }
+                let item = typo.json.object()
+                item.put("sessionId", found.id.clone())
+                item.put("cwd", found.cwd.clone())
+                item.put("title", move title)
+                sessions.push(item)
+            }
+        }
+    }
+    let result = typo.json.object()
+    result.put("sessions", typo.json.array(move sessions))
+    result
+}
+
+priv fn apply_config_option(mut agent: typo.agent.Agent, config_id: str, val: str) needs { typo.Sys } fails { typo.Error } {
+    match config_id {
+        "model" => switch_session_model(mut agent, val, "acp")?
+        "mode" => {
+            let .Some(mode) = typo.permissions.PermissionMode.parse(val) else { fail typo.Error.new("Invalid permission mode `$val`") }
+            agent.permissions.mode = mode
+        }
+        "thinking" => { let _ = agent.set_thinking(val)? }
+        _ => { fail typo.Error.new("Unsupported configId `$config_id`") }
+    }
+}
+
+pub fn switch_session_model(mut agent: typo.agent.Agent, model_id: str, origin: str) needs { typo.Sys } fails { typo.Error } {
+    if model_id.is_empty() {
+        fail typo.Error.new("modelId cannot be empty")
+    }
+    let available = typo.catalog.available(agent.prompt_resources.providers)?
+    let split = typo.text.split_once(model_id, "/")
+    let found: Option<typo.json.Value> = Option.None
+    for m in available {
+        let matches = if split is .Some((prov, id)) {
+            m.at("provider").is(prov) && m.at("id").is(id)
+        } else {
+            m.at("id").is(model_id)
+        }
+        if matches {
+            found = .Some(m.clone())
+            break
+        }
+    }
+    let .Some(model) = found else { fail typo.Error.new("Model `$model_id` not found in available catalog") }
+    let _ = agent.switch_model(model, Option.None, origin)?
+}
+
+pub fn extract_prompt_blocks(prompt: typo.json.Value) -> (str, Vec<typo.json.Value>) needs { typo.Sys } {
+    if prompt.as_str() is .Some(s) {
+        return (s.clone(), [])
+    }
+    let parts: Vec<str> = []
+    let images: Vec<typo.json.Value> = []
+    for block in prompt.members() {
+        match block.at("type").as_str() ?? "" {
+            "text" => {
+                let t = block.at("text").as_str() ?? ""
+                if !t.is_empty() {
+                    parts.push(t.clone())
+                }
+            }
+            "image" => {
+                let data = block.at("data").as_str() ?? ""
+                let mime = block.at("mimeType").as_str() ?? ""
+                if !data.is_empty() && !mime.is_empty() {
+                    images.push(prompt_image(mime, data))
+                }
+            }
+            "resource" => {
+                let res = block.at("resource").value()
+                let uri = res.at("uri").as_str() ?? ""
+                if res.at("blob").as_str() is .Some(blob) {
+                    let mime = res.at("mimeType").as_str() ?? "application/octet-stream"
+                    if mime.starts_with("image/") {
+                        images.push(prompt_image(mime, blob))
+                    } else {
+                        // The model cannot read the bytes, but it can open the file.
+                        parts.push("<resource uri=\"$uri\" mimeType=\"$mime\" />")
+                    }
+                } else if res.at("text").as_str() is .Some(text) {
+                    if uri.is_empty() {
+                        parts.push(text.clone())
+                    } else {
+                        parts.push("<resource uri=\"$uri\">\n$text\n</resource>")
+                    }
+                }
+            }
+            "resource_link" => {
+                let uri = typo.text.trim(block.at("uri").as_str() ?? "")
+                let name = typo.text.trim(block.at("name").as_str() ?? "")
+                let desc = typo.text.trim(block.at("description").as_str() ?? "")
+                if !uri.is_empty() {
+                    let line = "<resource_link uri=\"$uri\""
+                    if !name.is_empty() {
+                        line.push(" name=\"$name\"")
+                    }
+                    if !desc.is_empty() {
+                        line.push(" description=\"$desc\"")
+                    }
+                    line.push(" />")
+                    parts.push(move line)
+                }
+            }
+            _ => {}
+        }
+    }
+    (std.text.join(parts, "\n"), move images)
+}
+
+pub fn acp_tool_kind(tool_name: str) -> str needs { typo.Sys } {
+    match tool_name {
+        "read" => "read"
+        "write" | "edit" => "edit"
+        "grep" | "find" | "ls" | "tool_search" | "list_peers" | "list_subagents" => "search"
+        "bash" | "powershell" => "execute"
+        "todo" | "classify" => "think"
+        _ => "other"
+    }
+}
+
+/// The shape the agent takes images in (see `input::prompt_parts`).
+priv fn prompt_image(mime: str, data: str) -> typo.json.Value {
+    let url = typo.json.object()
+    url.put("url", "data:$mime;base64,$data")
+    let image = typo.json.object()
+    image.put("type", "image_url")
+    image.put("image_url", url)
+    image
+}
+
+priv fn tool_result_text(result: typo.json.Value) -> str {
+    let chunks: Vec<str> = []
+    for item in result.at("content").members() {
+        if item.at("type").is("text") && item.at("text").as_str() is .Some(t) {
+            chunks.push(t.clone())
+        }
+    }
+    std.text.join(chunks, "\n")
+}
+
+priv fn emit_session_update(out: typo.world.CellAcpServerClientOutput, session_id: str, move update: typo.json.Value) needs { typo.Sys } {
+    let params = typo.json.object()
+    params.put("sessionId", session_id.clone())
+    params.put("update", move update)
+    let note = typo.json.object()
+    note.put("jsonrpc", "2.0")
+    note.put("method", "session/update")
+    note.put("params", params)
+    let _ = try write_frame(out, note)
+}
+
+/// What an editor's pickers need after a setting changed, sent after the response.
+priv fn emit_settings_updates(
+    out: typo.world.CellAcpServerClientOutput,
+    session_id: str,
+    move new_mode: Option<typo.permissions.PermissionMode>,
+    move options: typo.json.Value,
+) needs { typo.Sys } {
+    if new_mode is .Some(mode) {
+        let update = typo.json.object()
+        update.put("sessionUpdate", "current_mode_update")
+        update.put("currentModeId", mode.as_str())
+        emit_session_update(out, session_id, move update)
+    }
+    let update = typo.json.object()
+    update.put("sessionUpdate", "config_option_update")
+    update.put("configOptions", move options)
+    emit_session_update(out, session_id, move update)
+}
 
 /// A protocol server's stdout, calling the second field once the client has closed it.
 pub struct ClientOutput {
     v0: typo.rt.Writer
-    v1: typo.rt.Callback
+    /// The server's request queue: the end of the input is sent to it.
+    v1: typo.world.ChanOptionResultStrTypoError
 }
 
-pub const WRITING_SINCE: typo.world.CellOptionTypoRtInstant = typo.world.CellOptionTypoRtInstant { id: 0 }
+pub const WRITING_SINCE: typo.world.CellOptionTypoRtInstant = typo.world.ACP_SERVER_WRITING_SINCE
 
 /// A signalled server may be stuck writing to a client that stopped reading, and then
 /// never reaches its end. A shutdown that is making progress is left alone.
-pub fn exit_if_client_stalls(signal: i32) needs { typo.Sys } { typo.todo() }
+pub fn exit_if_client_stalls(signal: i32) needs { typo.Sys } {
+    let _ = typo.rt.spawn(typo.jobs.Job.AcpServer(Job.Stall(signal, typo.rt.Instant.now())))
+}
 
-pub fn ClientOutput.write(mut this: typo.acp_server.ClientOutput, data: Vec<u8>) -> u64 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn ClientOutput.write(mut this: typo.acp_server.ClientOutput, data: Vec<u8>) -> u64 needs { typo.Sys } fails { typo.Error } {
+    // In pieces, so that a slow reader of a long frame counts as progress.
+    let n = std.num.min<u64>(data.len(), 4096)
+    begin_write()
+    let result = try {
+        this.v0.write_bytes(data.view_of()[0..n].to_vec())?
+        this.v0.flush()?
+    }
+    end_write(mut this, result)?
+    n
+}
 
-pub fn ClientOutput.flush(mut this: typo.acp_server.ClientOutput) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn ClientOutput.flush(mut this: typo.acp_server.ClientOutput) needs { typo.Sys } fails { typo.Error } {
+    begin_write()
+    let result = try this.v0.flush()
+    end_write(mut this, result)?
+}
 
+priv fn watch_writes(signal: i32, signalled: typo.rt.Instant) needs { typo.Sys } {
+    loop {
+        if WRITING_SINCE.get() is .Some(since) {
+            let from = if since.ns > signalled.ns { since } else { signalled }
+            if from.elapsed().ns >= typo.CLIENT_STALL.ns { break }
+        }
+        typo.rt.sleep(typo.rt.millis(100))
+        continue()
+    }
+    typo.proc.kill_running()
+    typo.background_shells.manager().stop_all_reporting()
+    std.sys.Process.exit((128 + signal).to_u8())
+}
+
+priv fn begin_write() needs { typo.Sys } {
+    WRITING_SINCE.set(.Some(typo.rt.Instant.now()))
+}
+
+/// Clears the mark of the write, and says so when the client has closed its end.
+priv fn end_write(mut this: ClientOutput, move result: Result<(), typo.Error>) needs { typo.Sys } fails { typo.Error } {
+    WRITING_SINCE.set(Option.None)
+    if result is .Err(error) {
+        if error.kind == "BrokenPipe" {
+            let _ = this.v1.send(Option.None)
+        }
+        fail error.clone()
+    }
+}
+
+priv fn write_frame(out: typo.world.CellAcpServerClientOutput, frame: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let bytes = std.bytes.of_str("${frame.dump()}\n")
+    let written = out.with { mut client => try write_all(mut client, bytes) }
+    if written is .Err(error) {
+        fail error.clone()
+    }
+}
+
+priv fn write_all(mut client: ClientOutput, bytes: [u8]) needs { typo.Sys } fails { typo.Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += client.write(bytes[at..].to_vec())?
+    }
+    client.flush()?
+}
+
+priv fn jsonrpc_result(move id: typo.json.Value, move result: typo.json.Value) -> typo.json.Value {
+    let frame = typo.json.object()
+    frame.put("jsonrpc", "2.0")
+    frame.put("id", move id)
+    frame.put("result", move result)
+    frame
+}
+
+priv fn jsonrpc_error(move id: typo.json.Value, code: i32, message: str) -> typo.json.Value {
+    let error = typo.json.object()
+    error.put("code", code)
+    error.put("message", message.clone())
+    let frame = typo.json.object()
+    frame.put("jsonrpc", "2.0")
+    frame.put("id", move id)
+    frame.put("error", error)
+    frame
+}
+
+priv fn id_key(id: typo.json.Value) -> str { id.dump() }
