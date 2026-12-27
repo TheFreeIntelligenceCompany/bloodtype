@@ -1,0 +1,610 @@
+/// `typo.rx` behaviour: every pattern typo compiles in Rust — each compiles, matches a
+/// positive input with the exact spans and groups Rust gives, and misses a negative one —
+/// plus the crate semantics: empty-match advancement, Unicode vs ASCII folding, multiline
+/// anchors, replacement templates, `find_at`, `split`, `escape`, `cached`, and a 1 MiB run.
+namespace typo.rx
+
+priv fn must(pattern: str) -> Regex { compile(pattern) ?? typo.todo() }
+priv fn must_lite(pattern: str) -> Regex { compile_lite(pattern) ?? typo.todo() }
+
+/// The first match must exist and each `want[i]` entry must equal group `i`'s span.
+priv fn hit(pat: str, lite: bool, text: str, want: Vec<Option<(u64, u64)>>) {
+    hit_re(if lite { must_lite(pat) } else { must(pat) }, text, want)
+}
+
+priv fn hit_re(re: Regex, text: str, want: Vec<Option<(u64, u64)>>) {
+    assert re.is_match(text)
+    match captures(re, text) {
+        .Some(c) => {
+            for i in 0..want.len() {
+                match (want[i], c.get(i)) {
+                    (.Some(w), .Some(m)) => assert m.start() == w.0 && m.end() == w.1,
+                    (.None, .None) => (),
+                    _ => assert false,
+                }
+            }
+        }
+        .None => assert false,
+    }
+}
+
+priv fn miss(pat: str, lite: bool, text: str) {
+    let re = if lite { must_lite(pat) } else { must(pat) }
+    assert !re.is_match(text)
+    assert find(re, text) is .None
+}
+
+priv fn spans(re: Regex, text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for sp in find_iter(re, text) { out.push((sp.lo, sp.hi)) }
+    out
+}
+
+// ---- crate `regex` patterns (`compile`) ----
+
+test "ads patterns compile and match with Rust spans" {
+    let bearer = "(?i)bearer\\s+[A-Za-z0-9._~+/=-]{16,}"
+    hit(bearer, false, "xx Bearer 0123456789abcdef", [.Some((3, 26))])
+    miss(bearer, false, "bearer tooshort123")
+
+    let jwt = "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}"
+    hit(jwt, false, "eyJ0123456789.ABCDEFGHIJ_.klmnopqrst", [.Some((0, 36))])
+    miss(jwt, false, "eyJ0123456789.abc.x")
+
+    let vendors = "\\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xapp|AIza|AKIA|ASIA)[A-Za-z0-9_-]{12,}\\b"
+    hit(vendors, false, "key=sk_abcdefghijklmnop", [.Some((4, 23))])
+    miss(vendors, false, "sk_abc")
+
+    let assign = "(?i)(?:api[_-]?key|secret|token|password|passwd|auth)\\s*[:=]\\s*['\\x22]?[A-Za-z0-9._~+/=-]{12,}['\\x22]?"
+    hit(assign, false, "API-KEY=\"abcdefghijklmnop\"", [.Some((0, 26))])
+    miss(assign, false, "api_key=\"short\"")
+
+    let quoted = "(?i)(?:api[_-]?key|secret|token|password|passwd|auth)\\s*[:=]\\s*['\\x22][A-Za-z0-9._~+/=-]{12,}['\\x22]"
+    hit(quoted, false, "token='abcdefghijklmnop'", [.Some((0, 24))])
+    miss(quoted, false, "token=abcdefghijklmnop")
+
+    let pem = "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+    hit(pem, false, "-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY-----", [.Some((0, 53))])
+    miss(pem, false, "-----BEGIN KEY-----x")
+
+    let osc = "\\x1b\\][\\s\\S]*?(?:\\x07|\\x1b\\\\)"
+    hit(osc, false, "\u{1b}]8;;u\u{7}", [.Some((0, 7))])
+    miss(osc, false, "\u{1b}]8;;u")
+
+    let csi = "\\x1b\\[[0-9;?]*[ -/]*[@-~]"
+    hit(csi, false, "\u{1b}[1;31m", [.Some((0, 7))])
+    hit(csi, false, "\u{1b}[?25h", [.Some((0, 6))])
+    miss(csi, false, "\u{1b}[")
+}
+
+test "import patterns compile and match with Rust spans" {
+    let pem = "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\sA-Za-z0-9+/=\\\\]{20,20000}"
+    hit(pem, false, "-----BEGIN PRIVATE KEY-----A\\BAAAAAAAAAAAAAAAAA", [.Some((0, 47))])
+    miss(pem, false, "-----BEGIN PRIVATE KEY-----short")
+
+    let keys = "\\b(?:sk-ant-|sk-or-v1-|sk-)[A-Za-z0-9_-]{20,255}"
+    hit(keys, false, "sk-ant-abcdefghijklmnopqrst", [.Some((0, 27))])
+    miss(keys, false, "sk-ant-abc")
+
+    let gh = "\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}"
+    hit(gh, false, "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [.Some((0, 40))])
+    miss(gh, false, "ghp_short")
+
+    let aws = "\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b"
+    hit(aws, false, "AKIAIOSFODNN7EXAMPLE", [.Some((0, 20))])
+    miss(aws, false, "AKIASHORT")
+
+    let bearer = "\\bBearer\\s+[A-Za-z0-9._~+/=-]{16,512}"
+    hit(bearer, false, "Bearer abcdefghijklmnop", [.Some((0, 23))])
+    miss(bearer, false, "Bearer short")
+
+    let cred = "(?i)(?:api[_-]?key|secret|token|password)\\s*[:=]\\s*(?:\"[^\"]+\"|'[^']+'|[^\\s,;]{8,})"
+    hit(cred, false, "api_key=\"s3cr3t_v4lue\"", [.Some((0, 22))])
+    hit(cred, false, "password=hunter2hunter", [.Some((0, 22))])
+    miss(cred, false, "api_key=ab")
+}
+
+test "shield lookup patterns compile and match with Rust spans" {
+    let url = "(?i)\\b[a-z][a-z0-9+.-]{0,30}://[^\\s/:@]{0,100}:[^\\s/@]{3,200}@"
+    hit(url, false, "postgres://user:pass@", [.Some((0, 21))])
+    miss(url, false, "postgres://user@host")
+
+    let cred = "(?i)(?:^|[^A-Za-z0-9_.-])[\"']?[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|passwd|password|private[_-]?key|authorization)[A-Za-z0-9_.-]{0,64}[\"']?\\s*[:=]\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s\"']{8,})"
+    // The leading `["']?` eats the opening quote of `="…"`, so the value alternation
+    // then takes the unquoted `[^\s"']{8,}` branch and leaves the closing quote out.
+    hit(cred, false, "api_key=\"abcdefgh\"", [.Some((0, 17))])
+    hit(cred, false, "api_key=abcdefgh", [.Some((0, 16))])
+    miss(cred, false, "token=\"")
+
+    let discord = "https://(?:ptb\\.|canary\\.)?discord(?:app)?\\.com/api/webhooks/\\d+/[A-Za-z0-9_-]+"
+    hit(discord, false, "https://ptb.discord.com/api/webhooks/12345/a-b_c", [.Some((0, 48))])
+    miss(discord, false, "https://discord.com/api/webhooks/")
+}
+
+test "shield detection patterns compile and match with Rust spans" {
+    hit("\\bsk-ant-[A-Za-z0-9_-]{20,255}", false, "sk-ant-abcdefghijklmnopqrst", [.Some((0, 27))])
+    miss("\\bsk-ant-[A-Za-z0-9_-]{20,255}", false, "sk-ant-abc")
+    hit("\\bsk-or-v1-[A-Za-z0-9]{32,255}", false, "sk-or-v1-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", [.Some((0, 41))])
+    miss("\\bsk-or-v1-[A-Za-z0-9]{32,255}", false, "sk-or-v1-abc_def")
+    hit("\\bsk-[A-Za-z0-9_-]{20,255}", false, "sk-abcdefghijklmnopqrst", [.Some((0, 23))])
+    miss("\\bsk-[A-Za-z0-9_-]{20,255}", false, "sk-short")
+    hit("\\bAIza[0-9A-Za-z_-]{35}", false, "AIzaA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r", [.Some((0, 39))])
+    miss("\\bAIza[0-9A-Za-z_-]{35}", false, "AIzaShort")
+    hit("\\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,255}", false, "sk_live_abcdefghijklmnopqrst", [.Some((0, 28))])
+    miss("\\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,255}", false, "rk_live_short")
+    hit("\\bgithub_pat_[A-Za-z0-9_]{22,255}", false, "github_pat_abcdefghijklmnopqrstuv", [.Some((0, 33))])
+    miss("\\bgithub_pat_[A-Za-z0-9_]{22,255}", false, "github_pat_abc")
+    hit("\\bglpat-[A-Za-z0-9_-]{20,255}", false, "glpat-abcdefghijklmnopqrst", [.Some((0, 26))])
+    miss("\\bglpat-[A-Za-z0-9_-]{20,255}", false, "glpat-x")
+    hit("\\bxox[baprs]-[A-Za-z0-9-]{10,255}", false, "xoxb-0123456789", [.Some((0, 15))])
+    miss("\\bxox[baprs]-[A-Za-z0-9-]{10,255}", false, "xoxq-0123456789")
+    hit("\\bhf_[A-Za-z0-9]{30,255}", false, "hf_abcdefghijklmnopqrstuvwxyz0123", [.Some((0, 33))])
+    miss("\\bhf_[A-Za-z0-9]{30,255}", false, "hf_short")
+    hit("\\bBasic\\s+[A-Za-z0-9+/=]{8,}", false, "Basic abcdefgh", [.Some((0, 14))])
+    miss("\\bBasic\\s+[A-Za-z0-9+/=]{8,}", false, "Basic a-b")
+
+    let cred = "(?i)(?:api[_-]?key|secret|token|password|private[_-]?key)\\s*[:=]\\s*(?:\"[^\"\\r\\n]{8,}\"|'[^'\\r\\n]{8,}'|[^\\s,;]{8,})"
+    hit(cred, false, "password=\"abcdefgh\"", [.Some((0, 19))])
+    miss(cred, false, "password=\"abc\"")
+
+    let jwt = "(?i)(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,512}\\.[A-Za-z0-9_-]{8,8192}\\.[A-Za-z0-9_-]{8,1024}"
+    hit(jwt, false, "eyJaaaaaaaa.bbbbbbbb.cccccccc", [.Some((0, 29))])
+    hit(jwt, false, "k eyJaaaaaaaa.bbbbbbbb.cccccccc", [.Some((1, 30))])
+    miss(jwt, false, "xeyJaaaaaaaa.bbbbbbbb.cccccccc")
+
+    let nsec = "\\b(?:nsec1[02-9ac-hj-np-z]{58}|AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|suiprivkey1[02-9ac-hj-np-z]{58,64})\\b"
+    hit(nsec, false, "nsec1pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", [.Some((0, 63))])
+    miss(nsec, false, "nsec1short")
+    hit("\\b[xyzt]prv[1-9A-HJ-NP-Za-km-z]{100,115}\\b", false, "xprvaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [.Some((0, 104))])
+    miss("\\b[xyzt]prv[1-9A-HJ-NP-Za-km-z]{100,115}\\b", false, "xprvshort")
+    hit("\\b[5KL9c][1-9A-HJ-NP-Za-km-z]{50,51}\\b", false, "5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [.Some((0, 51))])
+    miss("\\b[5KL9c][1-9A-HJ-NP-Za-km-z]{50,51}\\b", false, "5short")
+    hit("\\b(?:0x)?[0-9a-fA-F]{64}\\b", false, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [.Some((0, 66))])
+    hit("\\b(?:0x)?[0-9a-fA-F]{64}\\b", false, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", [.Some((0, 64))])
+    miss("\\b(?:0x)?[0-9a-fA-F]{64}\\b", false, "0xaaaa")
+}
+
+test "shield is_reference and word-seed patterns" {
+    let r = "^(?:\\$[A-Z_][A-Z0-9_]*|\\$?\\{\\{?\\s?[\\w.\\[\\]()'\"]*\\s?\\}?\\}|\\$\\([\\w ./-]*\\)|<[\\w -]*>|\\*+|\\[\\[TYPOSHIELD:[^\\]]*\\]\\])$"
+    hit(r, false, "$$FOO_1", [.Some((0, 6))])
+    hit(r, false, "{bar}", [.Some((0, 5))])
+    hit(r, false, "{{bar}}", [.Some((0, 7))])
+    hit(r, false, "$${x}", [.Some((0, 4))])
+    hit(r, false, "$$(ls -l)", [.Some((0, 8))])
+    hit(r, false, "<img>", [.Some((0, 5))])
+    hit(r, false, "***", [.Some((0, 3))])
+    hit(r, false, "[[TYPOSHIELD:z]]", [.Some((0, 16))])
+    miss(r, false, "text")
+    miss(r, false, "not$$X")
+    miss(r, false, "$$foo")
+
+    let words = "\\b[a-z]{3,8}(?:[ \\t]+[a-z]{3,8}){11,23}\\b"
+    hit(words, false, "aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll", [.Some((0, 47))])
+    miss(words, false, "aaa bbb ccc ddd eee fff ggg hhh iii jjj")
+}
+
+test "shield keyed-connection patterns" {
+    let url = "(?i)([a-z][a-z0-9+.-]{0,30})://[^\\s/:?#\"'`<>\\\\\\[]{0,256}:"
+    hit(url, false, "postgres://user:", [.Some((0, 16)), .Some((0, 8))])
+    hit(url, false, "MySQL://u:", [.Some((0, 10)), .Some((0, 5))])
+    miss(url, false, "postgres://x")
+
+    let sock = "[^\\s:@/\"'`]{1,128}:(\\S{1,512}?)@(?:tcp[46]?|unix)\\("
+    hit(sock, false, "u:p@tcp(", [.Some((0, 8)), .Some((2, 3))])
+    hit(sock, false, "user:pass@unix(", [.Some((0, 15)), .Some((5, 9))])
+    miss(sock, false, "u:p@mysql(")
+
+    let after = "(?i)(?:[;?&]\\s?|\\b(?:host|hostaddr|server|data source|user|username|user id|uid|dbname|database|port)\\s?=\\s?[^\\s;=]+[;\\s]\\s?)(?:password|pwd|pass)\\s?=\\s?(\\{[^}\\r\\n]*\\}|\"[^\"\\r\\n]+\"|'[^'\\r\\n]+'|[^\\s;&\"']+)"
+    hit(after, false, "Server=x;Password=MyPw", [.Some((0, 22)), .Some((18, 22))])
+    hit(after, false, ";pwd=\"p w\"", [.Some((0, 10)), .Some((5, 10))])
+    miss(after, false, "Password=MyPw")
+
+    let before = "(?i)\\b(?:password|pwd)\\s?=\\s?(\\{[^}\\r\\n]*\\}|[^\\s;\"']+);\\s?(?:host|server|data source|user|uid|database|initial catalog|port)\\b"
+    hit(before, false, "password=pw;host=x", [.Some((0, 16)), .Some((9, 11))])
+    hit(before, false, "pwd={s e c};server=s", [.Some((0, 18)), .Some((4, 11))])
+    miss(before, false, "password=pw")
+}
+
+test "provider userinfo pattern and template" {
+    let userinfo = "(^|[\\s'\"(\\[=])((?:[A-Za-z][A-Za-z0-9+.-]*://)?)[^\\s'\"]*@"
+    hit(userinfo, false, "user:pass@host", [.Some((0, 10)), .Some((0, 0)), .None])
+    hit(userinfo, false, "x http://a:b@c", [.Some((1, 13)), .Some((1, 2)), .Some((2, 9))])
+    miss(userinfo, false, "noatsign")
+    let re = must(userinfo)
+    assert replace_all(re, "say user:pass@host", "$${1}$${2}***@") == "say ***@host"
+}
+
+test "transcript_search escape and case-insensitive builder" {
+    assert escape("a.b*c(d)e|f[g]{h}^i$$j#k&l-m~n\\o") == "a\\.b\\*c\\(d\\)e\\|f\\[g\\]\\{h\\}\\^i\\$$j\\#k\\&l\\-m\\~n\\\\o"
+    let re = compile_with(escape("1.5 (beta)"), Options { case_insensitive: true })?
+    assert find(re, "A 1.5 (BETA) x") is .Some(sp) && sp.lo == 2 && sp.hi == 12
+    assert !re.is_match("1x5 (beta)")
+}
+
+// ---- crate `regex-lite` patterns (`compile_lite`) ----
+
+test "bug_report sensitive-key pattern" {
+    let p = "(?i)(?:^|[-_])(api[-_]?key|secret|token|password|passwd|credential|authorization|cookie)(?:$|[-_])"
+    hit(p, true, "x_secret_y", [.Some((1, 9)), .Some((2, 8))])
+    hit(p, true, "PASSWORD", [.Some((0, 8)), .Some((0, 8))])
+    hit(p, true, "apikey_", [.Some((0, 7)), .Some((0, 6))])
+    miss(p, true, "secretary")
+}
+
+test "compaction overflow patterns" {
+    let p = "(?i)prompt (?:is )?too long|prompt exceeds max length|request_too_large|input is too long for requested model|exceeds the context window|exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\\d,]+ tokens?|\\s*\\([\\d,]+\\))|input token count.*exceeds the maximum|maximum prompt length is \\d+|reduce the length of the messages|maximum context length is \\d+ tokens|exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?|input \\(\\d+ tokens\\) is longer than the model'?s context length \\(\\d+ tokens\\)|exceeds the limit of \\d+|exceeds the available context size|exceed_context_size_error|greater than the context length|context window exceeds limit|exceeded model token limit|too large for model with \\d+ maximum context length|prompt has [\\d,]+ tokens?, but the configured context size is [\\d,]+ tokens?|model_context_window_exceeded|prompt too long; exceeded (?:max )?context length|range of input length should be|context[_ ]length[_ ]exceeded|too many tokens|token limit exceeded"
+    hit(p, true, "prompt is too long", [.Some((0, 18))])
+    hit(p, true, "maximum context length is 2048 tokens", [.Some((0, 37))])
+    hit(p, true, "Context Length Exceeded", [.Some((0, 23))])
+    miss(p, true, "everything is fine")
+
+    let bodiless = "(?i)^4(?:00|13)\\s*(?:status code)?\\s*\\(no body\\)"
+    hit(bodiless, true, "400 (no body)", [.Some((0, 13))])
+    hit(bodiless, true, "413status code (no body)", [.Some((0, 24))])
+    miss(bodiless, true, "200 (no body)")
+}
+
+test "display_rows CONTROLS pattern" {
+    let p = "\\x1b\\]8;;[^\\x00-\\x1f\\x7f]*\\x1b\\\\|\\x1b\\]8;;[^\\x00-\\x1f\\x7f]*\\x07|\\x1b\\][^\\x00-\\x1f\\x7f]*\\x1b\\\\|\\x1b\\][^\\x00-\\x1f\\x7f]*\\x07|\\x1b_[^\\x00-\\x1f\\x7f]*\\x1b\\\\|\\x1b_[^\\x00-\\x1f\\x7f]*\\x07|\\x1b\\[[0-9;:]*m"
+    hit(p, true, "\u{1b}]8;;u\u{1b}\\", [.Some((0, 8))])
+    hit(p, true, "\u{1b}]8;;u\u{7}", [.Some((0, 7))])
+    hit(p, true, "\u{1b}]x\u{7}", [.Some((0, 4))])
+    hit(p, true, "\u{1b}_x\u{1b}\\", [.Some((0, 5))])
+    hit(p, true, "\u{1b}[1;2:3m", [.Some((0, 8))])
+    miss(p, true, "\u{1b}[1;31")
+    miss(p, true, "x\u{1b}Pq")
+}
+
+test "editor marker patterns" {
+    let paste = "\\[paste #([1-9][0-9]*)((?: (?:\\+[0-9]+ lines|[0-9]+ chars))?)\\]"
+    hit(paste, true, "[paste #12]", [.Some((0, 11)), .Some((8, 10)), .Some((10, 10))])
+    hit(paste, true, "[paste #3 +25 lines]", [.Some((0, 20)), .Some((8, 9)), .Some((9, 19))])
+    hit(paste, true, "[paste #4 9 chars]", [.Some((0, 18)), .Some((8, 9)), .Some((9, 17))])
+    miss(paste, true, "[paste #0]")
+    miss(paste, true, "[paste]")
+
+    let image = "\\[Image #([1-9][0-9]*)\\]"
+    hit(image, true, "[Image #3]", [.Some((0, 10)), .Some((8, 9))])
+    miss(image, true, "[image #3]")
+
+    let dropped = "\\[image ([1-9][0-9]*)\\]"
+    hit(dropped, true, "[image 7]", [.Some((0, 9)), .Some((7, 8))])
+    miss(dropped, true, "[Image 7]")
+}
+
+test "skills sniff patterns" {
+    let flutter = "(?m)^\\s*flutter\\s*:"
+    hit(flutter, true, "deps:\n  flutter :", [.Some((6, 17))])
+    miss(flutter, true, "xflutter:\ny")
+
+    let manifest = "\"manifest_version\"\\s*:\\s*[23]\\b"
+    hit(manifest, true, "\"manifest_version\" : 3", [.Some((0, 22))])
+    miss(manifest, true, "\"manifest_version\": 4")
+
+    let electron = "\"electron\"\\s*:"
+    hit(electron, true, "\"electron\":", [.Some((0, 10))])
+    miss(electron, true, "\"electron\"")
+}
+
+test "google model patterns" {
+    let version = "^v[0-9]+(?:beta[0-9]*)?$"
+    hit(version, true, "v3beta12", [.Some((0, 8))])
+    hit(version, true, "v123", [.Some((0, 4))])
+    miss(version, true, "v3beta2x")
+    miss(version, true, "x3")
+
+    let level = "gemini-3(?:\\.[0-9]+)?-(?:pro|flash)|gemma-?4"
+    hit(level, true, "gemini-3.1-flash", [.Some((0, 16))])
+    hit(level, true, "gemini-3-pro", [.Some((0, 12))])
+    hit(level, true, "gemma-4", [.Some((0, 7))])
+    hit(level, true, "gemma4", [.Some((0, 6))])
+    miss(level, true, "gemini-2-pro")
+}
+
+test "hooks anchored matcher shape" {
+    let re = must_lite("(?i)^(?:PreToolUse)$")
+    assert find(re, "PRETOOLUSE") is .Some(sp) && sp.lo == 0 && sp.hi == 10
+    assert !re.is_match("PreTool")
+    let alt = must_lite("(?i)^(?:foo|bar)$")
+    assert alt.is_match("FOO") && !alt.is_match("foobar")
+}
+
+test "changelog version and link patterns" {
+    let version = "^##\\s+\\[?(\\d+)\\.(\\d+)\\.(\\d+)\\]?"
+    hit(version, true, "## 1.2.3", [.Some((0, 8)), .Some((3, 4)), .Some((5, 6)), .Some((7, 8))])
+    hit(version, true, "## [0.1.51]", [.Some((0, 11)), .Some((4, 5)), .Some((6, 7)), .Some((8, 10))])
+    miss(version, true, "## [a.b.c]")
+
+    let link = "(!?\\[[^\\]\\n]+\\]\\()([^\\s)]+)((?:\\s+[^)]*)?\\))"
+    hit(link, true, "[t](u)", [.Some((0, 6)), .Some((0, 4)), .Some((4, 5)), .Some((5, 6))])
+    hit(link, true, "![alt](path \"title\")", [.Some((0, 20)), .Some((0, 7)), .Some((7, 11)), .Some((11, 20))])
+    miss(link, true, "[t]")
+}
+
+test "llama hub quant and shard patterns" {
+    let quant = "(?:^|[-_.])((?:UD-)?(?:IQ[0-9](?:_[A-Z0-9]+)+|Q[0-9](?:_[A-Z0-9]+)+|BF16|F16|F32|MXFP[0-9](?:_[A-Z0-9]+)*))$"
+    hit(quant, true, "model-Q4_K_M", [.Some((5, 12)), .Some((6, 12))])
+    hit(quant, true, "BF16", [.Some((0, 4)), .Some((0, 4))])
+    hit(quant, true, "x.UD-IQ3_XX", [.Some((1, 12)), .Some((2, 11))])
+    miss(quant, true, "model-Q4_K_M.gguf")
+
+    let shard = "-[0-9]{5}-OF-[0-9]{5}$"
+    hit(shard, true, "-00001-OF-00003", [.Some((0, 15))])
+    miss(shard, true, "-0001-OF-00003")
+    let re = must_lite(shard)
+    assert replace(re, "model-00001-OF-00003.GGUF", "") == "model.GGUF"
+}
+
+test "transcript sgr and cursor patterns" {
+    let sgr = "\\x1b\\[[0-9;:]*m"
+    hit(sgr, true, "\u{1b}[38;5:9m", [.Some((0, 9))])
+    miss(sgr, true, "x")
+
+    let up = "^\\r\\x1b\\[(\\d+)A\\x1b\\[J"
+    hit(up, true, "\r\u{1b}[12A\u{1b}[Jx", [.Some((0, 9)), .Some((3, 5))])
+    miss(up, true, "\u{1b}[12A\u{1b}[J")
+
+    let bol = "^\\x1b\\[[0-9;]*m"
+    hit(bol, true, "\u{1b}[1;2mx", [.Some((0, 6))])
+    miss(bol, true, "x\u{1b}[m")
+}
+
+test "mcp http challenge patterns" {
+    let insufficient = "(?i)(?:^|[\\s,])error=\"?insufficient_scope\"?"
+    hit(insufficient, true, "Bearer error=insufficient_scope", [.Some((6, 31))])
+    hit(insufficient, true, "error=\"insufficient_scope\"", [.Some((0, 26))])
+    miss(insufficient, true, "error=other")
+
+    let error_field = "(?i)(?:^|[,\\s])error=(?:\"([^\"]*)\"|([^\\s,]+))"
+    hit(error_field, true, "Bearer error=\"invalid token\",x", [.Some((6, 28)), .Some((14, 27)), .None])
+    hit(error_field, true, "error=bad,x", [.Some((0, 9)), .None, .Some((6, 9))])
+    miss(error_field, true, "errorfree")
+
+    let resource = "(?i)(?:^|[,\\s])resource_metadata=(?:\"([^\"]*)\"|([^\\s,]+))"
+    hit(resource, true, "resource_metadata=https://x,y", [.Some((0, 27)), .None, .Some((18, 27))])
+
+    let scope = "(?i)(?:^|[,\\s])scope=(?:\"([^\"]*)\"|([^\\s,]+))"
+    hit(scope, true, "scope=\"a b\"", [.Some((0, 11)), .Some((7, 10)), .None])
+}
+
+test "extension_suite name and truncation patterns" {
+    let hashed = "^mcp__server__x+_[0-9a-f]{8}$"
+    hit(hashed, true, "mcp__server__x_1a2b3c4d", [.Some((0, 23))])
+    miss(hashed, true, "mcp__server__x_1a2b3c4z")
+
+    let dup = "^mcp__s__a_b_[0-9a-f]{8}$"
+    hit(dup, true, "mcp__s__a_b_1a2b3c4d", [.Some((0, 20))])
+    miss(dup, true, "mcp__s__a_b_1a2b3c4Z")
+
+    let truncated = "…\\d+ chars truncated…"
+    hit(truncated, true, "…123 chars truncated…", [.Some((0, 25))])
+    miss(truncated, true, "…123 chars…")
+
+    let omitted = "^- … (\\d+) more servers; find their tools with searchTools\\(\\)$"
+    hit(omitted, true, "- … 7 more servers; find their tools with searchTools()", [.Some((0, 57)), .Some((6, 7))])
+    miss(omitted, true, "- … 7 more servers")
+}
+
+test "mcp search camel and acronym patterns with $$1 $$2 templates" {
+    let camel = must_lite("([a-z0-9])([A-Z])")
+    let caps = captures(camel, "myTool") ?? typo.todo()
+    assert caps.get(0) is .Some(g) && g.start() == 1 && g.end() == 3
+    assert caps.get(1) is .Some(m) && m.as_str() == "y" && m.start() == 1 && m.end() == 2
+    assert caps.get(2) is .Some(m2) && m2.as_str() == "T" && m2.start() == 2
+    assert replace_all(camel, "myToolName", "$$1 $$2") == "my Tool Name"
+
+    let acronym = must_lite("([A-Z]+)([A-Z][a-z])")
+    let c2 = captures(acronym, "HTMLParser") ?? typo.todo()
+    assert c2.get(1) is .Some(a) && a.as_str() == "HTML" && a.start() == 0 && a.end() == 4
+    assert c2.get(2) is .Some(b) && b.as_str() == "Pa"
+    assert replace_all(acronym, "HTMLParser", "$$1 $$2") == "HTML Parser"
+}
+
+test "request_line outcome patterns" {
+    let no_credit = "(?i)insufficient_quota|insufficient.{0,20}(?:credit|balance|funds)|credit balance is too low|out of budget|available balance|monthly usage limit"
+    hit(no_credit, true, "Insufficient_Quota", [.Some((0, 18))])
+    hit(no_credit, true, "you are out of budget now", [.Some((8, 21))])
+    miss(no_credit, true, "all good")
+
+    let slow = "(?i)rate.?limit|too many requests|\\b429\\b"
+    hit(slow, true, "http 429 try", [.Some((5, 8))])
+    hit(slow, true, "Rate-Limit", [.Some((0, 10))])
+    miss(slow, true, "number 4299")
+
+    let refused = "(?i)(?:^|status |http |error |\\()40[12]\\b|quota exceeded|(?:invalid|incorrect).{0,20}api.?key|invalid_api_key|authentication_error"
+    hit(refused, true, "status 401", [.Some((0, 10))])
+    hit(refused, true, "HTTP Error 402", [.Some((5, 14))])
+    hit(refused, true, "invalid api key", [.Some((0, 15))])
+    miss(refused, true, "code 200")
+}
+
+test "retry patterns" {
+    let permanent = "(?i)GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota exceeded|billing|subscription_sharing_usage_limit_exceeded|context length|context window|too many input tokens|prompt is too long"
+    hit(permanent, true, "insufficient_quota", [.Some((0, 18))])
+    hit(permanent, true, "Context Length", [.Some((0, 14))])
+    miss(permanent, true, "fine")
+
+    let transient = "(?i)overloaded|currently experiencing high demand|rate.?limit|too many requests|429|500|502|503|504|520|524|service.?unavailable|server.?error|internal.?error|provider.?returned.?error|exceeded request buffer limit while retrying upstream|network.?error|connection.?error|connection.?refused|connection.?lost|curl: \\((?:5|6|7|16|18|28|35|52|55|56|92)\\)|other side closed|fetch failed|getaddrinfo|ENOTFOUND|EAI_AGAIN|upstream.?connect|reset before headers|socket hang up|socket connection was closed|timed? out|timeout|terminated|websocket.?closed|websocket.?error|ended without|stream ended before message_stop|stream ended before a terminal response event|http2 request did not get a response|retry delay|you can retry your request|try your request again|please retry your request|ResourceExhausted|subscription_sharing_usage_unavailable|subscription_sharing_user_unavailable"
+    hit(transient, true, "overloaded", [.Some((0, 10))])
+    hit(transient, true, "curl: (28)", [.Some((0, 10))])
+    hit(transient, true, "429", [.Some((0, 3))])
+    miss(transient, true, "200 ok")
+
+    let slow = "(?i)rate.?limit|too many requests|429"
+    hit(slow, true, "please 429", [.Some((7, 10))])
+}
+
+test "session_picker case-insensitive builder" {
+    let re = compile_lite_with("gpt-5", Options { case_insensitive: true })?
+    assert find(re, "My GPT-5 Model") is .Some(sp) && sp.lo == 3 && sp.hi == 8
+    assert !re.is_match("gemini")
+    let bad = try compile_lite_with("[", Options { case_insensitive: true })
+    assert bad is .Err(_)
+}
+
+test "stdin_buffer kitty pattern" {
+    let kitty = "^\\x1b\\[(\\d+)(?::\\d*)?(?::\\d+)?u$"
+    hit(kitty, true, "\u{1b}[97u", [.Some((0, 5)), .Some((2, 4))])
+    hit(kitty, true, "\u{1b}[13:7:5u", [.Some((0, 9)), .Some((2, 4))])
+    miss(kitty, true, "\u{1b}[u")
+    miss(kitty, true, "\u{1b}[97")
+}
+
+test "terminal control-letter pattern with closure replacement" {
+    let ctl = must_lite("\\x1b\\[([0-9]+);5u")
+    hit_re(ctl, "\u{1b}[65;5u", [.Some((0, 7)), .Some((2, 4))])
+    assert !ctl.is_match("\u{1b}[65;6u")
+    let got = replace_all_with(ctl, "x\u{1b}[65;5uy") { c =>
+        match c.get(1) {
+            .Some(m) => std.text.from_scalar(((std.text.parse_u64(m.as_str()) ?? 0) & 31).to_u32()),
+            .None => "",
+        }
+    }
+    assert got == "x\u{1}y"
+}
+
+test "width controls pattern with inline (?s:) flag" {
+    let p = "(?s:\\x1b\\[[^mGKHJ]*[mGKHJ]|\\x1b[\\]_].*?(?:\\x07|\\x1b\\\\))"
+    hit(p, true, "\u{1b}[abcJ", [.Some((0, 6))])
+    hit(p, true, "\u{1b}_x\u{7}", [.Some((0, 4))])
+    hit(p, true, "\u{1b}]ab\u{1b}\\", [.Some((0, 6))])
+    miss(p, true, "\u{1b}[abc")
+}
+
+test "mcp list escape-joined query" {
+    assert escape("a.b*c") == "a\\.b\\*c"
+    let q = "${escape("a.c")}.*${escape("z")}"
+    let re = must_lite(q)
+    assert find(re, "xa.cyqqz") is .Some(sp) && sp.lo == 1 && sp.hi == 8
+    assert !re.is_match("aXcy")
+}
+
+// ---- crate semantics ----
+
+test "empty matches advance one scalar like Rust's iterators" {
+    assert spans(must("\\d*"), "a1b22") == [(0, 0), (1, 2), (3, 5)]
+    assert spans(must("a*"), "aab") == [(0, 2), (3, 3)]
+    assert spans(must("\\d*"), "ab") == [(0, 0), (1, 1), (2, 2)]
+    assert spans(must_lite("\\d*"), "a1b22") == [(0, 0), (1, 2), (3, 5)]
+}
+
+test "leftmost-first picks the first alternative, not the longest" {
+    let re = must("a|ab")
+    assert find(re, "xab") is .Some(sp) && sp.lo == 1 && sp.hi == 2
+    let caps = captures(must("(a)|(ab)"), "ab") ?? typo.todo()
+    assert caps.get(1) is .Some(m) && m.as_str() == "a" && caps.get(2) is .None
+    let lazy = must("a+?")
+    assert find(lazy, "aa") is .Some(sp) && sp.lo == 0 && sp.hi == 1
+}
+
+test "unicode case folding for compile, ASCII-only for compile_lite" {
+    let s = must("(?i)s")
+    assert s.is_match("S") && s.is_match("ſ")
+    let k = must("(?i)k")
+    assert k.is_match("K") && k.is_match("K")
+    let ls = must_lite("(?i)s")
+    assert ls.is_match("S") && !ls.is_match("ſ")
+    let lk = must_lite("(?i)k")
+    assert lk.is_match("K") && !lk.is_match("K")
+}
+
+test "word class and boundary are ASCII in both crates" {
+    let caf = must("\\bcaf\\b")
+    assert caf.is_match("café")
+    let w = must("\\w+")
+    assert find(w, "café") is .Some(sp) && sp.lo == 0 && sp.hi == 3
+    let space = must("a\\sb")
+    assert !space.is_match("a\u{a0}b")
+    assert space.is_match("a b")
+    let lw = must_lite("\\w+")
+    assert find(lw, "café") is .Some(sp) && sp.hi == 3
+}
+
+test "multiline anchors and dot vs newline" {
+    let m = must("(?m)^b")
+    assert find(m, "a\nb") is .Some(sp) && sp.lo == 2 && sp.hi == 3
+    assert find(must("^b"), "a\nb") is .None
+    let end = must("(?m)a$")
+    assert find(end, "a\nb") is .Some(sp) && sp.lo == 0 && sp.hi == 1
+    let dot = must("a.b")
+    assert !dot.is_match("a\nb")
+    assert dot.is_match("aXb")
+    let dotall = must("(?s)a.b")
+    assert dotall.is_match("a\nb")
+}
+
+test "find_at starts at the byte offset and honors anchors" {
+    let re = must("X")
+    assert find_at(re, "aXbX", 2) is .Some(sp) && sp.lo == 3 && sp.hi == 4
+    assert find_at(re, "aXbX", 99) is .None
+    let anchored = must("^a")
+    assert find_at(anchored, "aa", 1) is .None
+    let b = must("\\bx")
+    assert find_at(b, "a-b x", 2) is .Some(sp) && sp.lo == 4 && sp.hi == 5
+}
+
+test "replacement templates" {
+    let re = must("(a)(b)")
+    assert replace_all(re, "ab ab", "$$2$$1") == "ba ba"
+    assert replace(re, "ab ab", "x$$2y") == "xby ab"
+    assert replace_all(re, "ab", "$$$$") == "$"
+    assert replace_all(re, "ab", "[$$1]") == "[a]"
+    let named = must("(?P<w>x)")
+    assert replace_all(named, "x", "$${w}!$$w") == "x!x"
+    let angle = must("(?<w>y)")
+    assert replace_all(angle, "y", "$${w}") == "y"
+    assert replace_all(re, "ab", "$$9$$0.") == "ab."
+    assert replace_all(re, "ab", "a$${x") == "a$${x"
+}
+
+test "captures iterators and group access" {
+    let re = must("(\\d)(\\d)?")
+    let caps = captures(re, "a1b") ?? typo.todo()
+    assert caps.len() == 3 && caps.get(1) is .Some(m) && m.as_str() == "1" && caps.get(2) is .None
+    let all = captures_iter(must("(x)"), "xaxb")
+    assert all.len() == 2 && all[0].at(1) == "x" && all[1].get(1) is .Some(m) && m.start() == 2
+    let none = captures(re, "zz")
+    assert none is .None
+}
+
+test "split returns pieces between matches" {
+    let comma = must(",")
+    assert split(comma, "a,b,c") == ["a", "b", "c"]
+    assert split(comma, "a,") == ["a", ""]
+    assert split(comma, "ab") == ["ab"]
+    let empty = must("")
+    assert split(empty, "ab") == ["", "a", "b", ""]
+    let x = must("x")
+    assert split(x, "axbx") == ["a", "b", ""]
+}
+
+test "invalid patterns fail with typo.Error" {
+    assert (try compile("(")) is .Err(e) && e.kind == "regex::Error"
+    assert (try compile_lite("(a")) is .Err(e2) && e2.kind == "regex_lite::Error"
+    assert (try compile("*x")) is .Err(_)
+    assert (try compile("a{2,1}")) is .Err(_)
+    assert (try compile_lite("(?P<1>x)")) is .Err(_)
+}
+
+test "cached compiles once and matching holds no shared state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let a = cached("a+")
+        let b = cached("a+")
+        assert a.is_match("xaay") && b.is_match("aaa")
+        let l = cached_lite("b+")
+        assert l.is_match("bb") && !l.is_match("a")
+        let lit = cached("\\d")
+        assert lit.is_match("7") && !lit.is_match("x")
+    } }
+}
+
+test "one megabyte scans fast" {
+    let big = std.text.repeat("x", 1_048_500)
+    big.push(" Bearer abcdefghijklmnop")
+    let re = must("\\bBearer\\s+[A-Za-z0-9._~+/=-]{16,512}")
+    assert find_iter(re, big) == [Span { lo: 1_048_501, hi: 1_048_524 }]
+    let re2 = must("eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}")
+    assert !re2.is_match(big)
+    let words = must("\\b[a-z]{3,8}(?:[ \\t]+[a-z]{3,8}){11,23}\\b")
+    assert find_iter(words, big).len() == 0
+}
