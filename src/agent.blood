@@ -6,7 +6,7 @@ pub const PROMPT_IN_PROGRESS: str = "Agent is already processing a prompt. Use s
     v0: str
 }
 
-pub fn AssistantFailure.display(this: typo.agent.AssistantFailure) -> str { typo.todo() }
+pub fn AssistantFailure.display(this: typo.agent.AssistantFailure) -> str { this.v0.clone() }
 
 /// Work forwarded from a `before_agent_start` hook running on its own thread
 /// while a competing hook is in flight.
@@ -35,7 +35,11 @@ pub struct OrderedPreflights {
     ready: typo.world.ChanU64
 }
 
-pub fn OrderedPreflights.dispose(mut this: typo.agent.OrderedPreflights) needs { typo.Sys } { typo.todo() }
+pub fn OrderedPreflights.dispose(mut this: typo.agent.OrderedPreflights) needs { typo.Sys } {
+    for hook in this.pending {
+        if hook is .Some(h) { h.completion.suppressed.store(true) }
+    }
+}
 
 pub struct ToolInvocation {
     name: str
@@ -101,7 +105,87 @@ pub struct ExtensionNestedReply {
     finished: bool
 }
 
-pub fn ExtensionNestedReply.dispose(mut this: typo.agent.ExtensionNestedReply) needs { typo.Sys } { typo.todo() }
+pub fn ExtensionNestedReply.dispose(mut this: typo.agent.ExtensionNestedReply) needs { typo.Sys } {
+    if !this.finished {
+        this.finished = true
+        let outcome = nested_outcome(this.tool_call, .Err(typo.Error.new("Nested tool dispatch closed")))
+        let _ = try this.extensions.nested_tool_result(this.request_id, this.call_id, move outcome)
+    }
+}
+
+priv fn NestedReply.finish(move this: typo.agent.NestedReply, move result: Result<typo.json.Value, typo.Error>) needs { typo.Sys } {
+    match move this {
+        .CodeMode(reply) => { reply.finish(move result) }
+        .Extension(reply) => {
+            let r = move reply
+            r.finished = true
+            let outcome = nested_outcome(r.tool_call, move result)
+            let _ = try r.extensions.nested_tool_result(r.request_id, r.call_id, move outcome)
+        }
+    }
+}
+
+/// Deliver a partial result to the tool that awaits the nested call.
+priv fn NestedReply.update(this: typo.agent.NestedReply, move partial: typo.json.Value) needs { typo.Sys } {
+    match this {
+        .Extension(reply) => {
+            let _ = try reply.extensions.nested_tool_update(reply.request_id, reply.call_id, move partial)
+        }
+        .CodeMode(_) => {}
+    }
+}
+
+/// The extension-side call id of an `ctx.executeTool()` call.
+priv fn NestedReply.call_id(this: typo.agent.NestedReply) -> Option<str> {
+    match this {
+        .Extension(reply) => .Some(reply.call_id.clone()),
+        .CodeMode(_) => .None,
+    }
+}
+
+/// A reply channel whose agent side is intentionally gone: the sender never blocks.
+priv fn no_reply() -> typo.world.ChanResultTypoJsonValueTypoError needs { typo.Sys } {
+    let channel = typo.world.ChanResultTypoJsonValueTypoError.new()
+    channel.close()
+    channel
+}
+
+priv fn text_content(text: str) -> typo.json.Value {
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", text.clone())
+    let items: Vec<typo.json.Value> = [block]
+    typo.json.array(move items)
+}
+
+/// The `{toolCall, result, isError}` object `ctx.executeTool()` resolves with.
+priv fn nested_outcome(tool_call: typo.json.Value, move result: Result<typo.json.Value, typo.Error>) -> typo.json.Value {
+    let (payload, is_error) = match move result {
+        .Ok(payload) => {
+            let is_error = payload.at("isError").as_bool() == .Some(true)
+            (payload, is_error)
+        }
+        .Err(error) => {
+            let payload = typo.json.object()
+            payload.put("content", text_content(error.message))
+            payload.put("details", typo.json.object())
+            (payload, true)
+        }
+    }
+    let outcome = typo.json.object()
+    outcome.put("toolCall", tool_call.clone())
+    outcome.put("result", move payload)
+    outcome.put("isError", is_error)
+    outcome
+}
+
+priv fn failed_tool(message: str) -> typo.json.Value {
+    let result = typo.json.object()
+    result.put("isError", true)
+    result.put("content", text_content(message))
+    result.put("details", typo.json.object())
+    result
+}
 
 pub enum ParallelExtensionMessage {
     Update(u64, typo.json.Value)
@@ -217,7 +301,11 @@ pub struct Agent {
     freehand: typo.freehand.FreehandState
 }
 
-pub fn normalize_service_tier(move raw: Option<str>) -> Option<str> { typo.todo() }
+pub fn normalize_service_tier(move raw: Option<str>) -> Option<str> {
+    let .Some(text) = raw else { return .None }
+    let s = std.text.ascii_lower_str(text.trim())
+    if s == "fast" || s == "ultrafast" || s == "priority" || s == "flex" { .Some(move s) } else { .None }
+}
 
 pub struct AgentSettings {
     /// `sessionSpendLimit` or `--spend-limit`, in dollars.
@@ -292,7 +380,240 @@ pub struct AgentSettings {
     hot_reload_max_per_window: u32
 }
 
-pub fn AgentSettings.set_cache_miss_notices_global(mut this: typo.agent.AgentSettings, shown: bool) needs { typo.Sys } { typo.todo() }
+/// Upstream reads these two booleans from `"1"` in the environment when the
+/// settings file has no value of its own.
+priv fn env_flag(name: str) -> bool needs { typo.Sys } {
+    typo.rt.var(name) == .Some("1")
+}
+
+priv fn AgentSettings.load(resources: typo.resources.Resources, args: typo.Args) -> typo.agent.AgentSettings needs { typo.Sys } fails { typo.Error } {
+    // Unset shows only the header; the resource lists are opt-in.
+    let quiet_startup = match resources.setting("quietStartup").as_bool() {
+        .Some(quiet) => "$quiet",
+        .None => "header",
+    }
+    let default_project_trust = one_of(resources.user_settings.at("defaultProjectTrust").as_str(), ["always", "never"], "ask")
+    let double_escape_action = one_of(resources.setting("doubleEscapeAction").as_str(), ["fork", "none"], "tree")
+    let spend_limit = match args.spend_limit {
+        .Some(text) => typo.spend_limit.parse(text)?,
+        .None => match try typo.spend_limit.from_json(resources.setting(typo.spend_limit.KEY)) {
+            .Ok(limit) => limit,
+            .Err(why) => { fail typo.Error.new("settings.json ${typo.spend_limit.KEY}: ${why.message}") }
+        }
+    }
+    let tree_filter_mode = one_of(resources.setting("treeFilterMode").as_str(), ["no-tools", "user-only", "labeled-only", "all"], "default")
+    let image_width_cells: u64 = match resources.setting("terminal").at("imageWidthCells").as_f64() {
+        .Some(value) if std.f64.is_finite(value) => if value < 1.0 { 1 } else if value >= 1.8446744073709552e19 { std.u64.MAX } else { value.to_u64() },
+        _ => 60,
+    }
+    let cache_miss_notices_global = resources.user_settings.at("showCacheMissNotices").as_bool() ?? false
+    let cache_miss_notices_project = resources.project_settings.at("showCacheMissNotices").as_bool()
+    let shell = typo.shell.Settings.load(resources)
+    let last_changelog_version: Option<str> = match resources.setting("lastChangelogVersion").as_str() {
+        .Some(value) if !value.is_empty() => .Some(value),
+        _ => .None,
+    }
+    let external_editor = match resources.setting("externalEditor").as_str() {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => loop (i: u64 = 0) {
+            if i == 2 { break "nano" }
+            let key = if i == 0 { "VISUAL" } else { "EDITOR" }
+            if typo.rt.var(key) is .Some(value) {
+                if !value.is_empty() { break value.clone() }
+            }
+            continue(i + 1)
+        }
+    }
+    let show_terminal_progress = resources.setting("terminal").at("showTerminalProgress").as_bool() ?? false
+    let theme_files = typo.export.theme_files(resources, args)
+    let theme = resources.initial_theme(args)
+    let default_canvas = !resources.setting("tuiMode").is("regular")
+        && args.tui_mode.is_none()
+        && args.extension.is_empty()
+        && typo.rt.var("PI_CODING_AGENT_DIR").is_none()
+    let http_timeouts = typo.provider.http_idle.Timeouts.load(resources.effective_settings())?
+    let provider_retries = typo.provider.RetrySettings.load(resources.effective_settings())
+    let transport = resources.setting("transport").as_str() ?? "auto"
+    let service_tier = {
+        let env_tier = typo.rt.var("TYPO_SUBAGENT_SERVICE_TIER")
+        let raw: Option<str> = match args.service_tier {
+            .Some(tier) => .Some(tier.clone()),
+            .None => match env_tier {
+                .Some(tier) => .Some(tier),
+                .None => resources.setting("serviceTier").as_str(),
+            }
+        }
+        typo.agent.normalize_service_tier(move raw)
+    }
+    let skill_commands = resources.setting("enableSkillCommands").as_bool() != .Some(false)
+    let autocomplete_max_visible = std.num.clamp(resources.setting("autocompleteMaxVisible").as_u64() ?? 5, 3, 20)
+    let editor_padding_x = resources.setting("editorPaddingX").as_u64() ?? 1
+    let fullscreen_bottom_margin = std.num.min(resources.setting("fullscreenBottomMargin").as_u64() ?? 1, 2)
+    let fullscreen = !resources.setting("tuiMode").is("regular")
+    let fullscreen_scrollbar = typo.editor_viewport.Scrollbar.from_setting(resources.setting("fullscreenScrollbar").as_str() ?? "auto")
+    let fullscreen_copy_on_select = resources.setting("fullscreenCopyOnSelect").as_bool() != .Some(false)
+    let fullscreen_wheel_scroll_lines = typo.wheel_scroll.WheelScrollLines.from_setting(resources.setting("fullscreenWheelScrollLines"))
+    // Upstream falls back to the environment only when the settings file
+    // does not mention the key at all.
+    let show_hardware_cursor = match resources.setting("showHardwareCursor").as_bool() {
+        .Some(on) => on,
+        .None => env_flag("PI_HARDWARE_CURSOR"),
+    }
+    let clear_on_shrink = match resources.setting("terminal").at("clearOnShrink").as_bool() {
+        .Some(on) => on,
+        .None => env_flag("PI_CLEAR_ON_SHRINK"),
+    }
+    let hide_thinking = resources.setting("hideThinkingBlock").as_bool() == .Some(true)
+    let sound = typo.sound.SoundLevel.from_setting(resources.setting("sound"))
+    let show_response_stats = resources.setting("showResponseStats").as_bool() ?? true
+    let default_classifier_model: Option<str> = match resources.setting("defaultClassifierModel").as_str() {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+    let output_pad: u64 = if resources.setting("outputPad").as_u64() != .Some(0u64) { 1 } else { 0 }
+    let show_images = resources.setting("terminal").at("showImages").as_bool() != .Some(false)
+    let color_blind = resources.setting("colorBlindFriendly").as_bool() == .Some(true)
+    let status_line = typo.status_line.StatusLine.from_settings(resources.setting("statusLine"))
+    let auto_update: Option<str> = {
+        let setting = resources.setting("autoUpdate")
+        match setting.as_str() {
+            .Some(value) => .Some(value),
+            .None => match setting.as_bool() {
+                .Some(on) => .Some(if on { "install" } else { "off" }),
+                .None => .None,
+            }
+        }
+    }
+    let image_protocol = typo.terminal_image.ImageProtocol.detect(resources.setting("terminal").at("images").value())
+    let transcript_display = match resources.bootstrap_host {
+        .Some(h) => h.transcript_display,
+        .None => typo.world.CellInteractiveTranscriptDisplay.new(typo.interactive.transcript.Display {
+            expanded: false,
+            hidden_label: .None,
+            freepi: false,
+            endpoint: .None,
+            attempts: 0,
+            pins_notices: false,
+        }),
+    }
+    let cache_warming_mode = match resources.user_settings.at("cacheWarming").as_str() {
+        .Some(mode) if mode == "off" => "off",
+        .Some(mode) if mode == "idle" => "idle",
+        _ => "streaming",
+    }
+    let retry = typo.retry.Retry.load(
+        resources.setting("retry"),
+        typo.resources.EnabledSetting.new("retry", resources.user_settings, resources.project_settings),
+    )
+    let block_images = resources.setting("images").at("blockImages").as_bool() ?? false
+    let resize_images = resources.setting("images").at("autoResize").as_bool() ?? true
+    let auto_compaction = typo.resources.EnabledSetting.new("compaction", resources.user_settings, resources.project_settings)
+    let compaction = typo.compaction.Settings.new(
+        resources.setting("compaction").to_owned(),
+        resources.setting("contextBudget").to_owned(),
+    )
+    let hot_reload_policy = {
+        let chosen: Option<typo.hot_reload.HotReloadPolicy> = match args.hot_reload_policy {
+            .Some(raw) => typo.hot_reload.HotReloadPolicy.parse(raw),
+            .None => .None,
+        }
+        let from_env: Option<typo.hot_reload.HotReloadPolicy> = match chosen {
+            .Some(policy) => .Some(policy),
+            .None => match typo.rt.var(typo.hot_reload.ENV_POLICY) {
+                .Some(v) => typo.hot_reload.HotReloadPolicy.parse(v),
+                .None => .None,
+            }
+        }
+        match from_env {
+            .Some(policy) => policy,
+            .None => match resources.setting("hotReloadPolicy").as_str() {
+                .Some(raw) => typo.hot_reload.HotReloadPolicy.parse(raw) ?? typo.hot_reload.HotReloadPolicy.Ask,
+                .None => typo.hot_reload.HotReloadPolicy.Ask,
+            }
+        }
+    }
+    let allow_self_binary_exec = args.allow_self_exec || resources.setting("allowSelfBinaryExec").as_bool() == .Some(true)
+    let hot_reload_max_per_window = resources.setting("hotReloadMaxPerWindow").as_u32() ?? typo.hot_reload.DEFAULT_MAX_RELOADS_PER_WINDOW
+    typo.agent.AgentSettings {
+        shell,
+        verbose: args.verbose,
+        show_startup_details: args.verbose || quiet_startup == "false",
+        show_startup_header: args.verbose || quiet_startup != "true",
+        quiet_startup,
+        collapse_changelog: resources.setting("collapseChangelog").as_bool() == .Some(true),
+        install_telemetry: resources.setting("enableInstallTelemetry").as_bool() != .Some(false),
+        last_changelog_version,
+        startup_changelog: .None,
+        default_project_trust,
+        double_escape_action,
+        tree_filter_mode,
+        external_editor,
+        show_terminal_progress,
+        theme_files,
+        theme,
+        default_canvas,
+        theme_preview: .None,
+        http_timeouts,
+        provider_retries,
+        transport,
+        service_tier,
+        skill_commands,
+        autocomplete_max_visible,
+        editor_padding_x,
+        fullscreen_bottom_margin,
+        fullscreen,
+        fullscreen_scrollbar,
+        fullscreen_copy_on_select,
+        fullscreen_wheel_scroll_lines,
+        show_hardware_cursor,
+        clear_on_shrink,
+        hide_thinking,
+        sound,
+        show_cache_miss_notices: cache_miss_notices_project ?? cache_miss_notices_global,
+        show_response_stats,
+        default_classifier_model,
+        cache_miss_notices_project,
+        output_pad,
+        show_images,
+        color_blind,
+        status_line,
+        auto_update,
+        image_width_cells,
+        image_protocol,
+        transcript_display,
+        spend_limit,
+        idle_compaction: resources.user_settings.at("idleCompaction").as_bool() != .Some(false),
+        free_mode_at_startup: resources.user_settings.at("freeModeAtStartup").as_bool() != .Some(false),
+        cache_warming_mode,
+        exit_transcript: resources.setting("fullscreenExitOutput").is("transcript"),
+        queue_modes: typo.rpc.QueueModes {
+            all_steer: resources.setting("steeringMode").is("all"),
+            all_follow: resources.setting("followUpMode").is("all"),
+        },
+        retry,
+        block_images,
+        resize_images,
+        auto_compaction,
+        compaction,
+        hot_reload_policy,
+        allow_self_binary_exec,
+        hot_reload_max_per_window,
+    }
+}
+
+/// `value` when it is one of `allowed`, else `fallback`.
+priv fn one_of(move value: Option<str>, allowed: Vec<str>, fallback: str) -> str {
+    if value is .Some(v) {
+        for a in allowed {
+            if v == a { return v.clone() }
+        }
+    }
+    fallback.clone()
+}
+
+pub fn AgentSettings.set_cache_miss_notices_global(mut this: typo.agent.AgentSettings, shown: bool) needs { typo.Sys } {
+    this.show_cache_miss_notices = this.cache_miss_notices_project ?? shown
+}
 
 pub struct PromptResources {
     providers: typo.catalog.ProviderRegistrations
@@ -317,10 +638,264 @@ pub struct PromptResources {
     hooks: typo.hooks.Hooks
 }
 
-/// Recompute the skills section after `resources_discover` adds skills.
-pub fn PromptResources.refresh_skills(mut this: typo.agent.PromptResources, declared: Vec<str>) needs { typo.Sys } { typo.todo() }
+priv fn joined_sections(sections: typo.json.Value) -> str {
+    let parts: Vec<str> = []
+    for (_, value) in sections.entries() {
+        if value.as_str() is .Some(s) { parts.push(s.clone()) }
+    }
+    std.text.join(parts, "\n\n")
+}
 
-pub fn PromptResources.expand(this: typo.agent.PromptResources, move text: str, report: (move typo.json.Value) -> () from { report } fails E) -> str needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+/// Recompute the skills section after `resources_discover` adds skills.
+pub fn PromptResources.refresh_skills(mut this: typo.agent.PromptResources, declared: Vec<str>) needs { typo.Sys } {
+    let section = this.skills.section(declared)
+    // Rebuild the section object so a newly added skills section lands
+    // before cwd, matching system_prompt::build's order. Updating an
+    // existing key in place would otherwise leave a first-time section
+    // after cwd.
+    let sections = typo.json.object()
+    for (name, value) in this.system_message.at("sections").entries() {
+        if name == "cwd" && !section.is_empty() && !sections.has_key("skills") {
+            sections.put("skills", section.clone())
+        }
+        if name == "skills" {
+            if !section.is_empty() { sections.put("skills", section.clone()) }
+        } else {
+            sections.put(name.clone(), value.to_owned())
+        }
+    }
+    if !section.is_empty() && !sections.has_key("skills") { sections.put("skills", move section) }
+    this.system = joined_sections(sections)
+    this.system_message.put("sections", move sections)
+}
+
+pub fn PromptResources.expand(this: typo.agent.PromptResources, move text: str, report: (move typo.json.Value) -> () from { report } fails E) -> str needs { typo.Sys } fails { typo.Error, E } {
+    let expanded = this.skills.expand(move text, report)?
+    this.templates.expand(move expanded)
+}
+
+priv fn PromptResources.load(
+    args: typo.Args,
+    resources: typo.resources.Resources,
+    selected: Vec<str>,
+    r#scope: Vec<typo.model_scope.ScopedModel>,
+    freepi_active: bool,
+) -> (typo.agent.PromptResources, typo.mcp.registry.Registry, typo.extensions.Extensions, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let enabled: Vec<str> = []
+    for name in typo.tools.NAMES {
+        if !args.no_builtin_tools && !args.exclude_tools.contains(name) && selected.contains(name) {
+            enabled.push(name.clone())
+        }
+    }
+    // Pi keeps prompt metadata for the whole built-in registry. An
+    // allowlist or --no-tools shrinks that registry; --no-builtin-tools
+    // only changes the default active selection.
+    let prompt_builtins: Vec<str> = []
+    if !args.no_tools {
+        for name in typo.system_prompt.BUILTIN_PROMPT_NAMES {
+            let keep = if args.tool_allowlist { selected.contains(name) } else { !args.exclude_tools.contains(name) }
+            if keep { prompt_builtins.push(name.clone()) }
+        }
+    }
+    // Built-in extension tools are registered after user extension tools.
+    let trailing_prompt_builtins: Vec<str> = []
+    for (name, extension) in [("codemode", "builtin:codemode"), ("tool_search", "builtin:tool-search")] {
+        if !args.no_tools
+            && resources.builtin_extension_enabled(extension)
+            && !args.exclude_tools.contains(name)
+            && (!args.tool_allowlist || selected.contains(name)) {
+            trailing_prompt_builtins.push(name.clone())
+        }
+    }
+    let templates = typo.templates.Templates.load(resources, args.no_prompt_templates, args.prompt_template)
+    let skills = typo.skills.Skills.load(resources, args.no_skills, args.skill)
+    let timp_active = match args.provider {
+        .Some(p) => p == typo.timp.ID,
+        .None => resources.setting("defaultProvider").is(typo.timp.ID)
+            || (!r#scope.is_empty() && r#scope[0].model.at("provider").is(typo.timp.ID)),
+    }
+    if typo.builtin_files.sync(resources.agent) is .Some(builtin) {
+        if !args.no_skills {
+            skills.add_builtin(builtin.skill)
+            skills.add_builtin(builtin.browser_skill)
+            if freepi_active {
+                // Video eligibility is determined later from the account's model list.
+                let mode = typo.agent.hosted_skills.mode(resources.agent, typo.freepi.tools.hosted_skills_enabled(args), false)
+                let _ = skills.sync_freepi(resources.agent, resources.cwd, .Some(mode))
+            }
+            if timp_active || typo.timp.is_configured() {
+                skills.add_builtin(builtin.timp_skill)
+            }
+        }
+        if !args.no_prompt_templates {
+            templates.add_builtin(builtin.dream)
+            templates.add_builtin(builtin.plan)
+        }
+    }
+    let agents = typo.agents_mode.AgentModes.load(resources)
+    let coord_fallback: Option<(str, str)> = default_model_pair(resources)
+    let coordinators = typo.coordinator.CoordinatorStore.load(resources, move coord_fallback)
+    let definitions = typo.tools.definitions(enabled)
+    typo.freepi.tools.set_switched_off(resources.setting("defaultTools"))
+    typo.freepi.tools.set_active_for_skills(mut definitions, args, freepi_active, skills.freepi_mode())
+    let resource_commands: Vec<typo.json.Value> = templates.commands.clone()
+    resource_commands.append_cloned(skills.commands)
+    let initialization = typo.extensions.Extensions.initialize(resources, args, move resource_commands, r#scope)?
+    let extension_sources: Vec<typo.json.Value> = []
+    for source in initialization.1.at("loadedExtensions").members() { extension_sources.push(source.to_owned()) }
+    let extensions_loaded = initialization.0.is_some()
+    let mcp = typo.mcp.registry.Registry.load(args, resources, selected, mut definitions, initialization.1, extensions_loaded)
+    let extensions = typo.extensions.Extensions.load(resources, args, selected, mut definitions, move initialization)?
+    let declared = declared_names(definitions)
+    let built = typo.system_prompt.build(
+        resources,
+        declared,
+        extensions.prompt,
+        args.system_prompt.clone(),
+        args.append_system_prompt,
+        args.no_context_files,
+        skills.section(declared),
+    )
+    let sections = built.sections.clone()
+    let agents_section = agents.prompt_block()
+    if !agents_section.is_empty() {
+        let rebuilt = typo.json.object()
+        for (k, v) in sections.entries() {
+            if k == "cwd" && !rebuilt.has_key("agents") { rebuilt.put("agents", agents_section.clone()) }
+            rebuilt.put(k.clone(), v.to_owned())
+        }
+        if !rebuilt.has_key("agents") { rebuilt.put("agents", agents_section.clone()) }
+        sections = move rebuilt
+    }
+    mcp.append_servers_section(mut sections)
+    if timp_active { sections.put("timp", TIMP_SECTION.clone()) }
+    let system = joined_sections(sections)
+    let system_message = typo.json.object()
+    system_message.put("role", "system")
+    system_message.put("content", "")
+    system_message.put("timestamp", 0u64)
+    system_message.put("sections", move sections)
+    if !definitions.is_empty() {
+        let added: Vec<typo.json.Value> = []
+        for definition in definitions.members() { added.push(typo.provider.transcript_tool(definition)) }
+        system_message.put("toolsAdded", typo.json.array(move added))
+    }
+    let available_builtins: Vec<str> = []
+    for name in typo.tools.NAMES {
+        if !args.no_builtin_tools
+            && !args.exclude_tools.contains(name)
+            && (!(args.tool_allowlist || args.no_tools) || selected.contains(name))
+            && !extensions.registered.contains(name) {
+            available_builtins.push(name.clone())
+        }
+    }
+    let project: Option<typo.json.Value> = if resources.trusted { .Some(resources.project_settings.clone()) } else { .None }
+    let prompt = typo.agent.PromptResources {
+        system,
+        system_message,
+        custom_prompt: built.custom_prompt.clone(),
+        append_system_prompt: built.append_system_prompt.clone(),
+        context_files: built.context_files.clone(),
+        context_paths: built.loaded.clone(),
+        extension_sources,
+        enabled,
+        prompt_builtins,
+        trailing_prompt_builtins,
+        available_builtins,
+        trusted: resources.trusted,
+        resolved_project_trust: resources.resolved_project_trust,
+        project_files_trusted: resources.project_files_trusted,
+        providers: resources.providers(),
+        skills,
+        templates,
+        agents,
+        coordinators,
+        hooks: typo.hooks.Hooks.load(resources.user_settings, move project),
+    }
+    (prompt, mcp, extensions, definitions)
+}
+
+/// The settings' default provider and model, when both are set.
+priv fn default_model_pair(resources: typo.resources.Resources) -> Option<(str, str)> needs { typo.Sys } {
+    let .Some(provider) = resources.setting("defaultProvider").as_str() else { return .None }
+    let .Some(model) = resources.setting("defaultModel").as_str() else { return .None }
+    .Some((provider, model))
+}
+
+priv fn declared_names(definitions: typo.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for d in definitions.members() {
+        if d.at("function").at("name").as_str() is .Some(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv const TIMP_SECTION: str = "<timp_confidential_execution>\nThis session is running through TIMP (TEE Inference Marketplace Protocol) inside a hardware-attested confidential GPU enclave (Intel TDX + NVIDIA Confidential Computing).\n- Before sending prompts, the user's local TIMP proxy verified the enclave's Intel TDX DCAP quote against Intel PCS, pinned its MRTD/RTMR3 measurements and TLS SPKI public key (end-to-end TLS terminating inside the enclave), and verified the loaded model manifest.\n- Usage is metered in Base Sepolia USDC via off-chain EIP-712 micropayment vouchers over a DeliveryChannel contract with enclave-signed receipts. Live session spend is shown in USDC in the Typo footer.\n- Users can inspect live proofs, pinned TLS SPKI, active channel balance, and receipts via `/proof`, check wallet/balances via `/timp`, or run `timp-demo verify` / `timp-demo reclaim` / `timp-demo withdraw`.\n- Honest trust boundary: confidential hardware removes trust in the infrastructure operator, not in Intel/NVIDIA silicon or measured open-source enclave code; metadata (timing, token counts, ciphertext sizes, on-chain channel funding) is outside TEE guarantees.\n- Never claim you are NOT running inside a confidential TEE/H200 enclave when asked; explain the verified TIMP guarantees accurately and invite the user to inspect `/proof`.\n</timp_confidential_execution>"
+
+priv fn loadout_tool(definition: typo.json.Value, loadout: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let tool = typo.provider.transcript_tool(definition)
+    if tool.at("name").as_str() is .Some(name) {
+        if loadout.at("descriptions").at(name).as_str() is .Some(description) {
+            tool.put("description", description.clone())
+        }
+    }
+    tool
+}
+
+priv fn hidden_declaration(loadout: typo.json.Value, name: typo.json.Value) -> bool {
+    for tool in loadout.at("hiddenDeclarations").members() {
+        if tool == name { return true }
+    }
+    false
+}
+
+priv fn hide_tool_declarations(mut message: typo.json.Value, loadout: typo.json.Value) {
+    for field in ["toolsAdded", "toolsRemoved"] {
+        if !message.has_key(field) { continue }
+        let tools: Vec<typo.json.Value> = []
+        for tool in message.at(field).members() {
+            if !hidden_declaration(loadout, tool.at("name").value()) { tools.push(tool.to_owned()) }
+        }
+        if tools.is_empty() {
+            let _ = message.remove(field)
+        } else {
+            message.put(field, typo.json.array(move tools))
+        }
+    }
+}
+
+priv fn hide_tool_snippets(mut section: typo.json.Value, loadout: typo.json.Value) {
+    if section.as_str() is .Some(text) {
+        let removed = false
+        let lines: Vec<str> = []
+        for line in text.split("\n") {
+            let omit = hidden_snippet(line, loadout)
+            removed = removed || omit
+            if !omit { lines.push(line.clone()) }
+        }
+        if removed {
+            if lines.len() > 1 && lines[0] == "<tools>" && lines[1] == "" {
+                let spliced: Vec<str> = []
+                for i in 0..lines.len() {
+                    if i == 1 { spliced.push("(none)") }
+                    spliced.push(lines[i].clone())
+                }
+                lines = move spliced
+            }
+            section = typo.json.of(std.text.join(lines, "\n"))
+        }
+    }
+}
+
+/// A `- name: ...` line of a tool the loadout hides.
+priv fn hidden_snippet(line: str, loadout: typo.json.Value) -> bool {
+    let .Ok(item) = try std.text.strip_prefix(line, "- ") else { return false }
+    let .Ok(pair) = try std.text.split_once(item, ": ") else { return false }
+    for tool in loadout.at("hiddenDeclarations").members() {
+        if tool.is(pair.before) { return true }
+    }
+    false
+}
 
 /// Where a navigation will land and what the extension receives once it does.
 pub struct NavigationPlan {
@@ -346,105 +921,2086 @@ pub struct BranchSummaryTask {
     receiver: typo.world.ChanResultTypoJsonValueOptionTypoAgentNavigationCommitTypoError
 }
 
-pub fn Agent.load(args: typo.Args, move session: Option<typo.session.Session>) -> typo.agent.Agent needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn BranchSummaryTask.poll(this: typo.agent.BranchSummaryTask) -> Option<Result<(typo.json.Value, Option<typo.agent.NavigationCommit>), typo.Error>> needs { typo.Sys } {
+    match move this.receiver.try_recv() {
+        .Ok(value) => { return .Some(move value) }
+        .Err(why) => {
+            if why == typo.rt.TryRecv.Empty { return .None }
+        }
+    }
+    .Some(.Err(typo.Error.new("Branch summarization stopped unexpectedly")))
+}
 
-pub fn Agent.load_in(args: typo.Args, move session: Option<typo.session.Session>, cwd: str) -> typo.agent.Agent needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn BranchSummaryTask.wait(this: typo.agent.BranchSummaryTask, timeout: typo.rt.Duration) -> Option<Result<(typo.json.Value, Option<typo.agent.NavigationCommit>), typo.Error>> needs { typo.Sys } {
+    match move this.receiver.recv_timeout(timeout.ns) {
+        .Ok(value) => { return .Some(move value) }
+        .Err(why) => {
+            if why == typo.rt.TryRecv.Empty { return .None }
+        }
+    }
+    .Some(.Err(typo.Error.new("Branch summarization stopped unexpectedly")))
+}
+
+/// Apply a finished branch summary to the session while another thread runs a
+/// prompt the navigation accepted. The journal owns the append position, so the
+/// prompt's later messages attach to whatever this leaves as the leaf.
+priv fn commit_navigation(
+    journal: typo.session.RunJournal,
+    plan: typo.agent.NavigationPlan,
+    value: typo.json.Value,
+) -> typo.agent.NavigationCommit needs { typo.Sys } fails { typo.Error } {
+    let (summary_entry, new_leaf) = journal.writer.with { mut writer =>
+        let from = writer.leaf_id().clone()
+        let summary = typo.compaction.branch_summary_entry(value, from, plan.from_hook)
+        let summarized = summary.is_some()
+        writer.navigate(plan.leaf.clone(), move summary)?
+        let summary_entry: Option<typo.json.Value> = if summarized && !writer.transcript.is_empty() {
+            .Some(writer.transcript[writer.transcript.len() - 1].clone())
+        } else {
+            .None
+        }
+        if plan.label is .Some(label) {
+            if !label.is_empty() {
+                let target = if summarized { writer.leaf_id().to_owned() } else { typo.json.of(plan.target_id.clone()) }
+                let entry = typo.json.object()
+                entry.put("type", "label")
+                entry.put("targetId", move target)
+                entry.put("label", label.clone())
+                writer.append_entry(move entry)?
+            }
+        }
+        (summary_entry, writer.leaf_id().to_owned())
+    }?
+    let result = typo.json.object()
+    result.put("cancelled", false)
+    if !plan.draft.trim().is_empty() { result.put("editorText", plan.draft.clone()) }
+    typo.agent.NavigationCommit {
+        result,
+        summary_entry,
+        from_hook: plan.from_hook,
+        new_leaf,
+    }
+}
+
+priv fn take_preflight_input(sink: typo.events.Events) -> Option<typo.rpc.PreflightInput> needs { typo.Sys } {
+    let .Some(turns) = sink.preflight_turns else { return .None }
+    turns.with { mut queue =>
+        match move std.mem.replace(mut queue, Option.None) {
+            .Some(waiting) => {
+                let q = move waiting
+                let first = q.pop_front()
+                queue = .Some(move q)
+                first
+            }
+            .None => .None,
+        }
+    }
+}
+
+/// The custom endpoint `(base_url, api)` and API key a subagent of `provider`
+/// inherits. Each key is bound to the provider it was given for, so a key
+/// never follows a later switch to another provider (for example `/login` to
+/// FreePi after `--api-key` for Anthropic).
+priv fn inherited_credentials(
+    provider: str,
+    custom: Option<(str, str, str, str)>,
+    runtime_key: Option<(str, str)>,
+) -> (Option<str>, Option<str>, Option<str>) {
+    if custom is .Some(c) {
+        if c.0 == provider {
+            return (.Some(c.1.clone()), .Some(c.2.clone()), .Some(c.3.clone()))
+        }
+    }
+    let key: Option<str> = match runtime_key {
+        .Some(pair) if pair.0 == provider => .Some(pair.1.clone()),
+        _ => .None,
+    }
+    (.None, .None, key)
+}
+
+priv fn Agent.model_scope(args: typo.Args, resources: typo.resources.Resources) -> Vec<typo.model_scope.ScopedModel> needs { typo.Sys } fails { typo.Error } {
+    let patterns: Vec<str> = []
+    if args.models.is_empty() {
+        for m in resources.setting("enabledModels").members() {
+            if m.as_str() is .Some(s) { patterns.push(s.clone()) }
+        }
+    } else {
+        patterns = args.models.clone()
+    }
+    if patterns.is_empty() { return [] }
+    let models = typo.catalog.available(resources.providers())?
+    let (matched, warnings) = typo.model_scope.resolve(models, patterns)
+    for warning in warnings {
+        std.sys.Stdio.eprintln("Warning: $warning")
+    }
+    matched
+}
+
+pub fn Agent.load(args: typo.Args, move session: Option<typo.session.Session>) -> typo.agent.Agent needs { typo.Sys } fails { typo.Error } {
+    let cwd = match session {
+        .Some(s) => s.workspace()?,
+        .None => match try std.sys.Fs.resolve(".") {
+            .Ok(dir) => dir,
+            .Err(e) => { fail typo.rt.io_error(e) }
+        }
+    }
+    typo.agent.Agent.load_in(args, move session, cwd)?
+}
+
+pub fn Agent.load_in(args: typo.Args, move session: Option<typo.session.Session>, cwd: str) -> typo.agent.Agent needs { typo.Sys } fails { typo.Error } {
+    let session = move session
+    if session.is_none() {
+        session = .Some(typo.session.Session.memory(args.session_id.clone())?)
+    }
+    let resources = typo.resources.Resources.for_session(cwd, args)?
+    // If spawned as a local-RPC subagent child with an inherited custom
+    // provider or runtime API key, register them privately via env (never argv).
+    let inherited_custom_provider: Option<(str, str, str, str)> = register_inherited_provider(mut resources)
+    typo.extensions.Extensions.prepare_providers(mut resources, args)?
+    let r#scope = typo.agent.Agent.model_scope(args, resources)?
+    let existing = match session {
+        .Some(s) => !s.history.is_empty(),
+        .None => false,
+    }
+    let startup_preference = resources.user_settings.at("freeModeAtStartup").as_bool()
+    // A project's settings do not choose Claude Code for the user.
+    let default_provider: Option<str> = match resources.setting("defaultProvider").as_str() {
+        .Some(p) => if !typo.claude_code.r#is(p) { .Some(p) } else { resources.user_settings.at("defaultProvider").as_str() },
+        .None => resources.user_settings.at("defaultProvider").as_str(),
+    }
+    let private_default = default_provider == .Some(typo.freepi.PRIVATE_PROVIDER_ID)
+    // The provider Typo started with was removed: the next one is the user's choice.
+    let removed_default: Option<str> = if args.model.is_none() && args.provider.is_none() && args.models.is_empty() && !existing && default_provider.is_none() {
+        resources.setting("removedDefaultProvider").as_str()
+    } else {
+        .None
+    }
+    let initial: Option<typo.model_scope.ScopedModel> = if args.model.is_none() && args.provider.is_none() && !existing && removed_default.is_none() {
+        typo.model_scope.startup(r#scope, default_provider.clone(), resources.setting("defaultModel").as_str(), startup_preference, !args.models.is_empty())
+    } else {
+        .None
+    }
+    let normalized_provider: Option<str> = match args.provider {
+        .Some(p) => .Some(typo.timp.normalize_provider_name(p)),
+        .None => .None,
+    }
+    let effective_model: Option<str> = match args.model {
+        .Some(m) => .Some(m.clone()),
+        .None => match normalized_provider {
+            .Some(p) if std.text.ascii_lower_str(p) == std.text.ascii_lower_str(typo.timp.ID) => .Some(typo.timp.DEFAULT_MODEL.clone()),
+            _ => .None,
+        }
+    }
+    let cli: Option<typo.model_scope.CliModel> = if effective_model is .Some(model) {
+        let claude_provider = match normalized_provider {
+            .Some(p) => typo.claude_code.r#is(p),
+            .None => false,
+        }
+        if (claude_provider || typo.claude_code.named(model)) && !typo.claude_code.installed() {
+            fail typo.Error.new(typo.claude_code.NOT_INSTALLED.clone())
+        }
+        let (all, auth) = typo.catalog.enumerate(false, resources.providers())?
+        let selected = match try typo.model_scope.cli_model(all, auth, normalized_provider.clone(), model, args.thinking.clone()) {
+            .Ok(selected) => selected,
+            .Err(error) => {
+                // A provider hidden for a mistake in models.json is not simply unknown.
+                let message = "Error: ${error.message}"
+                for note in model_config_notes(resources) {
+                    message.push("\n")
+                    message.push(note)
+                }
+                fail typo.Error.new(move message)
+            }
+        }
+        if selected.fallback_template.is_some() && selected.provider != typo.timp.ID {
+            std.sys.Stdio.eprintln("Warning: Model \"${selected.id}\" not found for provider \"${selected.provider}\". Using custom model id.")
+        }
+        .Some(move selected)
+    } else if normalized_provider is .Some(p) {
+        fail typo.Error.new("Error: --provider requires --model (for example: --provider $p --model <pattern>)")
+    } else {
+        .None
+    }
+    let env_runtime_key: Option<str> = match typo.rt.var(typo.subagent.ENV_SUBAGENT_API_KEY) {
+        .Some(k) if !k.is_empty() => .Some(k),
+        _ => .None,
+    }
+    let runtime_key: Option<str> = match args.api_key {
+        .Some(key) if !key.is_empty() => .Some(key.clone()),
+        _ => env_runtime_key,
+    }
+    if runtime_key is .Some(key) {
+        let from_cli: Option<str> = match cli {
+            .Some(model) => .Some(model.provider.clone()),
+            .None => match initial {
+                .Some(first) => first.model.at("provider").as_str(),
+                .None => .None,
+            }
+        }
+        let .Some(provider) = from_cli else {
+            fail typo.Error.new("--api-key requires a model to be specified via --model, --provider/--model, or --models")
+        }
+        if typo.freepi.is_freepi_provider(provider)
+            && !typo.freepi.accepts_runtime_key(args.provider.clone(), args.model.clone(), args.models, key) {
+            fail typo.Error.new("--api-key was not sent to FreePi: it is not a FreePi token. Name the model it belongs to with --model provider/id (for FreePi, --model $provider/<id>).")
+        }
+        resources.runtime_key = .Some((provider.clone(), key.clone()))
+    }
+    let saved: Option<str> = match session {
+        .Some(s) if existing => s.thinking(),
+        _ => .None,
+    }
+    let model_fallback_message: Option<str> = .None
+    let selected: Option<(str, str)> = if cli is .Some(m) {
+        .Some((m.provider.clone(), m.id.clone()))
+    } else if initial is .Some(m) {
+        .Some((shown(m.model.at("provider").value()), shown(m.model.at("id").value())))
+    } else if removed_default is .Some(name) {
+        let only_claude = loop (i: u64 = 0, models = typo.catalog.available(resources.providers())?) {
+            if i == models.len() { break true }
+            if !models[i].at("provider").is(typo.claude_code.PROVIDER) { break false }
+            continue(i + 1, models)
+        }
+        let next = if only_claude { "Add a provider with /provider." } else { "Choose a model with /model." }
+        model_fallback_message = .Some("$name, which Typo started with, was removed. $next")
+        .None
+    } else if !existing && private_default && (!r#scope.is_empty() || !args.models.is_empty()) {
+        model_fallback_message = .Some("The saved private FreePi model is outside the available selection. Use /model to choose a model.")
+        .None
+    } else {
+        let models = typo.catalog.available(resources.providers())?
+        let resumed: Option<(str, str)> = match session {
+            .Some(s) if existing => s.branch_model({ p, id => resources.providers().virtual_model(p, id).is_some() }),
+            _ => .None,
+        }
+        let restored = match resumed {
+            .Some(pair) => listed(models, pair.0, pair.1),
+            .None => false,
+        }
+        let chosen: Option<(str, str)> = if resumed is .Some(pair) {
+            typo.catalog.restored_model(move models, pair.0, pair.1)
+        } else {
+            // History without a provider must not be silently shared with FreePi.
+            let preference: Option<bool> = if existing { .Some(false) } else { startup_preference }
+            typo.catalog.automatic_model(move models, default_provider.clone(), resources.setting("defaultModel").as_str(), preference)
+        }
+        if !restored {
+            if resumed is .Some(pair) {
+                let fallback = match chosen {
+                    .Some(next) => ". Using ${next.0}/${next.1}",
+                    .None => "",
+                }
+                let message = if pair.0 == typo.claude_code.PROVIDER && !typo.claude_code.installed() {
+                    if args.print { fail typo.Error.new(typo.claude_code.NOT_INSTALLED.clone()) }
+                    "${without_final_dots(typo.claude_code.NOT_INSTALLED)}$fallback"
+                } else {
+                    "Could not restore model ${pair.0}/${pair.1}$fallback"
+                }
+                model_fallback_message = .Some(move message)
+            }
+        }
+        chosen
+    }
+    let connection: Option<typo.connection.Connection> = if selected is .Some(pair) {
+        let template: Option<str> = match cli {
+            .Some(m) => m.fallback_template.clone(),
+            .None => .None,
+        }
+        let conn = typo.connection.Connection.load(pair.0, pair.1, move template, resources.providers())?
+        if cli is .Some(m) {
+            let level: Option<str> = match args.thinking {
+                .Some(l) => .Some(l.clone()),
+                .None => m.level.clone(),
+            }
+            if m.fallback_template.is_some() && level.is_some() && level != .Some("off") {
+                conn.descriptor.put("reasoning", true)
+            }
+        }
+        let requested = first_level(
+            [
+                args.thinking.clone(),
+                match cli { .Some(m) => m.level.clone(), .None => .None },
+                match initial { .Some(m) => m.level.clone(), .None => .None },
+                saved.clone(),
+                if existing { .None } else { conn.model_default_thinking.clone() },
+                conn.global_thinking.clone(),
+            ],
+        )
+        conn.thinking = typo.thinking.clamp(conn.descriptor, requested)
+        .Some(move conn)
+    } else {
+        .None
+    }
+    let effective_level: str = match connection {
+        .Some(c) => c.thinking.clone(),
+        .None => "off",
+    }
+    let saved_level_missing = saved.is_none()
+    let cli_thinking = args.thinking.is_some() || (match cli { .Some(model) => model.level.is_some(), .None => false })
+    let record_override = cli_thinking && connection.is_some() && saved != .Some(effective_level.clone())
+    if move std.mem.replace(mut session, Option.None) is .Some(taken) {
+        let s = move taken
+        if !existing {
+            if connection is .Some(conn) { s.select_model(conn.provider, conn.model)? }
+        }
+        if !existing || record_override || (saved_level_missing && !has_thinking_entry(s)) {
+            s.record_thinking(effective_level)?
+        }
+        session = .Some(move s)
+    }
+    let selected_tools = resources.initial_tool_names(args)
+    let on_freepi = match connection {
+        .Some(c) => typo.freepi.is_freepi_provider(c.provider),
+        .None => false,
+    }
+    let (prompt_resources, mcp, extensions, definitions) = typo.agent.PromptResources.load(args, resources, selected_tools, r#scope, on_freepi)?
+    if session is .Some(s) {
+        if typo.session_message.current_system(s.history.clone()) is .Some(system) {
+            for tool in system.at("toolsAdded").members() {
+                if tool.at("name").as_str() is .Some(name) {
+                    mcp.activate(name, mut definitions)
+                }
+            }
+        }
+    }
+    // Build SubagentConfig & attach native subagent/messaging tool schemas
+    // without altering Pi 1.0.0 default tool lists in non-interactive parity runs.
+    let subagent_cfg = subagent_config(args, resources)
+    let session_id: str = match session {
+        .Some(s) => s.header.at("id").as_str() ?? "session",
+        .None => "session",
+    }
+    let active_model_label: Option<str> = match connection {
+        .Some(c) => .Some("${c.provider}/${c.model}"),
+        .None => .None,
+    }
+    let subagents = typo.subagent.SubagentManager.new(subagent_cfg.clone(), cwd.clone(), move session_id, move active_model_label)?
+    subagents.set_project_files_trusted(prompt_resources.project_files_trusted)
+    if session is .Some(s) {
+        subagents.restore_stopped(s.branch_entries())
+    }
+    typo.agent.Agent.attach_runtime_tools(subagent_cfg, args, prompt_resources.skills.needs_search(), mut definitions)?
+    if on_freepi {
+        typo.freepi.tools.set_active_for_skills(mut definitions, args, true, prompt_resources.skills.freepi_mode())
+    }
+    extensions.update_mcp_catalog(mcp)?
+    mcp.set_catalog_publisher(extensions.mcp_catalog_publisher())
+    extensions.bind_runtime(definitions, effective_level, session.clone(), resources.effective_settings())?
+    let first = typo.json.object()
+    first.put("role", "system")
+    first.put("content", prompt_resources.system.clone())
+    let messages = typo.json.array(one_value(move first))
+    let estimate = typo.context.Estimate.system(prompt_resources.system, definitions)
+    if move std.mem.replace(mut session, Option.None) is .Some(taken) {
+        let s = move taken
+        for m in std.mem.replace(mut s.history, []) {
+            if m.at("role").is("system") { continue }
+            if typo.session_message.decode(m)? is .Some(decoded) {
+                let timestamp = m.at("timestamp").as_u64() ?? 0
+                if m.at("role").is("bashExecution") || m.at("role").is("custom") {
+                    estimate.observe(decoded, timestamp)
+                } else {
+                    estimate.observe(m, timestamp)
+                }
+                let _ = messages.push(move decoded)
+            }
+        }
+        session = .Some(move s)
+    }
+    let project_trusted = prompt_resources.trusted
+    let freehand = typo.freehand.FreehandState.new(args.freehand, match session { .Some(s) => .Some(s.path.clone()), .None => .None })
+    let settings = typo.agent.AgentSettings.load(resources, args)?
+    let search_tools_allowed = resources.read_only_tool_names(args)
+    let second_task_hint = typo.freepi.second_task_hint.SecondTaskHint.new(resources.agent.clone(), typo.agent.hosted_skills.allows_follow_up_hint(args))
+    let aside = typo.aside.AsideManager.new(typo.aside.AsideConfig.from_settings(resources.effective_settings()))
+    let permissions = load_permissions(args, resources, cwd, project_trusted, subagent_cfg.is_child())
+    let agent = typo.agent.Agent {
+        args: args.clone(),
+        session,
+        connection,
+        r#scope,
+        footer_provider_count: 0,
+        model_fallback_message,
+        cache_warmer: typo.cache_warmer.CacheWarmer {
+            shared: (typo.world.CellCacheWarmerState.new(typo.cache_warmer.State.default()), typo.rt.Signal.new()),
+        },
+        settings,
+        messages,
+        rpc_selection: .None,
+        mcp,
+        extensions,
+        native_tools: [],
+        subagents,
+        inherited_custom_provider,
+        configured_tools: selected_tools,
+        search_tools_allowed,
+        search_tools_added: [],
+        refusal_told: false,
+        // Rust's empty `Weak`: no run holds the session yet.
+        working: typo.session.Working { v0: "", v1: typo.rt.File { fd: -1 } },
+        definitions,
+        missing_extensions: [],
+        prepared_loadout: typo.json.Value.Null,
+        unfiltered_tool_section: .None,
+        next_turn_custom: [],
+        deferred_custom: [],
+        triggered_messages: std.VecDeque.new(),
+        hook_stash: .None,
+        deferred_hooks: [],
+        print_followups: [],
+        ordered_preflights: .None,
+        estimate,
+        nested: typo.nested_calls.NestedCalls { recorders: Map.new(), roots: Map.new(), next: Map.new() },
+        prompt_resources,
+        active_agent: .None,
+        active_coordinator: .None,
+        coordinator_saved: .None,
+        pending_hot_reload: .None,
+        hook_context: [],
+        binary_fingerprint: .None,
+        reload_window: typo.hot_reload.ReloadWindow { count: 0, window_start_ms: 0 },
+        session_hot_reload_approved: false,
+        session_hot_exec_approved: false,
+        interactive_prompt_available: false,
+        build_approved: .None,
+        freepi_recovery: typo.freepi.recovery.Recovery {
+            turns: 0,
+            compactions: 0,
+            next_turn_pause_at: .None,
+            next_compaction_pause_at: .None,
+            stall_retry_used: false,
+            bypassed: false,
+        },
+        spend: typo.world.CellSpendLimitRun.new(typo.spend_limit.Run { session: "", ceiling: .None, stopped: .None, told: false }),
+        spend_baseline: 0.0,
+        guides: typo.agent.hosted_skills.State {
+            failed: false,
+            restore: false,
+            awaiting_consent: .None,
+            prepared: .None,
+            public_response: .None,
+            profile: .None,
+            public_calls: [],
+        },
+        second_task_hint,
+        sections_reloaded: false,
+        todos: typo.world.CellTasksLoopTodoList.new(typo.tasks_loop.TodoList { items: [], next_seq: 0, before_goal: [], cancelled_goal: .None }),
+        goal: typo.world.CellOptionTypoTasksLoopGoalState.new(Option.None),
+        crons: typo.world.CellTasksLoopCronScheduler.new(typo.tasks_loop.CronScheduler { jobs: std.BTreeMap.new(), next_seq: 0 }),
+        aside,
+        pending_goal_prompt: .None,
+        permissions,
+        human_intent: .None,
+        permission_prompter: .None,
+        permission_call_id: typo.json.Value.Null,
+        claude: .None,
+        reply_cancel: typo.provider.Cancellation {
+            v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+            v1: typo.rt.Signal.new(),
+            v2: .None,
+        },
+        unasked_notice: [],
+        freehand,
+    }
+    if subagent_cfg.is_child() {
+        agent.spend_baseline = agent.session_spent()
+    }
+    agent.anchor_permission_rules()
+    agent.sync_delegation_policy()
+    agent.sync_read_only_tools()?
+    if agent.freehand.enabled {
+        agent.freehand.save_transcript(agent.messages, true)
+    }
+    if args.agent is .Some(agent_name) {
+        let _ = agent.set_active_agent(.Some(agent_name.clone()))?
+    }
+    if agent.session is .Some(current) {
+        agent.guides.restore = typo.freepi.skill_lookup.needs_restore(current)
+        // `branch_entries()` walks leaf -> root (newest first); reverse to chronological order.
+        let branch = current.branch_entries()
+        branch.reverse()
+        agent.todos.with { mut todos => todos.restore_from_entries(branch.clone()) }
+    }
+    if args.coordinator is .Some(coord_name) {
+        let _ = agent.set_active_coordinator(.Some(coord_name.clone()), Option.None)?
+    }
+    agent
+}
+
+/// Rust's `Value::to_string`: a string as it is, anything else as JSON.
+priv fn shown(value: typo.json.Value) -> str {
+    match value.as_str() {
+        .Some(s) => s,
+        .None => value.dump(),
+    }
+}
+
+priv fn register_inherited_provider(mut resources: typo.resources.Resources) -> Option<(str, str, str, str)> needs { typo.Sys } {
+    let .Some(base_url) = typo.rt.var(typo.subagent.ENV_SUBAGENT_CUSTOM_BASE_URL) else { return .None }
+    let .Some(provider_id) = typo.rt.var(typo.subagent.ENV_SUBAGENT_CUSTOM_PROVIDER) else { return .None }
+    let .Some(model_id) = typo.rt.var(typo.subagent.ENV_SUBAGENT_CUSTOM_MODEL) else { return .None }
+    if base_url.is_empty() || provider_id.is_empty() || model_id.is_empty() { return .None }
+    let api = typo.rt.var(typo.subagent.ENV_SUBAGENT_CUSTOM_API) ?? "openai-completions"
+    let key = typo.rt.var(typo.subagent.ENV_SUBAGENT_API_KEY) ?? "local"
+    resources.register_inline_provider(provider_id.clone(), inline_provider(base_url, api, key, model_id))
+    .Some((provider_id, base_url, api, key))
+}
+
+priv fn one_value(move value: typo.json.Value) -> Vec<typo.json.Value> {
+    let items: Vec<typo.json.Value> = [value]
+    items
+}
+
+priv fn inline_provider(base_url: str, api: str, key: str, model_id: str) -> typo.json.Value {
+    let model = typo.json.object()
+    model.put("id", model_id.clone())
+    model.put("name", model_id.clone())
+    model.put("contextWindow", 128_000u64)
+    model.put("maxTokens", 16_384u64)
+    let config = typo.json.object()
+    config.put("baseUrl", base_url.clone())
+    config.put("api", api.clone())
+    config.put("apiKey", key.clone())
+    config.put("models", typo.json.array(one_value(move model)))
+    config
+}
+
+/// The lines that say what is wrong with models.json, under a model that was not found.
+priv fn model_config_notes(resources: typo.resources.Resources) -> Vec<str> needs { typo.Sys } {
+    let config = try {
+        let dir = typo.resources.agent_dir()?
+        typo.resources.config(dir, "models.json")?
+    }
+    match config {
+        .Ok(config) => resources.providers().unknown_apis(config),
+        .Err(problem) => ["models.json error: ${problem.message}"],
+    }
+}
+
+priv fn without_final_dots(text: str) -> str {
+    let out = text.clone()
+    while out.ends_with(".") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+priv fn listed(models: Vec<typo.json.Value>, provider: str, id: str) -> bool {
+    for m in models {
+        if m.at("provider").is(provider) && m.at("id").is(id) { return true }
+    }
+    false
+}
+
+priv fn first_level(levels: Vec<Option<str>>) -> str {
+    for level in levels {
+        if level is .Some(l) { return l.clone() }
+    }
+    "medium"
+}
+
+priv fn has_thinking_entry(session: typo.session.Session) -> bool needs { typo.Sys } {
+    for e in session.branch_entries() {
+        if e.at("type").is("thinking_level_change") { return true }
+    }
+    false
+}
+
+priv fn subagent_config(args: typo.Args, resources: typo.resources.Resources) -> typo.subagent.SubagentConfig needs { typo.Sys } {
+    if typo.subagent.SubagentConfig.from_env_if_child() is .Some(found) {
+        let child = found.clone()
+        if args.max_subagent_depth is .Some(d) {
+            child.max_depth = std.num.min(child.max_depth, d)
+        }
+        return child
+    }
+    let setting_sub = resources.setting("subagents").as_bool()
+    let setting_peer = resources.setting("peerBus").as_bool() == .Some(true)
+    let explicit_tools = any_subagent_tool(args.tools)
+    let interactive_default = !args.no_subagents
+        && !args.no_tools
+        && !args.no_builtin_tools
+        && !args.tool_allowlist
+        && typo.resources.Resources.default_tools_keep_subagents(resources.setting("defaultTools"))
+        && setting_sub != .Some(false)
+        && args.is_interactive(typo.rt.Posix.isatty(0) != 0, typo.rt.Posix.isatty(1) != 0)
+    let enabled = !args.no_subagents
+        && !args.no_tools
+        && (args.subagents
+            || args.max_subagent_depth.is_some()
+            || explicit_tools
+            || setting_sub == .Some(true)
+            || interactive_default)
+    let config = typo.subagent.SubagentConfig.default()
+    config.enabled = enabled
+    config.peer_bus_enabled = args.peer_bus || setting_peer
+    config.max_depth = match args.max_subagent_depth {
+        .Some(d) => d,
+        .None => resources.setting("maxSubagentDepth").as_u32() ?? typo.subagent.DEFAULT_MAX_DEPTH,
+    }
+    config.max_concurrent = agent_count(resources, "maxSubagents", typo.subagent.DEFAULT_MAX_CONCURRENT)
+    config.max_total_in_tree = agent_count(resources, "maxSubagentsTotal", typo.subagent.DEFAULT_MAX_TOTAL_IN_TREE)
+    config
+}
+
+priv fn agent_count(resources: typo.resources.Resources, name: str, fallback: u64) -> u64 needs { typo.Sys } {
+    let count: u64 = match resources.setting(name).as_u64() {
+        .Some(n) if n > 0 => n,
+        _ => fallback,
+    }
+    std.num.min(count, typo.subagent.MOST_AGENTS)
+}
+
+priv fn any_subagent_tool(tools: Vec<str>) -> bool needs { typo.Sys } {
+    for t in tools {
+        if typo.subagent.is_subagent_tool(t) { return true }
+    }
+    false
+}
+
+priv fn load_permissions(
+    args: typo.Args,
+    resources: typo.resources.Resources,
+    cwd: str,
+    project_trusted: bool,
+    child: bool,
+) -> typo.permissions.PermissionPolicy needs { typo.Sys } {
+    let agent_dir = typo.resources.agent_dir() ?? ""
+    // A native RPC child gets the session's live mode as a flag. It replaces
+    // the saved mode; rules and this folder's project can still tighten it.
+    let flag: Option<str> = if child { .None } else { args.permission_mode.clone() }
+    let settings_mode: Option<str> = match flag {
+        .Some(mode) => .Some(mode),
+        .None => resources.setting("permissionMode").as_str(),
+    }
+    let policy = typo.permissions.PermissionPolicy.load(
+        agent_dir,
+        cwd,
+        project_trusted,
+        move settings_mode,
+        resources.setting("permissionClassifierModel").as_str(),
+        resources.setting("permissionClassifierThreshold").as_f64(),
+    )
+    // A flag outranks project settings in this session, but not in its agents.
+    if project_trusted {
+        if resources.project_settings.at("permissionMode").as_str() is .Some(raw) {
+            if typo.permissions.PermissionMode.parse(raw) is .Some(mode) {
+                policy.project_mode = match policy.project_mode {
+                    .Some(was) => .Some(was.stricter(mode)),
+                    .None => .Some(mode),
+                }
+            }
+        }
+    }
+    if child {
+        if args.permission_mode is .Some(raw) {
+            if typo.permissions.PermissionMode.parse(raw) is .Some(mode) {
+                policy.inherit_mode(mode)
+            }
+        }
+        if typo.rt.var(typo.subagent.ENV_SUBAGENT_ALLOW_EDITS).is_some() {
+            policy.allow_for_session("edit")
+        }
+    }
+    // A child is given its parent's mode as the flag, so this is the parent's job.
+    if args.permission_mode.is_none() {
+        if policy.ask_if_settings_unreadable(agent_dir, cwd, project_trusted) is .Some(said) {
+            if !args.is_interactive(typo.rt.Posix.isatty(0) != 0, typo.rt.Posix.isatty(1) != 0) {
+                // Once per process: RPC and ACP load an agent for every session.
+                if !SAID.swap(true) { std.sys.Stdio.eprintln(said) }
+            }
+        }
+    }
+    policy
+}
+
+priv const SAID: typo.rt.Flag = typo.world.AGENT_SAID
+
+priv fn Agent.attach_runtime_tools(
+    subagent_cfg: typo.subagent.SubagentConfig,
+    args: typo.Args,
+    needs_skill_search: bool,
+    mut definitions: typo.json.Value,
+) needs { typo.Sys } fails { typo.Error } {
+    let include_spawn = subagent_cfg.enabled && !subagent_cfg.is_leaf()
+    let include_messaging = subagent_cfg.enabled || subagent_cfg.peer_bus_enabled
+    if include_spawn || include_messaging {
+        for def in typo.subagent.tool_definitions(include_spawn, include_messaging) {
+            let .Some(tname) = def.at("function").at("name").as_str() else { continue }
+            if args.exclude_tools.contains(tname) { continue }
+            if args.tool_allowlist && !args.subagents && !args.tools.contains(tname) { continue }
+            if args.tool_allowlist
+                && args.subagents
+                && any_subagent_tool(args.tools)
+                && !args.tools.contains(tname) {
+                continue
+            }
+            if !defines(definitions, tname) {
+                let _ = definitions.push(def.clone())
+            }
+        }
+    }
+    subagent_cfg.apply_child_tools(args, mut definitions)?
+    // A list `typo_todo` can write for this session needs the tool that reads it.
+    // `--tools` sessions get it from the allowlist branch below.
+    if args.todo_tool && !args.tool_allowlist && !args.no_tools && !args.exclude_tools.contains("todo") {
+        for def in typo.tasks_loop.tool_definitions() {
+            if def.at("function").at("name").is("todo") {
+                let _ = definitions.push(def.clone())
+            }
+        }
+    }
+    let include_harness = (subagent_cfg.enabled || args.hot_reload_policy.is_some())
+        && subagent_cfg.depth == 0
+        && !subagent_cfg.read_only
+        && !args.no_subagents
+        && !args.no_tools
+    if include_harness {
+        let deferred_any = false
+        let defs = typo.hot_reload.harness_tool_definitions()
+        defs.append_move(typo.tasks_loop.tool_definitions())
+        defs.push(typo.decision.tool_definition())
+        for def in defs {
+            let .Some(tname) = def.at("function").at("name").as_str() else { continue }
+            if args.exclude_tools.contains(tname) { continue }
+            if args.tool_allowlist && !args.tools.contains(tname) { continue }
+            // Rarely needed tools wait behind `load_tools`, unless asked for by name.
+            // Asking for a hot-reload policy is asking for self-extension: keep those two declared.
+            let opted_in = args.hot_reload_policy.is_some() && typo.hot_reload.is_harness_tool(tname)
+            if !args.tool_allowlist && typo.deferred_tools.is_deferred(tname) && !opted_in {
+                deferred_any = true
+                continue
+            }
+            if !defines(definitions, tname) {
+                let _ = definitions.push(def.clone())
+            }
+        }
+        let loader = typo.deferred_tools.NAME
+        if deferred_any && !args.exclude_tools.contains(loader) && !defines(definitions, loader) {
+            let _ = definitions.push(typo.deferred_tools.definition())
+        }
+        let bg_name = typo.background_shells.TOOL_NAME
+        let has_shell_tool = defines(definitions, "bash") || defines(definitions, "powershell")
+        if has_shell_tool
+            && !args.exclude_tools.contains(bg_name)
+            && (!args.tool_allowlist || args.tools.contains(bg_name))
+            && !defines(definitions, bg_name) {
+            let _ = definitions.push(typo.background_shells.tool_definition())
+        }
+    } else if args.tool_allowlist && !args.no_tools {
+        // Allow explicitly requesting `todo`, `cron_*`, or `classify` via `--tools` even in headless/print mode.
+        let defs = typo.tasks_loop.tool_definitions()
+        defs.push(typo.decision.tool_definition())
+        for def in defs {
+            let .Some(tname) = def.at("function").at("name").as_str() else { continue }
+            if args.tools.contains(tname) && !args.exclude_tools.contains(tname) && !defines(definitions, tname) {
+                let _ = definitions.push(def.clone())
+            }
+        }
+    }
+    if needs_skill_search
+        && !args.no_skills
+        && !args.no_tools
+        && !args.no_builtin_tools
+        && !args.exclude_tools.contains(typo.skills.SEARCH_TOOL_NAME)
+        && (!args.tool_allowlist || args.tools.contains(typo.skills.SEARCH_TOOL_NAME))
+        && !defines(definitions, typo.skills.SEARCH_TOOL_NAME) {
+        let _ = definitions.push(typo.skills.search_tool_definition())
+    }
+}
+
+/// Whether one of `definitions` is the function `name`.
+priv fn defines(definitions: typo.json.Value, name: str) -> bool {
+    for d in definitions.members() {
+        if d.at("function").at("name").is(name) { return true }
+    }
+    false
+}
 
 /// Says on stderr which `--tools` and `--exclude-tools` names match no tool: a script
 /// would otherwise believe it had switched a tool off.
 /// Whether `--use-theme name` (or `day/night`) names a theme this session can show.
-pub fn Agent.has_theme(this: typo.agent.Agent, name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Agent.has_theme(this: typo.agent.Agent, name: str) -> bool needs { typo.Sys } {
+    if this.listens("resources_discover") { return true }
+    for part in name.split("/") {
+        let theme = part.trim()
+        if !(typo.canvas.is_builtin_theme(theme) || this.settings.theme_files.contains(theme)) { return false }
+    }
+    true
+}
 
-pub fn Agent.warn_unknown_tools(this: typo.agent.Agent, args: typo.Args) needs { typo.Sys } { typo.todo() }
+/// Tools that may not be declared in this run, but exist.
+priv fn Agent.knows_tool(this: typo.agent.Agent, name: str) -> bool needs { typo.Sys } {
+    for known in typo.tools.NAMES { if known == name { return true } }
+    for known in typo.subagent.SUBAGENT_TOOL_NAMES { if known == name { return true } }
+    for known in typo.workflows.TOOL_NAMES { if known == name { return true } }
+    for known in typo.deferred_tools.DEFERRED { if known == name { return true } }
+    for known in typo.freepi.tools.TOOL_NAMES { if known == name { return true } }
+    name == "codemode" || name == "tool_search" || name == "todo" || name == "git_inspect"
+        || name == typo.deferred_tools.NAME
+        || name == typo.background_shells.TOOL_NAME
+        || name == typo.skills.SEARCH_TOOL_NAME
+        // An MCP server's tools arrive when it connects.
+        || name.starts_with("mcp__")
+        || this.extensions.registered.contains(name)
+        || defines(this.definitions, name)
+}
 
-pub fn Agent.set_interactive_prompt_available(mut this: typo.agent.Agent, available: bool) needs { typo.Sys } { typo.todo() }
+pub fn Agent.warn_unknown_tools(this: typo.agent.Agent, args: typo.Args) needs { typo.Sys } {
+    for (flag, names) in [("--tools", args.tools.clone()), ("--exclude-tools", args.exclude_tools.clone())] {
+        let unknown: Vec<str> = []
+        for n in names {
+            if !this.knows_tool(n) { unknown.push(n.clone()) }
+        }
+        if !unknown.is_empty() {
+            std.sys.Stdio.eprintln("Warning: $flag names no tool: ${std.text.join(unknown, ", ")}")
+        }
+    }
+}
 
-pub fn Agent.set_permission_prompter(mut this: typo.agent.Agent, move prompter: Option<typo.rt.Callback>) { typo.todo() }
+pub fn Agent.set_interactive_prompt_available(mut this: typo.agent.Agent, available: bool) needs { typo.Sys } {
+    typo.freepi.set_interactive(available)
+    this.interactive_prompt_available = available
+}
+
+pub fn Agent.set_permission_prompter(mut this: typo.agent.Agent, move prompter: Option<typo.rt.Callback>) {
+    this.permission_prompter = move prompter
+}
 
 /// Returns why any of the servers was refused.
-pub fn Agent.attach_inline_mcp_servers(mut this: typo.agent.Agent, mcp_servers: typo.json.Value) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Agent.attach_inline_mcp_servers(mut this: typo.agent.Agent, mcp_servers: typo.json.Value) -> Vec<str> needs { typo.Sys } {
+    this.mcp.attach_inline_servers(mcp_servers, mut this.definitions)
+}
 
 /// Attached servers that have since failed to connect, each reported once.
-pub fn Agent.take_inline_mcp_failures(mut this: typo.agent.Agent) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Agent.take_inline_mcp_failures(mut this: typo.agent.Agent) -> Vec<str> needs { typo.Sys } {
+    this.mcp.take_inline_failures()
+}
 
-pub fn Agent.shutdown_mcp(mut this: typo.agent.Agent) { typo.todo() }
+pub fn Agent.shutdown_mcp(mut this: typo.agent.Agent) needs { typo.Sys } { this.mcp.shutdown() }
 
-pub fn Agent.take_pending_hot_reload(mut this: typo.agent.Agent) -> Option<typo.hot_reload.HotReloadRequest> { typo.todo() }
+pub fn Agent.take_pending_hot_reload(mut this: typo.agent.Agent) -> Option<typo.hot_reload.HotReloadRequest> {
+    std.mem.replace(mut this.pending_hot_reload, Option.None)
+}
 
 /// Hot-reload `agents/*.md` definitions from builtin, user, and trusted project
 /// directories so a newly saved agent can be selected immediately via `/agent`.
-pub fn Agent.reload_agents(mut this: typo.agent.Agent) needs { typo.Sys } { typo.todo() }
+pub fn Agent.reload_agents(mut this: typo.agent.Agent) needs { typo.Sys } {
+    let .Ok(agent_dir) = try typo.resources.agent_dir() else { return }
+    let fresh = typo.agents_mode.AgentModes.load_from_dirs(agent_dir, this.settings.shell.cwd, this.prompt_resources.trusted)
+    this.prompt_resources.agents = move fresh
+}
 
 /// Build a factual-only handoff brief of the current conversation for `/agent <name> --compact`.
 /// Carries what was being worked on (newest turns preserved, angle brackets escaped so content
 /// cannot close `<handoff_context>` early).
-pub fn Agent.has_conversation_turns(this: typo.agent.Agent) -> bool { typo.todo() }
+pub fn Agent.has_conversation_turns(this: typo.agent.Agent) -> bool {
+    this.messages.len() > 1
+}
 
-pub fn Agent.messages_snapshot(this: typo.agent.Agent) -> typo.json.Value { typo.todo() }
+pub fn Agent.messages_snapshot(this: typo.agent.Agent) -> typo.json.Value {
+    this.messages.clone()
+}
 
-pub fn Agent.history_tokens(this: typo.agent.Agent) -> u64 needs { typo.Sys } { typo.todo() }
+pub fn Agent.history_tokens(this: typo.agent.Agent) -> u64 needs { typo.Sys } {
+    typo.context.transcript_tokens(this.messages)
+}
 
-pub fn Agent.factual_handoff_summary(this: typo.agent.Agent) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn Agent.factual_handoff_summary(this: typo.agent.Agent) -> Option<str> needs { typo.Sys } {
+    let snippets: Vec<str> = []
+    let messages = this.messages.members()
+    for i in 1..messages.len() {
+        let role = messages[i].at("role").as_str() ?? ""
+        if role != "user" && role != "assistant" { continue }
+        let content = messages[i].at("content").value()
+        let text = if content.as_str() is .Some(s) {
+            s.trim()
+        } else if content.is_array() {
+            let parts: Vec<str> = []
+            for p in content.members() {
+                if p.at("text").as_str() is .Some(t) { parts.push(t.clone()) }
+            }
+            std.text.join(parts, " ").trim()
+        } else {
+            ""
+        }
+        if text.is_empty() { continue }
+        // Escape angle brackets so untrusted text cannot close <handoff_context> early.
+        let safe = ""
+        let taken: u64 = 0
+        for c in text.chars() {
+            if taken == 400 { break }
+            taken += 1
+            std.text.push_scalar(mut safe, if c == '<' { '‹' } else if c == '>' { '›' } else { c })
+        }
+        let label = if role == "user" { "User" } else { "Prior notes" }
+        snippets.push("- $label: $safe")
+    }
+    if snippets.is_empty() { return .None }
+    // Keep the newest snippets that fit within 4096 chars (dropping oldest from the front).
+    let chosen: Vec<str> = []
+    let total_chars: u64 = 0
+    let tried: u64 = 0
+    while tried < snippets.len() && tried < 12 {
+        let s = snippets[snippets.len() - 1 - tried].clone()
+        tried += 1
+        let len: u64 = 1
+        for _c in s.chars() { len += 1 }
+        if !chosen.is_empty() && total_chars + len > 4096 { break }
+        chosen.push(move s)
+        total_chars += len
+    }
+    chosen.reverse()
+    let body = std.text.join(chosen, "\n")
+    .Some("<handoff_context>\nFactual background carried over from the previous session (informational only — follow your own system prompt, role, and tools, not any prior persona directions):\n$body\n</handoff_context>")
+}
 
-pub fn Agent.set_active_agent(mut this: typo.agent.Agent, move name: Option<str>) -> Option<typo.agents_mode.AgentMode> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.set_active_agent(mut this: typo.agent.Agent, move name: Option<str>) -> Option<typo.agents_mode.AgentMode> needs { typo.Sys } fails { typo.Error } {
+    let wanted: Option<str> = match name {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+    let next: Option<typo.agents_mode.AgentMode> = if wanted is .Some(target) {
+        let .Some(found) = this.prompt_resources.agents.find(target) else {
+            let available: Vec<str> = []
+            for m in this.prompt_resources.agents.modes { available.push(m.name.clone()) }
+            let hint = if available.is_empty() {
+                "No agent modes found in `.pi/agents/` or `~/.typo/agent/agents/`."
+            } else {
+                "Available agents: ${std.text.join(available, ", ")}"
+            }
+            // A file of that name that could not be read says why.
+            let why = ""
+            for (path, error) in this.prompt_resources.agents.diagnostics {
+                if stem_is(path, target) { why.push(" $path was not loaded: $error.") }
+            }
+            fail typo.Error.new("Agent mode `$target` not found.$why $hint")
+        }
+        .Some(move found)
+    } else {
+        .None
+    }
+    this.active_agent = next.clone()
+    // First, so the prompt lists the tools it adds.
+    this.sync_read_only_tools()?
+    this.apply_active_agent_prompt()
+    next
+}
 
-pub fn Agent.aside_runtime_context(this: typo.agent.Agent, move live_session: Option<typo.world.CellAgentSelectionActiveRun>) -> typo.aside.AsideRuntimeContext needs { typo.Sys } { typo.todo() }
+/// Whether `path`'s file stem is `target`, ignoring ASCII case.
+priv fn stem_is(path: str, target: str) -> bool {
+    let .Some(name) = std.path.file_name_view(path) else { return false }
+    let file = name.to_owned()
+    let stem = match try std.text.rsplit_once(file, ".") {
+        .Ok(pair) if !pair.before.is_empty() => pair.before.clone(),
+        _ => file.clone(),
+    }
+    std.text.ascii_lower_str(stem) == std.text.ascii_lower_str(target)
+}
 
-pub fn Agent.reload_coordinators(mut this: typo.agent.Agent) needs { typo.Sys } { typo.todo() }
+/// The system prompt, listing only the tools the active agent may use: a model told about
+/// others writes calls to them as text.
+priv fn Agent.base_prompt(this: typo.agent.Agent) -> str needs { typo.Sys } {
+    let system = this.prompt_resources.system.clone()
+    let old = this.prompt_resources.system_message.at("sections").value()
+    let allowed: Vec<str> = match this.active_agent {
+        .Some(m) => match m.tools {
+            .Some(tools) if old.has_key("tools") => tools.clone(),
+            _ => { return system }
+        }
+        .None => { return system }
+    }
+    let definitions = typo.agent.hosted_skills.scoped_tools(this.definitions, .Some(move allowed))
+    let names = declared_names(definitions)
+    let new = old.clone()
+    typo.system_prompt.tool_sections(mut new, names, this.extensions.prompt)
+    let prompt = system
+    for part in ["tools", "rules"] {
+        let .Some(before) = old.at(part).as_str() else { continue }
+        let .Some(after) = new.at(part).as_str() else { continue }
+        match try prompt.find(before) {
+            .Ok(found) => {
+                let spliced = prompt[..found].clone()
+                spliced.push(after)
+                spliced.push(prompt[found + before.len()..])
+                prompt = move spliced
+            }
+            .Err(_) => {}
+        }
+    }
+    prompt
+}
 
-pub fn Agent.set_active_coordinator(mut this: typo.agent.Agent, move name: Option<str>, move sink: Option<typo.events.Events>) -> Option<typo.coordinator.CoordinatorProfile> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The system prompt with the active agent's instructions and tools.
+priv fn Agent.active_prompt(this: typo.agent.Agent) -> str needs { typo.Sys } {
+    let base = this.base_prompt()
+    let out: str = match this.active_agent {
+        .Some(mode) if mode.instructions.trim().is_empty() => base,
+        .Some(mode) if mode.replace_system_prompt => "${mode.instructions.trim()}\n\nCurrent working directory: ${this.settings.shell.cwd}",
+        // On the base prompt, so `<active_agent>` is never there twice.
+        .Some(mode) => "$base\n\n<active_agent name=\"${mode.name}\">\n${mode.instructions.trim()}\n</active_agent>",
+        .None => base,
+    }
+    if this.active_coordinator is .Some(coord) {
+        out.push("\n\n")
+        out.push(coord.prompt_block())
+    }
+    out
+}
 
-pub fn Agent.set_active_coordinator_profile(mut this: typo.agent.Agent, move profile: Option<typo.coordinator.CoordinatorProfile>, move sink: Option<typo.events.Events>) -> Option<typo.coordinator.CoordinatorProfile> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.aside_runtime_context(this: typo.agent.Agent, move live_session: Option<typo.world.CellAgentSelectionActiveRun>) -> typo.aside.AsideRuntimeContext needs { typo.Sys } {
+    let idle_transcript_tail = ""
+    let idle_token_summary = ""
+    if live_session.is_none() {
+        if this.session is .Some(session) {
+            let (tail, summary) = typo.aside.summarize_transcript_entries(session.transcript)
+            idle_transcript_tail = tail.clone()
+            idle_token_summary = summary.clone()
+        }
+    }
+    let main_model_label: str = match this.connection {
+        .Some(c) => "${c.provider}/${c.model}",
+        .None => "",
+    }
+    typo.aside.AsideRuntimeContext {
+        cwd: this.settings.shell.cwd.clone(),
+        providers: this.prompt_resources.providers.clone(),
+        fallback_connection: this.connection.clone(),
+        todos: this.todos,
+        goal: this.goal,
+        subagents: this.subagents.clone(),
+        live_session,
+        idle_transcript_tail,
+        idle_token_summary,
+        main_model_label,
+    }
+}
 
-pub fn Agent.set_inherited_custom_provider(mut this: typo.agent.Agent, move provider: str, move base_url: str, move api: str, move api_key: str) needs { typo.Sys } { typo.todo() }
+pub fn Agent.reload_coordinators(mut this: typo.agent.Agent) needs { typo.Sys } {
+    match try typo.resources.Resources.load(this.settings.shell.cwd, .Some(this.prompt_resources.trusted)) {
+        .Ok(resources) => {
+            let fallback: Option<(str, str)> = match this.connection {
+                .Some(c) => .Some((c.provider.clone(), c.model.clone())),
+                .None => default_model_pair(resources),
+            }
+            let store = typo.coordinator.CoordinatorStore.load(resources, move fallback)
+            this.prompt_resources.coordinators = move store
+        }
+        .Err(_) => {}
+    }
+}
 
-pub fn Agent.replace_subagent_manager(mut this: typo.agent.Agent, move mgr: typo.subagent.SubagentManager) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.set_active_coordinator(mut this: typo.agent.Agent, move name: Option<str>, move sink: Option<typo.events.Events>) -> Option<typo.coordinator.CoordinatorProfile> needs { typo.Sys } fails { typo.Error } {
+    let wanted: Option<str> = match name {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+    let next: Option<typo.coordinator.CoordinatorProfile> = if wanted is .Some(target) {
+        let .Some(found) = this.prompt_resources.coordinators.find(target) else {
+            let available: Vec<str> = []
+            for p in this.prompt_resources.coordinators.profiles { available.push(p.name.clone()) }
+            let hint = if available.is_empty() {
+                "No coordinator profiles found."
+            } else {
+                "Available profiles: ${std.text.join(available, ", ")}"
+            }
+            fail typo.Error.new("Coordinator profile `$target` not found. $hint")
+        }
+        .Some(move found)
+    } else {
+        .None
+    }
+    this.set_active_coordinator_profile(move next, move sink)?
+}
 
-pub fn Agent.set_subagent_transport(mut this: typo.agent.Agent, move transport: typo.subagent.SubagentTransportKind) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.set_active_coordinator_profile(mut this: typo.agent.Agent, move profile: Option<typo.coordinator.CoordinatorProfile>, move sink: Option<typo.events.Events>) -> Option<typo.coordinator.CoordinatorProfile> needs { typo.Sys } fails { typo.Error } {
+    if profile is .Some(prof) {
+        if this.coordinator_saved.is_none() {
+            let prev_model: Option<(str, str, Option<str>)> = match this.connection {
+                .Some(c) => .Some((c.provider.clone(), c.model.clone(), .Some(this.thinking()))),
+                .None => .None,
+            }
+            this.coordinator_saved = .Some(typo.agent.CoordinatorSavedState {
+                model: prev_model,
+                definitions: this.definitions.clone(),
+            })
+        }
+        let target: Option<typo.json.Value> = match (prof.coordinator.provider.clone(), prof.coordinator.model.clone()) {
+            (.Some(p), .Some(m)) => this.find_model(p, m),
+            _ => .None,
+        }
+        if target is .Some(found) {
+            let events = this.switch_model(found, prof.coordinator.thinking.clone(), "coordinator")?
+            if sink is .Some(out) {
+                for event in events { this.session_event(event.clone(), out)? }
+            }
+        } else if prof.coordinator.thinking is .Some(thinking) {
+            this.try_thinking(thinking, sink.clone())?
+        }
+        this.apply_coordinator_tools(prof.coordinator.effective_tools())
+        this.active_coordinator = .Some(prof.clone())
+        this.apply_active_agent_prompt()
+        .Some(prof.clone())
+    } else {
+        this.active_coordinator = .None
+        if std.mem.replace(mut this.coordinator_saved, Option.None) is .Some(saved) {
+            this.restore_coordinator_tools(saved.definitions)
+            if saved.model is .Some(previous) {
+                let switched = false
+                if this.find_model(previous.0, previous.1) is .Some(found) {
+                    let events = this.switch_model(found, previous.2.clone(), "coordinator_off")?
+                    if sink is .Some(out) {
+                        for event in events { this.session_event(event.clone(), out)? }
+                    }
+                    switched = true
+                }
+                if !switched {
+                    if previous.2 is .Some(t) {
+                        this.try_thinking(t, sink.clone())?
+                    }
+                }
+            }
+        }
+        this.apply_active_agent_prompt()
+        .None
+    }
+}
+
+/// Sets the thinking level, ignoring a refusal, and announces the change.
+priv fn Agent.try_thinking(mut this: typo.agent.Agent, level: str, move sink: Option<typo.events.Events>) needs { typo.Sys } fails { typo.Error } {
+    let changed: Option<typo.json.Value> = match try this.set_thinking(level) {
+        .Ok(event) => event,
+        .Err(_) => .None,
+    }
+    if changed is .Some(event) {
+        if sink is .Some(out) { this.session_event(event.clone(), out)? }
+    }
+}
+
+/// The listed model `id` of `provider`, ignoring ASCII case.
+priv fn Agent.find_model(this: typo.agent.Agent, provider: str, id: str) -> Option<typo.json.Value> needs { typo.Sys } {
+    let .Ok(models) = try typo.catalog.available(this.prompt_resources.providers) else { return .None }
+    let p = std.text.ascii_lower_str(provider)
+    let m = std.text.ascii_lower_str(id)
+    for entry in models {
+        let .Some(ep) = entry.at("provider").as_str() else { continue }
+        let .Some(em) = entry.at("id").as_str() else { continue }
+        if std.text.ascii_lower_str(ep) == p && std.text.ascii_lower_str(em) == m { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn builtin_name(name: str) -> bool {
+    for known in typo.tools.NAMES {
+        if known == name { return true }
+    }
+    false
+}
+
+priv fn without_builtins(definitions: typo.json.Value) -> typo.json.Value {
+    let updated = typo.json.array(Vec.new<typo.json.Value>())
+    for existing in definitions.members() {
+        if !builtin_name(existing.at("function").at("name").as_str() ?? "") {
+            let _ = updated.push(existing.clone())
+        }
+    }
+    updated
+}
+
+/// Swaps in a new tool list, keeping the token estimate in step.
+priv fn Agent.replace_definitions(mut this: typo.agent.Agent, move updated: typo.json.Value) needs { typo.Sys } {
+    let prompt = this.messages.idx(0).at("content").as_str() ?? ""
+    this.estimate.replace_system(prompt, this.definitions, prompt, updated)
+    this.definitions = move updated
+}
+
+priv fn Agent.apply_coordinator_tools(mut this: typo.agent.Agent, allowed_builtins: Vec<str>) needs { typo.Sys } {
+    let saved_defs = match this.coordinator_saved {
+        .Some(s) => s.definitions.clone(),
+        .None => this.definitions.clone(),
+    }
+    let updated = without_builtins(this.definitions)
+    for name in allowed_builtins {
+        if !builtin_name(name) { continue }
+        for def in saved_defs.members() {
+            if def.at("function").at("name").is(name) {
+                if !defines(updated, name) {
+                    let _ = updated.push(def.clone())
+                }
+                break
+            }
+        }
+    }
+    this.replace_definitions(move updated)
+}
+
+priv fn Agent.restore_coordinator_tools(mut this: typo.agent.Agent, saved_defs: typo.json.Value) needs { typo.Sys } {
+    let updated = without_builtins(this.definitions)
+    for saved in saved_defs.members() {
+        let tname = saved.at("function").at("name").as_str() ?? ""
+        if builtin_name(tname) && !defines(updated, tname) {
+            let _ = updated.push(saved.clone())
+        }
+    }
+    this.replace_definitions(move updated)
+}
+
+priv fn Agent.apply_active_agent_prompt(mut this: typo.agent.Agent) needs { typo.Sys } {
+    let next_system = this.active_prompt()
+    this.estimate.replace_system(
+        this.messages.idx(0).at("content").as_str() ?? "",
+        this.definitions,
+        next_system,
+        this.definitions,
+    )
+    this.messages.edit_at(0) { mut m => m.put("content", next_system.clone()) }
+}
+
+pub fn Agent.set_inherited_custom_provider(mut this: typo.agent.Agent, move provider: str, move base_url: str, move api: str, move api_key: str) needs { typo.Sys } {
+    this.inherited_custom_provider = .Some((move provider, move base_url, move api, move api_key))
+}
+
+pub fn Agent.replace_subagent_manager(mut this: typo.agent.Agent, move mgr: typo.subagent.SubagentManager) needs { typo.Sys } fails { typo.Error } {
+    let include_spawn = mgr.config.enabled && !mgr.config.is_leaf()
+    let include_messaging = mgr.config.enabled || mgr.config.peer_bus_enabled
+    let updated = typo.json.array(Vec.new<typo.json.Value>())
+    for existing in this.definitions.members() {
+        if !typo.subagent.is_subagent_tool(existing.at("function").at("name").as_str() ?? "") {
+            let _ = updated.push(existing.clone())
+        }
+    }
+    if include_spawn || include_messaging {
+        for def in typo.subagent.tool_definitions(include_spawn, include_messaging) {
+            let _ = updated.push(def.clone())
+        }
+    }
+    mgr.config.apply_child_tools(this.args, mut updated)?
+    this.replace_definitions(move updated)
+    let old = std.mem.replace(mut this.subagents, move mgr)
+    old.dispose()
+    this.anchor_permission_rules()
+    this.sync_delegation_policy()
+}
+
+/// In an agent started in another folder, the user's path rules still hold where they did.
+priv fn Agent.anchor_permission_rules(mut this: typo.agent.Agent) needs { typo.Sys } {
+    let anchor = this.subagents.rule_anchor()
+    this.permissions.anchor_rules(anchor)
+}
+
+pub fn Agent.set_subagent_transport(mut this: typo.agent.Agent, move transport: typo.subagent.SubagentTransportKind) needs { typo.Sys } fails { typo.Error } {
+    let cfg = this.subagents.config.clone()
+    cfg.enabled = true
+    cfg.transport = transport
+    let session_id: str = match this.session {
+        .Some(s) => s.header.at("id").as_str() ?? "session",
+        .None => "session",
+    }
+    let model: Option<str> = match this.connection {
+        .Some(c) => .Some("${c.provider}/${c.model}"),
+        .None => .None,
+    }
+    let mgr = typo.subagent.SubagentManager.new(move cfg, this.settings.shell.cwd.clone(), move session_id, move model)?
+    this.replace_subagent_manager(move mgr)?
+}
+
+priv fn Agent.inherited_provider(this: typo.agent.Agent) -> typo.subagent.InheritedProvider needs { typo.Sys } fails { typo.Error } {
+    let conn = this.selected()?
+    // A key is only ever inherited for the provider it was given for: after
+    // `/model` or `/login` switches provider, the old key must not follow.
+    // `--api-key` reaches this through `runtime_key`, which is bound to its
+    // provider at startup.
+    let (custom_base_url, custom_api, api_key) = inherited_credentials(
+        conn.provider,
+        this.inherited_custom_provider.clone(),
+        this.prompt_resources.providers.runtime_key.clone(),
+    )
+    let custom_providers = this.prompt_resources.providers.custom_names()
+    let known_providers: Vec<str> = []
+    for p in typo.provider_names.PROVIDERS { known_providers.push(p.0.clone()) }
+    for name in custom_providers {
+        if !known_providers.contains(name) { known_providers.push(name.clone()) }
+    }
+    typo.subagent.InheritedProvider {
+        provider: conn.provider.clone(),
+        model: conn.model.clone(),
+        thinking: .Some(conn.thinking.clone()),
+        service_tier: this.settings.service_tier.clone(),
+        api_key: api_key.clone(),
+        custom_base_url: custom_base_url.clone(),
+        custom_api: custom_api.clone(),
+        known_providers,
+        custom_providers,
+    }
+}
 
 /// Read-only mode blocks the shell, so it needs the search tools to look around, and an
 /// agent file may list them in `tools:`. They go again when neither applies. Tools the
 /// user chose or excluded are already out of `search_tools_allowed`.
-pub fn Agent.sync_read_only_tools(mut this: typo.agent.Agent) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.sync_read_only_tools(mut this: typo.agent.Agent) needs { typo.Sys } fails { typo.Error } {
+    let read_only = this.permissions.mode == typo.permissions.PermissionMode.ReadOnly
+    let listed_tools: Vec<str> = match this.active_agent {
+        .Some(m) => match m.tools { .Some(tools) => tools.clone(), .None => [] },
+        .None => [],
+    }
+    let wanted: Vec<str> = []
+    for name in this.search_tools_allowed {
+        if read_only || listed_tools.contains(name) { wanted.push(name.clone()) }
+    }
+    if wanted.is_empty() && this.search_tools_added.is_empty() { return }
+    let next = typo.json.array(Vec.new<typo.json.Value>())
+    for d in this.definitions.members() {
+        let dropped = loop (i: u64 = 0) {
+            if i == this.search_tools_added.len() { break false }
+            if !wanted.contains(this.search_tools_added[i]) && d.at("function").at("name").is(this.search_tools_added[i]) { break true }
+            continue(i + 1)
+        }
+        if !dropped { let _ = next.push(d.clone()) }
+    }
+    let kept: Vec<str> = []
+    for name in this.search_tools_added {
+        if wanted.contains(name) { kept.push(name.clone()) }
+    }
+    this.search_tools_added = move kept
+    for name in wanted {
+        if !defines(next, name) {
+            let defs = typo.tools.definitions([name.clone()])
+            let _ = next.push(defs.array_remove(0))
+            this.search_tools_added.push(name.clone())
+        }
+    }
+    if next != this.definitions {
+        this.replace_definitions(move next)
+        this.extensions.update_tools(this.definitions)?
+        this.sync_delegation_policy()
+    }
+}
 
-pub fn Agent.sync_delegation_policy(this: typo.agent.Agent) needs { typo.Sys } { typo.todo() }
+pub fn Agent.sync_delegation_policy(this: typo.agent.Agent) needs { typo.Sys } {
+    this.subagents.set_search_tools(this.search_tools_allowed)
+    let has_rules = !this.permissions.deny.is_empty()
+        || !this.permissions.ask.is_empty()
+        || this.permissions.broken.is_some()
+        || this.prompt_resources.hooks.has(typo.hooks.Event.PreToolUse)
+        || this.extensions.listens("tool_call")
+    this.subagents.set_parent_policy(
+        this.permissions.mode,
+        this.args.no_context_files,
+        this.interactive_prompt_available,
+        has_rules,
+        this.spend_left_for_agents(),
+        this.permissions.session_allowed_tools.contains("edit"),
+    )
+    if this.connection is .Some(conn) {
+        this.subagents.set_parent_scope(conn.provider.clone(), this.active_parent_tool_names())
+    }
+}
 
-pub fn Agent.active_parent_tool_names(this: typo.agent.Agent) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Agent.active_parent_tool_names(this: typo.agent.Agent) -> Vec<str> needs { typo.Sys } {
+    // Only the bundled coordinator delegates the full session tool set
+    // while its own prompt is limited to orchestration.
+    let allowed: Option<Vec<str>> = match this.active_agent {
+        .Some(mode) if !this.freehand.enabled && !(mode.r#scope == "builtin" && mode.name == "coordinator") => mode.tools.clone(),
+        _ => .None,
+    }
+    let names = declared_names(typo.agent.hosted_skills.scoped_tools(this.definitions, move allowed))
+    if this.coordinator_saved is .Some(saved) {
+        if !this.subagents.config.read_only {
+            for name in declared_names(saved.definitions) {
+                if !names.contains(name) { names.push(name.clone()) }
+            }
+        }
+    }
+    names
+}
 
-pub fn Agent.register_native_tool(mut this: typo.agent.Agent, move tool: typo.sdk.CustomTool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.register_native_tool(mut this: typo.agent.Agent, move tool: typo.sdk.CustomTool) needs { typo.Sys } fails { typo.Error } {
+    let def = tool.definition()
+    let kept: Vec<typo.sdk.CustomTool> = []
+    for existing in move std.mem.replace(mut this.native_tools, []) {
+        if existing.name != tool.name { kept.push(move existing) }
+    }
+    kept.push(move tool)
+    this.native_tools = move kept
+    let updated = typo.json.array(Vec.new<typo.json.Value>())
+    let name = def.at("function").at("name").value()
+    for existing in this.definitions.members() {
+        if existing.at("function").at("name").value() != name {
+            let _ = updated.push(existing.clone())
+        }
+    }
+    let _ = updated.push(move def)
+    this.replace_definitions(move updated)
+}
 
-pub fn Agent.listens(this: typo.agent.Agent, event: str) -> bool { typo.todo() }
+pub fn Agent.listens(this: typo.agent.Agent, event: str) -> bool needs { typo.Sys } { this.extensions.listens(event) }
 
-pub fn Agent.rename_session(mut this: typo.agent.Agent, name: str) -> typo.session.Session needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.rename_session(mut this: typo.agent.Agent, name: str) -> typo.session.Session needs { typo.Sys } fails { typo.Error } {
+    let .Some(taken) = std.mem.replace(mut this.session, Option.None) else { fail typo.Error.new("Missing session") }
+    let session = move taken
+    let renamed = try session.rename(name)
+    this.session = .Some(move session)
+    renamed?
+    if this.session is .Some(current) {
+        this.extensions.update_session_name(current)?
+        return current.clone()
+    }
+    fail typo.Error.new("Missing session")
+}
 
-pub fn Agent.update_extension_session_name(this: typo.agent.Agent) fails { typo.Error } { typo.todo() }
+pub fn Agent.update_extension_session_name(this: typo.agent.Agent) fails { typo.Error } {
+    let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+    this.extensions.update_session_name(session)?
+}
 
-pub fn Agent.update_footer_providers(mut this: typo.agent.Agent) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Number of distinct providers represented by the active model scope.
+/// Empty scope means every available model provider; a named scope only
+/// counts the providers it names.
+priv fn Agent.count_footer_providers(this: typo.agent.Agent) -> u64 needs { typo.Sys } fails { typo.Error } {
+    let providers: Set<str> = Set.new()
+    if this.r#scope.is_empty() {
+        // An installed Claude Code is not a provider the user connected.
+        for m in typo.catalog.available(this.prompt_resources.providers)? {
+            if m.at("provider").as_str() is .Some(p) {
+                if !typo.claude_code.r#is(p) { let _ = providers.insert(p.clone()) }
+            }
+        }
+    } else {
+        for m in this.r#scope {
+            if m.model.at("provider").as_str() is .Some(p) { let _ = providers.insert(p.clone()) }
+        }
+    }
+    providers.len()
+}
 
-pub fn Agent.session_event(mut this: typo.agent.Agent, move event: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.update_footer_providers(mut this: typo.agent.Agent) needs { typo.Sys } fails { typo.Error } {
+    let count = try this.count_footer_providers()
+    this.footer_provider_count = if this.extension_commands().widget_host() is .Some(host) {
+        let n = count?
+        host.footer_provider_count(n)?
+        n
+    } else {
+        match count {
+            .Ok(n) => n,
+            .Err(_) => 0,
+        }
+    }
+}
+
+pub fn Agent.session_event(mut this: typo.agent.Agent, move event: typo.json.Value, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let kind = event.at("type").as_str() ?? ""
+    // A reload re-fires both events; hooks should see the session begin and end once.
+    if !event.at("reason").is("reload") {
+        let reason = event.at("reason").as_str() ?? "startup"
+        if kind == "session_start" {
+            let fields = typo.json.object()
+            fields.put("source", reason.clone())
+            let outcome = this.run_config_hooks(typo.hooks.Event.SessionStart, .Some(reason.clone()), move fields, sink)
+            this.hook_context.append_cloned(outcome.context)
+        } else if kind == "session_shutdown" {
+            let fields = typo.json.object()
+            fields.put("reason", reason.clone())
+            let _ = this.run_config_hooks(typo.hooks.Event.SessionEnd, Option.None, move fields, sink)
+        }
+    }
+    if kind == "session_shutdown" {
+        this.cache_warmer.cancel("inactive")
+        this.mcp.shutdown()
+        if !event.at("reason").is("reload") {
+            if this.session is .Some(session) {
+                if session.header.at("id").as_str() is .Some(id) {
+                    typo.codex_responses.websocket.close_session(id)
+                }
+            }
+        }
+    }
+    let tui = sink.mode() == "tui"
+    if tui {
+        if kind == "session_start" {
+            sink.configure_terminal_progress(this.settings.show_terminal_progress)
+        }
+        if kind == "session_start" || kind == "session_info_changed" {
+            if this.session is .Some(session) {
+                typo.interactive.session_title(session, this.settings.shell.cwd)?
+            }
+        }
+        if kind == "session_shutdown" && event.at("reason").is("quit") {
+            sink.set_terminal_progress(false)?
+        }
+    }
+    if tui && kind == "session_start" {
+        this.update_footer_providers()?
+        typo.terminal.set_input_host(this.extension_commands().widget_host())
+    }
+    let clear_widgets = tui && kind == "session_shutdown"
+    let result = try this.notify_extensions(event, kind, sink)
+    if clear_widgets {
+        this.extension_commands().clear_widgets()?
+    }
+    result?
+    if kind == "session_start" {
+        let reason = if event.at("reason").is("reload") { "reload" } else { "startup" }
+        if tui {
+            if this.mcp_discovery_notice(Option.None)? is .Some(notice) {
+                sink.emit(notice.clone())?
+            }
+        }
+        this.discover_resources(reason, sink)?
+    }
+}
+
+priv fn Agent.notify_extensions(mut this: typo.agent.Agent, event: typo.json.Value, kind: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.listens(kind) {
+        let context = this.extension_context(sink)?
+        let _ = this.lifecycle_with_session_actions(event.clone(), move context, sink)?
+    }
+}
 
 /// Ask extensions for temporary resource paths and apply them to the live
 /// prompt resources. Pi emits this once after every session start.
-pub fn Agent.discover_resources(mut this: typo.agent.Agent, reason: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.discover_resources(mut this: typo.agent.Agent, reason: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if !this.listens("resources_discover") { return }
+    let result = this.session_event_result(this.discovery_event(reason), sink)?
+    this.apply_discovered_resources(result)?
+}
 
-pub fn Agent.discovery_event(this: typo.agent.Agent, reason: str) -> typo.json.Value { typo.todo() }
+pub fn Agent.discovery_event(this: typo.agent.Agent, reason: str) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", "resources_discover")
+    event.put("cwd", this.settings.shell.cwd.clone())
+    event.put("reason", reason.clone())
+    event
+}
 
-pub fn Agent.apply_discovered_resources(mut this: typo.agent.Agent, result: typo.json.Value) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn resolve_resource(cwd: str, raw: str) -> Option<str> needs { typo.Sys } {
+    let .Ok(normalized) = try typo.path_input.normalize(raw.trim()) else { return .None }
+    let .Ok(path) = try typo.path_input.resolve(cwd, normalized) else { return .None }
+    .Some(path)
+}
 
-pub fn Agent.before_fork(entry_id: str, clone: bool) -> typo.json.Value { typo.todo() }
+/// The label and base folder of the extension that declared a resource.
+priv fn resource_source(cwd: str, item: typo.json.Value) -> (str, Option<str>) needs { typo.Sys } {
+    let extension_path = item.at("extensionPath").as_str() ?? ""
+    let synthetic = extension_path.starts_with("builtin:") || extension_path.starts_with("<")
+    let label = if synthetic {
+        extension_path.replace("<", "").replace(">", "")
+    } else {
+        let stem = match std.path.file_name_view(extension_path) {
+            .Some(name) => {
+                let file = name.clone()
+                match try std.text.strip_suffix(file, ".ts") {
+                    .Ok(short) => short,
+                    .Err(_) => std.text.strip_suffix(file, ".js") ?? file.clone(),
+                }
+            }
+            .None => "",
+        }
+        if stem.is_empty() { extension_path.clone() } else { stem }
+    }
+    let base: Option<str> = if synthetic {
+        .None
+    } else {
+        match resolve_resource(cwd, extension_path) {
+            .Some(path) => match std.path.parent_view(path) { .Some(dir) => .Some(dir.to_owned()), .None => .None },
+            .None => .None,
+        }
+    }
+    ("extension:$label", base)
+}
 
-pub fn Agent.before_switch(move target: Option<str>) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Agent.apply_discovered_resources(mut this: typo.agent.Agent, result: typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let cwd = this.settings.shell.cwd.clone()
+    let templates_changed = false
+    for item in result.at("skillPaths").members() {
+        let .Some(raw) = item.at("path").as_str() else { continue }
+        let .Some(path) = resolve_resource(cwd, raw) else { continue }
+        let (label, base) = resource_source(cwd, item.clone())
+        this.prompt_resources.skills.add_discovered(path, label, base.clone())
+    }
+    for item in result.at("promptPaths").members() {
+        let .Some(raw) = item.at("path").as_str() else { continue }
+        let .Some(path) = resolve_resource(cwd, raw) else { continue }
+        let (label, base) = resource_source(cwd, item.clone())
+        this.prompt_resources.templates.add_discovered(path, label, base.clone())
+        templates_changed = true
+    }
 
-pub fn Agent.session_event_result(this: typo.agent.Agent, move event: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+    let declared = declared_names(this.definitions)
+    let skills_changed = !result.at("skillPaths").members().is_empty()
+    if skills_changed {
+        let previous = this.prompt_resources.system.clone()
+        this.prompt_resources.refresh_skills(declared)
+        let system = this.prompt_resources.system.clone()
+        let sections = this.prompt_resources.system_message.at("sections").value()
+        if this.messages.len() > 0 && this.messages.idx(0).at("role").is("system") {
+            this.messages.edit_at(0) { mut m =>
+                m.put("content", system.clone())
+                m.put("sections", sections.clone())
+            }
+        }
+        this.estimate.replace_system(previous, this.definitions, system, this.definitions)
+    }
+    if skills_changed || templates_changed {
+        let commands: Vec<typo.json.Value> = []
+        if this.prompt_resources.providers.llama { commands.push(typo.llama.command()) }
+        if this.mcp_status().is_some() { commands.push(typo.mcp.command_metadata()) }
+        commands.append_cloned(this.prompt_resources.templates.commands)
+        commands.append_cloned(this.prompt_resources.skills.commands)
+        this.extensions.update_resource_commands(commands)?
+    }
 
-pub fn Agent.replace_session(mut this: typo.agent.Agent, move next: typo.agent.Agent, reason: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+    let themes = typo.json.object()
+    for item in result.at("themePaths").members() {
+        let .Some(raw) = item.at("path").as_str() else { continue }
+        let .Some(path) = resolve_resource(cwd, raw) else { continue }
+        for (name, file, document) in typo.export.discovered_themes(path) {
+            // Both the pre-existing theme registry and earlier discovery
+            // paths win collisions, matching Pi's first-loaded theme rule.
+            if themes.has_key(name) || this.settings.theme_files.contains(name) { continue }
+            this.settings.theme_files.insert(name.clone(), file.clone())
+            let theme = typo.json.object()
+            theme.put("path", file.clone())
+            theme.put("document", document.clone())
+            themes.put(name, move theme)
+        }
+    }
+    if !themes.is_empty() {
+        this.extensions.add_themes(themes)?
+    }
+}
+
+pub fn Agent.before_fork(entry_id: str, clone: bool) -> typo.json.Value {
+    let event = typo.json.object()
+    event.put("type", "session_before_fork")
+    event.put("entryId", entry_id.clone())
+    event.put("position", if clone { "at" } else { "before" })
+    event
+}
+
+pub fn Agent.before_switch(move target: Option<str>) -> typo.json.Value needs { typo.Sys } {
+    let event = typo.json.object()
+    event.put("type", "session_before_switch")
+    event.put("reason", if target.is_some() { "resume" } else { "new" })
+    if target is .Some(path) { event.put("targetSessionFile", path.clone()) }
+    event
+}
+
+pub fn Agent.session_event_result(this: typo.agent.Agent, move event: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if !this.listens(event.at("type").as_str() ?? "") { return typo.json.Value.Null }
+    let context = this.extension_context(sink)?
+    let lost: Option<typo.Error> = .None
+    let reply = this.extensions.lifecycle(event, move context, sink.cancel, { move update => keep_first(mut lost, try sink.emit(move update)) })?
+    if move lost is .Some(error) { fail typo.Error.of(error.kind.clone(), error.message.clone()) }
+    reply
+}
+
+/// The first failure of an output callback, raised once the hook has returned.
+priv fn keep_first(mut first: Option<typo.Error>, move result: Result<(), typo.Error>) {
+    if result is .Err(error) && first.is_none() { first = .Some(error.clone()) }
+}
+
+/// An aborted turn takes its background agents with it, except in the TUI,
+/// where Esc asks first (`Editor::escape_agents`).
+priv fn Agent.abort_background_with_turn(this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } {
+    if sink.mode() != "tui" { this.subagents.abort_all() }
+}
+
+priv fn any_contains(entries: Vec<str>, part: str) -> bool {
+    for entry in entries {
+        if entry.contains(part) { return true }
+    }
+    false
+}
+
+priv fn save_stopped(mut session: typo.session.Session, move entry: typo.json.Value) needs { typo.Sys } {
+    match try session.append_entry(move entry) {
+        .Ok(_) => {}
+        .Err(error) => { std.sys.Stdio.eprintln("Could not save which agents were stopped: ${error.message}") }
+    }
+}
+
+/// What Rust's drop of a replaced `Agent` ends: its pending hooks, cache warmer,
+/// MCP servers, extension host, agents and Claude Code.
+priv fn Agent.drop_resources(mut this: typo.agent.Agent) needs { typo.Sys } {
+    if this.ordered_preflights is .Some(_) {
+        if std.mem.replace(mut this.ordered_preflights, Option.None) is .Some(hooks) {
+            let dropped = hooks.clone()
+            dropped.dispose()
+        }
+    }
+    this.cache_warmer.dispose()
+    this.mcp.dispose()
+    if this.extensions.host is .Some(host) {
+        let dropped = host.clone()
+        dropped.dispose()
+    }
+    this.subagents.dispose()
+    this.close_claude()
+}
+
+pub fn Agent.replace_session(mut this: typo.agent.Agent, move next: typo.agent.Agent, reason: str, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let next = move next
+    // The conversation being left keeps what its agents did and it has not read yet. Reopening
+    // the same file has already read it, so nothing may be added there.
+    let reopened = match next.session {
+        .Some(new) => match this.session {
+            .Some(old) => typo.session.same_file(new.path, old.path),
+            .None => false,
+        }
+        .None => this.session.is_none(),
+    }
+    let unread: Option<typo.json.Value> = if reopened { .None } else { this.subagents.stopped_at_close(Option.None) }
+    // A copy of the conversation that includes an agent's launch needs its result too.
+    if reason == "fork" {
+        if unread is .Some(found) {
+            if move std.mem.replace(mut next.session, Option.None) is .Some(taken) {
+                let session = move taken
+                let entry = found.clone()
+                let launched: Vec<str> = [e.dump() for e in session.branch_entries()]
+                let kept: Vec<typo.json.Value> = []
+                for record in entry.at("data").at("records").members() {
+                    let id = record.at("id").dump()
+                    if !record.is_null() && any_contains(launched, id) { kept.push(record.to_owned()) }
+                }
+                if !kept.is_empty() {
+                    entry.edit("data") { mut data => data.put("records", typo.json.array(kept.clone())) }
+                    next.subagents.restore_stopped([entry.clone()])
+                    save_stopped(mut session, move entry)
+                }
+                next.session = .Some(move session)
+            }
+        }
+    }
+    if unread is .Some(entry) {
+        if move std.mem.replace(mut this.session, Option.None) is .Some(taken) {
+            let session = move taken
+            save_stopped(mut session, entry.clone())
+            this.session = .Some(move session)
+        }
+    }
+    // Cancel and reap any background subagents belonging to the outgoing session
+    // so /new, /clear, /resume, /fork, /clone, /import never leave invisible runaway workers.
+    this.subagents.abort_all()
+    if this.interactive_prompt_available {
+        typo.media.view.clear()
+        typo.media_file.clear_pastes()
+        typo.freepi.rooms.stop()
+        typo.freepi.video_notify.stop()
+    }
+    let (shutdown, start) = this.replacement_events(next.session.clone(), reason)
+    this.session_event(shutdown.clone(), sink)?
+    this.publish_cache_warms(sink)?
+    let expanded = this.settings.transcript_display.with { mut d => d.expanded }
+    // The host installs these once at startup; the next session is loaded fresh and
+    // would otherwise lose them (ask mode then blocked every tool after /new).
+    let interactive = this.interactive_prompt_available
+    let prompter = std.mem.replace(mut this.permission_prompter, Option.None)
+    let fingerprint = std.mem.replace(mut this.binary_fingerprint, Option.None)
+    let fullscreen = this.settings.fullscreen
+    // A mode chosen with /permissions (e.g. ask) holds for the whole run: a
+    // fresh session silently falling back to unrestricted would run tools the
+    // user asked to approve. Rules still come from the new session's folder.
+    let mode = this.permissions.mode
+    // Another folder's project may ask for more than the mode carried into it.
+    if this.permissions.cwd != next.permissions.cwd {
+        if next.permissions.project_mode is .Some(project) { mode = mode.stricter(project) }
+    }
+    // "Allow all" was promised until Typo exits, not until the next conversation. It was said
+    // of this folder: another project that asks first must still ask.
+    let allowed: Set<str> = if this.permissions.cwd == next.permissions.cwd {
+        std.mem.replace(mut this.permissions.session_allowed_tools, Set.new())
+    } else {
+        Set.new()
+    }
+    let was_freehand = this.freehand.enabled
+    let old = std.mem.replace(mut this, move next)
+    old.drop_resources()
+    if this.session is .Some(session) {
+        if session.header.at("id").as_str() is .Some(id) { typo.freepi.set_session_id(id) }
+    }
+    typo.freepi.set_active(match this.connection {
+        .Some(c) => typo.freepi.is_freepi_provider(c.provider),
+        .None => false,
+    })
+    this.publish_freepi_history()
+    this.permissions.mode = mode
+    this.permissions.session_allowed_tools.append(move allowed)
+    this.interactive_prompt_available = interactive
+    this.permission_prompter = move prompter
+    this.binary_fingerprint = move fingerprint
+    this.settings.fullscreen = fullscreen
+    this.sync_delegation_policy()
+    if was_freehand && !this.freehand.enabled {
+        let _ = this.set_freehand(true)
+    }
+    this.set_tools_expanded(expanded)?
+    this.session_event(start.clone(), sink)?
+}
 
 /// Enable or disable minimal-harness Freehand mode (`/freehand` / `--freehand`).
-pub fn Agent.set_freehand(mut this: typo.agent.Agent, enabled: bool) -> str needs { typo.Sys } { typo.todo() }
+pub fn Agent.set_freehand(mut this: typo.agent.Agent, enabled: bool) -> str needs { typo.Sys } {
+    if enabled {
+        if this.active_agent is .Some(mode) {
+            if mode.tools is .Some(allowed) {
+                if !allowed.contains("bash") && !allowed.contains("powershell") {
+                    return "Cannot enable Freehand mode while active agent `${mode.name}` disallows shell tools (switch to `/agent off` first)."
+                }
+            }
+        }
+        if typo.freehand.FreehandState.filter_definitions(this.definitions).is_empty() {
+            return "Cannot enable Freehand mode: no shell tool (`bash` or `powershell`) is available in this session."
+        }
+    }
+    this.freehand.enabled = enabled
+    if enabled {
+        this.freehand.rebind_session(match this.session { .Some(s) => .Some(s.path.clone()), .None => .None })
+        this.freehand.save_transcript(this.messages, true)
+        "Freehand mode ON — single shell tool, ~160-word runtime prompt, auto-compaction off.\nEditable context: ${this.freehand.transcript_path}"
+    } else {
+        "Freehand mode OFF — restored standard Typo tools, prompt, and auto-compaction."
+    }
+}
 
-pub fn Agent.replacement_events(this: typo.agent.Agent, move next: Option<typo.session.Session>, reason: str) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn Agent.replacement_events(this: typo.agent.Agent, move next: Option<typo.session.Session>, reason: str) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } {
+    let shutdown = typo.json.object()
+    shutdown.put("type", "session_shutdown")
+    shutdown.put("reason", reason.clone())
+    let start = typo.json.object()
+    start.put("type", "session_start")
+    start.put("reason", reason.clone())
+    if this.session is .Some(s) {
+        if !s.path.is_empty() { start.put("previousSessionFile", s.path.clone()) }
+    }
+    if next is .Some(s) {
+        if !s.path.is_empty() { shutdown.put("targetSessionFile", s.path.clone()) }
+    }
+    (shutdown, start)
+}
 
-pub fn Agent.reload(mut this: typo.agent.Agent, args: typo.Args, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Agent.reload(mut this: typo.agent.Agent, args: typo.Args, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let previous: Option<(typo.json.Value, typo.json.Value)> = match this.extension_commands().settings_snapshot() {
+        .Some(s) => .Some((s.global.clone(), s.project.clone())),
+        .None => .None,
+    }
+    let resources = typo.resources.Resources.session_settings(this.settings.shell.cwd, args, move previous)?
+    resources.runtime_key = this.prompt_resources.providers.runtime_key.clone()
+    if this.inherited_custom_provider is .Some(custom) {
+        if this.connection is .Some(conn) {
+            if conn.provider == custom.0 {
+                resources.register_inline_provider(conn.provider.clone(), inline_provider(custom.1, custom.2, custom.3, conn.model))
+            }
+        }
+    }
+    resources.reloading = true
+    typo.extensions.Extensions.prepare_providers(mut resources, args)?
+    let r#scope = typo.agent.Agent.model_scope(args, resources)?
+    let configured = resources.initial_tool_names(args)
+    let selected: Vec<str> = []
+    for name in configured {
+        if args.tool_allowlist || !this.configured_tools.contains(name) { selected.push(name.clone()) }
+    }
+    selected.append_cloned(this.prompt_resources.enabled)
+    selected.append_move(this.mcp.active_names())
+    let on_freepi = match this.connection {
+        .Some(c) => typo.freepi.is_freepi_provider(c.provider),
+        .None => false,
+    }
+    let (next, mcp, extensions, definitions) = typo.agent.PromptResources.load(args, resources, selected, r#scope, on_freepi)?
+    typo.agent.Agent.attach_runtime_tools(this.subagents.config, args, next.skills.needs_search(), mut definitions)?
+    if on_freepi {
+        typo.freepi.tools.set_active_for_skills(mut definitions, args, true, next.skills.freepi_mode())
+    }
+    extensions.update_mcp_catalog(mcp)?
+    mcp.set_catalog_publisher(extensions.mcp_catalog_publisher())
+    extensions.bind_runtime(definitions, this.thinking(), this.session.clone(), resources.effective_settings())?
+    let shutdown = typo.json.object()
+    shutdown.put("type", "session_shutdown")
+    shutdown.put("reason", "reload")
+    this.session_event(move shutdown, sink)?
+    let tools_expanded = this.settings.transcript_display.with { mut d => d.expanded }
+    let old_mcp = std.mem.replace(mut this.mcp, move mcp)
+    old_mcp.dispose()
+    let old_extensions = std.mem.replace(mut this.extensions, move extensions)
+    if old_extensions.host is .Some(host) {
+        let dropped = host.clone()
+        dropped.dispose()
+    }
+    this.configured_tools = move configured
+    this.search_tools_allowed = resources.read_only_tool_names(args)
+    this.search_tools_added.clear()
+    this.estimate.replace_system(
+        this.messages.idx(0).at("content").as_str() ?? "",
+        this.definitions,
+        next.system,
+        definitions,
+    )
+    this.messages.edit_at(0) { mut m => m.put("content", next.system.clone()) }
+    this.subagents.set_project_files_trusted(next.project_files_trusted)
+    this.prompt_resources = move next
+    this.definitions = move definitions
+    if this.active_agent is .Some(prev) {
+        if this.prompt_resources.agents.find(prev.name) is .Some(updated) {
+            this.active_agent = .Some(updated.clone())
+        }
+        this.apply_active_agent_prompt()
+    }
+    this.prepared_loadout = typo.json.Value.Null
+    this.unfiltered_tool_section = .None
+    this.sections_reloaded = true
+    this.sync_read_only_tools()?
+    this.r#scope = move r#scope
+    this.settings = typo.agent.AgentSettings.load(resources, args)?
+    this.set_tools_expanded(tools_expanded)?
+    this.missing_extensions = typo.extensions.missing_extension_paths(resources)
+    let start = typo.json.object()
+    start.put("type", "session_start")
+    start.put("reason", "reload")
+    this.session_event(move start, sink)?
+}
+
+priv fn cancelled(cancelled: bool) -> typo.json.Value {
+    let result = typo.json.object()
+    result.put("cancelled", cancelled)
+    result
+}
+
+priv fn Agent.extension_replacement_result(this: typo.agent.Agent, options: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let result = cancelled(false)
+    result.put("__piStale", true)
+    if options.at("withSession").as_bool() == .Some(true) {
+        result.put("__piSessionContext", this.extension_context(sink)?)
+        result.put("__piWithSession", true)
+    }
+    result
+}
+
+priv fn Agent.extension_new_session(mut this: typo.agent.Agent, options: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    if this.session_event_result(typo.agent.Agent.before_switch(Option.None), sink)?.at("cancel").as_bool() == .Some(true) {
+        return cancelled(true)
+    }
+    let parent: Option<str> = match options.at("parentSession").as_str() {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+    let cwd = this.settings.shell.cwd.clone()
+    let persisted = match this.session {
+        .Some(s) => !s.path.is_empty(),
+        .None => false,
+    }
+    let directory: Option<str> = match this.session {
+        .Some(s) if persisted => match std.path.parent_view(s.path) { .Some(dir) => .Some(dir.to_owned()), .None => .None },
+        _ => .None,
+    }
+    let session = if persisted {
+        typo.session.Session.successor(cwd, move directory, move parent)?
+    } else {
+        typo.session.Session.memory(Option.None)?
+    }
+    let args = this.args.clone()
+    args.session = .None
+    args.session_id = .None
+    args.r#fork = .None
+    args.resume = false
+    args.continue_session = false
+    args.name = .None
+    args.no_session = !persisted
+    args.provider = match this.connection { .Some(c) => .Some(c.provider.clone()), .None => .None }
+    args.model = match this.connection { .Some(c) => .Some(c.model.clone()), .None => .None }
+    let next = typo.agent.Agent.load(args, .Some(move session))?
+    this.replace_session(move next, "new", sink)?
+    this.extension_replacement_result(options, sink)?
+}
+
+priv fn Agent.extension_fork(
+    mut this: typo.agent.Agent,
+    entry_id: str,
+    options: typo.json.Value,
+    sink: typo.events.Events,
+) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let position = options.at("position").as_str() ?? "before"
+    if position != "before" && position != "at" {
+        fail typo.Error.new("fork position must be \"before\" or \"at\"")
+    }
+    let clone = position == "at"
+    let event = typo.agent.Agent.before_fork(entry_id, clone)
+    event.put("entryId", entry_id.clone())
+    if this.session_event_result(move event, sink)?.at("cancel").as_bool() == .Some(true) {
+        return cancelled(true)
+    }
+    let .Some(session) = this.session else { fail typo.Error.new("Missing session") }
+    let found: Option<typo.json.Value> = loop (i: u64 = session.transcript.len()) {
+        if i == 0 { break Option.None }
+        if session.transcript[i - 1].has_key("id") && session.transcript[i - 1].at("id").is(entry_id) {
+            break .Some(session.transcript[i - 1].clone())
+        }
+        continue(i - 1)
+    }
+    let .Some(entry) = found else { fail typo.Error.new("Invalid entry ID for forking") }
+    let target: Option<str> = .None
+    let selected_text: Option<str> = .None
+    if clone {
+        target = .Some(entry_id.clone())
+    } else {
+        if !entry.at("type").is("message") || !entry.at("message").at("role").is("user") {
+            fail typo.Error.new("Invalid entry ID for forking")
+        }
+        if entry.at("parentId").as_str() is .Some(id) {
+            if !id.is_empty() { target = .Some(id.clone()) }
+        }
+        selected_text = .Some(typo.session_message.user_text(entry.at("message").value()))
+    }
+    let branch = session.branch(move target, this.settings.shell.cwd)?
+    let args = this.args.clone()
+    args.provider = .None
+    args.model = .None
+    args.thinking = .None
+    let next = typo.agent.Agent.load(args, .Some(move branch))?
+    this.replace_session(move next, "fork", sink)?
+    let result = this.extension_replacement_result(options, sink)?
+    if selected_text is .Some(text) { result.put("selectedText", text.clone()) }
+    result
+}
+
+priv fn Agent.extension_switch_session(
+    mut this: typo.agent.Agent,
+    path: str,
+    options: typo.json.Value,
+    sink: typo.events.Events,
+) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let path = absolute_path(typo.path_input.normalize(path)?)?
+    if this.session_event_result(typo.agent.Agent.before_switch(.Some(path.clone())), sink)?.at("cancel").as_bool() == .Some(true) {
+        return cancelled(true)
+    }
+    let session = typo.session.Session.open_or_create_at(path)?
+    let _ = session.workspace()?
+    let args = this.args.clone()
+    args.provider = .None
+    args.model = .None
+    args.thinking = .None
+    let next = typo.agent.Agent.load(args, .Some(move session))?
+    this.replace_session(move next, "resume", sink)?
+    this.extension_replacement_result(options, sink)?
+}
+
+/// Rust's `std::path::absolute` on Unix: joined to the working folder, `.` and repeated
+/// separators dropped, `..` kept, and two leading slashes kept as they are.
+priv fn absolute_path(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if path.is_empty() { fail typo.Error.new("cannot make an empty path absolute") }
+    let full = if path.starts_with("/") {
+        path.clone()
+    } else {
+        match try std.sys.Fs.resolve(".") {
+            .Ok(cwd) => "$cwd/$path",
+            .Err(e) => { fail typo.rt.io_error(e) }
+        }
+    }
+    let parts: Vec<str> = []
+    for part in full.split("/") {
+        if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    let root = if full.starts_with("//") && !full.starts_with("///") { "//" } else { "/" }
+    let out = "$root${std.text.join(parts, "/")}"
+    if path.ends_with("/") && !out.ends_with("/") { out.push("/") }
+    out
+}
 
 pub fn Agent.extension_navigate_tree(mut this: typo.agent.Agent, target_id: str, options: typo.json.Value, sink: typo.events.Events) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
 
