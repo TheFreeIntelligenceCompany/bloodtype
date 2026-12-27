@@ -1,14 +1,261 @@
 namespace typo.screenshot_tool
 
-pub fn definition() -> typo.json.Value { typo.todo() }
+const TIMEOUT: typo.rt.Duration = typo.rt.Duration { ns: 20_000_000_000 }
+const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024
 
-pub fn validate_loopback_url(raw: str) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const DEFINITION: str = r#"{"type":"function","function":{"name":"capture_screenshot","description":"Capture a localhost page, desktop screen, or project image and return its saved path.","parameters":{"type":"object","properties":{"mode":{"type":"string","enum":["url","screen","file"]},"url":{"type":"string","description":"HTTP(S) URL on localhost or a loopback IP."},"path":{"type":"string","description":"Existing project image path for file mode."},"viewport":{"type":"string","enum":["desktop","mobile"]},"name":{"type":"string","description":"Optional filename label."}},"required":["mode"]}}}"#
+
+pub fn definition() -> typo.json.Value { typo.json.parse(DEFINITION) ?? typo.unreachable() }
+
+pub fn validate_loopback_url(raw: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let .Ok(url) = try std.url.parse(raw) else { fail typo.Error.new("Invalid URL.") }
+    if url.scheme != "http" && url.scheme != "https" {
+        fail typo.Error.new("Only HTTP(S) loopback URLs are allowed.")
+    }
+    if !url.username().is_empty() || !url.password().is_empty() {
+        fail typo.Error.new("URL credentials are not allowed.")
+    }
+    if url.host.is_empty() { fail typo.Error.new("A loopback host is required.") }
+    let loopback = url.host == "localhost" || url.host == "127.0.0.1" || url.host == "[::1]" || url.host == "::1"
+    if !loopback {
+        fail typo.Error.new("capture_screenshot only captures localhost and loopback IP URLs.")
+    }
+    url.href()
+}
+
+priv fn random_hex() -> str needs { typo.Sys } fails { typo.Error } {
+    match try std.sys.Random.bytes(16) {
+        .Ok(bytes) => std.enc.hex_str(bytes)
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+}
 
 pub struct TempCapture {
     v0: str
 }
 
-pub fn TempCapture.dispose(mut this: typo.screenshot_tool.TempCapture) needs { typo.Sys } { typo.todo() }
+priv fn TempCapture.new() -> typo.screenshot_tool.TempCapture needs { typo.Sys } fails { typo.Error } {
+    let tmp = typo.rt.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(tmp, "typo-capture-${typo.rt.Posix.getpid()}-${random_hex()?}")
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+    // The umask may have narrowed the mode `create_dir` was given.
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) {
+            .Ok(c) => try { let _ = typo.rt.Posix.chmod(c, 0o700)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+            .Err(_) => fail typo.Error.of("InvalidInput", "file name contained an unexpected NUL byte")
+        }
+    }
+    TempCapture { v0: path }
+}
 
-pub fn execute(args: typo.json.Value, cwd: str, model: typo.json.Value, resize: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn TempCapture.dispose(mut this: typo.screenshot_tool.TempCapture) needs { typo.Sys } {
+    let _ = try std.os.remove_all(this.v0)
+}
 
+priv fn is_file(path: str) -> bool needs { typo.Sys } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+priv fn browser() -> Option<str> needs { typo.Sys } {
+    // An explicit installation path also supports headless Chrome for Testing.
+    if typo.rt.var("TYPO_CHROME_PATH") is .Some(path) {
+        return if path.starts_with("/") && is_file(path) { .Some(path.clone()) } else { .None }
+    }
+    let paths: Vec<str> = if std.os.macos() {
+        [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ]
+    } else if std.os.linux() {
+        [
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/microsoft-edge",
+        ]
+    } else {
+        []
+    }
+    for p in paths { if is_file(p) { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn run(program: str, args: Vec<str>, timeout: typo.rt.Duration) needs { typo.Sys } fails { typo.Error } {
+    let command = typo.rt.Command.new(program)
+    command.args = args.clone()
+    command.stdin = .Null
+    command.stdout = .Null
+    command.stderr = .Null
+    command.env_clear = true
+    // Desktop capture tools need display discovery; browser capture receives no
+    // inherited credentials or browser profile settings.
+    for key in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] {
+        if typo.rt.var(key) is .Some(value) { command.env.push((key.clone(), Option.Some(value.clone()))) }
+    }
+    for arg in args {
+        if typo.text.strip_prefix(arg, "--user-data-dir=") is .Some(home) {
+            command.env.push(("HOME", Option.Some(home.clone())))
+            break
+        }
+    }
+    typo.harness.process.configure_isolated_process_group(mut command)
+    let child = command.spawn()?
+    let deadline = typo.rt.Instant.now().plus(timeout)
+    while true {
+        match try child.try_wait() {
+            .Ok(.Some(status)) => {
+                if status.success() { return }
+                fail typo.Error.new("capture process failed")
+            }
+            .Ok(.None) => {
+                if typo.rt.Instant.now() >= deadline {
+                    stop(mut child)
+                    fail typo.Error.new("capture process timed out")
+                }
+                typo.rt.sleep(typo.rt.millis(25))
+            }
+            .Err(error) => {
+                stop(mut child)
+                fail error.clone()
+            }
+        }
+    }
+}
+
+priv fn stop(mut child: typo.rt.Child) needs { typo.Sys } {
+    typo.harness.process.terminate_process_group(child.pid.to_u32(), typo.rt.millis(200))
+    child.kill()
+    let _ = try child.wait()
+}
+
+priv fn validate_capture(path: str) -> (Vec<u8>, str) needs { typo.Sys } fails { typo.Error } {
+    let metadata = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+    if metadata.kind != std.sys.FileKind.File || metadata.len == 0 || metadata.len > MAX_CAPTURE_BYTES {
+        fail typo.Error.new("capture output is not a bounded regular file")
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+    if bytes.is_empty() || bytes.len() > MAX_CAPTURE_BYTES {
+        fail typo.Error.new("capture output changed size while being read")
+    }
+    let .Some(mime) = typo.image.mime(bytes) else { fail typo.Error.new("capture output is not a supported image") }
+    if typo.image_render.decode_rgba(bytes).is_none() {
+        fail typo.Error.new("capture output could not be decoded within image limits")
+    }
+    (move bytes, move mime)
+}
+
+priv fn result(path: str, bytes: Vec<u8>, mime: str, model: typo.json.Value, resize: bool, summary: str) -> typo.json.Value needs { typo.Sys } {
+    let vision = false
+    for input in model.at("input").members() { if input.is("image") { vision = true } }
+    let content: Vec<typo.json.Value> = []
+    if vision {
+        let blocks = typo.image.read_blocks(bytes, mime, model, resize)
+        content.push(text_block("$summary. Saved to $path."))
+        if blocks is .Array(_) {
+            for block in blocks.members() {
+                if block.at("type").is("image") { content.push(block.to_owned()) }
+            }
+        }
+    } else {
+        content.push(text_block("$summary. Saved to $path. Use look_at_image on $path to inspect it."))
+    }
+    let details = typo.json.object()
+    details.put("ok", true)
+    details.put("path", path.clone())
+    details.put("summary", summary.clone())
+    let o = typo.json.object()
+    o.put("content", typo.json.array(move content))
+    o.put("details", move details)
+    o
+}
+
+priv fn text_block(text: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("type", "text")
+    o.put("text", text.clone())
+    o
+}
+
+pub fn execute(args: typo.json.Value, cwd: str, model: typo.json.Value, resize: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let mode = args.at("mode").as_str() ?? ""
+    match mode {
+        "file" => {
+            let path = args.at("path").as_str() ?? ""
+            if path.is_empty() { fail typo.Error.new("mode 'file' requires a project image path") }
+            let (_resolved, bytes, mime) = typo.media_file.open_image(cwd, path, MAX_CAPTURE_BYTES)?
+            result(path, bytes, mime, model, resize, "Loaded project image")
+        }
+        "url" | "screen" => {
+            if mode == "screen" && typo.media_file.remote() {
+                fail typo.Error.new("Screen capture is disabled over SSH sessions")
+            }
+            let temp = TempCapture.new()?
+            defer temp.dispose()
+            let output = std.path.join(temp.v0, "capture.png")
+            let summary = ""
+            if mode == "url" {
+                let raw = args.at("url").as_str() ?? ""
+                if raw.is_empty() { fail typo.Error.new("mode 'url' requires a localhost URL") }
+                let url = validate_loopback_url(raw)?
+                let .Some(program) = browser() else {
+                    fail typo.Error.new("Install Chrome, Chromium or Edge, or set TYPO_CHROME_PATH to the browser executable.")
+                }
+                let mobile = args.at("viewport").is("mobile")
+                let w: u64 = if mobile { 390 } else { 1440 }
+                let h: u64 = if mobile { 844 } else { 900 }
+                let profile = std.path.join(temp.v0, "profile")
+                try { std.sys.Fs.create_dir_mode(profile, 0o777)? } catch {
+                    std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+                }
+                let cli: Vec<str> = [
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--hide-scrollbars",
+                    "--no-first-run",
+                    "--disable-background-networking",
+                    "--user-data-dir=$profile",
+                    "--window-size=$w,$h",
+                    "--screenshot=$output",
+                    url.clone(),
+                ]
+                run(program, cli, TIMEOUT)?
+                summary = "Captured $url at ${w}x$h"
+            } else {
+                let program = desktop_capture_program()?
+                let cli = desktop_capture_args(output)?
+                run(program, cli, TIMEOUT)?
+                summary = "Captured desktop screen"
+            }
+            let (bytes, mime) = validate_capture(output)?
+            let rel = typo.media_file.save(cwd, ".freepi/screenshots", args.at("name").as_str() ?? mode.clone(), "png", bytes)?
+            result(rel, bytes, mime, model, resize, summary)
+        }
+        _ => fail typo.Error.new("mode must be 'url', 'screen', or 'file'")
+    }
+}
+
+priv fn desktop_capture_program() -> str needs { typo.Sys } fails { typo.Error } {
+    if std.os.macos() { return "/usr/sbin/screencapture" }
+    if std.os.linux() {
+        for p in ["/usr/bin/grim", "/usr/bin/scrot"] { if is_file(p) { return p.clone() } }
+        fail typo.Error.new("No grim or scrot capture utility found")
+    }
+    fail typo.Error.new("Screen capture is not supported on this platform")
+}
+
+priv fn desktop_capture_args(path: str) -> Vec<str> fails { typo.Error } {
+    if std.os.macos() { return ["-x", path.clone()] }
+    if std.os.linux() { return [path.clone()] }
+    fail typo.Error.new("Screen capture is not supported on this platform")
+}
