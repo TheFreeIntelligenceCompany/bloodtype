@@ -198,6 +198,6 @@ blood test
 
 - **Typo** is © 2026 `dennisonbertram`, licensed under the [MIT License](LICENSE).
 - Originally ported from **Pi 1.0.0** (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`, `@earendil-works/pi-tui`, MIT License) by Mario Zechner and the Pi contributors.
-- Edit diff alignment adapts `jsdiff` 8.0.4 (BSD 3-Clause, [src/edit/JSDIFF-LICENSE](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/src/edit/JSDIFF-LICENSE)).
+- Edit diff alignment adapts `jsdiff` 8.0.4 (BSD 3-Clause, [src/edit/JSDIFF-LICENSE](src/edit/JSDIFF-LICENSE)).
 - HTML export viewer bundles Marked and Highlight.js under their respective licenses in `assets/export/vendor/`.
-- Vendored Rust crates in `vendor/` retain their upstream licenses.
+- Code adapted from Rust crates and other projects keeps its upstream licenses, in `vendor/` and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
