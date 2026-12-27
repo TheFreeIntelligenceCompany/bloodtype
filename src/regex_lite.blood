@@ -1,0 +1,982 @@
+/// The crate `regex-lite` 0.1.8 for patterns the user writes (hook matchers, `re:` searches):
+/// its parser, size limit and error texts, and a search that answers where a match starts.
+/// `pkg/regex` accepts another dialect, so `typo.rx.compile_lite` is for typo's own patterns.
+namespace typo.regex_lite
+
+/// `regex-lite`'s default limits: parser recursion, and compiled size in bytes.
+priv const NEST_LIMIT: u64 = 50
+priv const SIZE_LIMIT: u64 = 10485760
+/// `size_of` of an NFA state and of an `Option<Arc<str>>` in the crate, which the limit counts.
+priv const STATE_SIZE: u64 = 32
+priv const NAME_SLOT_SIZE: u64 = 16
+priv const SCALAR_MAX: u32 = 1114111
+priv const U32_MAX: u64 = 4294967295
+
+priv const LOOK_NONE: u8 = 0
+priv const LOOK_START: u8 = 1
+priv const LOOK_END: u8 = 2
+priv const LOOK_START_LF: u8 = 3
+priv const LOOK_END_LF: u8 = 4
+priv const LOOK_START_CRLF: u8 = 5
+priv const LOOK_END_CRLF: u8 = 6
+priv const LOOK_WORD: u8 = 7
+priv const LOOK_NOT_WORD: u8 = 8
+priv const LOOK_WORD_START: u8 = 9
+priv const LOOK_WORD_END: u8 = 10
+priv const LOOK_HALF_START: u8 = 11
+priv const LOOK_HALF_END: u8 = 12
+
+priv const EMPTY: u8 = 0
+priv const CHAR: u8 = 1
+priv const CLASS: u8 = 2
+priv const LOOK: u8 = 3
+priv const REPEAT: u8 = 4
+priv const CAPTURE: u8 = 5
+priv const CONCAT: u8 = 6
+priv const ALTERNATE: u8 = 7
+
+/// One `Hir` node; `kids` are indexes into the parser's nodes.
+priv struct Node {
+    kind: u8
+    ch: u32 = 0
+    ranges: Vec<(u32, u32)> = []
+    look: u8 = 0
+    kids: Vec<u64> = []
+    min: u64 = 0
+    max: Option<u64> = .None
+    greedy: bool = true
+    index: u64 = 0
+    name: str = ""
+    match_empty: bool = false
+    height: u64 = 0
+}
+
+@derive(Copy) priv struct Flags {
+    i: bool = false
+    m: bool = false
+    s: bool = false
+    swap: bool = false
+    crlf: bool = false
+    x: bool = false
+}
+
+priv struct Parser {
+    chars: Vec<u32>
+    pos: u64
+    depth: u64
+    captures: u64
+    names: Vec<str>
+    flags: Flags
+    nodes: Vec<Node>
+}
+
+priv struct State {
+    /// `CHAR`, `CLASS`, `LOOK` (also a plain jump), `ALTERNATE` (a split), `EMPTY` (fail) or
+    /// `MATCH`.
+    kind: u8
+    ch: u32 = 0
+    ranges: Vec<(u32, u32)> = []
+    look: u8 = 0
+    next: u64 = 0
+    targets: Vec<u64> = []
+}
+
+priv const MATCH: u8 = 8
+
+/// A compiled pattern.
+pub struct Regex {
+    states: Vec<State>
+    start: u64
+}
+
+priv struct Compiler {
+    states: Vec<State>
+    memory: u64
+    groups: u64
+}
+
+priv fn code(c: std.text.Char) -> u32 { c }
+
+priv fn refused(message: str) -> typo.Error { typo.Error.of("regex_lite::Error", message.clone()) }
+
+/// `RegexBuilder::new(pattern).case_insensitive(..).build()`.
+pub fn compile(pattern: str, case_insensitive: bool) -> Regex fails { typo.Error } {
+    let p = Parser { chars: [], pos: 0, depth: 0, captures: 0, names: [], flags: Flags { i: case_insensitive }, nodes: [] }
+    for c in pattern.chars() { p.chars.push(code(c)) }
+    let root = p.alternation()?
+    if p.nodes[root].height > NEST_LIMIT { fail refused("pattern has too much nesting") }
+    let c = Compiler { states: [], memory: 0, groups: 0 }
+    let (start, end) = c.capture(p.nodes, 0, "", root)?
+    let done = c.add(State { kind: MATCH })?
+    c.patch(end, done)?
+    Regex { states: std.mem.take(mut c.states), start }
+}
+
+priv fn Parser.done(p: Parser) -> bool { p.pos >= p.chars.len() }
+
+/// The current character, or 0 at the end.
+priv fn Parser.cur(p: Parser) -> u32 { if p.done() { 0 } else { p.chars[p.pos] } }
+
+priv fn Parser.at(p: Parser, c: u32) -> bool { !p.done() && p.chars[p.pos] == c }
+
+priv fn Parser.bump(mut p: Parser) -> bool {
+    if p.done() { return false }
+    p.pos += 1
+    !p.done()
+}
+
+priv fn Parser.bump_if(mut p: Parser, prefix: str) -> bool {
+    let at = p.pos
+    for c in prefix.chars() {
+        if at >= p.chars.len() || p.chars[at] != code(c) { return false }
+        at += 1
+    }
+    p.pos = at
+    true
+}
+
+priv fn is_space(c: u32) -> bool {
+    std.text.Char.check(c) is .Some(c) && std.text.is_whitespace(c)
+}
+
+/// Under the `x` flag, skip spaces and `#` comments.
+priv fn Parser.bump_space(mut p: Parser) {
+    if !p.flags.x { return }
+    while !p.done() {
+        if is_space(p.cur()) {
+            p.pos += 1
+        } else if p.cur() == '#' {
+            p.pos += 1
+            while !p.done() {
+                let c = p.cur()
+                p.pos += 1
+                if c == '\n' { break }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Parser.bump_and_space(mut p: Parser) -> bool {
+    if !p.bump() { return false }
+    p.bump_space()
+    !p.done()
+}
+
+priv fn Parser.peek(p: Parser) -> u32 {
+    if p.pos + 1 < p.chars.len() { p.chars[p.pos + 1] } else { 0 }
+}
+
+/// `peek_space`, including the crate's rule that a comment's text ends the skipping.
+priv fn Parser.peek_space(p: Parser) -> u32 {
+    if !p.flags.x { return p.peek() }
+    if p.done() { return 0 }
+    let start = p.pos + 1
+    let comment = false
+    for at in start..p.chars.len() {
+        let c = p.chars[at]
+        if is_space(c) { continue }
+        if !comment && c == '#' {
+            comment = true
+        } else {
+            start = at
+            break
+        }
+    }
+    if start < p.chars.len() { p.chars[start] } else { 0 }
+}
+
+priv fn Parser.node(mut p: Parser, move node: Node) -> u64 {
+    p.nodes.push(node)
+    p.nodes.len() - 1
+}
+
+priv fn Parser.leaf(mut p: Parser, kind: u8) -> u64 {
+    p.node(Node { kind, match_empty: kind == EMPTY })
+}
+
+priv fn Parser.look(mut p: Parser, look: u8) -> u64 {
+    p.node(Node { kind: LOOK, look, match_empty: true })
+}
+
+priv fn Parser.class(mut p: Parser, move ranges: Vec<(u32, u32)>) -> u64 {
+    p.node(Node { kind: CLASS, ranges })
+}
+
+/// A literal; under `i` an ASCII letter is a class of both cases.
+priv fn Parser.literal(mut p: Parser, c: u32) -> u64 {
+    if p.flags.i && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        return p.class(canonical([(c, c), (c ^ 32, c ^ 32)]))
+    }
+    p.node(Node { kind: CHAR, ch: c })
+}
+
+/// `Hir::concat` / `Hir::alternation`: one part stands for itself.
+priv fn Parser.group_of(mut p: Parser, kind: u8, move kids: Vec<u64>) -> u64 {
+    if kids.len() == 0 { return p.leaf(EMPTY) }
+    if kids.len() == 1 { return kids[0] }
+    let height: u64 = 0
+    let all = true
+    let any = false
+    for k in kids {
+        height = std.num.max(height, p.nodes[k].height + 1)
+        all = all && p.nodes[k].match_empty
+        any = any || p.nodes[k].match_empty
+    }
+    p.node(Node { kind, kids, height, match_empty: if kind == CONCAT { all } else { any } })
+}
+
+/// `parse_inner`: the alternatives up to the end of the pattern or of the group.
+priv fn Parser.alternation(mut p: Parser) -> u64 fails { typo.Error } {
+    let depth = p.depth
+    if depth > NEST_LIMIT { fail refused("pattern has too much nesting") }
+    p.depth = depth + 1
+    let alternates: Vec<u64> = []
+    let concat: Vec<u64> = []
+    while true {
+        p.bump_space()
+        if p.done() { break }
+        let c = p.cur()
+        if c == '(' {
+            let old = p.flags
+            if p.group()? is .Some(sub) {
+                concat.push(sub)
+                p.flags = old
+            }
+            if !p.at(')') { fail refused("found open group without closing ')'") }
+            p.pos += 1
+        } else if c == ')' {
+            if depth == 0 { fail refused("found closing ')' without matching '('") }
+            break
+        } else if c == '|' {
+            let branch = p.group_of(CONCAT, std.mem.take(mut concat))
+            alternates.push(branch)
+            p.pos += 1
+        } else if c == '[' {
+            let class = p.bracket()?
+            concat.push(class)
+        } else if c == '?' || c == '*' || c == '+' {
+            p.uncounted(mut concat)?
+        } else if c == '{' {
+            p.counted(mut concat)?
+        } else {
+            let one = p.primitive()?
+            concat.push(one)
+        }
+    }
+    p.depth -= 1
+    let last = p.group_of(CONCAT, move concat)
+    alternates.push(last)
+    p.group_of(ALTERNATE, move alternates)
+}
+
+priv fn Parser.primitive(mut p: Parser) -> u64 fails { typo.Error } {
+    let c = p.cur()
+    p.pos += 1
+    if c == '\\' {
+        p.escape()?
+    } else if c == '.' {
+        let ranges: Vec<(u32, u32)> = if p.flags.s {
+            [(0, SCALAR_MAX)]
+        } else if p.flags.crlf {
+            [(0, 9), (11, 12), (14, SCALAR_MAX)]
+        } else {
+            [(0, 9), (11, SCALAR_MAX)]
+        }
+        p.class(move ranges)
+    } else if c == '^' {
+        p.look(if !p.flags.m { LOOK_START } else if p.flags.crlf { LOOK_START_CRLF } else { LOOK_START_LF })
+    } else if c == '$' {
+        p.look(if !p.flags.m { LOOK_END } else if p.flags.crlf { LOOK_END_CRLF } else { LOOK_END_LF })
+    } else {
+        p.literal(c)
+    }
+}
+
+/// The part of an escape after the `\`.
+priv fn Parser.escape(mut p: Parser) -> u64 fails { typo.Error } {
+    if p.done() { fail refused("saw start of escape sequence, but saw end of pattern before it finished") }
+    let c = p.cur()
+    if c >= '0' && c <= '9' { fail refused("backreferences are not supported") }
+    if c == 'p' || c == 'P' { fail refused("Unicode character classes are not supported") }
+    if c == 'x' || c == 'u' || c == 'U' { return p.hex()? }
+    p.pos += 1
+    if c == 'd' || c == 's' || c == 'w' || c == 'D' || c == 'S' || c == 'W' {
+        let lower = c | 32
+        let name = if lower == 'd' { "digit" } else if lower == 's' { "space" } else { "word" }
+        let ranges = posix(name) ?? []
+        return p.class(if c == lower { move ranges } else { negated(ranges) })
+    }
+    // Everything ASCII but letters, digits, `<` and `>` may be escaped.
+    let alphanumeric = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    if c < 128 && !alphanumeric && c != '<' && c != '>' { return p.literal(c) }
+    if c == 'a' { p.literal(7) }
+    else if c == 'f' { p.literal(12) }
+    else if c == 't' { p.literal(9) }
+    else if c == 'n' { p.literal(10) }
+    else if c == 'r' { p.literal(13) }
+    else if c == 'v' { p.literal(11) }
+    else if c == 'A' { p.look(LOOK_START) }
+    else if c == 'z' { p.look(LOOK_END) }
+    else if c == 'b' {
+        if p.at('{') {
+            if p.special_boundary()? is .Some(look) { return look }
+        }
+        p.look(LOOK_WORD)
+    }
+    else if c == 'B' { p.look(LOOK_NOT_WORD) }
+    else if c == '<' { p.look(LOOK_WORD_START) }
+    else if c == '>' { p.look(LOOK_WORD_END) }
+    else { fail refused("unrecognized escape sequence") }
+}
+
+/// `\b{start}` and its kin; `None` leaves the `{` to the counted repetition.
+priv fn Parser.special_boundary(mut p: Parser) -> Option<u64> fails { typo.Error } {
+    let start = p.pos
+    if !p.bump_and_space() { fail refused("found start of special word boundary or repetition without an end") }
+    if !boundary_char(p.cur()) {
+        p.pos = start
+        return .None
+    }
+    let name = ""
+    while !p.done() && boundary_char(p.cur()) {
+        name.push(scalar(p.cur()))
+        let _ = p.bump_and_space()
+    }
+    if !p.at('}') { fail refused("special word boundary assertion is unclosed or has an invalid character") }
+    p.pos += 1
+    let look = match name {
+        "start" => LOOK_WORD_START
+        "end" => LOOK_WORD_END
+        "start-half" => LOOK_HALF_START
+        "end-half" => LOOK_HALF_END
+        _ => fail refused("special word boundary assertion is unrecognized")
+    }
+    .Some(p.look(look))
+}
+
+priv fn boundary_char(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' }
+
+priv fn scalar(c: u32) -> str { std.text.from_scalar(c) }
+
+priv fn hex_value(c: u32) -> Option<u64> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u64() + 10) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u64() + 10) }
+    else { .None }
+}
+
+priv fn is_scalar(value: u64) -> bool {
+    value <= SCALAR_MAX.to_u64() && !(value >= 55296 && value <= 57343)
+}
+
+/// `\x`, `\u` and `\U`, with braces or a fixed number of digits.
+priv fn Parser.hex(mut p: Parser) -> u64 fails { typo.Error } {
+    let digits: u64 = if p.cur() == 'x' { 2 } else if p.cur() == 'u' { 4 } else { 8 }
+    if !p.bump_and_space() { fail refused("expected hexadecimal number, but saw end of pattern first") }
+    let value: u64 = 0
+    if p.at('{') {
+        let count: u64 = 0
+        while p.bump_and_space() && p.cur() != '}' {
+            let .Some(digit) = hex_value(p.cur()) else { fail refused("expected hexadecimal number in braces, but got non-hex digit") }
+            value = std.num.min(value * 16 + digit, U32_MAX)
+            count += 1
+        }
+        if p.done() { fail refused("expected hexadecimal number, but saw end of pattern before closing brace") }
+        let _ = p.bump_and_space()
+        if count == 0 { fail refused("expected hexadecimal number in braces, but got no digits") }
+        if !is_scalar(value) { fail refused("got invalid hexadecimal number in braces") }
+    } else {
+        for i in 0..digits {
+            if i > 0 && !p.bump_and_space() { fail refused("expected fixed length hexadecimal number, but saw end of pattern first") }
+            let .Some(digit) = hex_value(p.cur()) else { fail refused("expected fixed length hexadecimal number, but got non-hex digit") }
+            value = value * 16 + digit
+        }
+        let _ = p.bump_and_space()
+        if !is_scalar(value) { fail refused("got invalid fixed length hexadecimal number") }
+    }
+    p.literal(value.to_u32())
+}
+
+priv fn Parser.decimal(mut p: Parser) -> u64 fails { typo.Error } {
+    while !p.done() && is_space(p.cur()) { p.pos += 1 }
+    let value: u64 = 0
+    let count: u64 = 0
+    while !p.done() && p.cur() >= '0' && p.cur() <= '9' {
+        value = std.num.min(value * 10 + (p.cur() - '0').to_u64(), U32_MAX + 1)
+        count += 1
+        let _ = p.bump_and_space()
+    }
+    while !p.done() && is_space(p.cur()) { let _ = p.bump_and_space() }
+    if count == 0 { fail refused("expected decimal number, but found no digits") }
+    if value > U32_MAX { fail refused("got invalid decimal number") }
+    value
+}
+
+priv fn Parser.repeat(mut p: Parser, sub: u64, min: u64, max: Option<u64>, greedy: bool) -> u64 {
+    if min == 0 && max == .Some(0) { return p.leaf(EMPTY) }
+    if min == 1 && max == .Some(1) { return sub }
+    let match_empty = min == 0 || p.nodes[sub].match_empty
+    let height = p.nodes[sub].height + 1
+    let kids: Vec<u64> = [sub]
+    p.node(Node { kind: REPEAT, kids, min, max, greedy, match_empty, height })
+}
+
+priv fn Parser.uncounted(mut p: Parser, mut concat: Vec<u64>) fails { typo.Error } {
+    if concat.is_empty() { fail refused("uncounted repetition operator must be applied to a sub-expression") }
+    let sub = concat.pop() ?? 0
+    let c = p.cur()
+    let min: u64 = if c == '+' { 1 } else { 0 }
+    let max: Option<u64> = if c == '?' { .Some(1) } else { .None }
+    let greedy = true
+    if p.bump() && p.cur() == '?' {
+        greedy = false
+        p.pos += 1
+    }
+    let node = p.repeat(sub, min, max, greedy != p.flags.swap)
+    concat.push(node)
+}
+
+priv fn Parser.counted(mut p: Parser, mut concat: Vec<u64>) fails { typo.Error } {
+    if concat.is_empty() { fail refused("counted repetition operator must be applied to a sub-expression") }
+    let sub = concat.pop() ?? 0
+    if !p.bump_and_space() { fail refused("found unclosed counted repetition operator") }
+    let min = p.decimal()?
+    let max: Option<u64> = .Some(min)
+    if p.done() { fail refused("found incomplete and unclosed counted repetition operator") }
+    if p.cur() == ',' {
+        if !p.bump_and_space() { fail refused("found counted repetition operator with a comma that is unclosed") }
+        if p.cur() != '}' {
+            let upper = p.decimal()?
+            max = .Some(upper)
+        } else {
+            max = .None
+        }
+        if p.done() { fail refused("found counted repetition with min and max that is unclosed") }
+    }
+    if p.cur() != '}' { fail refused("expected closing brace for counted repetition, but got something else") }
+    let greedy = true
+    if p.bump_and_space() && p.cur() == '?' {
+        greedy = false
+        p.pos += 1
+    }
+    if max is .Some(upper) && min > upper { fail refused("found counted repetition with a min bigger than its max") }
+    let node = p.repeat(sub, min, max, greedy != p.flags.swap)
+    concat.push(node)
+}
+
+/// A group, or `None` for a flag directive such as `(?i)`.
+priv fn Parser.group(mut p: Parser) -> Option<u64> fails { typo.Error } {
+    let _ = p.bump_and_space()
+    if p.bump_if("?=") || p.bump_if("?!") || p.bump_if("?<=") || p.bump_if("?<!") {
+        fail refused("look-around is not supported")
+    }
+    if p.bump_if("?P<") || p.bump_if("?<") {
+        let index = p.next_capture()?
+        let name = p.capture_name()?
+        return .Some(p.captured(index, name)?)
+    }
+    if p.bump_if("?") {
+        if p.done() { fail refused("expected closing ')', but got end of pattern") }
+        let start = p.pos
+        p.flags = p.parse_flags()?
+        if p.at(')') {
+            if p.pos == start { fail refused("empty flag directive '(?)' is not allowed") }
+            return .None
+        }
+        p.pos += 1
+        return .Some(p.alternation()?)
+    }
+    let index = p.next_capture()?
+    .Some(p.captured(index, "")?)
+}
+
+priv fn Parser.next_capture(mut p: Parser) -> u64 fails { typo.Error } {
+    if p.captures >= U32_MAX { fail refused("too many capture groups") }
+    p.captures += 1
+    p.captures
+}
+
+priv fn Parser.captured(mut p: Parser, index: u64, name: str) -> u64 fails { typo.Error } {
+    let sub = p.alternation()?
+    let match_empty = p.nodes[sub].match_empty
+    let height = p.nodes[sub].height + 1
+    let kids: Vec<u64> = [sub]
+    p.node(Node { kind: CAPTURE, kids, index, name: name.clone(), match_empty, height })
+}
+
+priv fn name_char(c: u32, first: bool) -> bool {
+    let .Some(c) = std.text.Char.check(c) else { return false }
+    if first { return c == '_' || std.text.is_alphabetic(c) }
+    c == '_' || c == '.' || c == '[' || c == ']' || std.text.is_alphanumeric(c)
+}
+
+priv fn Parser.capture_name(mut p: Parser) -> str fails { typo.Error } {
+    if p.done() { fail refused("expected capture group name, but got end of pattern") }
+    let start = p.pos
+    let name = ""
+    while true {
+        if p.cur() == '>' { break }
+        if !name_char(p.cur(), p.pos == start) { fail refused("invalid group name") }
+        name.push(scalar(p.cur()))
+        if !p.bump() { break }
+    }
+    if p.done() { fail refused("expected end of capture group name, but got end of pattern") }
+    p.pos += 1
+    if name.is_empty() { fail refused("empty capture group names are not allowed") }
+    if p.names.contains(name) { fail refused("duplicate capture group name") }
+    p.names.push(name.clone())
+    name
+}
+
+priv fn Parser.parse_flags(mut p: Parser) -> Flags fails { typo.Error } {
+    let flags = p.flags
+    let negate = false
+    let dangling = false
+    let seen: Vec<u32> = []
+    while p.cur() != ':' && p.cur() != ')' {
+        let c = p.cur()
+        if c == '-' {
+            dangling = true
+            if negate { fail refused("inline flag negation cannot be repeated") }
+            negate = true
+        } else {
+            dangling = false
+            let on = !negate
+            if c == 'i' { flags.i = on }
+            else if c == 'm' { flags.m = on }
+            else if c == 's' { flags.s = on }
+            else if c == 'U' { flags.swap = on }
+            else if c == 'R' { flags.crlf = on }
+            else if c == 'x' { flags.x = on }
+            else if c != 'u' { fail refused("unrecognized inline flag") }
+            if seen.contains(c) { fail refused("duplicate inline flag is not allowed") }
+            seen.push(c)
+        }
+        if !p.bump() { fail refused("expected ':' or ')' to end inline flags, but got end of pattern") }
+    }
+    if dangling { fail refused("inline flags cannot end with negation directive") }
+    flags
+}
+
+/// `[...]`.
+priv fn Parser.bracket(mut p: Parser) -> u64 fails { typo.Error } {
+    let union: Vec<(u32, u32)> = []
+    if !p.bump_and_space() { fail refused("found unclosed character class") }
+    let negate = p.cur() == '^'
+    if negate && !p.bump_and_space() { fail refused("negated character class has no closing bracket") }
+    while p.cur() == '-' {
+        union.push(('-', '-'))
+        if !p.bump_and_space() { fail refused("non-empty character class has no closing bracket after dash") }
+    }
+    if union.is_empty() && p.cur() == ']' {
+        union.push((']', ']'))
+        if !p.bump_and_space() { fail refused("character class begins with literal ']' but has no closing bracket") }
+    }
+    while true {
+        p.bump_space()
+        if p.done() { fail refused("found unclosed character class") }
+        let c = p.cur()
+        if c == '[' {
+            let .Some(ranges) = p.posix_class() else { fail refused("nested character classes are not supported") }
+            for r in ranges { union.push(r) }
+        } else if c == ']' {
+            p.pos += 1
+            break
+        } else if c == '&' && p.peek() == '&' {
+            fail refused("character class intersection is not supported")
+        } else if c == '-' && p.peek() == '-' {
+            fail refused("character class difference is not supported")
+        } else if c == '~' && p.peek() == '~' {
+            fail refused("character class symmetric difference is not supported")
+        } else {
+            p.class_range(mut union)?
+        }
+    }
+    let ranges = canonical(move union)
+    // Folding comes before negation.
+    if p.flags.i { ranges = folded(ranges) }
+    if negate { ranges = negated(ranges) }
+    p.class(move ranges)
+}
+
+priv fn Parser.class_item(mut p: Parser) -> u64 fails { typo.Error } {
+    let c = p.cur()
+    p.pos += 1
+    if c == '\\' { p.escape()? } else { p.node(Node { kind: CHAR, ch: c }) }
+}
+
+priv fn Parser.range_end(p: Parser, item: u64) -> u32 fails { typo.Error } {
+    if p.nodes[item].kind != CHAR { fail refused("character class ranges must start and end with a single character") }
+    p.nodes[item].ch
+}
+
+priv fn Parser.class_range(mut p: Parser, mut union: Vec<(u32, u32)>) fails { typo.Error } {
+    let first = p.class_item()?
+    p.bump_space()
+    if p.done() { fail refused("non-empty character class has no closing bracket") }
+    if p.cur() != '-' || p.peek_space() == ']' || p.peek_space() == '-' {
+        let kind = p.nodes[first].kind
+        if kind == CHAR {
+            union.push((p.nodes[first].ch, p.nodes[first].ch))
+        } else if kind == CLASS {
+            for r in p.nodes[first].ranges { union.push(r) }
+        } else {
+            fail refused("invalid escape sequence in character class")
+        }
+        return
+    }
+    if !p.bump_and_space() { fail refused("non-empty character class has no closing bracket after dash") }
+    let second = p.class_item()?
+    let lo = p.range_end(first)?
+    let hi = p.range_end(second)?
+    if lo > hi { fail refused("invalid range in character class") }
+    union.push((lo, hi))
+}
+
+/// `[:name:]` or `[:^name:]` inside a class; `None` leaves the parser where it was.
+priv fn Parser.posix_class(mut p: Parser) -> Option<Vec<(u32, u32)>> {
+    let start = p.pos
+    if !p.bump() || p.cur() != ':' || !p.bump() {
+        p.pos = start
+        return .None
+    }
+    let negate = p.cur() == '^'
+    if negate && !p.bump() {
+        p.pos = start
+        return .None
+    }
+    let name = ""
+    while !p.done() && p.cur() != ':' {
+        name.push(scalar(p.cur()))
+        p.pos += 1
+    }
+    if p.bump_if(":]") {
+        if posix(name) is .Some(ranges) { return .Some(if negate { negated(ranges) } else { ranges.clone() }) }
+    }
+    p.pos = start
+    .None
+}
+
+priv fn posix(name: str) -> Option<Vec<(u32, u32)>> {
+    let ranges: Vec<(u32, u32)> = match name {
+        "alnum" => [('0', '9'), ('A', 'Z'), ('a', 'z')]
+        "alpha" => [('A', 'Z'), ('a', 'z')]
+        "ascii" => [(0, 127)]
+        "blank" => [(9, 9), (32, 32)]
+        "cntrl" => [(0, 31), (127, 127)]
+        "digit" => [('0', '9')]
+        "graph" => [('!', '~')]
+        "lower" => [('a', 'z')]
+        "print" => [(32, '~')]
+        "punct" => [('!', '/'), (':', '@'), ('[', '`'), ('{', '~')]
+        "space" => [(9, 13), (32, 32)]
+        "upper" => [('A', 'Z')]
+        "word" => [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]
+        "xdigit" => [('0', '9'), ('A', 'F'), ('a', 'f')]
+        _ => return .None
+    }
+    .Some(move ranges)
+}
+
+/// Sorted, with overlapping and adjacent ranges joined.
+priv fn canonical(move ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let out: Vec<(u32, u32)> = []
+    for r in ranges {
+        if !out.is_empty() && r.0 <= out[out.len() - 1].1 + 1 {
+            let last = out.pop() ?? r
+            out.push((last.0, std.num.max(last.1, r.1)))
+        } else {
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// ASCII case folding as the crate does it: a range touching `a-z` adds only that part's
+/// upper case, and only otherwise is `A-Z` looked at.
+priv fn folded(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for r in ranges {
+        out.push(r)
+        if r.0 <= 'z' && r.1 >= 'a' {
+            out.push((std.num.max(r.0, 'a') - 32, std.num.min(r.1, 'z') - 32))
+        } else if r.0 <= 'Z' && r.1 >= 'A' {
+            out.push((std.num.max(r.0, 'A') + 32, std.num.min(r.1, 'Z') + 32))
+        }
+    }
+    canonical(move out)
+}
+
+/// The complement of canonical ranges.
+priv fn negated(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let from: u32 = 0
+    for r in ranges {
+        if r.0 > from { out.push((from, r.0 - 1)) }
+        from = r.1 + 1
+    }
+    if from <= SCALAR_MAX { out.push((from, SCALAR_MAX)) }
+    out
+}
+
+priv fn Compiler.check(c: Compiler) fails { typo.Error } {
+    if c.states.len() * STATE_SIZE + c.groups * NAME_SLOT_SIZE + c.memory > SIZE_LIMIT {
+        fail refused("compiled regex exceeded size limit")
+    }
+}
+
+priv fn Compiler.add(mut c: Compiler, move state: State) -> u64 fails { typo.Error } {
+    c.memory += state.ranges.len() * 8
+    c.states.push(state)
+    c.check()?
+    c.states.len() - 1
+}
+
+priv fn Compiler.jump(mut c: Compiler) -> u64 fails { typo.Error } { c.add(State { kind: LOOK })? }
+priv fn Compiler.split(mut c: Compiler) -> u64 fails { typo.Error } { c.add(State { kind: ALTERNATE })? }
+
+/// Point `from` at `to`; a split gains a target. Greediness only orders a split's targets,
+/// which does not change whether or where a match starts.
+priv fn Compiler.patch(mut c: Compiler, from: u64, to: u64) fails { typo.Error } {
+    if c.states[from].kind == ALTERNATE {
+        c.states.items[from].targets.push(to)
+        c.memory += 4
+        c.check()?
+    } else {
+        c.states.items[from].next = to
+    }
+}
+
+/// The entry and exit states of node `at`.
+priv fn Compiler.node(mut c: Compiler, nodes: Vec<Node>, at: u64) -> (u64, u64) fails { typo.Error } {
+    let kind = nodes[at].kind
+    if kind == REPEAT { return c.repetition(nodes, at)? }
+    if kind == CAPTURE { return c.capture(nodes, nodes[at].index, nodes[at].name, nodes[at].kids[0])? }
+    if kind == CONCAT {
+        let (start, end) = c.node(nodes, nodes[at].kids[0])?
+        for i in 1..nodes[at].kids.len() {
+            let (from, to) = c.node(nodes, nodes[at].kids[i])?
+            c.patch(end, from)?
+            end = to
+        }
+        return (start, end)
+    }
+    if kind == ALTERNATE {
+        let (first, first_end) = c.node(nodes, nodes[at].kids[0])?
+        let (second, second_end) = c.node(nodes, nodes[at].kids[1])?
+        let split = c.split()?
+        let end = c.jump()?
+        c.patch(split, first)?
+        c.patch(first_end, end)?
+        c.patch(split, second)?
+        c.patch(second_end, end)?
+        for i in 2..nodes[at].kids.len() {
+            let (from, to) = c.node(nodes, nodes[at].kids[i])?
+            c.patch(split, from)?
+            c.patch(to, end)?
+        }
+        return (split, end)
+    }
+    let id = if kind == CHAR {
+        c.add(State { kind: CHAR, ch: nodes[at].ch })?
+    } else if kind == CLASS && !nodes[at].ranges.is_empty() {
+        c.add(State { kind: CLASS, ranges: nodes[at].ranges.clone() })?
+    } else if kind == CLASS {
+        c.add(State { kind: EMPTY })?
+    } else if kind == LOOK {
+        c.add(State { kind: LOOK, look: nodes[at].look })?
+    } else {
+        c.jump()?
+    }
+    (id, id)
+}
+
+priv fn Compiler.capture(mut c: Compiler, nodes: Vec<Node>, index: u64, name: str, sub: u64) -> (u64, u64) fails { typo.Error } {
+    if index >= c.groups {
+        c.groups = index + 1
+        if !name.is_empty() { c.memory += name.len() + 4 }
+    }
+    let start = c.jump()?
+    let (from, to) = c.node(nodes, sub)?
+    let end = c.jump()?
+    c.patch(start, from)?
+    c.patch(to, end)?
+    (start, end)
+}
+
+priv fn Compiler.exactly(mut c: Compiler, nodes: Vec<Node>, sub: u64, count: u64) -> (u64, u64) fails { typo.Error } {
+    if count == 0 {
+        let id = c.jump()?
+        return (id, id)
+    }
+    let (start, end) = c.node(nodes, sub)?
+    for _i in 1..count {
+        let (from, to) = c.node(nodes, sub)?
+        c.patch(end, from)?
+        end = to
+    }
+    (start, end)
+}
+
+priv fn Compiler.repetition(mut c: Compiler, nodes: Vec<Node>, at: u64) -> (u64, u64) fails { typo.Error } {
+    let sub = nodes[at].kids[0]
+    let min = nodes[at].min
+    let max = nodes[at].max
+    if min == 0 && max == .Some(1) {
+        let split = c.split()?
+        let (from, to) = c.node(nodes, sub)?
+        let end = c.jump()?
+        c.patch(split, from)?
+        c.patch(split, end)?
+        c.patch(to, end)?
+        return (split, end)
+    }
+    let .Some(upper) = max else {
+        if min == 0 {
+            if !nodes[sub].match_empty {
+                let split = c.split()?
+                let (from, to) = c.node(nodes, sub)?
+                c.patch(split, from)?
+                c.patch(to, split)?
+                return (split, split)
+            }
+            let (from, to) = c.node(nodes, sub)?
+            let plus = c.split()?
+            c.patch(to, plus)?
+            c.patch(plus, from)?
+            let question = c.split()?
+            let end = c.jump()?
+            c.patch(question, from)?
+            c.patch(question, end)?
+            c.patch(plus, end)?
+            return (question, end)
+        }
+        if min == 1 {
+            let (from, to) = c.node(nodes, sub)?
+            let split = c.split()?
+            c.patch(to, split)?
+            c.patch(split, from)?
+            return (from, split)
+        }
+        let (start, end) = c.exactly(nodes, sub, min - 1)?
+        let (from, to) = c.node(nodes, sub)?
+        let split = c.split()?
+        c.patch(end, from)?
+        c.patch(to, split)?
+        c.patch(split, from)?
+        return (start, split)
+    }
+    let (start, prefix_end) = c.exactly(nodes, sub, min)?
+    if min == upper { return (start, prefix_end) }
+    let end = c.jump()?
+    let previous = prefix_end
+    for _i in min..upper {
+        let split = c.split()?
+        let (from, to) = c.node(nodes, sub)?
+        c.patch(previous, split)?
+        c.patch(split, from)?
+        c.patch(split, end)?
+        previous = to
+    }
+    c.patch(previous, end)?
+    (start, end)
+}
+
+priv fn is_word(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+priv fn holds(look: u8, text: Vec<u32>, at: u64) -> bool {
+    if look == LOOK_NONE { return true }
+    let first = at == 0
+    let last = at == text.len()
+    let before: u32 = if first { 0 } else { text[at - 1] }
+    let after: u32 = if last { 0 } else { text[at] }
+    if look == LOOK_START { first }
+    else if look == LOOK_END { last }
+    else if look == LOOK_START_LF { first || before == '\n' }
+    else if look == LOOK_END_LF { last || after == '\n' }
+    else if look == LOOK_START_CRLF { first || before == '\n' || (before == '\r' && (last || after != '\n')) }
+    else if look == LOOK_END_CRLF { last || after == '\r' || (after == '\n' && (first || before != '\r')) }
+    else if look == LOOK_WORD { is_word(before) != is_word(after) }
+    else if look == LOOK_NOT_WORD { is_word(before) == is_word(after) }
+    else if look == LOOK_WORD_START { !is_word(before) && is_word(after) }
+    else if look == LOOK_WORD_END { is_word(before) && !is_word(after) }
+    else if look == LOOK_HALF_START { !is_word(before) }
+    else { !is_word(after) }
+}
+
+/// The threads waiting on a character, each with where its match began; the earliest first.
+priv struct Threads {
+    live: Vec<(u64, u64)>
+    /// The position each state was last reached at, plus one.
+    seen: Vec<u64>
+}
+
+/// Follow the empty transitions from `from`; true when they reach the match state.
+priv fn follow(re: Regex, text: Vec<u32>, at: u64, from: u64, begun: u64, mut threads: Threads) -> bool {
+    let matched = false
+    let stack: Vec<u64> = [from]
+    while !stack.is_empty() {
+        let id = stack.pop() ?? 0
+        if threads.seen[id] == at + 1 { continue }
+        threads.seen.items[id] = at + 1
+        let kind = re.states[id].kind
+        if kind == MATCH {
+            matched = true
+        } else if kind == ALTERNATE {
+            for t in re.states[id].targets { stack.push(t) }
+        } else if kind == LOOK {
+            if holds(re.states[id].look, text, at) { stack.push(re.states[id].next) }
+        } else if kind != EMPTY {
+            threads.live.push((id, begun))
+        }
+    }
+    matched
+}
+
+priv fn takes(state: State, c: u32) -> bool {
+    if state.kind == CHAR { return state.ch == c }
+    for r in state.ranges {
+        if c >= r.0 && c <= r.1 { return true }
+    }
+    false
+}
+
+/// `Regex::find(text).map(|m| m.start())`, the byte offset of the leftmost match.
+pub fn Regex.find_start(re: Regex, text: str) -> Option<u64> {
+    let chars: Vec<u32> = []
+    for c in text.chars() { chars.push(code(c)) }
+    let current = Threads { live: [], seen: Vec.filled<u64>(re.states.len(), 0) }
+    let best: Option<u64> = .None
+    let at: u64 = 0
+    let previous: Vec<(u64, u64)> = []
+    while true {
+        current.live.clear()
+        for (id, begun) in previous {
+            if best is .Some(found) && begun >= found { continue }
+            if takes(re.states[id], chars[at - 1]) && follow(re, chars, at, re.states[id].next, begun, mut current) {
+                best = .Some(begun)
+            }
+        }
+        if best.is_none() && follow(re, chars, at, re.start, at, mut current) { best = .Some(at) }
+        if at == chars.len() || (best.is_some() && current.live.is_empty()) { break }
+        previous = current.live.clone()
+        at += 1
+    }
+    let found = best?
+    let offset: u64 = 0
+    let seen: u64 = 0
+    for c in text.chars() {
+        if seen == found { break }
+        offset += std.text.from_scalar(c).len()
+        seen += 1
+    }
+    .Some(offset)
+}
+
+/// `Regex::is_match`.
+pub fn Regex.matches(re: Regex, text: str) -> bool { re.find_start(text).is_some() }
