@@ -1,56 +1,434 @@
 namespace typo.resources
 
+/// Settings files whose error was already reported, by folder.
+priv const DIAGNOSTICS: typo.world.CellMapStrStr = typo.world.RESOURCES_DIAGNOSTICS
+/// One lock for each file that this process writes.
+priv const WRITERS: typo.world.CellMapStrTypoWorldCell = typo.world.RESOURCES_WRITERS
+
+/// `PathBuf::join`.
+priv fn join_path(base: str, child: str) -> str {
+    if child.starts_with("/") || base.is_empty() { return child.clone() }
+    if base.ends_with("/") { "$base$child" } else { "$base/$child" }
+}
+
+/// The folder and the name of a path.
+priv fn split_path(path: str) -> (str, str) {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 { return ("", path.clone()) }
+    let parent = path[0..if i == 1 { 1 } else { i - 1 }].clone()
+    (parent, path[i..path.len()].clone())
+}
+
+/// `Path::ancestors`: the path itself, then each folder above it.
+priv fn ancestors(path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    let at = path.clone()
+    while !at.is_empty() && at != "/" {
+        let end = at.len()
+        while end > 0 && at.byte(end - 1) == '/' { end -= 1 }
+        while end > 0 && at.byte(end - 1) != '/' { end -= 1 }
+        if end == 0 {
+            if at.starts_with("/") { break }
+            at = ""
+        } else {
+            while end > 1 && at.byte(end - 1) == '/' { end -= 1 }
+            at = at[0..end].clone()
+        }
+        out.push(at.clone())
+    }
+    out
+}
+
+/// `std::path::absolute`: the current folder in front of a relative path, without `.` parts.
+priv fn absolute(path: str) -> str needs { std.os.Libc } fails { typo.Error } {
+    if path.is_empty() { fail typo.Error.of("InvalidInput", "cannot make an empty path absolute") }
+    let full = if path.starts_with("/") { path.clone() } else { join_path(typo.rt.current_dir()?, path) }
+    let double = full.starts_with("//") && !full.starts_with("///")
+    let parts: Vec<str> = []
+    for part in full.split("/") {
+        if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    let out = if double { "//" } else { "/" }
+    out.push(std.text.join(parts, "/"))
+    if full.ends_with("/") && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+/// `fs::metadata`: follows links.
+priv fn metadata(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { typo.Error } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try metadata(path)).is_ok() }
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if (try metadata(path)) is .Ok(found) { found.kind == std.sys.FileKind.File } else { false }
+}
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(found) { found.kind == std.sys.FileKind.Symlink } else { false }
+}
+/// `fs::read`.
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { typo.Error } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+/// The names in a folder; nothing when it cannot be read.
+priv fn names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.list(path) {
+        .Ok(entries) => [e.name.clone() for e in entries]
+        .Err(_) => []
+    }
+}
+priv fn visible_count(path: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for name in names(path) { if !name.starts_with(".") { n += 1 } }
+    n
+}
+/// `fs::create_dir_all`.
+priv fn create_dir_all(path: str) needs { std.os.Libc } fails { typo.Error } {
+    try { std.os.mkdir_all(path)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+priv fn rename(source: str, destination: str) needs { std.os.Libc } fails { typo.Error } {
+    try { std.os.rename(source, destination)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+/// `fs::remove_file` and `fs::remove_dir`: a folder goes only when it is empty.
+priv fn remove(path: str) needs { std.sys.Fs } fails { typo.Error } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+/// `fs::remove_dir`: only an empty folder.
+priv fn remove_dir(path: str) needs { std.os.Libc } fails { typo.Error } {
+    try { std.os.rmdir(path)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+/// 16 random bytes as 32 hex digits.
+priv fn nonce() -> str needs { std.sys.Random } fails { typo.Error } {
+    try { std.enc.hex_str(std.sys.Random.bytes(16)?) } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+
 /// Read `auth.json` the way the mutable credential store does: a missing or
 /// zero-length file is an empty store, and a JSON `null` document is rejected
 /// when a credential is read from it.
-pub fn auth_config(dir: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn auth_config(dir: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let path = join_path(dir, "auth.json")
+    let text = match try read_bytes(path) {
+        .Ok(bytes) => typo.rt.lossy(bytes)
+        .Err(error) => {
+            if error.kind == "NotFound" { return typo.json.object() }
+            fail error.clone()
+        }
+    }
+    let text = typo.text.strip_prefix(text, "\u{feff}") ?? text
+    if text.is_empty() { return typo.json.object() }
+    let value = match try typo.json.parse(text) {
+        .Ok(value) => value.clone()
+        .Err(e) => fail typo.Error.new("$path: ${e.message}")
+    }
+    if value.is_null() { fail typo.Error.new("$path: expected an auth object") }
+    value
+}
 
 /// `auth_config` for listings: without a retired Claude sign-in. Never write
 /// this back, or the record would be deleted from disk.
-pub fn usable_auth_config(dir: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn usable_auth_config(dir: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let auth = auth_config(dir)?
+    drop_retired_logins(mut auth)
+    auth
+}
 
-pub fn drop_retired_logins(mut auth: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn drop_retired_logins(mut auth: typo.json.Value) needs { typo.Sys } {
+    if typo.connection.is_retired_claude_login(auth.at("anthropic").value()) {
+        let _ = auth.remove("anthropic")
+    }
+}
 
 /// Read `auth.json` under the same directory lock writers use. Callers holding
 /// a lock of their own must use `auth_config` instead.
-pub fn read_auth_config(dir: str, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn read_auth_config(dir: str, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    // Pi first reloads the store synchronously. If another live writer holds
+    // it, the credential operation retries using the asynchronous lock policy.
+    let first = try lock_json_with_timing(dir, "auth.json", "Lock wait cancelled", SYNC_LOCK, { => cancel.aborted() })
+    let lock = match move first {
+        .Ok(lock) => lock
+        .Err(error) => {
+            if error.kind != "TimedOut" { fail error.clone() }
+            lock_json(dir, "auth.json", "Lock wait cancelled", { => cancel.aborted() })?
+        }
+    }
+    defer lock.dispose()
+    auth_config(dir)?
+}
 
 /// Read a configuration file that a project may supply. A link to a device or an
 /// enormous file must not exhaust memory.
-pub fn read_regular(path: str) -> Vec<u8> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn read_regular(path: str) -> Vec<u8> needs { typo.Sys } fails { typo.Error } {
+    let limit: u64 = 64 * 1024 * 1024
+    let found = metadata(path)?
+    if found.kind != std.sys.FileKind.File || found.len > limit {
+        fail typo.Error.of("Other", "not a regular file under ${limit >> 20} MiB")
+    }
+    read_bytes(path)?
+}
 
-pub fn config(dir: str, name: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn config_text(path: str, name: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let bytes = read_regular(path)?
+    if name == "settings.json" { return typo.rt.lossy(bytes) }
+    match try typo.rt.utf8(bytes) {
+        .Ok(text) => text.clone()
+        .Err(_) => fail typo.Error.of("Other", "not UTF-8 text; fix or delete it")
+    }
+}
+
+pub fn config(dir: str, name: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let path = join_path(dir, name)
+    if name == "models.json" { return typo.model_config.load(path)? }
+    match try config_text(path, name) {
+        .Ok(text) => {
+            if name == "settings.json" && text.is_empty() { return typo.json.object() }
+            let input = text.clone()
+            if name == "settings.json" {
+                if typo.text.strip_prefix(input, "\u{feff}") is .Some(rest) { input = rest.clone() }
+            } else {
+                while typo.text.strip_prefix(input, "\u{feff}") is .Some(rest) { input = rest.clone() }
+            }
+            let value = match try typo.json.parse(input) {
+                .Ok(value) => value.clone()
+                .Err(e) => fail typo.Error.new("$path: ${e.message}")
+            }
+            if name == "settings.json" {
+                if !value.is_object() { fail typo.Error.new("$path: expected a settings object") }
+                migrate_settings(mut value)
+            }
+            value
+        }
+        .Err(e) => {
+            if e.kind == "NotFound" { return typo.json.object() }
+            fail typo.Error.new("$path: ${e.message}")
+        }
+    }
+}
 
 /// A broken settings scope still permits startup using defaults and the other scope.
 /// Keep the strict reader for updates, so a subsequent write cannot discard the original.
-pub fn runtime_settings(dir: str) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn runtime_settings(dir: str) -> typo.json.Value needs { typo.Sys } {
+    read_runtime_settings(dir, Option.None)
+}
 
-pub fn offline(cli: bool) -> bool needs { typo.Sys } { typo.todo() }
+priv fn read_runtime_settings(dir: str, move previous: Option<typo.json.Value>) -> typo.json.Value needs { typo.Sys } {
+    let result = try config(dir, "settings.json")
+    DIAGNOSTICS.with { mut diagnostics =>
+        match result {
+            .Ok(settings) => {
+                let _ = diagnostics.remove(dir)
+                settings.clone()
+            }
+            .Err(error) => {
+                let message = error.message.clone()
+                if diagnostics.lookup(dir.clone()) != Option.Some(message.clone()) {
+                    std.sys.Stdio.eprintln("Warning: Invalid settings file $message")
+                    diagnostics.insert(dir.clone(), message)
+                }
+                match previous { .Some(value) => value.clone(), .None => typo.json.object() }
+            }
+        }
+    }
+}
 
-pub fn agent_dir() -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+// Pi 1.0 migrates each settings file before applying project overrides.
+pub fn migrate_settings(mut settings: typo.json.Value) {
+    if settings.has_key("queueMode") && !settings.has_key("steeringMode") {
+        let mode = settings.remove("queueMode")
+        settings.put("steeringMode", mode)
+    }
+    if !settings.has_key("transport") && settings.at("websockets").as_bool() is .Some(enabled) {
+        settings.put("transport", if enabled { "websocket" } else { "sse" })
+        let _ = settings.remove("websockets")
+    }
+    if settings.at("skills").is_object() {
+        let legacy = settings.remove("skills")
+        if legacy.has_key("enableSkillCommands") && !settings.has_key("enableSkillCommands") {
+            let enabled = legacy.remove("enableSkillCommands")
+            settings.put("enableSkillCommands", enabled)
+        }
+        let directories = legacy.remove("customDirectories")
+        if directories.is_array() && !directories.is_empty() { settings.put("skills", directories) }
+    }
+    if settings.at("retry").is_object() {
+        settings.edit("retry") { mut retry => migrate_retry(mut retry) }
+    }
+}
 
-pub fn migrate_managed_binaries(report: (str) -> () from { report }) needs { typo.Sys } { typo.todo() }
+priv fn migrate_retry(mut retry: typo.json.Value) {
+    let delay = retry.remove("maxDelayMs")
+    if delay.is_number() && retry.at("provider").at("maxRetryDelayMs").is_null() {
+        if !retry.at("provider").is_object() {
+            let provider = typo.json.object()
+            let old = retry.at("provider").value()
+            let members = old.members()
+            for i in 0..members.len() { provider.put("$i", members[i].clone()) }
+            retry.put("provider", provider)
+        }
+        retry.edit("provider") { mut provider => provider.put("maxRetryDelayMs", delay.clone()) }
+    }
+}
 
-pub fn deprecated_extension_directories() -> Vec<str> needs { typo.Sys } { typo.todo() }
+priv fn offline_var(name: str) -> bool needs { typo.rt.Rt } {
+    if typo.rt.var(name) is .Some(value) {
+        let low = std.text.ascii_lower_str(value)
+        value == "1" || low == "true" || low == "yes"
+    } else { false }
+}
 
-pub fn rename_without_replacing(source: str, destination: str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn offline(cli: bool) -> bool needs { typo.Sys } {
+    cli || offline_var("TYPO_OFFLINE") || offline_var("PI_OFFLINE")
+}
 
-pub fn migrate_legacy_prompt_directories(report: (str) -> () from { report }) needs { typo.Sys } { typo.todo() }
+priv fn non_empty_var(name: str) -> Option<str> needs { typo.rt.Rt } {
+    if typo.rt.var(name) is .Some(value) && !value.is_empty() { Option.Some(value.clone()) } else { Option.None }
+}
 
-pub fn initialize_auth_storage() needs { typo.Sys } { typo.todo() }
+pub fn agent_dir() -> str needs { typo.Sys } fails { typo.Error } {
+    let set = non_empty_var("TYPO_AGENT_DIR")
+    if set.is_none() { set = non_empty_var("PI_CODING_AGENT_DIR") }
+    // expandTildePath (normalizePath) also resolves file:// URLs.
+    if set is .Some(dir) { return typo.path_input.normalize(dir)? }
+    match typo.path_input.home_dir() {
+        .Some(home) => join_path(home, ".typo/agent")
+        .None => fail typo.Error.new("Missing agent directory")
+    }
+}
+
+pub fn migrate_managed_binaries(report: (str) -> () from { report }) needs { typo.Sys } {
+    let .Ok(agent) = try agent_dir() else { return }
+    let tools = join_path(agent, "tools")
+    if !exists(tools) { return }
+    let bin = join_path(agent, "bin")
+    let moved = false
+    for name in ["fd", "rg", "fd.exe", "rg.exe"] {
+        let old = join_path(tools, name)
+        if !exists(old) || (try create_dir_all(bin)).is_err() { continue }
+        let new = join_path(bin, name)
+        if exists(new) {
+            let _ = try remove(old)
+        } else if (try rename_without_replacing(old, new)).is_ok() {
+            moved = true
+        }
+    }
+    if moved { report("Migrated managed binaries tools/ → bin/") }
+}
+
+/// The global agent folder and the project's `.pi`, where each can be found.
+priv fn legacy_roots() -> Vec<(str, str)> needs { typo.Sys } {
+    let roots: Vec<(str, str)> = []
+    if (try agent_dir()) is .Ok(dir) { roots.push(("Global", dir.clone())) }
+    if (try typo.rt.current_dir()) is .Ok(cwd) { roots.push(("Project", join_path(cwd, ".pi"))) }
+    roots
+}
+
+pub fn deprecated_extension_directories() -> Vec<str> needs { typo.Sys } {
+    let warnings: Vec<str> = []
+    for (label, root) in legacy_roots() {
+        if exists(join_path(root, "hooks")) {
+            warnings.push("$label hooks/ directory found. Hooks have been renamed to extensions.")
+        }
+        let custom = false
+        for name in names(join_path(root, "tools")) {
+            let low = std.text.ascii_lower_str(name)
+            if !name.starts_with(".") && low != "fd" && low != "rg" && low != "fd.exe" && low != "rg.exe" { custom = true }
+        }
+        if custom {
+            warnings.push("$label tools/ directory contains custom tools. Custom tools have been merged into extensions.")
+        }
+    }
+    warnings
+}
+
+pub fn rename_without_replacing(source: str, destination: str) needs { typo.Sys } fails { typo.Error } {
+    provide { std.mem.Arena } {
+        try {
+            if std.os.linux() {
+                // AT_FDCWD and RENAME_NOREPLACE.
+                let _ = typo.rt.Posix.renameat2(-100, std.ffi.CStr.from_str(source)?, -100, std.ffi.CStr.from_str(destination)?, std.os.RENAME_NOREPLACE)?
+            } else {
+                // RENAME_EXCL.
+                let _ = typo.rt.Posix.renamex_np(std.ffi.CStr.from_str(source)?, std.ffi.CStr.from_str(destination)?, std.os.RENAME_EXCL)?
+            }
+        } catch {
+            std.os.Errno { code } => fail typo.Error.os(code)
+            std.Malformed => fail typo.Error.of("InvalidInput", "file name contained an unexpected NUL byte")
+        }
+    }
+}
+
+pub fn migrate_legacy_prompt_directories(report: (str) -> () from { report }) needs { typo.Sys } {
+    for (label, directory) in legacy_roots() {
+        let commands = join_path(directory, "commands")
+        let prompts = join_path(directory, "prompts")
+        // This runs before the trust decision, so a repository's link must not
+        // lead the rename outside the project.
+        if label == "Project" && (is_link(directory) || is_link(commands)) { continue }
+        if !exists(commands) || exists(prompts) { continue }
+        match try rename_without_replacing(commands, prompts) {
+            .Ok(_) => report("Migrated $label commands/ \u{2192} prompts/")
+            .Err(error) => report("Warning: Could not migrate $label commands/ to prompts/: ${error.message}")
+        }
+    }
+}
+
+pub fn initialize_auth_storage() needs { typo.Sys } {
+    let .Ok(agent) = try agent_dir() else { return }
+    let auth = join_path(agent, "auth.json")
+    if !exists(auth) {
+        let _ = try update_json_if(agent, "auth.json", { => typo.json.object() }, { mut _doc => !exists(auth) })
+    }
+}
 
 /// Serialize read-modify-write operations across harnesses and publish complete JSON atomically.
-pub fn update_global_settings(update: (mut typo.json.Value) -> () from { update } fails E) -> typo.json.Value needs { typo.rt.Rt, typo.rt.Posix, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { typo.Error, E } { typo.todo() }
+pub fn update_global_settings(update: (mut typo.json.Value) -> () from { update } fails E) -> typo.json.Value needs { typo.rt.Rt, typo.rt.Posix, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { typo.Error, E } {
+    update_json(agent_dir()?, "settings.json", { mut doc => update(mut doc)? })?
+}
 
-pub fn update_json(dir: str, name: str, update: (mut typo.json.Value) -> () from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn update_json(dir: str, name: str, update: (mut typo.json.Value) -> () from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    update_json_if(dir, name, { => if name == "auth.json" { stored_auth(dir)? } else { config(dir, name)? } }, { mut doc =>
+        if !doc.is_object() { fail typo.Error.new("Expected $name to contain an object") }
+        update(mut doc)?
+        true
+    })?
+}
 
 /// Write `auth.json` for something the user just did: a sign-in, a key, a
 /// logout. A token refresh elsewhere can hold the lock for longer than the short
 /// writers wait, and giving up would throw the new credential away.
-pub fn update_auth_json(dir: str, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn update_auth_json(dir: str, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    let file = join_path(dir, "auth.json")
+    let (path, lock) = named(try lock_auth_json(dir, { => false }), file)?
+    defer lock.dispose()
+    write_locked(lock, path, "auth.json", { => (stored_auth(dir)?, "  ") }, { mut doc =>
+        // Adding a key to anything else would replace the whole file.
+        if !doc.is_object() { fail typo.Error.new("Expected auth.json to contain an object") }
+        update(mut doc)?
+    }, Option.Some(file.clone()))?
+}
+
+/// A refused write names the file, not only "permission denied".
+priv fn name_unwritable(move error: typo.Error, move file: Option<str>) -> typo.Error {
+    if file is .Some(path) && error.kind == "PermissionDenied" {
+        return typo.Error.new("Could not save $path: permission denied. Check that you can write to that file and its folder.")
+    }
+    error
+}
+
+priv fn named<T>(move result: Result<T, typo.Error>, file: str) -> T fails { typo.Error } {
+    match move result {
+        .Ok(value) => value
+        .Err(error) => fail name_unwritable(error.clone(), Option.Some(file.clone()))
+    }
+}
+
+priv fn stored_auth(dir: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    named(try auth_config(dir), join_path(dir, "auth.json"))?
+}
 
 /// Read under the writer lock and replace the file only when the callback requests a write.
-pub fn update_json_if(dir: str, name: str, read: () -> typo.json.Value from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn update_json_if(dir: str, name: str, read: () -> typo.json.Value from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    update_json_with_indent(dir, name, { => (read()?, "  ") }, { mut doc => update(mut doc)? })?
+}
 
 @derive(Copy) pub struct LockTiming {
     recover_legacy_files: bool
@@ -58,6 +436,21 @@ pub fn update_json_if(dir: str, name: str, read: () -> typo.json.Value from { re
     stale: typo.rt.Duration
     heartbeat: Option<typo.rt.Duration>
 }
+
+// Pi's synchronous callback runs to completion without yielding to timers.
+priv const SYNC_LOCK: LockTiming = LockTiming {
+    recover_legacy_files: true,
+    wait: typo.rt.Duration { ns: 180_000_000 },
+    stale: typo.rt.Duration { ns: 10_000_000_000 },
+    heartbeat: Option.None,
+}
+pub const ASYNC_LOCK: LockTiming = LockTiming {
+    recover_legacy_files: true,
+    wait: typo.rt.Duration { ns: 30_000_000_000 },
+    stale: typo.rt.Duration { ns: 30_000_000_000 },
+    heartbeat: Option.Some(typo.rt.Duration { ns: 15_000_000_000 }),
+}
+priv const LOCK_POLL: typo.rt.Duration = typo.rt.Duration { ns: 20_000_000 }
 
 /// A configuration lock held the way Pi 1.0.0's `proper-lockfile` holds one:
 /// an atomically created, empty directory at `<file>.lock`. The lock
@@ -71,9 +464,36 @@ pub struct JsonLock {
 /// Refuse to write through a guard whose lock directory was replaced or
 /// removed. `proper-lockfile` calls this state "compromised": the owner
 /// must stop touching both the lock and the credential file.
-pub fn JsonLock.ensure_owned(this: typo.resources.JsonLock) fails { typo.Error } { typo.todo() }
+pub fn JsonLock.ensure_owned(this: typo.resources.JsonLock) needs { typo.Sys } fails { typo.Error } { this.held.ensure_owned()? }
 
-pub fn JsonLock.dispose(mut this: typo.resources.JsonLock) { typo.todo() }
+pub fn JsonLock.dispose(mut this: typo.resources.JsonLock) needs { typo.Sys } {
+    // Stop the heartbeat before looking at or removing the directory.
+    let taken = std.mem.replace(mut this.heartbeat, Option.None)
+    if move taken is .Some(beat) { beat.dispose() }
+    this.held.release()
+    this.held.handle.close()
+}
+
+pub fn JsonLock.acquire(move path: str, timing: typo.resources.LockTiming) -> typo.resources.JsonLock needs { typo.Sys } fails { typo.Error } {
+    let handle = open_lock_dir(path)?
+    let snapshot = match try snapshot_of(handle) {
+        .Ok(snapshot) => snapshot
+        .Err(e) => {
+            handle.close()
+            fail e.clone()
+        }
+    }
+    let held = HeldLock {
+        path: move path,
+        identity: snapshot.identity,
+        handle,
+        compromised: typo.rt.Flag.new(false),
+        serial: typo.world.Cell.new(()),
+    }
+    let heartbeat: Option<typo.resources.Heartbeat> = Option.None
+    if timing.heartbeat is .Some(interval) { heartbeat = Option.Some(Heartbeat.start(held.clone(), interval)) }
+    JsonLock { held, heartbeat }
+}
 
 /// Like proper-lockfile, refresh the lock halfway through its stale interval.
 pub struct Heartbeat {
@@ -81,7 +501,28 @@ pub struct Heartbeat {
     thread: Option<typo.rt.JoinHandle>
 }
 
-pub fn Heartbeat.dispose(mut this: typo.resources.Heartbeat) needs { typo.Sys } { typo.todo() }
+pub fn Heartbeat.start(move held: typo.resources.HeldLock, interval: typo.rt.Duration) -> typo.resources.Heartbeat needs { typo.rt.Rt } {
+    let stop = typo.world.Chan.new()
+    let thread = typo.rt.spawn(typo.jobs.Job.LockHeartbeat(move held, interval, stop))
+    Heartbeat { stop: Option.Some(stop), thread: Option.Some(thread) }
+}
+
+/// The heartbeat thread: ends when its channel closes or the lock is lost.
+pub fn run_heartbeat(held: typo.resources.HeldLock, interval: typo.rt.Duration, stop: typo.world.Chan) needs { typo.Sys } {
+    loop {
+        match stop.recv_timeout(interval.ns) {
+            .Err(.Empty) => if !held.heartbeat() { return }
+            _ => { return }
+        }
+    }
+}
+
+pub fn Heartbeat.dispose(mut this: typo.resources.Heartbeat) needs { typo.Sys } {
+    let stop = std.mem.replace(mut this.stop, Option.None)
+    if move stop is .Some(chan) { chan.close() }
+    let thread = std.mem.replace(mut this.thread, Option.None)
+    if move thread is .Some(handle) { handle.join() }
+}
 
 @derive(Copy, Eq, Show) pub struct LockIdentity {
     volume: u64
@@ -107,33 +548,390 @@ pub struct HeldLock {
     serial: typo.world.Cell
 }
 
-pub fn open_lock_dir(path: str) -> typo.rt.File needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn HeldLock.ensure_owned(this: typo.resources.HeldLock) needs { typo.Sys } fails { typo.Error } {
+    this.serial.with { mut _turn => this.verify_locked()? }?
+}
+
+pub fn HeldLock.heartbeat(this: typo.resources.HeldLock) -> bool needs { typo.Sys } {
+    this.serial.with { mut _turn =>
+        if (try this.verify_locked()).is_err() { false }
+        // Touching the held handle updates the directory's mtime at `path`.
+        // If the path was replaced, `verify_locked` has already marked the
+        // guard compromised and we never follow the new directory.
+        else if (try set_modified(this.handle, typo.rt.SystemTime.now())).is_err() {
+            this.mark_compromised()
+            false
+        } else { true }
+    }
+}
+
+priv fn HeldLock.release(this: HeldLock) needs { typo.Sys } {
+    this.serial.with { mut _turn => this.remove_owned() }
+}
+
+priv fn HeldLock.owns(this: HeldLock, path: str) -> bool needs { typo.Sys } {
+    if (try lock_snapshot(path)) is .Ok(current) { current.is_dir && current.identity == this.identity } else { false }
+}
+
+priv fn HeldLock.remove_owned(this: HeldLock) needs { typo.Sys } {
+    if this.compromised.load() { return }
+    if !this.owns(this.path) {
+        this.mark_compromised()
+        return
+    }
+    // Move the directory aside before deleting it. If another owner
+    // replaced the path after the check above, the tombstone reveals the
+    // mismatch and the replacement is put back instead of being deleted.
+    let .Ok(tombstone) = try tombstone_path(this.path) else {
+        this.mark_compromised()
+        return
+    }
+    if (try rename(this.path, tombstone)).is_err() {
+        this.mark_compromised()
+        return
+    }
+    if !this.owns(tombstone) {
+        let _ = try restore_displaced(tombstone, this.path)
+        this.mark_compromised()
+        return
+    }
+    if (try remove_dir(tombstone)) is .Err(error) && error.kind != "NotFound" {
+        let _ = try restore_displaced(tombstone, this.path)
+        this.mark_compromised()
+    }
+}
+
+priv fn HeldLock.verify_locked(this: HeldLock) needs { typo.Sys } fails { typo.Error } {
+    if this.compromised.load() { fail lost_lock(this.path) }
+    if (try lock_snapshot(this.path)) is .Ok(current) && current.identity == this.identity { return }
+    this.mark_compromised()
+    fail lost_lock(this.path)
+}
+
+priv fn HeldLock.mark_compromised(this: HeldLock) needs { typo.rt.Rt } { this.compromised.store(true) }
+
+priv fn lost_lock(path: str) -> typo.Error { typo.Error.new("Lost ownership of the $path lock") }
+
+pub fn open_lock_dir(path: str) -> typo.rt.File needs { typo.Sys } fails { typo.Error } {
+    match try std.os.Libc.open(path, std.os.O_CLOEXEC, 0) {
+        .Ok(fd) => typo.rt.File { fd }
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+}
+
+priv fn snapshot_of(file: typo.rt.File) -> typo.resources.LockSnapshot needs { std.os.Libc } fails { typo.Error } {
+    let st = std.sys.zero_stat()
+    try { let _ = std.os.Libc.fstat(file.fd, mut st)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    let at = std.sys.stat_mtime(st)
+    LockSnapshot {
+        identity: LockIdentity { volume: std.sys.stat_dev(st), file: std.sys.stat_ino(st) },
+        modified: typo.rt.SystemTime { ns: at.sec * 1_000_000_000 + at.nsec },
+        is_dir: std.sys.stat_mode(st).to_u32() & 0o170000 == 0o040000,
+    }
+}
+
+pub fn lock_snapshot(path: str) -> typo.resources.LockSnapshot needs { typo.Sys } fails { typo.Error } {
+    let file = open_lock_dir(path)?
+    defer file.close()
+    snapshot_of(file)?
+}
+
+/// `File::set_modified`: the access time stays.
+pub fn set_modified(file: typo.rt.File, at: typo.rt.SystemTime) needs { std.os.Libc } fails { typo.Error } {
+    let times = std.os.FileTimes {
+        access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
+        modified: std.os.Timespec { sec: at.ns / 1_000_000_000, nsec: at.ns % 1_000_000_000 },
+    }
+    try { std.os.futimens(file.fd, times)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
+
+priv fn is_stale(snapshot: typo.resources.LockSnapshot, stale: typo.rt.Duration) -> bool needs { std.sys.Clock } {
+    let age = typo.rt.SystemTime.now().ns - snapshot.modified.ns
+    age >= 0 && age.to_u64() > stale.ns
+}
+
+priv fn tombstone_path(path: str) -> str needs { std.sys.Random } fails { typo.Error } {
+    if path.is_empty() || path == "/" { fail typo.Error.new("lock path has no parent") }
+    let (parent, name) = split_path(path)
+    let name = if name.is_empty() || name == ".." { "auth.json.lock" } else { name }
+    join_path(parent, ".$name-reclaim-${nonce()?}.tmp")
+}
+
+/// Reclaim an observed lock without removing a replacement another process has
+/// just created or renewed. The candidate is first renamed to a unique
+/// tombstone. The tombstone's identity and exact mtime must still match the
+/// snapshot we observed; otherwise it is restored (or left at a recoverable
+/// name if a fresh lock now occupies the original path).
+pub fn reclaim_observed_lock(path: str, observed: typo.resources.LockSnapshot) -> bool needs { typo.Sys } fails { typo.Error } {
+    let tombstone = tombstone_path(path)?
+    if (try rename(path, tombstone)) is .Err(error) {
+        if error.kind == "NotFound" { return true }
+        fail error.clone()
+    }
+    let unchanged = if (try lock_snapshot(tombstone)) is .Ok(current) {
+        current.is_dir == observed.is_dir && current.identity == observed.identity && current.modified == observed.modified
+    } else { false }
+    if !unchanged {
+        restore_displaced(tombstone, path)?
+        return false
+    }
+    // A plain file (an old `flock` lock) is unlinked, a lock folder removed.
+    match try { if observed.is_dir { remove_dir(tombstone)? } else { remove(tombstone)? } } {
+        .Ok(_) => true
+        .Err(error) => {
+            if error.kind == "NotFound" { return true }
+            restore_displaced(tombstone, path)?
+            fail typo.Error.new("Stale lock $path could not be removed")
+        }
+    }
+}
+
+/// Put a displaced lock back at its original path. If another owner has
+/// already created a fresh lock there, leave that lock alone and fail: the
+/// displaced directory is retained under its tombstone name for inspection.
+pub fn restore_displaced(tombstone: str, path: str) needs { typo.Sys } fails { typo.Error } {
+    if (try rename_without_replacing(tombstone, path)) is .Err(error) {
+        if error.kind == "NotFound" { return }
+        if error.kind == "AlreadyExists" {
+            fail typo.Error.new("A new lock appeared at $path while reclaiming a stale lock; displaced directory kept at $tombstone")
+        }
+        fail error.clone()
+    }
+}
+
+/// Reclaim a plain file at the lock path. Older typo builds used an advisory
+/// `flock` on that file while Pi and current typo use a directory. Waiting
+/// for the old flock keeps mixed-version profiles safe, and removing a released
+/// file lets Pi and current typo acquire the lock afterwards.
+priv fn reclaim_legacy_lock_file(path: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    let file = match try typo.rt.open(path, std.sys.OpenHow.ReadWrite) {
+        .Ok(file) => file
+        .Err(error) => {
+            if error.kind == "NotFound" { return true }
+            fail error.clone()
+        }
+    }
+    defer file.close()
+    // Hold the advisory lock until the observed file has been unlinked.
+    match try std.os.Libc.flock(file.fd, std.os.LOCK_EX | std.os.LOCK_NB) {
+        .Ok(_) => reclaim_observed_lock(path, snapshot_of(file)?)?
+        .Err(e) => {
+            if e.code != std.os.EAGAIN { fail typo.Error.os(e.code) }
+            false
+        }
+    }
+}
 
 /// Acquire `<dir>/<name>.lock`, waiting for other processes and honoring
 /// cancellation while blocked. The returned guard removes the directory only
 /// while it still owns it.
-pub fn lock_json(dir: str, name: str, cancelled: str, cancel: () -> bool from { cancel }) -> typo.resources.JsonLock needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn lock_json(dir: str, name: str, cancelled: str, cancel: () -> bool from { cancel }) -> typo.resources.JsonLock needs { typo.Sys } fails { typo.Error } {
+    lock_json_with_timing(dir, name, cancelled, ASYNC_LOCK, { => cancel() })?
+}
 
 /// Acquire the installer's empty update.lock directory without waiting.
-pub fn lock_managed_update(root: str) -> typo.resources.JsonLock needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn lock_json_with_timing(dir: str, name: str, cancelled: str, timing: typo.resources.LockTiming, cancel: () -> bool from { cancel }) -> typo.resources.JsonLock needs { typo.Sys } fails { typo.Error } {
+    create_dir_all(dir)?
+    let path = "${join_path(dir, name)}.lock"
+    // A token refresh holds `auth.json.lock` across a network request and only
+    // renews it every 15 seconds, so no writer may call it stale any sooner.
+    let stale = if name == "auth.json" && ASYNC_LOCK.stale.ns > timing.stale.ns { ASYNC_LOCK.stale } else { timing.stale }
+    let start = typo.rt.Instant.now()
+    loop {
+        if cancel() { fail typo.Error.new(cancelled.clone()) }
+        match try std.os.mkdir(path, 0o777) {
+            .Ok(_) => { return JsonLock.acquire(path.clone(), timing)? }
+            .Err(e) => if e.code != std.os.EEXIST { fail typo.Error.os(e.code) }
+        }
+        let snapshot = match try lock_snapshot(path) {
+            .Ok(snapshot) => snapshot
+            .Err(error) => {
+                if error.kind == "NotFound" { continue }
+                fail error.clone()
+            }
+        }
+        if snapshot.is_dir {
+            if is_stale(snapshot, stale) && reclaim_observed_lock(path, snapshot)? { continue }
+        } else if timing.recover_legacy_files && reclaim_legacy_lock_file(path)? {
+            continue
+        }
+        if start.elapsed().ns >= timing.wait.ns {
+            fail typo.Error.of("TimedOut", "Timed out waiting for the ${join_path(dir, name)} lock")
+        }
+        typo.rt.sleep(LOCK_POLL)
+    }
+}
+
+priv fn json_write_path(dir: str, name: str) -> str needs { typo.Sys } fails { typo.Error } {
+    create_dir_all(dir)?
+    let config_path = join_path(dir, name)
+    match try typo.rt.canonicalize(config_path) {
+        .Ok(path) => path.clone()
+        .Err(err) => {
+            if err.kind == "NotFound" && !is_link(config_path) { return config_path }
+            fail err.clone()
+        }
+    }
+}
+
+/// Acquire the installer's empty update.lock directory without waiting.
+pub fn lock_managed_update(root: str) -> typo.resources.JsonLock needs { typo.Sys } fails { typo.Error } {
+    let timing = LockTiming {
+        recover_legacy_files: false,
+        wait: typo.rt.Duration.ZERO,
+        stale: typo.rt.secs(10),
+        heartbeat: Option.Some(typo.rt.secs(5)),
+    }
+    try { lock_json_with_timing(root, "update", "", timing, { => false })? } catch {
+        typo.Error { message, kind } => {
+            if kind == "TimedOut" { fail typo.Error.new("Another managed Pi update is already running.") }
+            fail typo.Error { message, kind }
+        }
+    }
+}
 
 /// Acquire the credential lock and return the path the document is written to.
-pub fn lock_auth_json(dir: str, cancel: () -> bool from { cancel }) -> (str, typo.resources.JsonLock) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn lock_auth_json(dir: str, cancel: () -> bool from { cancel }) -> (str, typo.resources.JsonLock) needs { typo.Sys } fails { typo.Error } {
+    let lock = lock_json(dir, "auth.json", "OAuth refresh cancelled", { => cancel() })?
+    match try json_write_path(dir, "auth.json") {
+        .Ok(path) => (path.clone(), move lock)
+        .Err(e) => {
+            lock.dispose()
+            fail e.clone()
+        }
+    }
+}
+
+// Pi executes synchronous updates serially in its event loop. Callers on
+// separate threads must queue before starting the filesystem lock deadline.
+priv fn local_writer(dir: str, name: str) -> typo.world.Cell needs { typo.Sys } fails { typo.Error } {
+    create_dir_all(dir)?
+    let key = join_path(typo.rt.canonicalize(dir)?, name)
+    WRITERS.with { mut writers =>
+        match writers.lookup(key.clone()) {
+            .Some(writer) => writer
+            .None => {
+                let writer = typo.world.Cell.new(())
+                writers.insert(key.clone(), writer)
+                writer
+            }
+        }
+    }
+}
+
 
 /// The reader supplies the document's indentation while the writer lock is held.
-pub fn update_json_with_indent(dir: str, name: str, read: () -> (typo.json.Value, str) from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn update_json_with_indent(dir: str, name: str, read: () -> (typo.json.Value, str) from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    let file = join_path(dir, name)
+    let writer = named(try local_writer(dir, name), file)?
+    writer.with { mut _turn =>
+        let lock = named(try lock_json_with_timing(dir, name, "Lock wait cancelled", SYNC_LOCK, { => false }), file)?
+        defer lock.dispose()
+        let path = named(try json_write_path(dir, name), file)?
+        write_locked(lock, path, name, { => read()? }, { mut doc => update(mut doc)? }, Option.Some(file.clone()))?
+    }?
+}
 
 /// Write a document while the caller already holds the matching `lock_json`
 /// guard. The refresh path keeps one lock across the provider call and the
 /// write, as Pi does, so it cannot re-acquire here.
-pub fn update_json_with_indent_locked(lock: typo.resources.JsonLock, path: str, name: str, read: () -> (typo.json.Value, str) from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn update_json_with_indent_locked(lock: typo.resources.JsonLock, path: str, name: str, read: () -> (typo.json.Value, str) from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    write_locked(lock, path, name, { => read()? }, { mut doc => update(mut doc)? }, Option.None)?
+}
+
+/// `update_json_with_indent_locked`; with `file`, a refused write names it.
+priv fn write_locked(lock: typo.resources.JsonLock, path: str, name: str, read: () -> (typo.json.Value, str) from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E, move file: Option<str>) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    match try lock.ensure_owned() {
+        .Ok(_) => {}
+        .Err(error) => fail name_unwritable(error.clone(), move file)
+    }
+    let (settings, indent) = read()?
+    if !update(mut settings)? { return settings }
+    match try replace_document(lock, path, name, settings, indent) {
+        .Ok(_) => {}
+        .Err(error) => fail name_unwritable(error.clone(), move file)
+    }
+    settings
+}
+
+priv fn replace_document(lock: typo.resources.JsonLock, path: str, name: str, settings: typo.json.Value, indent: str) needs { typo.Sys } fails { typo.Error } {
+    let (parent, _) = split_path(path)
+    let temp = join_path(parent, ".$name-${nonce()?}.tmp")
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd = match try std.os.Libc.open(temp, flags, 0o600) {
+        .Ok(fd) => fd
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    if (try write_document(lock, path, temp, name, typo.rt.File { fd }, settings, indent)) is .Err(error) {
+        let _ = try remove(temp)
+        fail error.clone()
+    }
+}
+
+/// Fills the temporary file, closes it and puts it in the document's place.
+priv fn write_document(lock: typo.resources.JsonLock, path: str, temp: str, name: str, output: typo.rt.File, settings: typo.json.Value, indent: str) needs { typo.Sys } fails { typo.Error } {
+    let filled = try fill_document(path, name, output, settings, indent)
+    output.close()
+    if filled is .Err(error) { fail error.clone() }
+    // A takeover can replace the lock while the temporary file is being
+    // written. Refuse the atomic replace in that case so a stale rotation
+    // never overwrites the new owner's credential.
+    lock.ensure_owned()?
+    if name == "models.json" || name == "settings.json" {
+        typo.model_config.keep_comments(path, name == "models.json")?
+    }
+    rename(temp, path)?
+}
+
+priv fn fill_document(path: str, name: str, output: typo.rt.File, settings: typo.json.Value, indent: str) needs { typo.Sys } fails { typo.Error } {
+    let text = ""
+    let spaces = true
+    for c in indent.chars() { if c != ' ' { spaces = false } }
+    if name == "auth.json" && settings.is_empty() {
+        text = "{}"
+    } else if spaces {
+        text = "${settings.pretty(std.num.min(indent.len(), 10))}\n"
+    } else {
+        for line in typo.text.lines(settings.pretty(1)) {
+            let at: u64 = 0
+            while at < line.len() && line.byte(at) == ' ' { at += 1 }
+            for _i in 0..at { text.push(indent) }
+            text.push(line[at..line.len()])
+            text.push("\n")
+        }
+    }
+    output.write_str(text)?
+    if (try metadata(path)) is .Ok(meta) {
+        try { std.os.fchmod(output.fd, meta.mode.to_u32() & 0o7777)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+    }
+    try { let _ = std.os.Libc.fsync(output.fd)? } catch { std.os.Errno { code } => fail typo.Error.os(code) }
+}
 
 /// Read under a caller-held lock and replace the file only when requested.
-pub fn update_json_if_locked(lock: typo.resources.JsonLock, path: str, name: str, read: () -> typo.json.Value from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn update_json_if_locked(lock: typo.resources.JsonLock, path: str, name: str, read: () -> typo.json.Value from { read } fails E, update: (mut typo.json.Value) -> bool from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    update_json_with_indent_locked(lock, path, name, { => (read()?, "  ") }, { mut doc => update(mut doc)? })?
+}
 
-pub fn save_project_trust(dir: str, cwd: str, path: str, trusted: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn save_project_trust(dir: str, cwd: str, path: str, trusted: bool) needs { typo.Sys } fails { typo.Error } {
+    let _ = update_json(dir, "trust.json", { mut store =>
+        let _ = saved_trust(store, cwd)?
+        if path != cwd { let _ = store.remove(cwd) }
+        store.put(path, trusted)
+    })?
+}
 
-pub fn saved_trust(store: typo.json.Value, cwd: str) -> Option<(str, bool)> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn saved_trust(store: typo.json.Value, cwd: str) -> Option<(str, bool)> needs { typo.Sys } fails { typo.Error } {
+    let valid = store.is_object()
+    for (_, v) in store.entries() { if !v.is_null() && !v.is_boolean() { valid = false } }
+    if !valid {
+        let file = if (try agent_dir()) is .Ok(dir) { join_path(dir, "trust.json") } else { "trust.json" }
+        fail typo.Error.new("$file is not a valid trust list; fix or delete it")
+    }
+    for path in ancestors(cwd) {
+        if store.at(path).as_bool() is .Some(value) { return Option.Some((path.clone(), value)) }
+    }
+    Option.None
+}
 
 /// A live global setting with an optional trusted project override.
 pub struct EnabledSetting {
@@ -142,21 +940,210 @@ pub struct EnabledSetting {
     project: Option<bool>
 }
 
-pub fn EnabledSetting.new(group: str, global_settings: typo.json.Value, project_settings: typo.json.Value) -> typo.resources.EnabledSetting needs { typo.Sys } { typo.todo() }
+pub fn EnabledSetting.new(group: str, global_settings: typo.json.Value, project_settings: typo.json.Value) -> typo.resources.EnabledSetting needs { typo.Sys } {
+    let project = project_settings.at(group).value()
+    let declared = project_settings.has_key(group) && (!project.is_object() || project.has_key("enabled"))
+    EnabledSetting {
+        group: group.clone(),
+        global: typo.rt.Flag.new(global_settings.at(group).at("enabled").as_bool() ?? true),
+        project: if declared { Option.Some(project.at("enabled").as_bool() ?? true) } else { Option.None },
+    }
+}
 
-pub fn EnabledSetting.get(this: typo.resources.EnabledSetting) -> bool needs { typo.Sys } { typo.todo() }
+pub fn EnabledSetting.get(this: typo.resources.EnabledSetting) -> bool needs { typo.Sys } {
+    match this.project { .Some(enabled) => enabled, .None => this.global.load() }
+}
 
-pub fn EnabledSetting.set(this: typo.resources.EnabledSetting, enabled: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn EnabledSetting.set(this: typo.resources.EnabledSetting, enabled: bool) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let group = this.group.clone()
+    let settings = update_global_settings({ mut settings =>
+        if settings.at(group).is_null() { settings.put(group, typo.json.object()) }
+        if !settings.at(group).is_object() { fail typo.Error.new("Expected $group settings to be an object") }
+        settings.edit(group) { mut section => section.put("enabled", enabled) }
+    })?
+    this.global.store(enabled)
+    settings
+}
 
-pub fn merge_settings(global: typo.json.Value, project: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+priv fn merge_objects(mut base: typo.json.Value, overrides: typo.json.Value) {
+    for (name, value) in overrides.entries() {
+        let key = name.clone()
+        if base.at(key).is_object() && value.is_object() {
+            base.edit(key) { mut inner => merge_objects(mut inner, value) }
+        } else {
+            base.put(key, value.clone())
+        }
+    }
+}
+
+/// `+name` or `-name`: a change to a list, not the list itself.
+priv fn is_change(entry: str) -> bool { entry.starts_with("+") || entry.starts_with("-") }
+
+priv fn all_changes(values: typo.json.Value) -> bool {
+    for value in values.members() {
+        if !(value.str_view() is .Some(entry) && is_change(entry)) { return false }
+    }
+    true
+}
+
+pub fn merge_settings(global: typo.json.Value, project: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let merged = global.clone()
+    merge_objects(mut merged, project)
+    let base = global.at("defaultTools").value()
+    let overrides = project.at("defaultTools").value()
+    if base.is_array() && overrides.is_array() && all_changes(overrides) {
+        let all: Vec<typo.json.Value> = []
+        for value in base.members() { all.push(value.to_owned()) }
+        for value in overrides.members() { all.push(value.to_owned()) }
+        merged.put("defaultTools", all)
+    }
+    merged
+}
+
+/// `.agents/skills` in the folder and the folders above it, except the user's own in their home.
+/// These need trust too, so the trust prompt has to name them.
+priv fn shared_skill_dirs(cwd: str) -> Vec<str> needs { typo.Sys } {
+    let home: Option<str> = Option.None
+    if typo.path_input.home_dir() is .Some(h) { home = Option.Some(join_path(h, ".agents/skills")) }
+    let home_real: Option<str> = Option.None
+    if home is .Some(p) && (try typo.rt.canonicalize(p)) is .Ok(real) { home_real = Option.Some(real.clone()) }
+    let above = ancestors(cwd)
+    // As the loader does: nothing above the repository's root is read.
+    let root = above.len()
+    for i in 0..above.len() {
+        if exists(join_path(above[i], ".git")) {
+            root = i + 1
+            break
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..root {
+        let p = join_path(above[i], ".agents/skills")
+        if home == Option.Some(p.clone()) || !exists(p) { continue }
+        if home_real is .Some(real) && (try typo.rt.canonicalize(p)) is .Ok(found) && found == real { continue }
+        out.push(p)
+    }
+    out
+}
 
 /// Claude Code settings in the folder. A Claude Code agent started by Typo follows them, and
 /// their hooks run commands, so they need trust like Typo's own.
-pub fn has_claude_settings(cwd: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn has_claude_settings(cwd: str) -> bool needs { typo.Sys } {
+    let folder = join_path(cwd, ".claude")
+    exists(join_path(folder, "settings.json")) || exists(join_path(folder, "settings.local.json"))
+}
 
 /// What a project folder would load and run if trusted, for the trust prompt. Items that run
 /// code come first and are marked.
-pub fn project_summary(cwd: str) -> Vec<(bool, str)> needs { typo.Sys } { typo.todo() }
+pub fn project_summary(cwd: str) -> Vec<(bool, str)> needs { typo.Sys } {
+    // `--no-skills` loads none, so the trust prompt does not promise them.
+    let off = false
+    for a in typo.rt.args() { if a == "--no-skills" || a == "-ns" { off = true } }
+    summary(cwd, !off)
+}
+
+priv fn read_json(project: str, name: str) -> Option<typo.json.Value> needs { typo.Sys } {
+    let .Ok(bytes) = try read_regular(join_path(project, name)) else { return Option.None }
+    let .Ok(text) = try typo.rt.utf8(bytes) else { return Option.None }
+    match try typo.json.parse(text) { .Ok(value) => Option.Some(value.clone()), .Err(_) => Option.None }
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+/// Settings that choose or wrap a program, or load code, run code.
+priv fn loads_code(key: str, value: typo.json.Value) -> bool {
+    if key == "shellCommandPrefix" || key == "shellPath" || key == "npmCommand" || key == "externalEditor" { return true }
+    if key == "packages" { return !value.is_empty() }
+    if key == "extensions" {
+        for e in value.members() {
+            if !(e.str_view() is .Some(entry) && (entry.starts_with("-") || entry.starts_with("!"))) { return true }
+        }
+    }
+    false
+}
+
+pub fn summary(cwd: str, skills: bool) -> Vec<(bool, str)> needs { typo.Sys } {
+    let project = join_path(cwd, ".pi")
+    let out: Vec<(bool, str)> = []
+    // Read exactly as the loader does. A file it rejects is skipped at load time (see
+    // `read_runtime_settings`), so say so instead of calling it harmless.
+    let settings = match try config(project, "settings.json") {
+        .Ok(value) => value.clone()
+        .Err(_) => {
+            out.push((true, ".pi/settings.json is not valid settings JSON \u{2014} Typo will not load it; fix it or delete it"))
+            typo.json.object()
+        }
+    }
+    let commands: u64 = 0
+    let events: Vec<str> = []
+    for (event, groups) in settings.at("hooks").entries() {
+        let n: u64 = 0
+        for g in groups.members() { n += g.at("hooks").len() }
+        if n > 0 {
+            commands += n
+            events.push(event.clone())
+        }
+    }
+    if commands > 0 {
+        out.push((true, "${plural(commands, "hook command", "hook commands")} (${std.text.join(events, ", ")}) that ${if commands == 1 { "runs" } else { "run" }} on your machine"))
+    }
+    if settings.at("statusLine").is_object() || settings.at("statusLine").is_string() {
+        out.push((true, "a status line command"))
+    }
+    let servers: u64 = 0
+    if read_json(project, "mcp.json") is .Some(m) { servers = m.at("mcpServers").len() }
+    if servers > 0 { out.push((true, "${plural(servers, "MCP server", "MCP servers")} that Typo would start")) }
+    let extensions = visible_count(join_path(project, "extensions"))
+    if extensions > 0 {
+        out.push((true, "${plural(extensions, "extension", "extensions")} that ${if extensions == 1 { "runs" } else { "run" }} code"))
+    }
+    let scripts: u64 = 0
+    for name in names(join_path(project, "codemode")) { if name.len() > 3 && name.ends_with(".js") { scripts += 1 } }
+    if scripts > 0 { out.push((true, "${plural(scripts, "saved Code Mode tool", "saved Code Mode tools")} the agent can run")) }
+    let workflows = visible_count(join_path(project, "workflows"))
+    if workflows > 0 { out.push((true, "${plural(workflows, "saved workflow", "saved workflows")} the agent can run")) }
+    if read_json(project, "harnesses.json") is .Some(harnesses) {
+        let n = harnesses.len()
+        if n > 0 { out.push((true, "${plural(n, "external harness", "external harnesses")} to launch")) }
+    }
+    if has_claude_settings(cwd) { out.push((true, "Claude Code settings, for Claude Code agents")) }
+    for (name, one, many) in [("skills", "skill", "skills"), ("agents", "agent", "agents"), ("prompts", "prompt template", "prompt templates"), ("themes", "theme", "themes")] {
+        let n = if name == "skills" && !skills { 0 } else { visible_count(join_path(project, name)) }
+        if n > 0 { out.push((false, plural(n, one, many))) }
+    }
+    if skills {
+        for shared in shared_skill_dirs(cwd) {
+            let n = visible_count(shared)
+            if n > 0 { out.push((false, "${plural(n, "skill", "skills")} from $shared")) }
+        }
+    }
+    if read_json(project, "permissions.json") is .Some(_) { out.push((false, "permission rules")) }
+    for name in ["SYSTEM.md", "APPEND_SYSTEM.md"] {
+        if exists(join_path(project, name)) { out.push((false, "$name (changes the system prompt)")) }
+    }
+    // Plain settings also apply once trusted; without this line the prompt said
+    // "Nothing in it that Typo would load" while asking for trust.
+    // Settings that run code lead with the other code-running items instead of
+    // hiding in the plain list. Packages and extension paths load code; entries
+    // that only disable do not.
+    let code: Vec<str> = []
+    let keys: Vec<str> = []
+    for (k, v) in settings.entries() {
+        if loads_code(k, v) { code.push(k.clone()) }
+        else if k != "hooks" && k != "statusLine" { keys.push(k.clone()) }
+    }
+    if !code.is_empty() {
+        let first: Vec<(bool, str)> = [(true, "settings that run commands (${std.text.join(code, ", ")})")]
+        for line in out { first.push(line.clone()) }
+        out = move first
+    }
+    if !keys.is_empty() {
+        let shown = std.text.join(keys.slice(0, std.num.min(keys.len(), 4)), ", ")
+        let more = if keys.len() > 4 { " and ${keys.len() - 4} more" } else { "" }
+        out.push((false, "settings ($shown$more)"))
+    }
+    out
+}
 
 pub struct Resources {
     runtime_key: Option<(str, str)>
@@ -180,52 +1167,502 @@ pub struct Resources {
     project_settings: typo.json.Value
 }
 
-pub fn Resources.builtin_extension_enabled(this: typo.resources.Resources, name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Resources.builtin_extension_enabled(this: typo.resources.Resources, name: str) -> bool needs { typo.Sys } {
+    for source in this.extension_sources { if source == name { return true } }
+    !this.no_extensions && typo.resource_paths.builtin_enabled(this, name)
+}
 
-pub fn Resources.package_available(this: typo.resources.Resources, r#scope: str, source: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Resources.package_available(this: typo.resources.Resources, r#scope: str, source: str) -> bool needs { typo.Sys } {
+    !(this.unavailable_packages.get_view(r#scope) is .Some(unavailable) && unavailable.contains(source))
+}
 
-pub fn Resources.register_inline_provider(mut this: typo.resources.Resources, move id: str, move config: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn Resources.register_inline_provider(mut this: typo.resources.Resources, move id: str, move config: typo.json.Value) needs { typo.Sys } {
+    for i in 0..this.inline_providers.len() {
+        if this.inline_providers[i].0 == id {
+            this.inline_providers[i].1 = move config
+            return
+        }
+    }
+    this.inline_providers.push((move id, move config))
+}
 
-pub fn Resources.providers(this: typo.resources.Resources) -> typo.catalog.ProviderRegistrations needs { typo.Sys } { typo.todo() }
+pub fn Resources.providers(this: typo.resources.Resources) -> typo.catalog.ProviderRegistrations needs { typo.Sys } {
+    let registry = match this.bootstrap_host {
+        .Some(host) => {
+            let providers = host.providers.clone()
+            providers.host = Option.Some(Box.new(host.clone()))
+            providers
+        }
+        .None => typo.catalog.ProviderRegistrations.default()
+    }
+    for (id, config) in this.inline_providers { registry.register_provider(id, config.clone()) }
+    registry.runtime_key = this.runtime_key.clone()
+    registry.llama = this.builtin_extension_enabled("builtin:llama.cpp")
+    registry
+}
 
-pub fn Resources.initial_theme(this: typo.resources.Resources, args: typo.Args) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn Resources.initial_theme(this: typo.resources.Resources, args: typo.Args) -> Option<str> needs { typo.Sys } {
+    if args.is_interactive(typo.rt.Posix.isatty(0) != 0, typo.rt.Posix.isatty(1) != 0) && args.use_theme is .Some(theme) {
+        return Option.Some(theme.clone())
+    }
+    this.setting("theme").as_str()
+}
 
-pub fn Resources.setting(this: typo.resources.Resources, key: str) -> view typo.json.Value needs { typo.Sys } {
-    assert false
-    Resources.setting(this, key)
+pub fn Resources.setting(this: typo.resources.Resources, key: str) -> typo.json.Ref {
+    this.effective_settings().at(key)
 }
 
 pub fn Resources.effective_settings(this: typo.resources.Resources) -> view typo.json.Value {
-    assert false
-    Resources.effective_settings(this)
+    match this.merged_settings { .Some(merged) => merged, .None => this.user_settings }
 }
 
 /// Whether `defaultTools` leaves the default subagent tools on: unset, or
 /// only `+name`/`-name` changes that remove none of them.
-pub fn Resources.default_tools_keep_subagents(setting: typo.json.Value) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Resources.default_tools_keep_subagents(setting: typo.json.Value) -> bool needs { typo.Sys } {
+    if setting.is_null() { return true }
+    if !setting.is_array() || setting.is_empty() { return false }
+    for t in setting.members() {
+        let .Some(s) = t.as_str() else { return false }
+        if s.starts_with("+") { continue }
+        if !(typo.text.strip_prefix(s, "-") is .Some(name) && !typo.subagent.is_subagent_tool(name)) { return false }
+    }
+    true
+}
 
-pub fn Resources.initial_tool_names(this: typo.resources.Resources, args: typo.Args) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Resources.initial_tool_names(this: typo.resources.Resources, args: typo.Args) -> Vec<str> needs { typo.Sys } {
+    if args.tool_allowlist || args.no_tools || args.no_builtin_tools { return args.tools.clone() }
+    let entries = this.default_tool_entries()
+    let names: Vec<str> = []
+    for s in entries { if !is_change(s) { names.push(s.clone()) } }
+    if !this.effective_settings().has_key("defaultTools") || (names.is_empty() && !entries.is_empty()) {
+        for name in ["read", "bash", "edit", "write"] { names.push(name.clone()) }
+    }
+    for entry in entries {
+        if typo.text.strip_prefix(entry, "+") is .Some(name) {
+            if !name.is_empty() && !names.contains(name) { names.push(name.clone()) }
+        } else if typo.text.strip_prefix(entry, "-") is .Some(name) {
+            for index in 0..names.len() {
+                if names[index] == name {
+                    let _ = try names.remove(index)
+                    break
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn Resources.default_tool_entries(this: Resources) -> Vec<str> {
+    let entries: Vec<str> = []
+    for value in this.setting("defaultTools").members() {
+        if value.as_str() is .Some(entry) { entries.push(entry.clone()) }
+    }
+    entries
+}
 
 /// The search tools read-only mode may add: none when the user chose the tools.
-pub fn Resources.read_only_tool_names(this: typo.resources.Resources, args: typo.Args) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Resources.read_only_tool_names(this: typo.resources.Resources, args: typo.Args) -> Vec<str> needs { typo.Sys } {
+    let entries = this.default_tool_entries()
+    let chosen = false
+    for entry in entries { if !is_change(entry) { chosen = true } }
+    if args.tool_allowlist || args.no_tools || args.no_builtin_tools || chosen { return [] }
+    let out: Vec<str> = []
+    for name in ["grep", "find", "ls"] {
+        if !args.exclude_tools.contains(name) && !entries.contains("-$name") { out.push(name.clone()) }
+    }
+    out
+}
 
-pub fn Resources.load(cwd: str, move decision: Option<bool>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Resources.upstream_new(move cwd: str, move agent: str, move extension_sources: Vec<str>, move user_settings: typo.json.Value, move project_settings: typo.json.Value) -> typo.resources.Resources {
+    Resources {
+        runtime_key: Option.None,
+        extension_sources,
+        reloading: false,
+        no_extensions: false,
+        unavailable_packages: Map.new(),
+        bootstrap_host: Option.None,
+        inline_providers: [],
+        cwd,
+        agent,
+        home: Option.None,
+        trusted: true,
+        resolved_project_trust: true,
+        project_files_trusted: false,
+        merged_settings: Option.None,
+        user_settings,
+        project_settings,
+    }
+}
 
-pub fn Resources.for_session(cwd: str, args: typo.Args) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Build resources for a test fixture without reading process-wide paths.
+/// Production loads resolve the agent directory and home from the environment.
+pub fn Resources.load_in(cwd: str, agent: str, home: str, move decision: Option<bool>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } {
+    let resources = resolve(cwd, move decision, false, Option.None, false, Option.None, Option.Some(agent.clone()))?
+    resources.home = Option.Some(home.clone())
+    resources
+}
 
-pub fn Resources.session_settings(cwd: str, args: typo.Args, move previous: Option<(typo.json.Value, typo.json.Value)>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Build resources with the same command-line resource selection that
+/// production passes to `for_session`, while keeping fixture paths isolated.
+pub fn Resources.load_in_with_args(cwd: str, agent: str, home: str, move decision: Option<bool>, args: typo.Args) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } {
+    let resources = resolve(cwd, move decision, false, Option.Some(args.clone()), false, Option.None, Option.Some(agent.clone()))?
+    resources.home = Option.Some(home.clone())
+    resources
+}
 
-pub fn Resources.for_package_command(cwd: str, move approval: Option<bool>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Resources.load(cwd: str, move decision: Option<bool>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } {
+    resolve(cwd, move decision, false, Option.None, false, Option.None, Option.None)?
+}
 
-pub fn Resources.discover(this: typo.resources.Resources, name: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn Resources.for_session(cwd: str, args: typo.Args) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } {
+    Resources.session_settings(cwd, args, Option.None)?
+}
 
-pub fn read_text(path: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn Resources.session_settings(cwd: str, args: typo.Args, move previous: Option<(typo.json.Value, typo.json.Value)>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } {
+    let machine_mode = args.mode == Option.Some("json") || args.mode == Option.Some("rpc")
+    let interactive = !args.help && args.list_models.is_none() && !args.print && !machine_mode
+        && typo.rt.Posix.isatty(0) != 0 && typo.rt.Posix.isatty(1) != 0
+    resolve(cwd, args.project_trust_override, interactive, Option.Some(args.clone()), true, move previous, Option.None)?
+}
 
-pub fn read_frontmatter(path: str) -> (typo.crates.yaml.Yaml, str) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Resources.for_package_command(cwd: str, move approval: Option<bool>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } {
+    // Not the first start of Typo: Ctrl+C at the trust question means "not trusted".
+    typo.modal.first_start_over()
+    let interactive = typo.rt.Posix.isatty(0) != 0 && typo.rt.Posix.isatty(1) != 0
+    let args = typo.Args { project_trust_override: approval }
+    resolve(cwd, move approval, interactive, Option.Some(move args), false, Option.None, Option.None)?
+}
+
+pub fn Resources.discover(this: typo.resources.Resources, name: str) -> Option<str> needs { typo.Sys } {
+    let local = join_path(join_path(this.cwd, ".pi"), name)
+    if this.trusted && is_file(local) { return Option.Some(local) }
+    let path = join_path(this.agent, name)
+    if is_file(path) { Option.Some(path) } else { Option.None }
+}
+
+priv fn resolve(cwd: str, move decision: Option<bool>, interactive: bool, move args: Option<typo.Args>, activate_packages: bool, move previous: Option<(typo.json.Value, typo.json.Value)>, move agent_override: Option<str>) -> typo.resources.Resources needs { typo.Sys } fails { typo.Error } {
+    let default_agent = agent_dir()?
+    let agent = absolute(agent_override ?? default_agent)?
+    // A saved session may name its workspace through a symlink. Trust and
+    // ancestor resource discovery must follow the same physical directory.
+    let cwd = typo.rt.canonicalize(cwd)?
+    let project = join_path(cwd, ".pi")
+    let has_resources = false
+    for f in ["settings.json", "mcp.json", "harnesses.json", "permissions.json", "extensions", "codemode", "workflows", "skills", "agents", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"] {
+        if exists(join_path(project, f)) { has_resources = true }
+    }
+    if !has_resources { has_resources = !shared_skill_dirs(cwd).is_empty() || has_claude_settings(cwd) }
+    let previous_global: Option<typo.json.Value> = Option.None
+    let previous_project: Option<typo.json.Value> = Option.None
+    if previous is .Some(before) {
+        previous_global = Option.Some(before.0.clone())
+        previous_project = Option.Some(before.1.clone())
+    }
+    let no_extensions = false
+    let extension_sources: Vec<str> = []
+    if args is .Some(a) {
+        no_extensions = a.no_extensions
+        extension_sources = a.extension.clone()
+    }
+    let user_settings = read_runtime_settings(agent, move previous_global)
+    let resources = Resources {
+        runtime_key: Option.None,
+        reloading: false,
+        no_extensions,
+        extension_sources,
+        cwd: move cwd,
+        agent: move agent,
+        home: Option.None,
+        merged_settings: Option.None,
+        user_settings,
+        trusted: false,
+        resolved_project_trust: false,
+        project_files_trusted: false,
+        unavailable_packages: Map.new(),
+        project_settings: typo.json.Value.Null,
+        bootstrap_host: Option.None,
+        inline_providers: [],
+    }
+    // Extensions must see the same stored terminal overrides as the
+    // native renderer. Project settings can refine this after trust.
+    typo.terminal_image.configure_from_settings(resources.setting("terminal").value())
+    let packages = typo.package_startup.Preparation { v0: Set.new() }
+    let extension_decision: Option<bool> = Option.None
+    if decision.is_none() && has_resources && args is .Some(a) {
+        packages.run(mut resources, a, activate_packages)?
+        extension_decision = typo.extensions.Extensions.project_trust(mut resources, a, interactive)?
+    }
+    resources.resolved_project_trust = decision.is_none() && has_resources
+    let chosen = if decision is .Some(d) { Option.Some(d) } else { extension_decision }
+    resources.trusted = match chosen {
+        .Some(d) => d
+        .None => if !has_resources { true } else { trust_of(resources, interactive, args)? }
+    }
+    resources.project_files_trusted = resources.trusted && has_resources
+    if resources.trusted {
+        resources.project_settings = read_runtime_settings(join_path(resources.cwd, ".pi"), move previous_project)
+        if !resources.project_settings.entries().is_empty() {
+            let merged = merge_settings(resources.user_settings, resources.project_settings)
+            typo.permissions.restrict_project_settings(resources.agent, resources.user_settings, resources.project_settings, mut merged)
+            resources.merged_settings = Option.Some(move merged)
+        }
+    }
+    typo.terminal_image.configure_from_settings(resources.setting("terminal").value())
+    if activate_packages && args is .Some(a) { packages.run(mut resources, a, activate_packages)? }
+    resources
+}
+
+/// The saved decision for the folder, the user's default, or the answer to the trust question.
+priv fn trust_of(resources: typo.resources.Resources, interactive: bool, args: Option<typo.Args>) -> bool needs { typo.Sys } fails { typo.Error } {
+    let store = config(resources.agent, "trust.json")?
+    if saved_trust(store, resources.cwd)? is .Some(saved) { return saved.1 }
+    let default = resources.user_settings.at("defaultProjectTrust").as_str()
+    if default == Option.Some("always") { return true }
+    if default == Option.Some("never") || !interactive { return false }
+    let theme: Option<str> = Option.None
+    if args is .Some(a) { theme = a.use_theme.clone() }
+    let answer = typo.session_picker.select_trust(resources.cwd, Option.None, move theme)?
+    // Stops the load; `run_cli` exits quietly.
+    if typo.modal.quit_requested() { fail typo.Error.new("Stopped at the trust question.") }
+    answer ?? false
+}
+
+pub fn read_text(path: str) -> Option<str> needs { typo.Sys } {
+    match try read_bytes(path) {
+        .Ok(bytes) => {
+            let at: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+            Option.Some(typo.rt.lossy(bytes.slice(at, bytes.len())))
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Warning: Could not read $path: ${e.message}")
+            Option.None
+        }
+    }
+}
+
+pub fn read_frontmatter(path: str) -> (typo.crates.yaml.Yaml, str) needs { typo.Sys } fails { typo.Error } {
+    frontmatter(typo.rt.lossy(read_bytes(path)?))?
+}
+
+priv fn utf16_units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let x: u32 = c
+        if x >= 0x10000 {
+            out.push(0xd800 + ((x - 0x10000) >> 10))
+            out.push(0xdc00 + ((x - 0x10000) & 0x3ff))
+        } else {
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// `String::from_utf16_lossy`.
+priv fn from_utf16(units: [u32]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xd800 && u < 0xdc00 && i + 1 < units.len() && units[i + 1] >= 0xdc00 && units[i + 1] < 0xe000 {
+            out.push_scalar(0x10000 + ((u - 0xd800) << 10) + (units[i + 1] - 0xdc00))
+            i += 2
+        } else {
+            out.push_scalar(if u >= 0xd800 && u < 0xe000 { 0xfffd } else { u })
+            i += 1
+        }
+    }
+    out
+}
+
+/// The text after the last line break.
+priv fn last_line(text: str) -> str {
+    let i = text.len()
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    text[i..text.len()].clone()
+}
+
+priv fn frontmatter_parse_error(yaml: str, error: typo.crates.yaml.ScanError) -> typo.Error {
+    let cause = error.display()
+    let mark = error.marker()
+    let message = ""
+    let index: u64 = 0
+    if cause.starts_with("mapping values are not allowed in this context") {
+        // The scanner reports the second colon. Pi points to the value
+        // that was parsed as a second mapping on the same line.
+        let scanner = typo.crates.yaml.Scanner.new(yaml)
+        let found: Option<u64> = Option.None
+        while scanner.next() is .Some(token) {
+            found = if token.kind is .Scalar(_, _) && token.mark.line == mark.line { Option.Some(token.mark.index) } else { Option.None }
+        }
+        let .Some(at) = found else { return typo.Error.new(cause) }
+        message = "Nested mappings are not allowed in compact mappings"
+        index = at
+    } else {
+        let count: u64 = 0
+        for _c in yaml.chars() { count += 1 }
+        if mark.index < count { return typo.Error.new(cause) }
+        if cause.starts_with("while parsing a flow sequence") {
+            message = "Flow sequence in block collection must be sufficiently indented and end with a ]"
+        } else if cause.starts_with("while parsing a flow mapping") {
+            message = "Flow map in block collection must be sufficiently indented and end with a }"
+        } else {
+            return typo.Error.new(cause)
+        }
+        index = mark.index
+    }
+    let byte: u64 = 0
+    let seen: u64 = 0
+    while byte < yaml.len() && seen < index {
+        byte += 1
+        while byte < yaml.len() && !yaml.is_char_boundary(byte) { byte += 1 }
+        seen += 1
+    }
+    let prefix = yaml[0..byte].clone()
+    let line: u64 = 1
+    for i in 0..prefix.len() { if prefix.byte(i) == '\n' { line += 1 } }
+    let preceding = last_line(prefix)
+    let column = utf16_units(preceding).len()
+    let text = yaml[byte - preceding.len()..yaml.len()].clone()
+    let excerpt = utf16_units(text.split("\n")[0])
+    let pointer = column
+    if column >= 60 && excerpt.len() > 80 {
+        let start = std.num.min(column - 39, excerpt.len() - 79)
+        excerpt = excerpt.slice(start - 1, excerpt.len())
+        excerpt[0] = 0x2026
+        pointer -= start - 1
+    }
+    if excerpt.len() > 80 {
+        excerpt.truncate(80)
+        excerpt[79] = 0x2026
+    }
+    let snippet = ""
+    let blank = true
+    for i in 0..pointer { if excerpt[i] != ' ' { blank = false } }
+    if line > 1 && blank {
+        let previous = utf16_units(last_line(prefix[0..prefix.len() - preceding.len() - 1].clone()))
+        if previous.len() >= 80 {
+            snippet.push(from_utf16(previous[0..79]))
+            snippet.push("\u{2026}")
+        } else {
+            snippet.push(from_utf16(previous))
+        }
+        snippet.push("\n")
+    }
+    snippet.push(from_utf16(excerpt))
+    let result = "$message at line $line, column ${column + 1}"
+    let shown = false
+    for c in snippet.chars() { if c != ' ' { shown = true } }
+    if shown {
+        let spaces = ""
+        for _i in 0..pointer { spaces.push(" ") }
+        result.push(":\n\n$snippet\n$spaces^\n")
+    }
+    typo.Error.new(move result)
+}
 
 /// The YAML loader copies an anchored value at every alias, so a few lines can ask
 /// for billions of values. Count what loading would build first.
 /// yaml-rust reads nesting by recursion, and a deep enough file overflows the stack.
 /// Its scanner does not, so the depth is counted there first.
-pub fn yaml_too_deep(source: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn yaml_too_deep(source: str) -> bool needs { typo.Sys } {
+    let depth: u64 = 0
+    let scanner = typo.crates.yaml.Scanner.new(source)
+    while scanner.next() is .Some(token) {
+        match token.kind {
+            .BlockSequenceStart => depth += 1
+            .BlockMappingStart => depth += 1
+            .FlowSequenceStart => depth += 1
+            .FlowMappingStart => depth += 1
+            .BlockEnd => if depth > 0 { depth -= 1 }
+            .FlowSequenceEnd => if depth > 0 { depth -= 1 }
+            .FlowMappingEnd => if depth > 0 { depth -= 1 }
+            _ => {}
+        }
+        if depth > 100 { return true }
+    }
+    false
+}
 
+/// How many values loading a document would build.
+priv struct Count {
+    open: Vec<(u64, u64)> = []
+    anchors: Map<u64, u64> = Map.new()
+    total: u64 = 0
+}
+
+priv fn Count.add(mut this: Count, anchor: u64, size: u64) {
+    if anchor > 0 { this.anchors.insert(anchor, size) }
+    if this.open.is_empty() {
+        this.total = std.u64.saturating_add(this.total, size)
+    } else {
+        let last = this.open.len() - 1
+        this.open[last].1 = std.u64.saturating_add(this.open[last].1, size)
+    }
+}
+
+priv fn Count.on_event(mut this: Count, event: typo.crates.yaml.Event) {
+    match event {
+        .Scalar(_, _, anchor, _) => this.add(anchor, 1)
+        .Alias(anchor) => this.add(0, this.anchors.lookup(anchor) ?? 1)
+        .SequenceStart(anchor) => this.open.push((anchor, 1))
+        .MappingStart(anchor) => this.open.push((anchor, 1))
+        .SequenceEnd => this.close()
+        .MappingEnd => this.close()
+        _ => {}
+    }
+}
+
+priv fn Count.close(mut this: Count) {
+    if (try this.open.pop()) is .Ok(done) { this.add(done.0, done.1) }
+}
+
+priv fn check_alias_expansion(source: str) fails { typo.Error } {
+    let count = Count {}
+    // A syntax error is reported by the loader, with its position.
+    let parser = typo.crates.yaml.Parser.new(source)
+    let _ = try parser.load(true) { event, _ => count.on_event(event) }
+    if count.total > 100_000 { fail typo.Error.new("YAML aliases expand to too many values") }
+}
+
+pub fn frontmatter(text: str) -> (typo.crates.yaml.Yaml, str) needs { typo.Sys } fails { typo.Error } {
+    let text = (typo.text.strip_prefix(text, "\u{feff}") ?? text.clone()).replace("\r\n", "\n").replace("\r", "\n")
+    if typo.text.strip_prefix(text, "---") is .Some(rest) && typo.text.split_once(rest, "\n---") is .Some(parts) {
+        let head = parts.0.clone()
+        let first: u64 = if head.is_empty() { 0 } else { 1 }
+        while first < head.len() && !head.is_char_boundary(first) { first += 1 }
+        let yaml = head[first..head.len()].clone()
+        // yaml-rust needs a final line break to apply the normal clipping
+        // rule to a block scalar at EOF, including a final |+ or >+ value.
+        let source = if yaml.ends_with("\n") || yaml.is_empty() { yaml.clone() } else { "$yaml\n" }
+        if yaml_too_deep(source) { fail typo.Error.new("YAML frontmatter is nested more than 100 levels deep") }
+        check_alias_expansion(source)?
+        let docs = match try typo.crates.yaml.load_from_str(source) {
+            .Ok(docs) => docs.clone()
+            .Err(error) => fail frontmatter_parse_error(yaml, error)
+        }
+        let fields = if !docs.is_empty() && !docs[0].is_null() { docs[0].clone() } else { typo.crates.yaml.Yaml.Hash(typo.crates.yaml.Hash.new()) }
+        return (move fields, trim_ecmascript(parts.1))
+    }
+    (typo.crates.yaml.Yaml.Hash(typo.crates.yaml.Hash.new()), text)
+}
+
+/// `str::trim_matches(ecmascript_whitespace)`.
+priv fn trim_ecmascript(text: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let found = false
+    for c in text.chars() {
+        let x: u32 = c
+        let next = at + 1
+        while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+        if !typo.ecmascript_whitespace(x) {
+            if !found { start = at }
+            found = true
+            end = next
+        }
+        at = next
+    }
+    text[start..end].clone()
+}
