@@ -1,0 +1,308 @@
+namespace typo.codemode
+
+/// libc's `setenv`, for the test that runs with no `node` on `PATH`.
+priv shareable extern service TestEnv {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+}
+
+/// `Cancellation::default()`.
+priv fn fresh_cancel() -> typo.provider.Cancellation needs { typo.Sys } {
+    typo.provider.Cancellation {
+        v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+        v1: typo.rt.Signal.new(),
+        v2: .None,
+    }
+}
+
+priv fn script(code: str) -> typo.json.Value {
+    let args = typo.json.object()
+    args.put("code", code.clone())
+    args
+}
+
+priv fn no_update(calls: Vec<typo.json.Value>) -> Result<(), typo.Error> { .Ok(()) }
+
+/// `execute` with no tool call expected.
+priv fn execute_alone(code: str, move tools: Vec<typo.json.Value>, move spend_left: Option<f64>) -> (typo.json.Value, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let bindings = Bindings { tools, store: typo.json.object(), providers: typo.catalog.ProviderRegistrations.default(), spend_left }
+    execute(
+        script(code),
+        move bindings,
+        "script",
+        fresh_cancel(),
+        { calls => no_update(calls) },
+        { function, nested_id, move arguments, token, calls, move complete => unexpected_call(function) },
+    )?
+}
+
+priv fn unexpected_call(function: typo.json.Value) -> Result<(), typo.Error> {
+    assert false // unexpected tool call
+    .Ok(())
+}
+
+priv fn run(code: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let (result, _) = execute_alone(code, [], .None)?
+    result
+}
+
+priv fn text_of(result: typo.json.Value, i: u64) -> str { result.at("content").idx(i).at("text").as_str() ?? "" }
+
+test "a_saved_function_works_in_a_later_script_and_a_failing_one_is_not_saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (result, writes) = execute_alone("return await saveTool({name:\"add_up\", description:\"Add numbers\", inputs:{n:{type:\"array\"}},\n                run: async ({n}) => n.reduce((a, b) => a + b, 0), example:{n:[1,2]}})", [], .None)?
+        assert result.at("content").idx(1).at("text").is("3")
+        let request = writes.at("saves").idx(0).value()
+        typo.codemode.library.check(request)?
+        let saved = typo.codemode.library.Saved {
+            name: "add_up",
+            r#scope: "project",
+            path: "add_up.js",
+            description: "Add numbers",
+            inputs: request.at("inputs").value(),
+            source: request.at("source").as_str() ?? "",
+        }
+        let (result, _) = execute_alone("const hits = await searchTools(\"add numbers\"); return [hits[0].name, await tools.add_up({n:[4,5]})]", [saved.function()], .None)?
+        assert result.at("content").idx(1).at("text").is("[\"add_up\",9]")
+
+        let (result, writes) = execute_alone("const outer = 1; return await saveTool({name:\"uses_outer\", description:\"x\", run: async () => outer})", [], .None)?
+        assert result.at("isError").as_bool() == Option.Some(true)
+        assert text_of(result, 1).contains("self-contained")
+        assert writes.at("saves").is_empty()
+    } }
+}
+
+priv fn simple_tool(name: str) -> typo.json.Value {
+    let parameters = typo.json.object()
+    parameters.put("type", "object")
+    let tool = typo.json.object()
+    tool.put("name", name.clone())
+    tool.put("jsName", name.clone())
+    tool.put("description", name.clone())
+    tool.put("parameters", parameters)
+    tool
+}
+
+priv fn hold_or_fail(mut held: Vec<ToolCompletion>, function: typo.json.Value, move complete: ToolCompletion) -> Result<(), typo.Error> needs { typo.Sys } {
+    if function.at("name").is("edit") {
+        complete.finish(.Err(typo.Error.new("Could not find the exact text")))
+    } else {
+        held.push(move complete)
+    }
+    .Ok(())
+}
+
+test "calls_the_script_did_not_see_the_end_of_are_named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let held: Vec<ToolCompletion> = []
+        let bindings = Bindings { tools: [simple_tool("write"), simple_tool("edit")], store: typo.json.object(), providers: typo.catalog.ProviderRegistrations.default(), spend_left: .None }
+        let (result, _) = execute(
+            script("tools.write({}); try { await tools.edit({}) } catch {} return 'saved'"),
+            move bindings,
+            "script",
+            fresh_cancel(),
+            { calls => no_update(calls) },
+            { function, nested_id, move arguments, token, calls, move complete => hold_or_fail(mut held, function, move complete) },
+        )?
+        let said = result.dump()
+        assert said.contains("saved")
+        assert said.contains("cancelled and may not have run: write (1)")
+        assert said.contains("did not change their file: edit (1)")
+    } }
+}
+
+/// Linux only, as in Rust. Each test has a process of its own, so the peak is the script's.
+test "catalog_lookups_made_at_once_are_not_all_held_at_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if std.os.linux() {
+            let _ = run("await Promise.all(Array.from({length: 60}, () => models.getModelsOfType('chat')))")?
+            let status = std.sys.Fs.read_text("/proc/self/status")?
+            let peak: u64 = 0
+            let found = false
+            for line in typo.text.lines(status) {
+                if typo.text.strip_prefix(line, "VmHWM:") is .Some(rest) {
+                    let number = typo.text.trim(rest).replace(" kB", "")
+                    peak = std.num.parse_u64(number)?
+                    found = true
+                    break
+                }
+            }
+            assert found
+            assert peak < 200000
+        }
+    } }
+}
+
+test "script_output_has_a_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = run("// @options: {\"timeout_ms\":30000}\nwhile (true) text('x'.repeat(1 << 20))")?
+        assert result.at("isError").as_bool() == Option.Some(true)
+        assert result.dump().contains("script output is larger than") // the flood was not stopped
+        let result = run("// @options: {\"timeout_ms\":60000}\nwhile (true) text('')")?
+        assert result.dump().contains("script output is larger than") // empty items were not counted
+    } }
+}
+
+test "a_method_shorthand_can_be_saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        for run_source in ["async run({ n }) { return n }", "run({ n }) { return n }"] {
+            let result = run("return await saveTool({name:\"echo\", description:\"d\", $run_source, example:{n:7}})")?
+            assert result.at("content").idx(1).at("text").is("7")
+        }
+    } }
+}
+
+/// The pids whose parent is `pid`.
+priv fn children_of(pid: i32) -> Vec<str> needs { typo.Sys } fails { typo.Error } {
+    let c = typo.rt.Command.new("pgrep")
+    c.args = ["-P", "$pid"]
+    typo.text.words(typo.rt.lossy(c.output()?.stdout))
+}
+
+/// Whether `pid` runs: it exists and is not a zombie.
+priv fn alive(pid: str) -> bool needs { typo.Sys } fails { typo.Error } {
+    let c = typo.rt.Command.new("ps")
+    c.args = ["-o", "stat=", "-p", pid.clone()]
+    let stat = typo.text.trim(typo.rt.lossy(c.output()?.stdout))
+    !stat.is_empty() && !stat.starts_with("Z")
+}
+
+/// Linux only, as in Rust. Rust runs its own test binary again as the parent; a Blood test
+/// cannot, so a shell starts the same worker with the same script and is then killed.
+test "the_node_worker_does_not_outlive_a_killed_parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        if std.os.linux() {
+            let base = typo.rt.var("TMPDIR") ?? "/tmp"
+            let frames = std.path.join(base, "typo-cm-orphan-${typo.rt.Posix.getpid()}")
+            let request = script("while (true) {}")
+            request.put("tools", typo.json.array<str>([]))
+            request.put("store", typo.json.object())
+            let file = typo.rt.open(frames, .Truncate)?
+            frame(file, std.bytes.of_str(typo.assets.VENDOR_QUICKJS_WASI_RUNTIME_CJS))?
+            frame(file, typo.assets.bytes(typo.assets.VENDOR_QUICKJS_WASI_QUICKJS_WASM))?
+            frame(file, std.bytes.of_str(typo.assets.SRC_CODEMODE_GUEST_JS))?
+            frame(file, std.bytes.of_str(request.dump()))?
+            file.close()
+            let c = typo.rt.Command.new("sh")
+            c.args = ["-c", "node -e \"$$1\" < \"$$2\" & wait", "sh", typo.assets.SRC_CODEMODE_WORKER_CJS.clone(), frames.clone()]
+            c.stdout = .Null
+            let parent = c.spawn()?
+            let started = typo.rt.Instant.now()
+            let workers: Vec<str> = []
+            while workers.is_empty() {
+                assert started.elapsed().as_secs() < 30 // node never started
+                typo.rt.sleep(typo.rt.millis(50))
+                workers = children_of(parent.pid)?
+            }
+            // Let the script reach its loop.
+            typo.rt.sleep(typo.rt.secs(2))
+            assert alive(workers[0])?
+            parent.kill()
+            let _ = parent.wait()?
+            let killed = typo.rt.Instant.now()
+            let left = true
+            while left {
+                assert killed.elapsed().as_secs() < 30 // the node worker survived its parent
+                typo.rt.sleep(typo.rt.millis(50))
+                left = false
+                for pid in workers {
+                    if alive(pid)? { left = true }
+                }
+            }
+            std.sys.Fs.remove(frames)?
+        }
+    } }
+}
+
+test "a_missing_node_says_what_to_do" {
+    provide { TestEnv, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        // Each test has a process of its own, so this reaches no other test.
+        provide { std.mem.Arena } { assert TestEnv.setenv(std.ffi.CStr.from_str("PATH")?, std.ffi.CStr.from_str("")?, 1) == 0 }
+        let bindings = Bindings { tools: [], store: typo.json.object(), providers: typo.catalog.ProviderRegistrations.default(), spend_left: .None }
+        let outcome = try execute(
+            script("return 1"),
+            move bindings,
+            "call",
+            fresh_cancel(),
+            { calls => no_update(calls) },
+            { function, nested_id, move arguments, token, calls, move complete => no_update(calls) },
+        )
+        assert outcome is .Err(_)
+        if outcome is .Err(error) {
+            for expected in ["Install Node.js", "--exposure direct", "Do not call codemode again"] {
+                assert error.message.contains(expected)
+            }
+        }
+    } }
+}
+
+test "a_script_makes_no_model_call_once_the_money_is_spent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (result, _) = execute_alone("return await models.classify({provider:'x', id:'y'}, {})", [], .Some(0.0))?
+        assert result.at("content").dump().contains("stopped at the spending limit")
+    } }
+}
+
+test "a_large_single_output_arrives_whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = run("text('y'.repeat(200000)); return 1")?
+        assert result.at("isError").as_bool() != Option.Some(true)
+    } }
+}
+
+test "isolates_scripts_and_reports_timeout_and_unsettled_promises" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = run("return [typeof process, typeof require, typeof fetch, typeof hostCall, typeof bridge]")?
+        assert result.at("content").idx(1).at("text").is("[\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\"]")
+        let result = run("await new Promise(() => {})")?
+        assert result.at("isError").as_bool() == Option.Some(true)
+        assert text_of(result, 1).contains("promise that can never settle")
+        let result = run("// @options: {\"timeout_ms\":500}\nwhile (true) {}")?
+        assert result.at("isError").as_bool() == Option.Some(true)
+        assert text_of(result, 1).contains("timed out")
+    } }
+}
+
+test "truncation_spills_full_output_and_preserves_partial_error_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = run("// @options: {\"max_output_tokens\":2}\ntext('before'); throw Error('test failure')")?
+        assert result.at("isError").as_bool() == Option.Some(true)
+        let path = result.at("details").at("fullOutputPath").as_str() ?? ""
+        let full = std.sys.Fs.read_text(path)?
+        std.sys.Fs.remove(path)?
+        assert full.starts_with("before\nScript error:\n")
+        assert full.contains("test failure")
+        assert text_of(result, 1).contains("tokens truncated")
+    } }
+}
+
+test "structured_tool_failures_remain_readable_to_scripts_and_visible_in_details" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let result = typo.json.parse("{\"isError\":true,\"structuredContent\":{\"isError\":true},\"content\":[{\"type\":\"text\",\"text\":\"tool failed\"}]}")?
+        let (reply, error) = call_outcome("fixture", .Ok(move result))
+        assert reply.at("value").value() == typo.json.parse("{\"isError\":true}")?
+        assert !reply.has_key("error")
+        assert error == Option.Some("tool failed")
+        let (reply, error) = call_outcome("fixture", .Ok(typo.json.parse("{\"isError\":true,\"content\":[]}")?))
+        assert reply.at("error").is("Tool \"fixture\" failed")
+        assert error == reply.at("error").as_str()
+    } }
+}
+
+test "validates_directives_before_running_scripts" {
+    for code in [
+        " ",
+        "// @options: {}",
+        "// @options: []\nrun()",
+        "// @options: {\"x\":2}\nrun()",
+        "// @options: {\"timeout_ms\":0}\nrun()",
+        "// @options: {\"max_output_tokens\":-1}\nrun()",
+    ] {
+        assert (try Source.parse(code)) is .Err(_)
+    }
+    let parsed = try Source.parse("   // @options: {\"timeout_ms\":42}\r\nreturn 2")
+    assert parsed is .Ok(_)
+    if parsed is .Ok(source) {
+        assert source.code == "\nreturn 2"
+        assert source.timeout == Option.Some(typo.rt.millis(42))
+    }
+}
