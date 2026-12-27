@@ -1,6 +1,9 @@
 namespace typo.plan_usage
 
 pub const CODEX: str = "openai-codex"
+priv const CODEX_URL: str = "https://chatgpt.com/backend-api/wham/usage"
+/// Codex is asked again after a reply at most this often.
+priv const EVERY: typo.rt.Duration = typo.rt.Duration { ns: 60_000_000_000 }
 
 @derive(Eq, Show) pub struct Window {
     /// How long it lasts in minutes, then the one model it is for. Also the order shown.
@@ -22,37 +25,256 @@ pub const RUNNING: typo.world.CellOptionTypoProviderCancellationTypoRtJoinHandle
 
 pub const ASKED: typo.world.CellOptionTypoRtInstantStr = typo.world.PLAN_USAGE_ASKED
 
-pub fn r#all() -> Vec<(str, typo.plan_usage.Plan)> needs { typo.Sys } { typo.todo() }
+pub fn r#all() -> Vec<(str, typo.plan_usage.Plan)> needs { typo.Sys } {
+    PLANS.with { mut plans =>
+        let out: Vec<(str, typo.plan_usage.Plan)> = []
+        for (name, plan) in plans.entries_cloned() {
+            if !plan.windows.is_empty() { out.push((name.clone(), plan.clone())) }
+        }
+        out
+    }
+}
 
 /// The sign-in changed: what is known belongs to another account.
-pub fn forget(provider: str) needs { typo.Sys } { typo.todo() }
+pub fn forget(provider: str) needs { typo.Sys } {
+    PLANS.with { mut plans => let _ = plans.remove(provider.clone()) }
+}
+
+priv fn seconds(value: typo.json.Value) -> u64 needs { typo.Sys } {
+    if value.as_u64() is .Some(n) { return n }
+    if value.as_str() is .Some(text) {
+        if typo.session.parse_timestamp(text) is .Some(ms) { return ms / 1000 }
+    }
+    0
+}
+
+priv const FIVE_HOURS: u64 = 300
+priv const WEEK: u64 = 10_080
+
+priv fn window(minutes: u64, model: str, used: typo.json.Value, resets: typo.json.Value) -> Option<typo.plan_usage.Window> needs { typo.Sys } {
+    let key = (minutes, typo.interactive.strip_ansi_and_controls(model, false))
+    let .Some(used) = used.as_f64() else { return .None }
+    .Some(Window { key: move key, used, resets: seconds(resets) })
+}
 
 /// Claude Code's `get_usage` answer. It is marked experimental: anything not understood is left out.
-pub fn claude_report(usage: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn claude_report(usage: typo.json.Value) needs { typo.Sys } {
+    let limits = usage.at("rate_limits").value()
+    let windows: Vec<typo.plan_usage.Window> = []
+    for (name, minutes) in [("five_hour", FIVE_HOURS), ("seven_day", WEEK)] {
+        if window(minutes, "", limits.at(name).at("utilization").value(), limits.at(name).at("resets_at").value()) is .Some(found) {
+            windows.push(move found)
+        }
+    }
+    for limit in limits.at("limits").members() {
+        if !limit.at("kind").is("weekly_scoped") { continue }
+        let .Some(model) = limit.at("scope").at("model").at("display_name").as_str() else { continue }
+        if window(WEEK, model, limit.at("percent").value(), limit.at("resets_at").value()) is .Some(found) { windows.push(move found) }
+    }
+    if !windows.is_empty() {
+        PLANS.with { mut plans => plans.insert(typo.claude_code.PROVIDER.clone(), Plan { windows: windows.clone(), reset_credits: 0 }) }
+    }
+}
+
+priv fn key_order(a: typo.plan_usage.Window, b: typo.plan_usage.Window) -> std.Ordering {
+    let first = std.Ord.cmp(a.key.0, b.key.0)
+    if first != std.Ordering.Equal { return first }
+    std.Ord.cmp(a.key.1, b.key.1)
+}
 
 /// The `rate_limit_info` Claude Code sends with a reply. It may name only some of the limits.
-pub fn claude_event(info: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn claude_event(info: typo.json.Value) needs { typo.Sys } {
+    PLANS.with { mut plans =>
+        let plan = plans.get_cloned(typo.claude_code.PROVIDER.clone()) ?? Plan { windows: [], reset_credits: 0 }
+        for (name, minutes) in [("five_hour", FIVE_HOURS), ("seven_day", WEEK)] {
+            let now = info.at("unifiedWindows").at(name).value()
+            let .Some(used) = now.at("utilization").as_f64() else { continue }
+            let kept: Vec<typo.plan_usage.Window> = []
+            for window in plan.windows {
+                if !(window.key.0 == minutes && window.key.1.is_empty()) { kept.push(window.clone()) }
+            }
+            kept.push(Window { key: (minutes, ""), used: used * 100.0, resets: seconds(now.at("resetsAt").value()) })
+            plan.windows = move kept
+        }
+        plan.windows.sort_by(key_order)
+        plans.insert(typo.claude_code.PROVIDER.clone(), move plan)
+    }
+}
+
+fn codex_plan(body: typo.json.Value) -> typo.plan_usage.Plan needs { typo.Sys } {
+    let limit = body.at("rate_limit").value()
+    let windows: Vec<typo.plan_usage.Window> = []
+    for name in ["primary_window", "secondary_window"] {
+        let .Some(length) = limit.at(name).at("limit_window_seconds").as_u64() else { continue }
+        let .Some(used) = limit.at(name).at("used_percent").as_f64() else { continue }
+        let minutes = length / 60 + if length % 60 == 0 { 0u64 } else { 1u64 }
+        windows.push(Window { key: (minutes, ""), used, resets: seconds(limit.at(name).at("reset_at").value()) })
+    }
+    windows.sort_by(key_order)
+    Plan { windows: move windows, reset_credits: body.at("rate_limit_reset_credits").at("available_count").as_u64() ?? 0 }
+}
+
+priv fn read_codex(token: str, account: str, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let headers: Vec<str> = [
+        "Authorization: Bearer $token", "chatgpt-account-id: $account", "originator: pi",
+        "User-Agent: ${typo.connection.user_agent()}", "Accept: application/json",
+    ]
+    let (status, body) = typo.catalog.account_models.fetch_endpoint(CODEX_URL, headers, cancel)?
+    if status != 200 { fail typo.Error.new("Codex answered $status") }
+    let plan = codex_plan(typo.json.parse(body)?)
+    ASKED.with { mut asked =>
+        if asked is .Some((_, now)) && now == account {
+            PLANS.with { mut plans => plans.insert(CODEX.clone(), plan.clone()) }
+        }
+    }
+}
+
+/// The body of the thread `refresh_codex` starts.
+pub fn run_codex(token: str, account: str, cancel: typo.provider.Cancellation) needs { typo.Sys } {
+    let _ = try read_codex(token, account, cancel)
+}
+
+/// The account, the token and when it expires.
+priv fn codex_sign_in(registry: typo.catalog.ProviderRegistrations) -> Option<(str, str, u64)> needs { typo.Sys } {
+    // An extension's own Codex sign-in is not for ChatGPT's address.
+    if registry.has_extension_oauth(CODEX) || !typo.footer.using_subscription(CODEX, registry) { return .None }
+    let .Ok(dir) = try typo.resources.agent_dir() else { return .None }
+    let .Ok(auth) = try typo.resources.usable_auth_config(dir) else { return .None }
+    let .Some(token) = auth.at(CODEX).at("access").as_str() else { return .None }
+    let .Some(account) = typo.codex_responses.account_id(token) else { return .None }
+    .Some((account.clone(), token.clone(), auth.at(CODEX).at("expires").as_u64() ?? 0))
+}
 
 /// Ask Codex in the background, when its subscription is signed in. What was known stays when it fails.
 /// The sign-in is used as it is: renewing it here could be cut off by the end of Typo and lose it.
-pub fn refresh_codex(registry: typo.catalog.ProviderRegistrations, offline: bool) needs { typo.Sys } { typo.todo() }
+pub fn refresh_codex(registry: typo.catalog.ProviderRegistrations, offline: bool) needs { typo.Sys } {
+    let signed_in = codex_sign_in(registry)
+    let due: Option<(str, str)> = ASKED.with { mut asked =>
+        let before: Option<str> = if asked is .Some((_, account)) { .Some(account.clone()) } else { .None }
+        let now: Option<str> = if signed_in is .Some((account, _, _)) { .Some(account.clone()) } else { .None }
+        if before != now {
+            // Signed out, or another account.
+            asked = Option.None
+            forget(CODEX)
+        }
+        if signed_in is .Some((account, token, expires)) {
+            let recent = if asked is .Some((at, _)) { at.elapsed() < EVERY } else { false }
+            if typo.resources.offline(offline) || expires <= typo.session.millis() || recent {
+                Option.None
+            } else {
+                asked = .Some((typo.rt.Instant.now(), account.clone()))
+                .Some((token.clone(), account.clone()))
+            }
+        } else {
+            Option.None
+        }
+    }
+    let .Some((token, account)) = due else { return }
+    let cancel = typo.provider.Cancellation.new()
+    let stop = cancel.clone()
+    let thread = typo.rt.spawn(typo.jobs.Job.PlanUsage(token.clone(), account.clone(), move cancel))
+    RUNNING.set(.Some((move stop, thread)))
+}
 
 /// Held while the chat is open. A request still running then ends with it.
 pub struct Open {
 }
 
-pub fn Open.dispose(mut this: typo.plan_usage.Open) needs { typo.Sys } { typo.todo() }
+pub fn Open.dispose(mut this: typo.plan_usage.Open) needs { typo.Sys } {
+    let running = RUNNING.with { mut running => std.mem.replace(mut running, Option.None) }
+    if running is .Some((stop, thread)) {
+        stop.abort()
+        thread.join()
+    }
+}
 
-pub fn Window.name(this: typo.plan_usage.Window) -> str { typo.todo() }
+priv fn div_ceil(a: u64, b: u64) -> u64 { a / b + if a % b == 0 { 0u64 } else { 1u64 } }
+
+/// `3h`, `6d`, or none when it is over or unknown.
+priv fn until(resets: u64, now: u64) -> Option<str> {
+    if resets <= now { return .None }
+    let minutes = div_ceil(resets - now, 60)
+    .Some(if minutes <= 90 {
+        "${minutes}m"
+    } else if minutes <= 2880 {
+        "${div_ceil(minutes, 60)}h"
+    } else {
+        "${div_ceil(minutes, 1440)}d"
+    })
+}
+
+fn now() -> u64 needs { typo.Sys } { typo.session.millis() / 1000 }
+
+pub fn Window.name(this: typo.plan_usage.Window) -> str {
+    let minutes = this.key.0
+    let length: str = if minutes == WEEK {
+        "Week"
+    } else if minutes >= 43_200 {
+        "Month"
+    } else if minutes % 1440 == 0 {
+        "${minutes / 1440} days"
+    } else {
+        "${div_ceil(minutes, 60)} hours"
+    }
+    if this.key.1.is_empty() { length } else { "$length, ${this.key.1} only" }
+}
 
 /// What is used now: a limit that has reset since is empty again.
-pub fn Window.percent(this: typo.plan_usage.Window) -> f64 needs { typo.Sys } { typo.todo() }
+pub fn Window.percent(this: typo.plan_usage.Window) -> f64 needs { typo.Sys } {
+    if this.resets > 0 && this.resets <= now() { 0.0 } else { std.num.clamp(this.used, 0.0, 100.0) }
+}
 
-pub fn Window.resets_text(this: typo.plan_usage.Window) -> str needs { typo.Sys } { typo.todo() }
+/// `{:0width}`.
+priv fn padded(text: str, width: u64) -> str {
+    let out = ""
+    for _ in text.len()..width { out.push("0") }
+    out.push(text)
+    out
+}
+
+pub fn Window.resets_text(this: typo.plan_usage.Window) -> str needs { typo.Sys } {
+    let .Some(left) = until(this.resets, now()) else {
+        return if this.resets > 0 { "Has reset" } else { "Reset time not given" }
+    }
+    let offset = typo.session.local_utc_offset_ms() ?? 0
+    let ms = std.u64.saturating_mul(this.resets, 1000)
+    let local = if offset >= 0 { std.u64.saturating_add(ms, offset.to_u64()) } else { std.u64.saturating_sub(ms, (0 - offset).to_u64()) }
+    let (year, month, day, hour, minute, _) = typo.clock.civil(local)
+    "Resets ${padded("$year", 4)}-${padded("$month", 2)}-${padded("$day", 2)} ${padded("$hour", 2)}:${padded("$minute", 2)} (in $left)"
+}
 
 /// `5h 12%, resets in 3h · week 13%, resets in 6d`
-pub fn short(plan: typo.plan_usage.Plan) -> str needs { typo.Sys } { typo.todo() }
+pub fn short(plan: typo.plan_usage.Plan) -> str needs { typo.Sys } { line(plan, true) }
+
+priv fn line(plan: typo.plan_usage.Plan, resets: bool) -> str needs { typo.Sys } {
+    let parts: Vec<str> = []
+    for window in plan.windows {
+        if !window.key.1.is_empty() { continue }
+        let minutes = window.key.0
+        let name: str = if minutes == WEEK {
+            "week"
+        } else if minutes >= 43_200 {
+            "month"
+        } else if minutes % 1440 == 0 {
+            "${minutes / 1440}d"
+        } else {
+            "${div_ceil(minutes, 60)}h"
+        }
+        let part = "$name "
+        std.text.push_f64_ties_even(mut part, window.percent(), 0)
+        part.push("%")
+        if resets {
+            if until(window.resets, now()) is .Some(left) { part.push(", resets in $left") }
+        }
+        parts.push(move part)
+    }
+    std.text.join(parts, " · ")
+}
 
 /// For the footer of a chat on `provider`; without the reset times where it is narrow.
-pub fn footer(provider: str, resets: bool) -> Option<str> needs { typo.Sys } { typo.todo() }
-
+pub fn footer(provider: str, resets: bool) -> Option<str> needs { typo.Sys } {
+    let plan = PLANS.with { mut plans => plans.get_cloned(provider.clone()) }
+    let .Some(plan) = plan else { return .None }
+    let text = line(plan, resets)
+    if text.is_empty() { .None } else { .Some(move text) }
+}
