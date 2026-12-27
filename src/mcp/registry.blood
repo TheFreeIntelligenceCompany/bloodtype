@@ -90,7 +90,7 @@ pub struct ExtensionServers {
 
 pub struct Registry {
     tool_info: Option<typo.json.Value>
-    catalog_publisher: typo.world.CellOptionTypoRtCallback
+    catalog_publisher: typo.world.CellOptionTypoExtensionsMcpCatalogPublisher
     catalog_changed: bool
     extension_servers: Option<typo.mcp.registry.ExtensionServers>
     searchable: Vec<str>
@@ -127,8 +127,6 @@ pub struct Registry {
     order: Vec<str>
 }
 
-pub fn Registry.dispose(mut this: typo.mcp.registry.Registry) { typo.todo() }
-
 pub enum ConnectionFailure {
     NeedsAuth
     Failed(str)
@@ -159,99 +157,2541 @@ pub struct ServerStatus {
     can_sign_out: bool
 }
 
-pub fn ServerView.needs_attention(this: typo.mcp.registry.ServerView) -> bool { typo.todo() }
+/// What one connection worker needs; `cancel` is absent for a connection the caller waits for.
+pub struct ConnectTask {
+    id: u64
+    generation: u64
+    config_order: u64
+    server: typo.mcp.list.Server
+    oauth: Option<typo.mcp.oauth_store.Store>
+    before: Option<[u8; 32]>
+    results: typo.world.ChanMcpRegistryCompletedConnection
+    cancel: Option<typo.provider.Cancellation>
+    providers: typo.catalog.ProviderRegistrations
+    cwd: str
+    publisher: typo.world.CellOptionTypoExtensionsMcpCatalogPublisher
+    selection: typo.mcp.registry.Selection
+    catalog: bool
+}
 
-pub fn Registry.command_notice(mut this: typo.mcp.registry.Registry, arguments: str, mut definitions: typo.json.Value, interactive: bool, model_only: (str) -> bool from { model_only }) -> Option<(str, str)> needs { typo.Sys } { typo.todo() }
+priv const GENERATIONS: typo.world.CellStdBTreeMapStrU64 = typo.world.MCP_REGISTRY_GENERATIONS
+priv const NEXT_GENERATION: typo.rt.Counter = typo.world.MCP_REGISTRY_NEXT_GENERATION
+
+/// Connection generations order live catalog patches against the full catalog.
+/// Both the counter and the last installed generation of each server are
+/// process-wide: a registry is rebuilt for every prompt while the host keeps the
+/// catalog it was last sent, so a fresh registry still has to out-rank the
+/// connections whose patches may still be in flight.
+///
+/// A generation is recorded only once its catalog is installed, never when the
+/// connection is spawned: several registries may spawn the same server, and a
+/// registry that advertises a generation it has not installed would make the
+/// host reject the patch of the connection that actually completes.
+priv fn new_catalog_generation() -> u64 needs { typo.Sys } { NEXT_GENERATION.add(1).to_u64() + 1 }
+
+/// Record that `server`'s catalog now comes from `generation`. A withdrawn
+/// server keeps the high-water mark, so a late patch cannot resurrect it.
+priv fn record_catalog_generation(server: str, generation: u64) needs { typo.Sys } {
+    GENERATIONS.with { mut generations =>
+        let known = generations.get_cloned(server) ?? generation
+        generations.insert(server.clone(), std.num.max<u64>(known, generation))
+    }
+}
+
+priv fn belongs_to(target: Target, name: str) -> bool {
+    match target {
+        .Server { server, .. } => server == name
+        _ => false
+    }
+}
+
+priv fn uses(cfg: typo.json.Value, exposure: str) -> bool {
+    if cfg.at("exposure").is(exposure) { return true }
+    for (_, v) in cfg.at("toolExposure").entries() {
+        if v.is(exposure) { return true }
+    }
+    false
+}
+
+priv fn needs_script(cfg: typo.json.Value) -> bool {
+    !cfg.has_key("exposure") || uses(cfg, "codemode") || uses(cfg, "codemode-deferred")
+}
+
+priv fn enabled(cfg: typo.json.Value) -> bool { cfg.at("enabled").as_bool() != Option.Some(false) }
+
+/// The extension-level default; the CLI has no per-server override.
+priv const DEFAULT_STARTUP_WAIT_MS: u64 = 10_000
+/// Long enough to keep cancellation responsive without a busy wait.
+priv const PENDING_POLL_NS: u64 = 50_000_000
+/// How many servers are connected at once when the caller waits for them.
+priv const CONNECT_WORKERS: u64 = 16
+
+priv fn word_byte(c: u8) -> bool { std.text.ascii_lower(c) >= 'a' && std.text.ascii_lower(c) <= 'z' || c >= '0' && c <= '9' || c == '_' }
+
+priv fn contains_identifier(source: str, word: str) -> bool {
+    let at: u64 = 0
+    while at + word.len() <= source.len() {
+        let .Ok(index) = try source.find_from(word, at) else { return false }
+        let end = index + word.len()
+        if (index == 0 || !word_byte(source.byte(index - 1))) && (end == source.len() || !word_byte(source.byte(end))) {
+            return true
+        }
+        at = end
+    }
+    false
+}
+
+/// Mirrors Pi's `scriptNeedsServer`: a script that searches or enumerates
+/// tools reaches every server, while a direct namespace reaches one.
+priv fn script_needs_server(source: str, server: str) -> bool {
+    for helper in ["searchTools", "describeNamespace", "describeTool", "ALL_TOOLS"] {
+        if contains_identifier(source, helper) { return true }
+    }
+    source.contains("mcp__${server.replace("-", "_")}")
+}
+
+pub fn Registry.default() -> typo.mcp.registry.Registry needs { typo.Sys } {
+    Registry {
+        tool_info: Option.None,
+        catalog_publisher: typo.world.CellOptionTypoExtensionsMcpCatalogPublisher.new(Option.None),
+        catalog_changed: false,
+        extension_servers: Option.None,
+        searchable: [],
+        listed: [],
+        section_changed: false,
+        search_enabled: false,
+        codemode: false,
+        scripts_only: false,
+        connections: [],
+        pending: [],
+        next_pending_id: 0,
+        connect_results: Option.None,
+        connect_sender: Option.None,
+        startup_waited: false,
+        startup_timed_out: false,
+        discovery_changed: false,
+        warned_unreachable: false,
+        disconnected: Map.new(),
+        awaiting_sign_in: [],
+        status_entries: [],
+        status_errors: [],
+        inline: [],
+        cwd: "",
+        providers: typo.catalog.ProviderRegistrations.default(),
+        selection: Selection { explicit: [], excluded: [], allowlist: false },
+        tools: Map.new(),
+        order: [],
+    }
+}
+
+priv fn object_of(text: str) -> typo.json.Value fails { typo.Error } { typo.json.parse(text)?.clone() }
+
+priv fn server_entries(
+    server: typo.mcp.list.Server,
+    instructions: str,
+    tools: Vec<typo.json.Value>,
+    selection: Selection,
+    catalog: bool,
+) -> Vec<(str, Tool)> needs { typo.Sys } fails { typo.Error } {
+    let cfg = server.config.clone()
+    let counts: Map<str, u64> = Map.new()
+    for tool in tools {
+        let .Some(original) = tool.at("name").as_str() else { fail typo.Error.new("Missing MCP tool name") }
+        let key = sanitized(server.name, original)
+        let seen = counts.lookup(key) ?? 0
+        counts.insert(key.clone(), seen + 1)
+    }
+    let entries: Vec<(str, Tool)> = []
+    for tool in tools {
+        let .Some(original) = tool.at("name").as_str() else { fail typo.Error.new("Missing MCP tool name") }
+        let exposure = typo.mcp.list.exposure(cfg, original)
+        let name = sanitized(server.name, original)
+        if name.len() > 64 || (counts.lookup(name) ?? 0) > 1 { name = suffixed(name, server.name, original) }
+        if selection.excluded.contains(name) { continue }
+        let catalog_only = exposure == "hidden"
+            || (exposure == "direct" && selection.allowlist && !selection.explicit.contains(name))
+        if catalog_only && !catalog { continue }
+        let schema = tool.at("inputSchema").value()
+        if schema.is_null() { schema = typo.json.object() }
+        if !schema.is_object() { fail typo.Error.new("Invalid input schema for $original") }
+        if !schema.has_key("type") { schema.put("type", "object") }
+        if !schema.has_key("properties") { schema.put("properties", typo.json.object()) }
+        let described = match tool.at("description").as_str() {
+            .Some(s) => typo.text.trim(s)
+            .None => ""
+        }
+        let desc = if !described.is_empty() {
+            described.clone()
+        } else if tool.at("title").as_str() is .Some(title) {
+            title.clone()
+        } else if tool.at("annotations").at("title").as_str() is .Some(title) {
+            title.clone()
+        } else {
+            "MCP tool $original from server ${server.name}"
+        }
+        let function = typo.json.object()
+        function.put("name", name.clone())
+        function.put("description", move desc)
+        function.put("parameters", schema.clone())
+        let definition = typo.json.object()
+        definition.put("type", "function")
+        definition.put("function", function.clone())
+        let document = typo.mcp.search.Document.new(
+            function,
+            "mcp__${server.name.replace("-", "_")}",
+            cfg.at("description").as_str() ?? "",
+            instructions,
+        )
+        let output = object_of("{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"isError\":{\"type\":\"boolean\"},\"_meta\":{\"type\":\"object\"}},\"required\":[\"content\"]}")?
+        if tool.at("outputSchema").is_object() {
+            let structured = tool.at("outputSchema").value()
+            output.edit("properties") { mut p => p.put("structuredContent", structured.clone()) }
+        }
+        let info = if catalog {
+            Option.Some(mcp_tool_info(definition, server, tool, exposure, instructions))
+        } else {
+            Option<typo.json.Value>.None
+        }
+        entries.push((
+            name.clone(),
+            Tool {
+                output_schema: move output,
+                validator: typo.world.CellOptionResultTypoMcpArgumentsSchemaTypoError.new(Option.None),
+                catalog_only,
+                info: move info,
+                target: Target.Server { server: server.name.clone(), original: original.clone() },
+                direct: exposure == "direct",
+                active: exposure == "direct" || selection.explicit.contains(name),
+                document: move document,
+                definition: move definition,
+            },
+        ))
+    }
+    entries
+}
+
+pub fn Registry.entries(this: Registry, server: typo.mcp.list.Server, instructions: str, tools: Vec<typo.json.Value>) -> Vec<(str, Tool)> needs { typo.Sys } fails { typo.Error } {
+    server_entries(server, instructions, tools, this.selection, this.tool_info.is_some())?
+}
+
+pub fn Registry.dispose(mut this: typo.mcp.registry.Registry) needs { typo.Sys } { this.shutdown() }
+
+pub fn ServerView.needs_attention(this: typo.mcp.registry.ServerView) -> bool {
+    !this.disabled && (this.error.is_some() || this.state == "needs sign-in")
+}
+
+priv const AUTH_ERROR_TEXT: str = "MCP server requires sign-in"
+
+/// Pi retries read-only requests once after a transient HTTP error; tool
+/// calls are not retried because they may already have run.
+pub fn is_transient_http_error(text: str) -> bool {
+    let .Some(rest) = typo.text.strip_prefix(text, "MCP HTTP request failed with status ") else { return false }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+    let status = std.num.parse_u64(rest[0..end]) ?? 0
+    status <= 65535 && (status == 408 || status == 429 || (status >= 500 && status <= 599)) && status != 501
+}
+
+pub fn oauth_url(config: typo.json.Value) -> Option<std.url.Url> needs { typo.Sys } {
+    let .Some(url) = config.at("url").as_str() else { return Option.None }
+    if config.has_key("auth") { return Option.None }
+    for (key, _) in config.at("headers").entries() {
+        if std.text.eq_ignore_ascii_case(key, "authorization") { return Option.None }
+    }
+    let .Ok(parsed) = try typo.mcp.http.server_url(url) else { return Option.None }
+    if typo.mcp.http.secure_endpoint(parsed) { Option.Some(parsed.clone()) } else { Option.None }
+}
+
+pub fn sanitized(server: str, tool: str) -> str {
+    let out: Vec<u8> = []
+    for c in "mcp__${server}__$tool".chars() {
+        if c < 128 && word_byte(c.to_u8()) {
+            out.push(c.to_u8())
+        } else {
+            // One underscore for each UTF-16 unit, as Pi counts them.
+            out.push('_')
+            if c >= 0x10000 { out.push('_') }
+        }
+    }
+    typo.rt.lossy(out)
+}
+
+priv fn suffixed(name: str, server: str, tool: str) -> str {
+    let hashed = std.bytes.of_str(server)
+    hashed.push(0)
+    hashed.append_move(std.bytes.of_str(tool))
+    let suffix = std.enc.hex_32(std.crypto.sha256(hashed))
+    "${name[0..std.num.min<u64>(name.len(), 55)]}_${suffix[0..8]}"
+}
+
+priv fn mcp_tool_info(
+    definition: typo.json.Value,
+    server: typo.mcp.list.Server,
+    tool: typo.json.Value,
+    exposure: str,
+    instructions: str,
+) -> typo.json.Value needs { typo.Sys } {
+    let info = typo.extensions.Extensions.builtin_info(
+        definition.at("function").value(),
+        "mcp",
+        if exposure == "codemode" { "deferred" } else { exposure },
+    )
+    let group = typo.json.object()
+    group.put("name", "mcp__${server.name.replace("-", "_")}")
+    if server.config.at("description").as_str() is .Some(desc) {
+        let trimmed = typo.text.trim(desc)
+        if !trimmed.is_empty() { group.put("description", move trimmed) }
+    }
+    if !instructions.is_empty() { group.put("instructions", instructions.clone()) }
+    info.put("namespace", move group)
+    let hints = typo.json.object()
+    for key in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+        if tool.at("annotations").at(key).as_bool() is .Some(flag) { hints.put(key, flag) }
+    }
+    if !hints.is_empty() { info.put("annotations", move hints) }
+    info
+}
+
+priv fn Registry.manage(
+    mut this: Registry,
+    mut definitions: typo.json.Value,
+    model_only: (str) -> bool from { model_only },
+) -> Option<(str, str)> needs { typo.Sys } fails { typo.Error } {
+    let servers: Vec<u64> = [i for i in 0..this.status_entries.len()]
+    servers.sort_by { a, b =>
+        let x = this.status_entries[a]
+        let y = this.status_entries[b]
+        let xk = (if x.disabled { 2u8 } else { 0 }) + (if x.failure.is_none() { 1 } else { 0 })
+        let yk = (if y.disabled { 2u8 } else { 0 }) + (if y.failure.is_none() { 1 } else { 0 })
+        if xk != yk { xk.cmp(yk) } else { x.server.name.cmp(y.server.name) }
+    }
+    // Esc goes back one screen: from a server's choices to the list, and from a
+    // choice's own list to the server.
+    let chosen_name = ""
+    let chosen_key = ""
+    let chosen_value = typo.json.Value.Null
+    let chosen = false
+    while !chosen {
+        let labels: Vec<str> = []
+        for i in servers { labels.push(this.row_label(i)) }
+        let closes = typo.modal.esc_says("close")
+        defer closes.dispose()
+        let .Some(selected) = typo.session_picker.select_provider("MCP servers", labels, "")? else { return Option.None }
+        let at = servers[selected]
+        let name = this.status_entries[at].server.name.clone()
+        let connection = this.connections.find_index({ c => c.server.name == name })
+        let actions: Vec<(str, str)> = []
+        if this.status_entries[at].disabled {
+            actions.push(("Enable", "enable"))
+        } else {
+            // A server that failed for another reason is not asking for a sign-in.
+            let failed = this.status_entries[at].failure is .Some(.Failed(_))
+            if this.status_entries[at].oauth_url.is_some() && !failed {
+                actions.push(if connection.is_some() { ("Sign out", "logout") } else { ("Sign in", "login") })
+            }
+            if connection.is_some() { actions.push(("Tools", "tools")) }
+            actions.push(("Reconnect", "reconnect"))
+            actions.push(("Exposure (how the model sees its tools)", "exposure"))
+            actions.push(("Disable", "disable"))
+        }
+        if this.status_entries[at].server.r#scope != "extension" { actions.push(("Remove", "remove")) }
+        let choices_labels: Vec<str> = [a.0.clone() for a in actions]
+        // The whole error, where the list row had room for its start only.
+        let title = "MCP server $name"
+        if this.status_entries[at].failure is .Some(.Failed(error)) {
+            if !this.status_entries[at].disabled { title = "$title\n${typo.text.take_chars(error, 300)}" }
+        }
+        let back = typo.modal.esc_says("back")
+        defer back.dispose()
+        while !chosen {
+            let .Some(picked) = typo.session_picker.select_provider(title, choices_labels, "")? else { break }
+            match actions[picked].1 {
+                "tools" => {
+                    let tools: Vec<str> = []
+                    if connection is .Some(c) { tools = this.connections[c].client.offered_tools.clone() }
+                    tools.sort()
+                    if tools.is_empty() { tools.push("The server offers no tools.") }
+                    let _ = typo.session_picker.select_provider("Tools of $name", tools, "")?
+                }
+                "exposure" => {
+                    let kinds = [
+                        ("codemode", "used by scripts it writes (default)"),
+                        ("deferred", "found when needed"),
+                        ("direct", "listed from the start"),
+                        ("hidden", "not shown to the model"),
+                    ]
+                    let current: Option<u64> = Option.None
+                    let choices: Vec<str> = []
+                    for i in 0..4u64 {
+                        let is_current = kinds[i].0 == this.status_entries[at].exposure
+                        if is_current { current = Option.Some(i) }
+                        let mark = if is_current { " ✓" } else { "" }
+                        choices.push("${kinds[i].0}${std.text.repeat(" ", 9 - kinds[i].0.len())} ${kinds[i].1}$mark")
+                    }
+                    if typo.session_picker.select_provider_at("Exposure of $name", choices, "", current)? is .Some(exposure) {
+                        chosen_name = name.clone()
+                        chosen_key = "exposure"
+                        chosen_value = typo.json.of(kinds[exposure].0.clone())
+                        chosen = true
+                    }
+                }
+                "enable" => {
+                    chosen_name = name.clone()
+                    chosen_key = "enabled"
+                    chosen_value = typo.json.of(true)
+                    chosen = true
+                }
+                "disable" => {
+                    chosen_name = name.clone()
+                    chosen_key = "enabled"
+                    chosen_value = typo.json.of(false)
+                    chosen = true
+                }
+                // Removing reloads the session, which the caller does.
+                "remove" => {
+                    let local = if this.status_entries[at].server.r#scope == "project" { " --local" } else { "" }
+                    return Option.Some(("remove", "remove $name$local"))
+                }
+                action => {
+                    let command = "$action $name"
+                    return this.command_notice(command, mut definitions, true, model_only)
+                }
+            }
+        }
+    }
+    // Say what changed: the list closes, and a server that fails would otherwise
+    // answer a change with nothing but its old error.
+    let done = if chosen_key == "exposure" {
+        "Exposure of $chosen_name is now ${chosen_value.as_str() ?? ""}."
+    } else {
+        let on = if chosen_value.as_bool() == Option.Some(true) { "on" } else { "off" }
+        "MCP server \"$chosen_name\" is $on."
+    }
+    match this.change_option(chosen_name, chosen_key, chosen_value.clone(), mut definitions, model_only)? {
+        .Some(problem) => Option.Some((problem.0.clone(), "$done\n${problem.1}"))
+        .None => Option.Some(("info", move done))
+    }
+}
+
+/// One server's row in the `/mcp` list.
+priv fn Registry.row_label(this: Registry, at: u64) -> str {
+    let name = this.status_entries[at].server.name.clone()
+    // A missing program says so in the row itself.
+    if this.status_entries[at].failure is .Some(.Failed(error)) {
+        if !this.status_entries[at].disabled && (error.starts_with("could not start") || error.starts_with("Nothing answered")) {
+            // What to do about it is on the server's own screen.
+            let start = match typo.text.find(error, ". ") {
+                .Some(end) => error[0..end].clone()
+                .None => error.clone()
+            }
+            return "$name · $start"
+        }
+    }
+    let state = this.state_of(at)
+    // The default exposure goes without saying.
+    if this.status_entries[at].exposure == "codemode" { return "$name · $state" }
+    "$name · $state · ${this.status_entries[at].exposure}"
+}
+
+priv fn Registry.state_of(this: Registry, at: u64) -> str {
+    let entry_name = this.status_entries[at].server.name.clone()
+    if this.status_entries[at].disabled {
+        "disabled"
+    } else if this.status_entries[at].failure is .Some(.NeedsAuth) {
+        "needs sign-in"
+    } else if this.connection_of(entry_name).is_some() {
+        "connected"
+    } else if this.status_entries[at].failure.is_some() {
+        "failed"
+    } else {
+        "starting"
+    }
+}
+
+priv fn Registry.connection_of(this: Registry, name: str) -> Option<u64> {
+    for i in 0..this.connections.len() {
+        if this.connections[i].server.name == name { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn Registry.status_of(this: Registry, name: str) -> Option<u64> {
+    for i in 0..this.status_entries.len() {
+        if this.status_entries[i].server.name == name { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn Registry.command_notice(mut this: typo.mcp.registry.Registry, arguments: str, mut definitions: typo.json.Value, interactive: bool, model_only: (str) -> bool from { model_only }) -> Option<(str, str)> needs { typo.Sys } {
+    if this.extension_servers.is_none() { return Option.None }
+    let words = typo.text.words(arguments)
+    if words.is_empty() {
+        if interactive && !this.status_entries.is_empty() {
+            return match try this.manage(mut definitions, model_only) {
+                .Ok(notice) => if notice is .Some(n) { Option.Some(n.clone()) } else { Option.Some(("info", "")) }
+                .Err(error) => Option.Some(("error", error.message.clone()))
+            }
+        }
+        return match this.status() {
+            .Some(status) => Option.Some(("info", status.clone()))
+            .None => Option.None
+        }
+    }
+    let action = words[0].clone()
+    let name = words.get_cloned(1)
+    let extra = words.len() > 2
+    if (action == "enable" || action == "disable") && !extra {
+        if name is .Some(server) {
+            let on = action == "enable"
+            return match try this.change_option(server, "enabled", typo.json.of(on), mut definitions, model_only) {
+                .Ok(changed) => if changed is .Some(problem) {
+                    Option.Some(problem.clone())
+                } else {
+                    Option.Some(("info", "MCP server \"$server\" is ${if on { "on" } else { "off" }}."))
+                }
+                .Err(error) => Option.Some(("error", error.message.clone()))
+            }
+        }
+    }
+    if extra || !(action == "login" || action == "logout" || action == "reconnect") {
+        return Option.Some(("warning", typo.mcp.COMMAND_USAGE.clone()))
+    }
+    if name is .Some(wanted) {
+        if this.status_of(wanted).is_none() {
+            return Option.Some(("error", "No MCP server named \"$wanted\"."))
+        }
+    }
+    let candidates: Vec<u64> = []
+    for i in 0..this.status_entries.len() {
+        let named = match name {
+            .Some(wanted) => this.status_entries[i].server.name == wanted
+            .None => true
+        }
+        if named && !this.status_entries[i].disabled && (action == "reconnect" || this.status_entries[i].oauth_url.is_some()) {
+            candidates.push(i)
+        }
+    }
+    if candidates.is_empty() {
+        let level = if name.is_some() { "error" } else { "info" }
+        let message = if action == "reconnect" {
+            "No enabled MCP server to reconnect."
+        } else {
+            "No enabled MCP server uses OAuth. Only HTTP servers without an Authorization header do."
+        }
+        return Option.Some((level.clone(), message.clone()))
+    }
+    let server = candidates[0]
+    if candidates.len() > 1 {
+        let preferred: Vec<u64> = []
+        for i in candidates {
+            let wanted = if action == "reconnect" {
+                this.status_entries[i].failure.is_some()
+            } else {
+                let entry_name = this.status_entries[i].server.name.clone()
+                this.awaiting_sign_in.any { pending => pending.server.name == entry_name }
+            }
+            if wanted { preferred.push(i) }
+        }
+        if preferred.len() == 1 {
+            server = preferred[0]
+        } else {
+            if interactive {
+                let labels: Vec<str> = []
+                for i in candidates { labels.push(this.status_entries[i].server.name.clone()) }
+                return match try typo.session_picker.select_provider("MCP server", labels, "") {
+                    .Ok(picked) => if picked is .Some(index) {
+                        this.command_notice("$action ${labels[index]}", mut definitions, true, model_only)
+                    } else {
+                        Option.Some(("info", ""))
+                    }
+                    .Err(error) => Option.Some(("error", error.message.clone()))
+                }
+            }
+            return Option.Some(("warning", "Specify an MCP server with /mcp $action <server>."))
+        }
+    }
+    let chosen = this.status_entries[server].server.name.clone()
+    let order = this.status_entries[server].order
+    let config = this.status_entries[server].server.clone()
+    let url = this.status_entries[server].oauth_url.clone()
+    let login = action == "login"
+    if login {
+        if !interactive {
+            return Option.Some(("error", "Signing in to MCP server \"$chosen\" requires interactive mode."))
+        }
+        assert url.is_some()
+        if url is .Some(address) {
+            if (try this.sign_in(config, address)) is .Err(error) {
+                let level = if error.kind == "Cancelled" { "info" } else { "error" }
+                return Option.Some((level.clone(), error.message.clone()))
+            }
+        }
+    }
+    if action == "logout" {
+        assert url.is_some()
+        let address = url.clone() ?? typo.unreachable<std.url.Url>()
+        return match try sign_out(chosen, address) {
+            .Ok(signed_out) => {
+                let removed_names: Set<str> = Set.new()
+                removed_names.insert(chosen.clone())
+                this.withdraw_servers(removed_names, mut definitions)
+                this.set_failure(chosen, Option.Some(ConnectionFailure.NeedsAuth))
+                this.awaiting_sign_in.push(PendingSignIn {
+                    config_order: order,
+                    server: config.clone(),
+                    store: signed_out.0.clone(),
+                    tokens: Option.None,
+                })
+                this.register_resources(mut definitions)
+                let message = if signed_out.1 {
+                    "Signed out of MCP server \"$chosen\"."
+                } else {
+                    "No stored credentials for MCP server \"$chosen\"."
+                }
+                Option.Some(("info", move message))
+            }
+            .Err(error) => Option.Some(("error", error.message.clone()))
+        }
+    }
+    let removed: Set<str> = Set.new()
+    removed.insert(chosen.clone())
+    this.withdraw_servers(removed, mut definitions)
+    this.status_entries.retain { entry => entry.server.name != chosen }
+    let errors: Vec<str> = []
+    this.connect_servers([(order, config.clone())], mut definitions, mut errors, false)
+    this.register_resources(mut definitions)
+    if !errors.is_empty() {
+        Option.Some(("error", errors[0].clone()))
+    } else if this.connection_of(chosen) is .Some(c) {
+        let tools = this.connections[c].client.offered_tools.len()
+        let noun = if tools == 1 { "tool" } else { "tools" }
+        let message = if login {
+            "Signed in to MCP server \"$chosen\" ($tools tools)."
+        } else {
+            "Reconnected to MCP server \"$chosen\" (connected · $tools $noun)."
+        }
+        Option.Some(("info", move message))
+    } else {
+        Option.Some(("warning", "MCP server \"$chosen\" has no active tool exposure."))
+    }
+}
+
+priv fn sign_out(name: str, url: std.url.Url) -> (typo.mcp.oauth_store.Store, bool) needs { typo.Sys } fails { typo.Error } {
+    let store = typo.mcp.oauth_store.Store.new(name, url)?
+    let removed = store.remove()?
+    (move store, removed)
+}
+
+priv fn Registry.sign_in(this: Registry, server: typo.mcp.list.Server, url: std.url.Url) needs { typo.Sys } fails { typo.Error } {
+    if this.connection_of(server.name).is_some() { return }
+    let challenge = match try typo.mcp.client.Client.connect(server.name, server.config, Option.Some(this.providers.clone()), this.cwd) {
+        .Ok(connected) => {
+            drop_connected(connected.0.clone())
+            return
+        }
+        .Err(error) => typo.mcp.http.AuthRequired.from_error(error)?
+    }
+    typo.mcp.oauth_login.sign_in_with_cancel(
+        server.name,
+        url,
+        server.config.at("oauth").value(),
+        challenge,
+        typo.rt.secs(300),
+        Option.Some(typo.provider.Cancellation.new()),
+    )?
+}
+
+/// Where Rust drops a client it has no further use for.
+priv fn drop_connected(move client: typo.mcp.client.Client) needs { typo.Sys } {
+    let held = move client
+    held.dispose()
+}
+
+priv fn Registry.remove_connection(mut this: Registry, index: u64) needs { typo.Sys } {
+    if (try this.connections.remove(index)) is .Ok(gone) {
+        drop_connected(gone.client.clone())
+    }
+}
+
+pub fn sign_in_message(server: typo.mcp.list.Server) -> str {
+    let name = server.name.clone()
+    match server.config.at("auth").at("provider").as_str() {
+        .Some(provider) => "MCP server \"$name\" requires sign-in. Run /login $provider to sign in."
+        .None => "MCP server \"$name\" requires sign-in. Run /mcp to sign in."
+    }
+}
+
+priv fn Registry.set_failure(mut this: Registry, name: str, move failure: Option<ConnectionFailure>) {
+    if this.status_of(name) is .Some(i) { this.status_entries[i].failure = move failure }
+}
+
+priv fn Registry.note_disconnected(mut this: Registry, name: str) needs { typo.Sys } {
+    if this.connection_of(name) is .Some(index) {
+        let resources = this.connections[index].resources
+        this.remove_connection(index)
+        this.disconnected.insert(name.clone(), resources)
+    }
+}
+
+/// Pi drops the client and asks for a fresh sign-in when a request is
+/// rejected after any token refresh the transport already attempted.
+priv fn Registry.note_auth_failure(mut this: Registry, name: str) needs { typo.Sys } {
+    this.note_disconnected(name)
+    let .Some(at) = this.status_of(name) else { return }
+    let order = this.status_entries[at].order
+    let server = this.status_entries[at].server.clone()
+    if oauth_url(server.config) is .Some(url) {
+        if (try typo.mcp.oauth_store.Store.new(name, url)) is .Ok(store) {
+            if !this.awaiting_sign_in.any({ pending => pending.server.name == name }) {
+                let tokens: Option<[u8; 32]> = match try store.token_fingerprint() {
+                    .Ok(found) => found
+                    .Err(_) => Option.None
+                }
+                this.awaiting_sign_in.push(PendingSignIn { config_order: order, server: server.clone(), store: store.clone(), tokens })
+            }
+        }
+    }
+    this.set_failure(name, Option.Some(ConnectionFailure.NeedsAuth))
+}
+
+pub fn Registry.ensure_connection(mut this: Registry, server: str) needs { typo.Sys } fails { typo.Error } {
+    if this.connection_of(server) is .Some(at) {
+        if !this.connections[at].client.peer_exited() { return }
+        this.note_disconnected(server)
+    }
+    let awaited = this.status_entries.any({ entry => entry.server.name == server && (entry.failure is .Some(.NeedsAuth)) })
+    if !awaited && !this.disconnected.contains(server) { fail typo.Error.new("Missing MCP connection") }
+    this.reconnect_connection(server)?
+}
+
+priv fn Registry.reconnect(this: Registry, server: typo.mcp.list.Server) -> (typo.mcp.client.Client, typo.json.Value) needs { typo.Sys } fails { typo.Error } {
+    let (client, caps, tools) = typo.mcp.client.Client.connect(server.name, server.config, Option.Some(this.providers.clone()), this.cwd)?
+    if (try this.entries(server, client.instructions, tools)) is .Err(error) {
+        drop_connected(move client)
+        fail error.clone()
+    }
+    client.publish_reconnected_tools(move tools)
+    (move client, move caps)
+}
+
+priv fn Registry.reconnect_connection(mut this: Registry, server_name: str) needs { typo.Sys } fails { typo.Error } {
+    let .Some(at) = this.status_of(server_name) else { fail typo.Error.new("Missing MCP connection") }
+    let order = this.status_entries[at].order
+    let server = this.status_entries[at].server.clone()
+    match try this.reconnect(server) {
+        .Ok(connected) => {
+            let resources = connected.1.has_key("resources") && !server.config.at("exposure").is("hidden")
+            let _ = this.disconnected.remove(server_name)
+            this.awaiting_sign_in.retain { pending => pending.server.name != server_name }
+            this.insert_connection(Connection { config_order: order, server: server.clone(), client: connected.0.clone(), resources })
+        }
+        .Err(error) => {
+            if error.kind == "AuthRequired" {
+                this.note_auth_failure(server_name)
+                fail typo.Error.new(sign_in_message(server))
+            }
+            fail typo.Error.new("MCP server \"$server_name\" failed to connect: ${error.message}")
+        }
+    }
+}
 
 /// Every configured server in config order, and the config errors.
-pub fn Registry.r#view(this: typo.mcp.registry.Registry) -> (Vec<typo.mcp.registry.ServerView>, Vec<str>) needs { typo.Sys } { typo.todo() }
+pub fn Registry.r#view(this: typo.mcp.registry.Registry) -> (Vec<typo.mcp.registry.ServerView>, Vec<str>) needs { typo.Sys } {
+    let servers: Vec<ServerView> = []
+    for i in this.config_order_of_entries() {
+        let name = this.status_entries[i].server.name.clone()
+        let disabled = this.status_entries[i].disabled
+        let connection = this.connection_of(name)
+        let connected = connection.is_some() && !disabled
+        let needs_auth = this.status_entries[i].failure is .Some(.NeedsAuth)
+        let error: Option<str> = Option.None
+        if this.status_entries[i].failure is .Some(.Failed(text)) {
+            if !connected && !disabled { error = Option.Some(text.clone()) }
+        }
+        let tools: Vec<str> = []
+        if connection is .Some(c) { tools = this.connections[c].client.offered_tools.clone() }
+        tools.sort()
+        let oauth = this.status_entries[i].oauth_url.is_some() && !disabled
+        let state = if disabled {
+            "off"
+        } else if connected {
+            "connected"
+        } else if needs_auth {
+            "needs sign-in"
+        } else if error.is_some() {
+            "failed"
+        } else {
+            "starting"
+        }
+        servers.push(ServerView {
+            name: move name,
+            state: state.clone(),
+            connected,
+            disabled,
+            tools: move tools,
+            error: move error,
+            source: this.status_entries[i].server.source.clone(),
+            runs: runs_of(this.status_entries[i].server.config),
+            can_sign_in: oauth && !connected && needs_auth,
+            can_sign_out: oauth && connected,
+        })
+    }
+    (move servers, this.status_errors.clone())
+}
 
-pub fn Registry.status(this: typo.mcp.registry.Registry) -> Option<str> needs { typo.Sys } { typo.todo() }
+/// A server's program without arguments, or its address without path or query.
+priv fn runs_of(config: typo.json.Value) -> str {
+    if config.at("command").as_str() is .Some(command) { return command.clone() }
+    let .Some(url) = config.at("url").as_str() else { return "" }
+    let rest = match typo.text.split_once(url, "://") {
+        .Some(pair) => pair.1.clone()
+        .None => url.clone()
+    }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let host = rest[0..end].clone()
+    match typo.text.rsplit_once(host, "@") {
+        .Some(pair) => pair.1.clone()
+        .None => move host
+    }
+}
+
+priv fn Registry.config_order_of_entries(this: Registry) -> Vec<u64> {
+    let at: Vec<u64> = [i for i in 0..this.status_entries.len()]
+    at.sort_by { a, b => this.status_entries[a].order.cmp(this.status_entries[b].order) }
+    at
+}
+
+/// Save one option of a server, then connect it again with it.
+priv fn Registry.change_option(
+    mut this: Registry,
+    name: str,
+    key: str,
+    move value: typo.json.Value,
+    mut definitions: typo.json.Value,
+    model_only: (str) -> bool from { model_only },
+) -> Option<(str, str)> needs { typo.Sys } fails { typo.Error } {
+    let .Some(at) = this.status_of(name) else { fail typo.Error.new("No MCP server named \"$name\".") }
+    let order = this.status_entries[at].order
+    let server = this.status_entries[at].server.clone()
+    server.set_option(key, move value)?
+    let removed: Set<str> = Set.new()
+    removed.insert(name.clone())
+    this.withdraw_servers(removed, mut definitions)
+    this.status_entries.retain { entry => entry.server.name != name }
+    this.activate_discovery([server.clone()], mut definitions, model_only)
+    let errors: Vec<str> = []
+    this.connect_servers([(order, server.clone())], mut definitions, mut errors, false)
+    this.register_resources(mut definitions)
+    if errors.is_empty() { return Option.None }
+    Option.Some(("error", errors[0].clone()))
+}
+
+pub fn Registry.status(this: typo.mcp.registry.Registry) -> Option<str> needs { typo.Sys } {
+    if this.extension_servers.is_none() { return Option.None }
+    if this.status_entries.is_empty() && this.status_errors.is_empty() {
+        return Option.Some("No MCP servers yet. Add one with /mcp add <name> <command or URL>, for example /mcp add docs https://mcp.example.com/mcp.")
+    }
+    let lines: Vec<str> = []
+    for i in this.config_order_of_entries() {
+        let name = this.status_entries[i].server.name.clone()
+        let exposure = this.status_entries[i].exposure.clone()
+        let state = if this.status_entries[i].failure is .Some(.NeedsAuth) {
+            "needs sign-in, run /mcp login $name"
+        } else if this.connection_of(name) is .Some(c) {
+            "connected, ${this.connections[c].client.offered_tools.len()} tools"
+        } else if this.status_entries[i].disabled {
+            "disabled"
+        } else if this.status_entries[i].failure.is_some() {
+            "failed"
+        } else {
+            "starting"
+        }
+        let failed: Option<str> = Option.None
+        if this.status_entries[i].failure is .Some(.Failed(error)) {
+            if state == "failed" { failed = Option.Some(error.clone()) }
+        }
+        match failed {
+            .Some(error) => {
+                if error.starts_with("could not start") {
+                    lines.push("$name: $error")
+                } else {
+                    lines.push("$name: $state ($exposure)")
+                    for line in typo.text.lines(error) { lines.push("    $line") }
+                }
+            }
+            .None => lines.push("$name: $state ($exposure)")
+        }
+    }
+    for error in this.status_errors { lines.push("config error: $error") }
+    Option.Some(std.text.join(lines, "\n"))
+}
 
 /// Publish catalog entries for a server whose handshake finished while the
 /// agent was blocked in an extension hook. Workers only publish after the
 /// initial full catalog has been installed, so this patch can only add to a
 /// catalog the host already knows about.
-pub fn Registry.set_catalog_publisher(mut this: typo.mcp.registry.Registry, move publisher: Option<typo.extensions.McpCatalogPublisher>) needs { typo.Sys } { typo.todo() }
+pub fn Registry.set_catalog_publisher(mut this: typo.mcp.registry.Registry, move publisher: Option<typo.extensions.McpCatalogPublisher>) needs { typo.Sys } {
+    this.catalog_publisher.set(move publisher)
+}
 
-pub fn Registry.load(args: typo.Args, resources: typo.resources.Resources, selected_names: Vec<str>, mut definitions: typo.json.Value, registrations: typo.json.Value, extensions_loaded: bool) -> typo.mcp.registry.Registry needs { typo.Sys } { typo.todo() }
+pub fn Registry.load(args: typo.Args, resources: typo.resources.Resources, selected_names: Vec<str>, mut definitions: typo.json.Value, registrations: typo.json.Value, extensions_loaded: bool) -> typo.mcp.registry.Registry needs { typo.Sys } {
+    let registry = Registry.default()
+    registry.cwd = resources.cwd.clone()
+    registry.providers = resources.providers()
+    registry.selection = Selection {
+        explicit: selected_names.clone(),
+        excluded: args.exclude_tools.clone(),
+        allowlist: args.tool_allowlist || args.no_tools,
+    }
+    if extensions_loaded {
+        let info = typo.json.object()
+        for (source, definition) in [
+            ("codemode", typo.codemode.definition()),
+            ("tool-search", typo.mcp.search.definition()),
+        ] {
+            if resources.builtin_extension_enabled("builtin:$source") {
+                let function = definition.at("function").value()
+                let name = function.at("name").as_str() ?? ""
+                info.put(name, typo.extensions.Extensions.builtin_info(function, source, "model-only"))
+            }
+        }
+        registry.tool_info = Option.Some(move info)
+    }
+    let search_allowed = resources.builtin_extension_enabled("builtin:tool-search")
+        && !args.exclude_tools.contains(typo.mcp.search.NAME)
+    let explicit_search = selected_names.contains(typo.mcp.search.NAME)
+    let defaults = !args.no_tools && !args.tool_allowlist
+    registry.search_enabled = search_allowed && explicit_search
+    let servers: Vec<typo.mcp.list.Server> = []
+    let errors: Vec<str> = []
+    let replacement = registrations.at("mcpReplacement").as_str()
+    let builtin_enabled = resources.builtin_extension_enabled("builtin:mcp")
+    if builtin_enabled {
+        if replacement is .Some(path) {
+            std.sys.Stdio.eprintln("Warning: Extension package \"builtin:mcp\": Extension $path registers command `/mcp`, so built-in extension `mcp` was not loaded. To use `mcp`, run `pi config` and make sure it is enabled under Built-in extensions, then disable or remove the existing extension. We recommend only having one or the other loaded at a time.")
+        }
+    }
+    let auto: Option<bool> = Option.None
+    if builtin_enabled && replacement.is_none() {
+        auto = typo.mcp.list.load_scopes(resources.agent, resources.cwd, resources.trusted, mut servers, mut registry.status_errors)
+        let configured: Set<str> = Set.new()
+        for s in servers { configured.insert(s.name.replace("-", "_")) }
+        let current: Map<str, typo.json.Value> = Map.new()
+        for entry in registrations.at("mcpServers").members() {
+            match try typo.mcp.list.Server.registered(entry) {
+                .Ok(server) => {
+                    if !configured.contains(server.name.replace("-", "_")) {
+                        current.insert(server.name.clone(), entry.to_owned())
+                        servers.push(server.clone())
+                    }
+                }
+                .Err(e) => errors.push(e.message.clone())
+            }
+        }
+        registry.extension_servers = Option.Some(ExtensionServers {
+            configured: move configured,
+            current: move current,
+            auto_script: defaults
+                && (auto ?? true)
+                && resources.builtin_extension_enabled("builtin:codemode")
+                && !args.exclude_tools.contains("codemode"),
+            auto_search: defaults && search_allowed,
+            script_disabled_by_config: auto == Option.Some(false) && resources.builtin_extension_enabled("builtin:codemode"),
+            only_mode: resources.setting("codemode").at("mode").is("only"),
+        })
+    }
+    registry.codemode = resources.builtin_extension_enabled("builtin:codemode")
+        && !args.exclude_tools.contains("codemode")
+        && (selected_names.contains("codemode")
+            || defaults
+                && (auto ?? true)
+                && (servers.any({ s => enabled(s.config) && needs_script(s.config) })
+                    // Saved tools are only reachable from a script.
+                    || !typo.codemode.library.list(resources.agent, resources.cwd, resources.trusted).is_empty()))
+    registry.scripts_only = registry.codemode && resources.setting("codemode").at("mode").is("only")
+    if registry.scripts_only { definitions = typo.json.Value.Array([]) }
+    if registry.codemode { assert definitions.push(typo.codemode.definition()) }
+    if search_allowed && defaults && servers.any({ s => enabled(s.config) && uses(s.config, "deferred") }) {
+        registry.search_enabled = true
+    }
+    if registry.search_enabled { assert definitions.push(typo.mcp.search.definition()) }
+    registry.status_errors.append_cloned(errors)
+    let ordered: Vec<(u64, typo.mcp.list.Server)> = []
+    for i in 0..servers.len() { ordered.push((i, servers[i].clone())) }
+    registry.connect_servers(move ordered, mut definitions, mut errors, true)
+    registry.register_resources(mut definitions)
+    registry.section_changed = false
+    for error in errors { std.sys.Stdio.eprintln("Warning: MCP: $error") }
+    registry
+}
+
+/// The thread work of this module: one server's handshake.
+pub fn run_job(move task: typo.mcp.registry.ConnectTask) needs { typo.Sys } {
+    let server = task.server.clone()
+    let result: Result<(typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>), (bool, str)> = connect_task(task)
+    // Build the same entries `complete_connection` will build, but
+    // hold them until after the completion is queued. If a refresh
+    // drains that completion first, the later patch is idempotent;
+    // if a hook is waiting, the patch is what makes the tool visible.
+    let info: Option<typo.json.Value> = Option.None
+    if task.catalog {
+        if result is .Ok(connected) {
+            let found = catalog_patch(server, connected.0, connected.1, connected.2, task.selection)
+            if !found.is_empty() { info = Option.Some(move found) }
+        }
+    }
+    let _ = task.results.send(CompletedConnection {
+        id: task.id,
+        generation: task.generation,
+        config_order: task.config_order,
+        server: server.clone(),
+        oauth: task.oauth.clone(),
+        before: task.before,
+        result: move result,
+    })
+    if info is .Some(patch) {
+        if task.publisher.get() is .Some(publish) { publish.call(server.name, task.generation, patch.clone()) }
+    }
+}
+
+priv fn connect_task(task: ConnectTask) -> Result<(typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>), (bool, str)> needs { typo.Sys } {
+    let server = task.server.clone()
+    let providers = Option.Some(task.providers.clone())
+    let connected = match task.cancel {
+        .None => try typo.mcp.client.Client.connect(server.name, server.config, move providers, task.cwd)
+        .Some(cancel) => {
+            if cancel.aborted() { return Result.Err((false, "MCP request aborted")) }
+            try typo.mcp.client.Client.connect_with_cancel(server.name, server.config, move providers, task.cwd, Option.Some(cancel.clone()))
+        }
+    }
+    match move connected {
+        .Ok(found) => Result.Ok(move found)
+        .Err(error) => Result.Err((error.kind == "AuthRequired", error.message.clone()))
+    }
+}
+
+priv fn catalog_patch(
+    server: typo.mcp.list.Server,
+    client: typo.mcp.client.Client,
+    caps: typo.json.Value,
+    tools: Vec<typo.json.Value>,
+    selection: Selection,
+) -> typo.json.Value needs { typo.Sys } {
+    let info = typo.json.object()
+    if (try server_entries(server, client.instructions, tools, selection, true)) is .Ok(entries) {
+        for entry in entries {
+            if entry.1.info is .Some(value) { info.put(entry.0, value.clone()) }
+        }
+    }
+    // Resource helpers are registered by the completed
+    // connection, even when this server contributes no
+    // server tool entries. Publish the same catalog
+    // shapes `register_resources` will install.
+    if caps.has_key("resources") && !server.config.at("exposure").is("hidden") {
+        let direct = server.config.at("exposure").is("direct")
+        for kind in typo.mcp.resources.ResourceTool.ALL {
+            let name = kind.name()
+            if selection.excluded.contains(name) || (selection.allowlist && !selection.explicit.contains(name)) { continue }
+            info.put(name, resource_info(kind, direct))
+        }
+    }
+    info
+}
+
+pub fn Registry.connect_servers(
+    mut this: Registry,
+    move servers: Vec<(u64, typo.mcp.list.Server)>,
+    mut definitions: typo.json.Value,
+    mut errors: Vec<str>,
+    background: bool,
+) needs { typo.Sys } {
+    let selected: Vec<(u64, typo.mcp.list.Server)> = []
+    for entry in servers {
+        let config = entry.1.config.clone()
+        this.status_entries.push(ServerStatus {
+            order: entry.0,
+            server: entry.1.clone(),
+            exposure: config.at("exposure").as_str() ?? "codemode",
+            disabled: !enabled(config),
+            failure: Option.None,
+            oauth_url: oauth_url(config),
+        })
+        // Pi connects enabled servers even when their tools are only reachable
+        // from an extension through the nested tool API.
+        if enabled(config) { selected.push((entry.0, entry.1.clone())) }
+    }
+    this.discovery_changed = this.discovery_changed || !selected.is_empty()
+    if background {
+        for entry in selected {
+            // Pi lists an indirect server as soon as it knows about it,
+            // then patches the summary when instructions arrive.
+            this.update_server_listing(entry.1, Option.None)
+            this.spawn_connection(entry.0, entry.1.clone())
+        }
+        return
+    }
+    let results = typo.world.ChanMcpRegistryCompletedConnection.new()
+    let workers: std.VecDeque<typo.rt.JoinHandle> = std.VecDeque.new()
+    let count = selected.len()
+    for i in 0..count {
+        let server = selected[i].1.clone()
+        let (oauth, before) = stored_login(server)
+        let task = ConnectTask {
+            id: i,
+            generation: 0,
+            config_order: selected[i].0,
+            server: move server,
+            oauth: move oauth,
+            before,
+            results,
+            cancel: Option.None,
+            providers: this.providers.clone(),
+            cwd: this.cwd.clone(),
+            publisher: this.catalog_publisher,
+            selection: this.selection.clone(),
+            catalog: false,
+        }
+        if count < 2 {
+            run_job(move task)
+        } else {
+            if workers.len() >= CONNECT_WORKERS {
+                if workers.pop_front() is .Some(oldest) { oldest.join() }
+            }
+            workers.push_back(typo.rt.spawn(typo.jobs.Job.McpConnect(move task)))
+        }
+    }
+    while workers.pop_front() is .Some(worker) { worker.join() }
+    let done: Vec<CompletedConnection> = []
+    while true {
+        match move results.try_recv() {
+            .Ok(completed) => done.push(move completed)
+            .Err(_) => break
+        }
+    }
+    results.close()
+    done.sort_by { a, b => a.id.cmp(b.id) }
+    for completed in move done {
+        let generation = new_catalog_generation()
+        let _ = this.complete_connection(
+            generation,
+            completed.config_order,
+            completed.server.clone(),
+            completed.oauth.clone(),
+            completed.before,
+            completed.result.clone(),
+            mut definitions,
+            mut errors,
+        )
+    }
+}
+
+/// The stored sign-in of a server that can use one, and what its tokens are now.
+priv fn stored_login(server: typo.mcp.list.Server) -> (Option<typo.mcp.oauth_store.Store>, Option<[u8; 32]>) needs { typo.Sys } {
+    let .Some(url) = oauth_url(server.config) else { return (Option.None, Option.None) }
+    let .Ok(store) = try typo.mcp.oauth_store.Store.new(server.name, url) else { return (Option.None, Option.None) }
+    let before: Option<[u8; 32]> = match try store.token_fingerprint() {
+        .Ok(found) => found
+        .Err(_) => Option.None
+    }
+    (Option.Some(store.clone()), before)
+}
+
+priv fn Registry.connection_sender(mut this: Registry) -> typo.world.ChanMcpRegistryCompletedConnection needs { typo.Sys } {
+    if this.connect_sender is .Some(sender) { return sender }
+    let channel = typo.world.ChanMcpRegistryCompletedConnection.new()
+    this.connect_sender = Option.Some(channel)
+    this.connect_results = Option.Some(channel)
+    channel
+}
+
+priv fn Registry.spawn_connection(mut this: Registry, config_order: u64, move server: typo.mcp.list.Server) needs { typo.Sys } {
+    let id = this.next_pending_id
+    this.next_pending_id += 1
+    let (oauth, before) = stored_login(server)
+    let results = this.connection_sender()
+    let cancel = typo.provider.Cancellation.new()
+    let pending_server = server.clone()
+    let task = ConnectTask {
+        id,
+        generation: new_catalog_generation(),
+        config_order,
+        server: move server,
+        oauth: move oauth,
+        before,
+        results,
+        cancel: Option.Some(cancel.clone()),
+        providers: this.providers.clone(),
+        cwd: this.cwd.clone(),
+        publisher: this.catalog_publisher,
+        selection: this.selection.clone(),
+        catalog: this.tool_info.is_some(),
+    }
+    let worker = typo.rt.spawn(typo.jobs.Job.McpConnect(move task))
+    this.pending.push(PendingConnection { id, server: move pending_server, cancel: move cancel, worker })
+}
+
+priv fn Registry.complete_connection(
+    mut this: Registry,
+    generation: u64,
+    config_order: u64,
+    move server: typo.mcp.list.Server,
+    move oauth: Option<typo.mcp.oauth_store.Store>,
+    before: Option<[u8; 32]>,
+    move connected: Result<(typo.mcp.client.Client, typo.json.Value, Vec<typo.json.Value>), (bool, str)>,
+    mut definitions: typo.json.Value,
+    mut errors: Vec<str>,
+) -> bool needs { typo.Sys } {
+    let outcome: Result<(typo.mcp.client.Client, bool), (bool, str)> = match move connected {
+        .Ok(found) => {
+            match try this.entries(server, found.0.instructions, found.2) {
+                .Ok(entries) => {
+                    this.insert(entries.clone(), mut definitions)
+                    let resources = found.1.has_key("resources") && !server.config.at("exposure").is("hidden")
+                    Result.Ok((found.0.clone(), resources))
+                }
+                .Err(e) => {
+                    drop_connected(found.0.clone())
+                    Result.Err((false, e.message.clone()))
+                }
+            }
+        }
+        .Err(failed) => Result.Err(failed.clone())
+    }
+    let instructions: Option<str> = if outcome is .Ok(found) { Option.Some(found.0.instructions.clone()) } else { Option.None }
+    this.update_server_listing(server, move instructions)
+    match move outcome {
+        .Ok(found) => {
+            record_catalog_generation(server.name, generation)
+            this.insert_connection(Connection { config_order, client: found.0.clone(), server: move server, resources: found.1 })
+            this.register_resources(mut definitions)
+            this.catalog_changed = this.catalog_changed || this.tool_info.is_some()
+            true
+        }
+        .Err(failed) => {
+            let needs_auth = failed.0
+            let e = failed.1.clone()
+            this.set_failure_if_known(server.name, needs_auth, e)
+            errors.push("${server.name}: $e")
+            if needs_auth {
+                if oauth is .Some(store) {
+                    this.awaiting_sign_in.push(PendingSignIn { config_order, server: move server, store: store.clone(), tokens: before })
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn Registry.set_failure_if_known(mut this: Registry, name: str, needs_auth: bool, error: str) {
+    let failure = if needs_auth { ConnectionFailure.NeedsAuth } else { ConnectionFailure.Failed(error.clone()) }
+    this.set_failure(name, Option.Some(move failure))
+}
+
+priv fn Registry.finish_completed(
+    mut this: Registry,
+    move completed: CompletedConnection,
+    definitions: typo.json.Value,
+    mut next: Option<typo.json.Value>,
+) needs { typo.Sys } {
+    let .Some(index) = this.pending.find_index({ pending => pending.id == completed.id }) else {
+        if completed.result is .Ok(found) { drop_connected(found.0.clone()) }
+        return
+    }
+    if (try this.pending.swap_remove(index)) is .Ok(done) { done.worker.join() }
+    let working = match std.mem.replace(mut next, Option.None) {
+        .Some(value) => value.clone()
+        .None => definitions.clone()
+    }
+    let errors: Vec<str> = []
+    let _ = this.complete_connection(
+        completed.generation,
+        completed.config_order,
+        completed.server.clone(),
+        completed.oauth.clone(),
+        completed.before,
+        completed.result.clone(),
+        mut working,
+        mut errors,
+    )
+    next = Option.Some(move working)
+    for error in errors { std.sys.Stdio.eprintln("Warning: MCP: $error") }
+}
+
+priv fn Registry.drain_completed(mut this: Registry, definitions: typo.json.Value, mut next: Option<typo.json.Value>) needs { typo.Sys } {
+    while this.connect_results is .Some(results) {
+        match move results.try_recv() {
+            .Ok(completed) => this.finish_completed(move completed, definitions, mut next)
+            .Err(reason) => {
+                if reason == typo.rt.TryRecv.Disconnected { this.pending.clear() }
+                return
+            }
+        }
+    }
+}
+
+priv fn Registry.wait_pending(
+    mut this: Registry,
+    definitions: typo.json.Value,
+    mut next: Option<typo.json.Value>,
+    wait: PendingWait,
+    move deadline: Option<typo.rt.Instant>,
+    cancel: typo.provider.Cancellation,
+) needs { typo.Sys } {
+    while true {
+        this.drain_completed(definitions, mut next)
+        if cancel.aborted() || !this.pending.any({ pending => wanted(wait, pending) }) { return }
+        let interval = PENDING_POLL_NS
+        if deadline is .Some(end) {
+            let remaining = end.since(typo.rt.Instant.now()).ns
+            if remaining == 0 { return }
+            interval = std.num.min<u64>(remaining, PENDING_POLL_NS)
+        }
+        let .Some(results) = this.connect_results else {
+            this.pending.clear()
+            return
+        }
+        match move results.recv_timeout(interval) {
+            .Ok(completed) => this.finish_completed(move completed, definitions, mut next)
+            .Err(reason) => {
+                if reason == typo.rt.TryRecv.Disconnected {
+                    this.pending.clear()
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn wanted(wait: PendingWait, pending: PendingConnection) -> bool {
+    match wait {
+        .Direct => uses(pending.server.config, "direct")
+        .All => true
+        .Script(code) => script_needs_server(code, pending.server.name)
+    }
+}
+
+priv fn changed_from(move next: Option<typo.json.Value>, definitions: typo.json.Value) -> Option<typo.json.Value> {
+    if next is .Some(defs) {
+        if defs != definitions { return Option.Some(defs.clone()) }
+    }
+    Option.None
+}
+
+priv fn Registry.waited_definitions(
+    mut this: Registry,
+    definitions: typo.json.Value,
+    wait: PendingWait,
+    move deadline: Option<typo.rt.Instant>,
+    cancel: typo.provider.Cancellation,
+) -> Option<typo.json.Value> needs { typo.Sys } {
+    let next: Option<typo.json.Value> = Option.None
+    this.wait_pending(definitions, mut next, wait, move deadline, cancel)
+    this.catalog_changed = this.catalog_changed || (this.tool_info.is_some() && next.is_some())
+    changed_from(move next, definitions)
+}
 
 /// Wait for the servers a codemode script reaches. Like Pi, this has no
 /// timeout: an explicit script reference is a request for that server.
-pub fn Registry.wait_for_script(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, source: str, cancel: typo.provider.Cancellation) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn Registry.wait_for_script(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, source: str, cancel: typo.provider.Cancellation) -> Option<typo.json.Value> needs { typo.Sys } {
+    this.waited_definitions(definitions, PendingWait.Script(source.clone()), Option.None, cancel)
+}
 
 /// `tool_search` and the resource tools reach every server.
-pub fn Registry.wait_for_all(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, cancel: typo.provider.Cancellation) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn Registry.wait_for_all(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, cancel: typo.provider.Cancellation) -> Option<typo.json.Value> needs { typo.Sys } {
+    this.waited_definitions(definitions, PendingWait.All, Option.None, cancel)
+}
 
 /// Apply every handshake that already completed. A nested tool call may be
 /// the first point after an early catalog patch where the registry itself
 /// is asked about the new tool, so it cannot wait for a prompt refresh.
-pub fn Registry.drain_ready(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn Registry.drain_ready(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value) -> Option<typo.json.Value> needs { typo.Sys } {
+    let next: Option<typo.json.Value> = Option.None
+    this.drain_completed(definitions, mut next)
+    this.catalog_changed = this.catalog_changed || (this.tool_info.is_some() && next.is_some())
+    changed_from(move next, definitions)
+}
+
+pub fn Registry.update_server_listing(mut this: Registry, server: typo.mcp.list.Server, move instructions: Option<str>) {
+    let script = needs_script(server.config)
+    if !script && !uses(server.config, "deferred") { return }
+    let prefix = "mcp__${server.name.replace("-", "_")}"
+    let described = match server.config.at("description").as_str() {
+        .Some(s) => typo.text.trim(s)
+        .None => ""
+    }
+    let text = if !described.is_empty() { described.clone() } else { instructions.clone() ?? "" }
+    let lines = typo.text.lines(text)
+    let summary = if lines.is_empty() { "" } else { typo.text.trim(lines[0]) }
+    let route = if script { "codemode" } else { "tool_search" }
+    for i in 0..this.listed.len() {
+        if this.listed[i].0 == prefix {
+            if this.listed[i].1 != summary || this.listed[i].2 != route {
+                this.listed[i] = (move prefix, move summary, route.clone())
+                this.section_changed = true
+            }
+            return
+        }
+    }
+    this.listed.push((move prefix, move summary, route.clone()))
+    this.section_changed = true
+}
+
+pub fn Registry.insert_connection(mut this: Registry, move connection: Connection) {
+    this.set_failure(connection.server.name, Option.None)
+    let index: u64 = 0
+    while index < this.connections.len() && this.connections[index].config_order < connection.config_order { index += 1 }
+    assert (try this.connections.insert(index, move connection)) is .Ok(_)
+}
+
+priv fn Registry.sync_registered(
+    mut this: Registry,
+    entries: typo.json.Value,
+    mut definitions: typo.json.Value,
+    model_only: (str) -> bool from { model_only },
+) needs { typo.Sys } {
+    let .Some(state) = std.mem.replace(mut this.extension_servers, Option.None) else { return }
+    let held = state.clone()
+    let current: Map<str, typo.json.Value> = Map.new()
+    let added: Vec<(u64, typo.mcp.list.Server)> = []
+    let index: u64 = 0
+    for entry in entries.members() {
+        let at = index
+        index += 1
+        match try typo.mcp.list.Server.registered(entry) {
+            .Ok(server) => {
+                if held.configured.contains(server.name.replace("-", "_")) { continue }
+                current.insert(server.name.clone(), entry.to_owned())
+                let same = match held.current.get_view(server.name) {
+                    .Some(old) => old == entry
+                    .None => false
+                }
+                if !same { added.push((held.configured.len() + at, server.clone())) }
+            }
+            .Err(e) => std.sys.Stdio.eprintln("Warning: MCP: ${e.message}")
+        }
+    }
+    let removed: Set<str> = Set.new()
+    for (name, old) in held.current.entries() {
+        let kept = match current.get_view(name) {
+            .Some(now) => now == old
+            .None => false
+        }
+        if !kept { removed.insert(name.clone()) }
+    }
+    held.current = move current
+    this.extension_servers = Option.Some(move held)
+    if removed.is_empty() && added.is_empty() { return }
+    let discovered: Vec<typo.mcp.list.Server> = [a.1.clone() for a in added]
+    this.activate_discovery(discovered, mut definitions, model_only)
+    this.withdraw_servers(removed, mut definitions)
+    this.status_entries.retain { status => !removed.contains(status.server.name) }
+    let errors: Vec<str> = []
+    this.connect_servers(move added, mut definitions, mut errors, true)
+    for e in errors { std.sys.Stdio.eprintln("Warning: MCP: $e") }
+    this.register_resources(mut definitions)
+    this.section_changed = true
+}
+
+priv fn name_key(name: str) -> str { name.replace("-", "_") }
+
+/// The pairs of an ACP `env` or `headers` array as an object.
+priv fn pairs(list: typo.json.Value) -> typo.json.Value {
+    let out = typo.json.object()
+    for pair in list.members() {
+        if pair.at("name").as_str() is .Some(k) {
+            if pair.at("value").as_str() is .Some(v) { out.put(k, v.clone()) }
+        }
+    }
+    out
+}
+
+priv fn filled(value: typo.json.Ref) -> Option<str> {
+    let .Some(s) = value.as_str() else { return Option.None }
+    if typo.text.trim(s).is_empty() { Option.None } else { Option.Some(s.clone()) }
+}
 
 /// Dynamically attach inline MCP servers supplied by an inbound ACP
 /// `session/new` or `session/load` request (`mcpServers: [...]`).
 /// Connecting happens in the background. Returns why any server was refused.
-pub fn Registry.attach_inline_servers(mut this: typo.mcp.registry.Registry, mcp_servers: typo.json.Value, mut definitions: typo.json.Value) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Registry.attach_inline_servers(mut this: typo.mcp.registry.Registry, mcp_servers: typo.json.Value, mut definitions: typo.json.Value) -> Vec<str> needs { typo.Sys } {
+    let problems: Vec<str> = []
+    if !mcp_servers.is_array() || mcp_servers.is_empty() { return problems }
+    let base_order = this.status_entries.len()
+    let added: Vec<(u64, typo.mcp.list.Server)> = []
+    let idx: u64 = 0
+    for item in mcp_servers.members() {
+        let at = idx
+        idx += 1
+        let name = match item.at("name").as_str() {
+            .Some(s) => typo.text.trim(s)
+            .None => ""
+        }
+        if name.is_empty() {
+            problems.push("server number ${at + 1} has no name")
+            continue
+        }
+        // Tool names come from the server name, so a second one would take over the first.
+        let taken: Vec<str> = []
+        for entry in this.status_entries {
+            if !entry.disabled { taken.push(entry.server.name.clone()) }
+        }
+        for a in added { taken.push(a.1.name.clone()) }
+        if taken.find({ other => name_key(other) == name_key(name) }) is .Some(other) {
+            problems.push("server \"$name\" conflicts with \"$other\"")
+            continue
+        }
+        let config = typo.json.object()
+        config.put("exposure", "direct")
+        if filled(item.at("command")) is .Some(cmd) {
+            config.put("command", cmd.clone())
+            if item.at("args").is_array() { config.put("args", item.at("args").value()) }
+            if item.at("env").is_array() {
+                config.put("env", pairs(item.at("env").value()))
+            } else if item.at("env").is_object() {
+                config.put("env", item.at("env").value())
+            }
+        } else if filled(item.at("url")) is .Some(url) {
+            config.put("url", url.clone())
+            if item.at("headers").is_array() {
+                config.put("headers", pairs(item.at("headers").value()))
+            } else if item.at("headers").is_object() {
+                config.put("headers", item.at("headers").value())
+            }
+        } else {
+            problems.push("server \"$name\" needs a command or a url")
+            continue
+        }
+        let entry = typo.json.object()
+        entry.put("name", name.clone())
+        entry.put("config", move config)
+        match try typo.mcp.list.Server.registered(entry) {
+            .Ok(server) => {
+                // It takes the place of a switched-off server of the same name.
+                this.status_entries.retain { old => !old.disabled || name_key(old.server.name) != name_key(name) }
+                added.push((base_order + at, server.clone()))
+            }
+            .Err(e) => problems.push(e.message.clone())
+        }
+    }
+    if added.is_empty() { return problems }
+    for a in added { this.inline.push(a.1.name.clone()) }
+    let errors: Vec<str> = []
+    this.connect_servers(move added, mut definitions, mut errors, true)
+    problems.append_move(move errors)
+    this.register_resources(mut definitions)
+    this.section_changed = true
+    problems
+}
 
 /// The attached servers that have failed by now, each reported once.
-pub fn Registry.take_inline_failures(mut this: typo.mcp.registry.Registry) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Registry.take_inline_failures(mut this: typo.mcp.registry.Registry) -> Vec<str> needs { typo.Sys } {
+    let failed: Vec<str> = []
+    let waiting: Vec<str> = []
+    for name in this.inline {
+        if this.pending.any({ entry => entry.server.name == name }) {
+            waiting.push(name.clone())
+            continue
+        }
+        if this.status_of(name) is .Some(i) {
+            match this.status_entries[i].failure {
+                .Some(.Failed(e)) => failed.push("$name: $e")
+                .Some(.NeedsAuth) => failed.push("$name: it requires sign-in")
+                .None => {}
+            }
+        }
+    }
+    this.inline = move waiting
+    failed
+}
 
-pub fn Registry.refresh(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, cancel: typo.provider.Cancellation, move registered: Option<typo.json.Value>, model_only: (str) -> bool from { model_only }) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn Registry.activate_discovery(
+    mut this: Registry,
+    servers: Vec<typo.mcp.list.Server>,
+    mut definitions: typo.json.Value,
+    model_only: (str) -> bool from { model_only },
+) needs { typo.Sys } {
+    let auto_script = false
+    let auto_search = false
+    let only_mode = false
+    match this.extension_servers {
+        .Some(state) => {
+            auto_script = state.auto_script
+            auto_search = state.auto_search
+            only_mode = state.only_mode
+        }
+        .None => { return }
+    }
+    let activate_script = false
+    let activate_search = false
+    for server in servers {
+        if !enabled(server.config) { continue }
+        activate_script = activate_script || (auto_script && needs_script(server.config))
+        activate_search = activate_search || (auto_search && uses(server.config, "deferred"))
+    }
+    if !this.codemode && activate_script {
+        this.codemode = true
+        this.scripts_only = only_mode
+        if this.scripts_only {
+            retain_definitions(mut definitions) { def =>
+                match def.at("function").at("name").as_str() {
+                    .Some(name) => name == typo.mcp.search.NAME || model_only(name)
+                    .None => false
+                }
+            }
+        }
+        assert definitions.push(typo.codemode.definition())
+    }
+    if !this.search_enabled && activate_search {
+        this.search_enabled = true
+        assert definitions.push(typo.mcp.search.definition())
+    }
+}
 
-pub fn Registry.is_resource_tool(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } { typo.todo() }
+/// `Vec::retain` on a JSON array of tool definitions; any other value is left alone.
+priv fn retain_definitions(mut definitions: typo.json.Value, keep: (typo.json.Value) -> bool from { keep }) {
+    if !definitions.is_array() { return }
+    let items: Vec<typo.json.Value> = match std.mem.replace(mut definitions, typo.json.Value.Null) {
+        .Array(a) => a
+        _ => []
+    }
+    items.retain { d => keep(d) }
+    definitions = typo.json.Value.Array(move items)
+}
+
+priv fn named_in(definition: typo.json.Value, names: Set<str>) -> bool {
+    match definition.at("function").at("name").as_str() {
+        .Some(n) => names.contains(n)
+        .None => false
+    }
+}
+
+priv fn Registry.withdraw_servers(mut this: Registry, removed: Set<str>, mut definitions: typo.json.Value) needs { typo.Sys } {
+    // Out-rank every connection of a withdrawn server, including the ones
+    // still handshaking, so their catalog patch cannot bring it back.
+    for server in removed.items() { record_catalog_generation(server, new_catalog_generation()) }
+    let p: u64 = 0
+    while p < this.pending.len() {
+        if removed.contains(this.pending[p].server.name) {
+            if (try this.pending.remove(p)) is .Ok(entry) {
+                entry.cancel.abort()
+                entry.worker.join()
+            }
+        } else {
+            p += 1
+        }
+    }
+    for server in removed.items() { hide_server_tools(mut this.tool_info, server) }
+    let c: u64 = 0
+    while c < this.connections.len() {
+        if removed.contains(this.connections[c].server.name) { this.remove_connection(c) } else { c += 1 }
+    }
+    this.awaiting_sign_in.retain { pending => !removed.contains(pending.server.name) }
+    let prefixes: Set<str> = Set.new()
+    for name in removed.items() { prefixes.insert("mcp__${name_key(name)}") }
+    this.listed.retain { entry => !prefixes.contains(entry.0) }
+    let withdrawn: Set<str> = Set.new()
+    for (name, tool) in this.tools.entries() {
+        if tool.target is .Server { server, .. } {
+            if removed.contains(server) { withdrawn.insert(name.clone()) }
+        }
+    }
+    this.tools.retain { name, tool => !withdrawn.contains(name) }
+    this.searchable.retain { n => !withdrawn.contains(n) }
+    retain_definitions(mut definitions) { d => !named_in(d, withdrawn) }
+    this.section_changed = true
+    this.catalog_changed = true
+}
+
+priv fn resource_info(kind: typo.mcp.resources.ResourceTool, direct: bool) -> typo.json.Value needs { typo.Sys } {
+    let definition = kind.definition()
+    let info = typo.extensions.Extensions.builtin_info(
+        definition.at("function").value(),
+        "mcp",
+        if direct { "direct" } else { "deferred" },
+    )
+    let annotations = typo.json.object()
+    annotations.put("readOnlyHint", true)
+    info.put("annotations", move annotations)
+    info
+}
+
+pub fn Registry.register_resources(mut this: Registry, mut definitions: typo.json.Value) needs { typo.Sys } {
+    if !this.connections.any({ c => c.resources }) {
+        for kind in typo.mcp.resources.ResourceTool.ALL {
+            let name = kind.name()
+            if std.mem.replace(mut this.tool_info, Option.None) is .Some(found) {
+                let catalog = found.clone()
+                if catalog.has_key(name) { catalog.edit(name) { mut e => e.put("exposure", "hidden") } }
+                this.tool_info = Option.Some(move catalog)
+            }
+            if this.tools.remove(name).is_some() {
+                this.searchable.retain { n => n != name }
+                retain_definitions(mut definitions) { d => !d.at("function").at("name").is(name) }
+            }
+        }
+        return
+    }
+    let direct = this.connections.any({ c => c.resources && c.server.config.at("exposure").is("direct") })
+    let entries: Vec<(str, Tool)> = []
+    for kind in typo.mcp.resources.ResourceTool.ALL {
+        let name = kind.name()
+        let explicit = this.selection.explicit.contains(name)
+        if this.selection.excluded.contains(name) || (this.selection.allowlist && !explicit) { continue }
+        let previous: Option<bool> = match this.tools.get_view(name) {
+            .Some(t) => Option.Some(t.direct)
+            .None => Option.None
+        }
+        if previous == Option.Some(direct) { continue }
+        let active = direct
+        if previous.is_some() {
+            this.searchable.retain { n => n != name }
+            retain_definitions(mut definitions) { d => !d.at("function").at("name").is(name) }
+        }
+        let definition = kind.definition()
+        let document = typo.mcp.search.Document.new(definition.at("function").value(), "", "", "")
+        let info = if this.tool_info.is_some() { Option.Some(resource_info(kind, direct)) } else { Option<typo.json.Value>.None }
+        entries.push((
+            name.clone(),
+            Tool {
+                output_schema: kind.output_schema(),
+                validator: typo.world.CellOptionResultTypoMcpArgumentsSchemaTypoError.new(Option.None),
+                catalog_only: false,
+                info: move info,
+                target: Target.Resource(kind),
+                direct,
+                definition: move definition,
+                document: move document,
+                active,
+            },
+        ))
+    }
+    this.insert(move entries, mut definitions)
+}
+
+// entry construction lives in `server_entries` so a connection worker can
+// publish the same catalog shape before the agent drains its completion.
+
+pub fn Registry.insert(mut this: Registry, move entries: Vec<(str, Tool)>, mut definitions: typo.json.Value) needs { typo.Sys } {
+    this.order.retain { name => this.tools.contains(name) }
+    for entry in move entries {
+        let name = entry.0.clone()
+        let tool = entry.1.clone()
+        // Two servers can spell one name (`a` with `b__c`, `a__b` with `c`): the first keeps it.
+        let first: Option<str> = Option.None
+        if this.tools.get_view(name) is .Some(existing) {
+            if existing.target is .Server { server, .. } { first = Option.Some(server.clone()) }
+        }
+        if first is .Some(holder) {
+            if tool.target is .Server { server, original } {
+                if holder != server
+                    && (this.searchable.contains(name)
+                        || definitions.members().any({ d => d.at("function").at("name").is(name) }))
+                {
+                    std.sys.Stdio.eprintln("Warning: MCP: $server: tool \"$original\" is not offered: server \"$holder\" already has $name. Rename one of the two servers.")
+                    continue
+                }
+            }
+        }
+        if std.mem.replace(mut tool.info, Option.None) is .Some(info) {
+            if std.mem.replace(mut this.tool_info, Option.None) is .Some(found) {
+                let catalog = found.clone()
+                catalog.put(name, info.clone())
+                this.tool_info = Option.Some(move catalog)
+            }
+        }
+        if tool.catalog_only { continue }
+        if tool.active && !(this.scripts_only && tool.direct) {
+            assert definitions.push(tool.definition.clone())
+        } else if !tool.active {
+            this.searchable.push(name.clone())
+        }
+        if !this.tools.contains(name) { this.order.push(name.clone()) }
+        this.tools.insert(move name, move tool)
+    }
+}
+
+pub fn Registry.refresh(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, cancel: typo.provider.Cancellation, move registered: Option<typo.json.Value>, model_only: (str) -> bool from { model_only }) -> Option<typo.json.Value> needs { typo.Sys } {
+    // Install handshakes that completed before this refresh before applying
+    // registration changes. A server removed at this boundary must withdraw
+    // the catalog of the connection that just finished, not the previous
+    // one, so its retained hidden names carry the latest definitions.
+    let next: Option<typo.json.Value> = Option.None
+    this.drain_completed(definitions, mut next)
+    if registered is .Some(entries) {
+        let defs = match std.mem.replace(mut next, Option.None) {
+            .Some(value) => value.clone()
+            .None => definitions.clone()
+        }
+        this.sync_registered(entries, mut defs, model_only)
+        next = Option.Some(move defs)
+    }
+    if !this.startup_waited {
+        this.startup_waited = true
+        this.wait_pending(
+            definitions,
+            mut next,
+            PendingWait.Direct,
+            Option.Some(typo.rt.Instant.now().plus(typo.rt.millis(DEFAULT_STARTUP_WAIT_MS))),
+            cancel,
+        )
+        this.startup_timed_out = !cancel.aborted() && this.pending.any({ entry => uses(entry.server.config, "direct") })
+    }
+    this.drain_completed(definitions, mut next)
+    let disconnected: Vec<str> = []
+    for i in 0..this.connections.len() {
+        if cancel.aborted() { break }
+        let changed = try this.connections[i].client.changed_tools(cancel)
+        if changed.is_err() && this.connections[i].client.is_closed() {
+            disconnected.push(this.connections[i].server.name.clone())
+            continue
+        }
+        let server_name = this.connections[i].server.name.clone()
+        let entries: Vec<(str, Tool)> = []
+        match move changed {
+            .Ok(found) => {
+                let .Some(tools) = found else { continue }
+                match try this.entries(this.connections[i].server, this.connections[i].client.instructions, tools) {
+                    .Ok(built) => entries = built.clone()
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("Warning: MCP: $server_name: ${e.message}")
+                        continue
+                    }
+                }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Warning: MCP: $server_name: ${e.message}")
+                continue
+            }
+        }
+        hide_server_tools(mut this.tool_info, server_name)
+        for k in 0..entries.len() {
+            if this.tools.get_view(entries[k].0) is .Some(old) {
+                if old.target == entries[k].1.target && old.active {
+                    let tool = entries[k].1.clone()
+                    tool.active = true
+                    entries[k] = (entries[k].0.clone(), move tool)
+                }
+            }
+        }
+        let owned: Set<str> = Set.new()
+        for (name, tool) in this.tools.entries() {
+            if belongs_to(tool.target, server_name) { owned.insert(name.clone()) }
+        }
+        let defs = match std.mem.replace(mut next, Option.None) {
+            .Some(value) => value.clone()
+            .None => definitions.clone()
+        }
+        retain_definitions(mut defs) { def => !named_in(def, owned) }
+        this.searchable.retain { name => !owned.contains(name) }
+        this.tools.retain { name, tool => !owned.contains(name) }
+        this.insert(move entries, mut defs)
+        next = Option.Some(move defs)
+    }
+    for name in disconnected { this.note_disconnected(name) }
+    let waiting = std.mem.replace(mut this.awaiting_sign_in, [])
+    for pending in move waiting {
+        if this.retry_sign_in(pending, definitions, mut next, cancel) is .Some(kept) {
+            this.awaiting_sign_in.push(kept.clone())
+        }
+    }
+    // Keep unchanged declarations in place: their order is part of the provider's cache key.
+    if next is .Some(found) {
+        if found.is_array() {
+            next = Option.Some(in_previous_order(found, definitions))
+        }
+    }
+    this.catalog_changed = this.catalog_changed || (this.tool_info.is_some() && next.is_some())
+    changed_from(move next, definitions)
+}
+
+priv fn in_previous_order(next: typo.json.Value, definitions: typo.json.Value) -> typo.json.Value {
+    let positions: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    for def in definitions.members() {
+        if def.at("function").at("name").as_str() is .Some(name) { positions.insert(name.clone(), i) }
+        i += 1
+    }
+    let items: Vec<typo.json.Value> = [d.to_owned() for d in next.members()]
+    items.sort_by { a, b =>
+        let x = positions.lookup(a.at("function").at("name").as_str() ?? "") ?? std.u64.MAX
+        let y = positions.lookup(b.at("function").at("name").as_str() ?? "") ?? std.u64.MAX
+        x.cmp(y)
+    }
+    typo.json.Value.Array(move items)
+}
+
+/// Connects a server that waited for a sign-in once its stored tokens change.
+/// Returns the entry when it has to keep waiting.
+priv fn Registry.retry_sign_in(
+    mut this: Registry,
+    move pending: PendingSignIn,
+    definitions: typo.json.Value,
+    mut next: Option<typo.json.Value>,
+    cancel: typo.provider.Cancellation,
+) -> Option<PendingSignIn> needs { typo.Sys } {
+    if cancel.aborted() { return Option.Some(move pending) }
+    let .Ok(tokens) = try pending.store.token_fingerprint() else { return Option.Some(move pending) }
+    if pending.tokens == tokens { return Option.Some(move pending) }
+    pending.tokens = tokens
+    let server = pending.server.clone()
+    match try this.sign_in_connect(server) {
+        .Ok(connected) => {
+            let defs = match std.mem.replace(mut next, Option.None) {
+                .Some(value) => value.clone()
+                .None => definitions.clone()
+            }
+            this.insert(connected.2.clone(), mut defs)
+            this.update_server_listing(server, Option.Some(connected.0.instructions.clone()))
+            let resources = connected.1.has_key("resources") && !server.config.at("exposure").is("hidden")
+            this.insert_connection(Connection {
+                config_order: pending.config_order,
+                server: move server,
+                client: connected.0.clone(),
+                resources,
+            })
+            this.register_resources(mut defs)
+            next = Option.Some(move defs)
+            Option.None
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Warning: MCP: ${server.name}: ${error.message}")
+            if error.kind != "AuthRequired" {
+                this.set_failure(server.name, Option.Some(ConnectionFailure.Failed(error.message.clone())))
+                return Option.None
+            }
+            Option.Some(move pending)
+        }
+    }
+}
+
+priv fn Registry.sign_in_connect(this: Registry, server: typo.mcp.list.Server) -> (typo.mcp.client.Client, typo.json.Value, Vec<(str, Tool)>) needs { typo.Sys } fails { typo.Error } {
+    let (client, caps, tools) = typo.mcp.client.Client.connect(server.name, server.config, Option.Some(this.providers.clone()), this.cwd)?
+    match try this.entries(server, client.instructions, tools) {
+        .Ok(entries) => (move client, move caps, entries.clone())
+        .Err(error) => {
+            drop_connected(move client)
+            fail error.clone()
+        }
+    }
+}
+
+pub fn Registry.is_resource_tool(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } {
+    match this.tools.get_view(name) {
+        .Some(tool) => tool.target is .Resource(_)
+        .None => false
+    }
+}
 
 /// Close pending handshakes and live connections. Pending workers observe
 /// the cancellation and drop their child process; joining them here means
 /// shutdown and reload never leave an orphaned MCP server behind.
-pub fn Registry.shutdown(mut this: typo.mcp.registry.Registry) needs { typo.Sys } { typo.todo() }
+pub fn Registry.shutdown(mut this: typo.mcp.registry.Registry) needs { typo.Sys } {
+    for entry in this.pending { entry.cancel.abort() }
+    for entry in this.pending { entry.worker.join() }
+    this.pending.clear()
+    if std.mem.replace(mut this.connect_results, Option.None) is .Some(results) {
+        while true {
+            match move results.try_recv() {
+                .Ok(completed) => {
+                    if completed.result is .Ok(found) { drop_connected(found.0.clone()) }
+                }
+                .Err(_) => break
+            }
+        }
+        results.close()
+    }
+    this.connect_sender = Option.None
+    while !this.connections.is_empty() { this.remove_connection(this.connections.len() - 1) }
+    this.awaiting_sign_in.clear()
+}
 
-pub fn Registry.append_servers_section(mut this: typo.mcp.registry.Registry, mut sections: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn Registry.append_servers_section(mut this: typo.mcp.registry.Registry, mut sections: typo.json.Value) needs { typo.Sys } {
+    if this.listed.is_empty() {
+        let _ = sections.remove("mcp_servers")
+    } else {
+        let section = typo.mcp.search.servers_section(mut this.listed)
+        sections.put("mcp_servers", "<mcp_servers>\n$section\n</mcp_servers>")
+    }
+}
 
-pub fn Registry.take_discovery_warning(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, replaced: Set<str>) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn Registry.take_discovery_warning(mut this: typo.mcp.registry.Registry, definitions: typo.json.Value, replaced: Set<str>) -> Option<str> needs { typo.Sys } {
+    if !std.mem.replace(mut this.discovery_changed, false) || this.warned_unreachable { return Option.None }
+    if active_in("codemode", definitions, replaced) || active_in(typo.mcp.search.NAME, definitions, replaced) {
+        return Option.None
+    }
+    let script = false
+    let search = false
+    for entry in this.status_entries {
+        if entry.disabled { continue }
+        script = script || needs_script(entry.server.config)
+        search = search || uses(entry.server.config, "deferred")
+    }
+    if !script && !search { return Option.None }
+    let disabled_by_config = match this.extension_servers {
+        .Some(state) => state.script_disabled_by_config
+        .None => { return Option.None }
+    }
+    let reason = if script && disabled_by_config && !replaced.contains("codemode") { " (autoEnableCodemode is false)" } else { "" }
+    this.warned_unreachable = true
+    Option.Some("MCP tools are only reachable from the codemode or tool_search tool, but neither is active$reason; they cannot be called.")
+}
+
+priv fn active_in(name: str, definitions: typo.json.Value, replaced: Set<str>) -> bool {
+    !replaced.contains(name) && definitions.members().any({ d => d.at("function").at("name").is(name) })
+}
 
 /// The servers a run waits for that have not answered, for a message.
-pub fn Registry.still_connecting(this: typo.mcp.registry.Registry) -> str needs { typo.Sys } { typo.todo() }
+pub fn Registry.still_connecting(this: typo.mcp.registry.Registry) -> str needs { typo.Sys } {
+    let names: Vec<str> = []
+    for entry in this.pending {
+        if uses(entry.server.config, "direct") { names.push(entry.server.name.clone()) }
+    }
+    std.text.join(names, ", ")
+}
 
-pub fn Registry.take_startup_timeout(mut this: typo.mcp.registry.Registry) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Registry.take_startup_timeout(mut this: typo.mcp.registry.Registry) -> bool needs { typo.Sys } {
+    std.mem.replace(mut this.startup_timed_out, false)
+}
 
-pub fn Registry.take_section_change(mut this: typo.mcp.registry.Registry) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Registry.take_section_change(mut this: typo.mcp.registry.Registry) -> bool needs { typo.Sys } {
+    std.mem.replace(mut this.section_changed, false)
+}
 
-pub fn Registry.take_catalog_change(mut this: typo.mcp.registry.Registry) -> bool needs { typo.Sys } { typo.todo() }
+priv fn hide_server_tools(mut catalog: Option<typo.json.Value>, server: str) {
+    if std.mem.replace(mut catalog, Option.None) is .Some(found) {
+        let tools = found.clone()
+        let prefix = "mcp__${name_key(server)}"
+        tools.edit_each { mut info =>
+            if info.at("namespace").at("name").is(prefix) { info.put("exposure", "hidden") }
+        }
+        catalog = Option.Some(move tools)
+    }
+}
 
-pub fn Registry.tool_info(this: typo.mcp.registry.Registry) -> typo.json.Value { typo.todo() }
+pub fn Registry.take_catalog_change(mut this: typo.mcp.registry.Registry) -> bool needs { typo.Sys } {
+    std.mem.replace(mut this.catalog_changed, false)
+}
 
-pub fn Registry.catalog_generations(this: typo.mcp.registry.Registry) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Registry.tool_info(this: typo.mcp.registry.Registry) -> typo.json.Value {
+    match this.tool_info {
+        .Some(info) => info.clone()
+        .None => typo.json.object()
+    }
+}
 
-pub fn Registry.can_search(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Registry.catalog_generations(this: typo.mcp.registry.Registry) -> typo.json.Value needs { typo.Sys } {
+    let generations = typo.json.object()
+    let known = GENERATIONS.with { mut g => g.entries_cloned() }
+    for (name, generation) in known { generations.put(name, generation) }
+    generations
+}
 
-pub fn Registry.declaration(this: typo.mcp.registry.Registry, name: str) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Registry.can_search(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } {
+    this.search_enabled && name == typo.mcp.search.NAME
+}
 
-pub fn Registry.active_definition(this: typo.mcp.registry.Registry, name: str) -> Option<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn Registry.declaration(this: typo.mcp.registry.Registry, name: str) -> typo.json.Value needs { typo.Sys } {
+    match this.tools.get_view(name) {
+        .Some(tool) => tool.definition.at("function").value()
+        .None => typo.unreachable<typo.json.Value>()
+    }
+}
 
-pub fn Registry.activate(mut this: typo.mcp.registry.Registry, name: str, mut definitions: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn Registry.active_definition(this: typo.mcp.registry.Registry, name: str) -> Option<typo.json.Value> needs { typo.Sys } {
+    if name == "codemode" && this.codemode { return Option.Some(typo.codemode.definition()) }
+    if this.can_search(name) { return Option.Some(typo.mcp.search.definition()) }
+    match this.tools.get_view(name) {
+        .Some(tool) => if tool.active { Option.Some(tool.definition.clone()) } else { Option.None }
+        .None => Option.None
+    }
+}
 
-pub fn Registry.search(this: typo.mcp.registry.Registry, move args: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Registry.activate(mut this: typo.mcp.registry.Registry, name: str, mut definitions: typo.json.Value) needs { typo.Sys } {
+    let _ = this.tools.modify(name) { mut tool =>
+        if !tool.active {
+            assert definitions.push(tool.definition.clone())
+            tool.active = true
+        }
+    }
+}
 
-pub fn Registry.script_tools(this: typo.mcp.registry.Registry, builtins: Vec<str>, declared: Set<str>) -> Vec<typo.json.Value> needs { typo.Sys } { typo.todo() }
+pub fn Registry.search(this: typo.mcp.registry.Registry, move args: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let definition = typo.mcp.search.definition()
+    let args = typo.tool_arguments.validate(typo.mcp.search.NAME, move args, definition.at("function").at("parameters").value())?
+    let query = args.at("query").as_str() ?? ""
+    if typo.text.trim(query).is_empty() { fail typo.Error.new("query must not be empty") }
+    let limit = args.at("limit").as_f64() ?? 8.0
+    if !std.f64.is_finite(limit) || std.f64.fract(limit) != 0.0 || limit <= 0.0 {
+        fail typo.Error.new("limit must be a positive integer")
+    }
+    let candidates: Vec<str> = []
+    let docs: Vec<typo.mcp.search.Document> = []
+    for n in this.searchable {
+        if this.tools.get_view(n) is .Some(tool) {
+            if !tool.active {
+                candidates.push(n.clone())
+                docs.push(tool.document.clone())
+            }
+        }
+    }
+    let loaded: Vec<str> = []
+    for i in typo.mcp.search.rank(query, docs, std.f64.min(limit, 1.0e18).to_u64()) { loaded.push(candidates[i].clone()) }
+    let text = "No matching tools found."
+    if !loaded.is_empty() {
+        let lines: Vec<str> = []
+        for n in loaded {
+            let desc = this.declaration(n).at("description").as_str() ?? ""
+            let parts = typo.text.lines(typo.text.trim(desc))
+            let first = if parts.is_empty() { "" } else { parts[0].clone() }
+            lines.push("- $n: $first")
+        }
+        let plural = if loaded.len() == 1 { "" } else { "s" }
+        text = "Loaded ${loaded.len()} tool$plural. They are available from your next call:\n${std.text.join(lines, "\n")}"
+    }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", move text)
+    let details = typo.json.object()
+    details.put("loaded", move loaded)
+    let result = typo.json.object()
+    let content: Vec<typo.json.Value> = [move block]
+    result.put("content", move content)
+    result.put("details", move details)
+    result
+}
 
-pub fn Registry.active_names(this: typo.mcp.registry.Registry) -> Vec<str> needs { typo.Sys } { typo.todo() }
+pub fn Registry.script_tools(this: typo.mcp.registry.Registry, builtins: Vec<str>, declared: Set<str>) -> Vec<typo.json.Value> needs { typo.Sys } {
+    let tools: Vec<typo.json.Value> = []
+    for d in typo.tools.definitions(builtins).members() { tools.push(d.at("function").value()) }
+    for name in this.order {
+        let .Some(tool) = this.tools.get_view(name) else { continue }
+        if tool.direct && !this.scripts_only && !declared.contains(name) { continue }
+        let f = this.declaration(name)
+        f.put("outputSchema", tool.output_schema.clone())
+        if tool.target is .Server { server: viewed, .. } {
+            let server = viewed.clone()
+            if this.connection_of(server) is .Some(c) {
+                f.put("namespace", "mcp__${name_key(server)}")
+                f.put("namespaceDescription", this.connections[c].server.config.at("description").value())
+                f.put("instructions", this.connections[c].client.instructions.clone())
+            }
+        }
+        tools.push(move f)
+    }
+    for i in 0..tools.len() {
+        let js = typo.codemode.declarations.identifier(tools[i].at("name").as_str() ?? "")
+        tools[i].put("jsName", move js)
+    }
+    tools
+}
 
-pub fn Registry.contains(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Registry.active_names(this: typo.mcp.registry.Registry) -> Vec<str> needs { typo.Sys } {
+    let names: Vec<str> = []
+    for (name, tool) in this.tools.entries() {
+        if tool.active { names.push(name.clone()) }
+    }
+    if this.codemode { names.push("codemode") }
+    if this.search_enabled { names.push(typo.mcp.search.NAME.clone()) }
+    names
+}
+
+pub fn Registry.contains(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } {
+    match this.tools.get_view(name) {
+        .Some(tool) => tool.active
+        .None => false
+    }
+}
 
 /// Whether a nested call may resolve to this MCP tool. A deferred or
 /// codemode tool is callable through `ctx.executeTool()` without being
 /// declared to the model; hidden tools stay unreachable.
-pub fn Registry.nested_callable(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Registry.nested_callable(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } {
+    match this.tools.get_view(name) {
+        .Some(tool) => tool.active || (!tool.direct && !tool.catalog_only) || (this.scripts_only && tool.direct)
+        .None => false
+    }
+}
 
-pub fn Registry.is_server_tool(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Registry.is_server_tool(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } {
+    match this.tools.get_view(name) {
+        .Some(tool) => tool.target is .Server { .. }
+        .None => false
+    }
+}
 
-pub fn Registry.supports_parallel_call(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } { typo.todo() }
+pub fn Registry.supports_parallel_call(this: typo.mcp.registry.Registry, name: str) -> bool needs { typo.Sys } {
+    let .Some(tool) = this.tools.get_view(name) else { return false }
+    if !tool.active { return false }
+    match tool.target {
+        .Server { server, .. } => this.connection_of(server).is_some()
+        .Resource(_) => true
+    }
+}
 
-pub fn Registry.enqueue_tool_call(mut this: typo.mcp.registry.Registry, mut batch: typo.mcp.registry.ServerBatch, index: u64, name: str, move args: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn Registry.target_of(this: Registry, name: str) -> Target fails { typo.Error } {
+    let .Some(tool) = this.tools.get_view(name) else { fail typo.Error.new("Unknown MCP tool") }
+    tool.target.clone()
+}
 
-pub fn Registry.next_server_batch_event(mut this: typo.mcp.registry.Registry, mut batch: typo.mcp.registry.ServerBatch, cancel: typo.provider.Cancellation, move max_wait: typo.rt.Duration) -> Option<typo.mcp.client.BatchEvent> needs { typo.Sys } { typo.todo() }
+pub fn Registry.enqueue_tool_call(mut this: typo.mcp.registry.Registry, mut batch: typo.mcp.registry.ServerBatch, index: u64, name: str, move args: typo.json.Value, move cancel: Option<typo.provider.Cancellation>) needs { typo.Sys } fails { typo.Error } {
+    match this.target_of(name)? {
+        .Server { server, original } => {
+            if !peers_hold(batch, server) { this.ensure_connection(server)? }
+            let .Some(at) = this.connection_of(server) else { fail typo.Error.new("Missing MCP connection") }
+            let request = BatchRequest.Tool {
+                index,
+                server: server.clone(),
+                original: original.clone(),
+                resources: this.connections[at].resources,
+            }
+            let params = typo.json.object()
+            params.put("name", original.clone())
+            params.put("arguments", move args)
+            this.enqueue_batch_request(mut batch, server, move request, "tools/call", move params, move cancel)
+        }
+        .Resource(tool) => {
+            let names: Vec<str> = []
+            for connection in this.connections {
+                if connection.resources { names.push(connection.server.name.clone()) }
+            }
+            for (gone, resources) in this.disconnected.entries() {
+                if resources { names.push(gone.clone()) }
+            }
+            let (call, servers, params) = typo.mcp.resources.ResourceCall.prepare(tool, args, move names, move cancel)?
+            for server in servers {
+                // Reconnect dropped peers; failures surface per request below.
+                if !peers_hold(batch, server) { let _ = try this.ensure_connection(server) }
+            }
+            if servers.is_empty() {
+                batch.ready.push_back(typo.mcp.client.BatchEvent.Completed(index, try call.finish_listing()))
+                return
+            }
+            let method = tool.method()
+            for server in servers {
+                let pages = if call.aggregate() {
+                    Option.Some(typo.mcp.client.Pages { cursors: Set.new(), names: Set.new(), items: [] })
+                } else {
+                    Option<typo.mcp.client.Pages>.None
+                }
+                let request = BatchRequest.Resource { index, server: server.clone(), pages: move pages }
+                this.enqueue_batch_request(mut batch, server, move request, method, params.clone(), call.cancel.clone())
+            }
+            batch.resource_calls.insert(index, move call)
+        }
+    }
+}
 
-pub fn Registry.validate_arguments(this: typo.mcp.registry.Registry, name: str, move arguments: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn peers_hold(batch: ServerBatch, server: str) -> bool {
+    for i in 0..batch.peers.len() {
+        if batch.peers.get(i) is .Some(peer) {
+            if peer.server == server { return true }
+        }
+    }
+    false
+}
 
-pub fn Registry.call(mut this: typo.mcp.registry.Registry, name: str, move arguments: typo.json.Value, cancel: typo.provider.Cancellation, update: (move typo.json.Value) -> () from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+priv fn Registry.enqueue_batch_request(
+    mut this: Registry,
+    mut batch: ServerBatch,
+    server: str,
+    move request: BatchRequest,
+    method: str,
+    move params: typo.json.Value,
+    move cancel: Option<typo.provider.Cancellation>,
+) needs { typo.Sys } {
+    let id = batch.next_request
+    batch.next_request += 1
+    batch.requests.insert(id, move request)
+    if cancel is .Some(c) {
+        if c.aborted() {
+            batch.failures.push_back((id, "MCP request aborted"))
+            return
+        }
+    }
+    let .Some(at) = this.connection_of(server) else {
+        batch.failures.push_back((id, "Missing MCP connection"))
+        return
+    }
+    if !peers_hold(batch, server) {
+        batch.peers.push_back(ServerRequests {
+            server: server.clone(),
+            requests: typo.mcp.client.Batch {
+                pending: std.BTreeMap.new(),
+                buffered: Option.None,
+                http_replies: typo.mcp.http.BatchReplies { posts: std.BTreeMap.new(), notification: Option.None },
+            },
+        })
+    }
+    // One full turn of the queue reaches the peer and leaves the order as it was.
+    let failed: Option<str> = Option.None
+    for _ in 0..batch.peers.len() {
+        if batch.peers.pop_front() is .Some(found) {
+            let peer = found.clone()
+            if peer.server == server {
+                if (try this.connections[at].client.start_batch_request(mut peer.requests, id, method, params.clone(), cancel.clone())) is .Err(error) {
+                    failed = Option.Some(error.message.clone())
+                }
+            }
+            batch.peers.push_back(move peer)
+        }
+    }
+    if failed is .Some(error) { batch.failures.push_back((id, error.clone())) }
+}
 
+pub fn Registry.next_server_batch_event(mut this: typo.mcp.registry.Registry, mut batch: typo.mcp.registry.ServerBatch, cancel: typo.provider.Cancellation, move max_wait: typo.rt.Duration) -> Option<typo.mcp.client.BatchEvent> needs { typo.Sys } {
+    if batch.ready.pop_front() is .Some(event) { return Option.Some(event.clone()) }
+    let .Some(event) = this.poll_server_batch(mut batch, cancel, move max_wait) else { return Option.None }
+    match move event {
+        .Waiting => Option.Some(typo.mcp.client.BatchEvent.Waiting)
+        .Progress(id, params) => {
+            let .Some(request) = batch.requests.get_view(id) else { return Option.Some(typo.unreachable<typo.mcp.client.BatchEvent>()) }
+            match request {
+                .Tool { index, server, original, .. } => Option.Some(typo.mcp.client.BatchEvent.Progress(index, tool_progress(server, original, params)))
+                .Resource { .. } => Option.Some(typo.mcp.client.BatchEvent.Waiting)
+            }
+        }
+        .Completed(id, result) => {
+            let .Some(request) = batch.requests.remove(id) else { return Option.Some(typo.unreachable<typo.mcp.client.BatchEvent>()) }
+            match move request {
+                .Tool { index, server, original, resources } => {
+                    if result is .Err(error) {
+                        if error.message.starts_with("MCP connection closed") { this.note_disconnected(server) }
+                    }
+                    let converted: Result<typo.json.Value, typo.Error> = match move result {
+                        .Ok(value) => try typo.mcp.result.convert(server, original, value.clone(), resources)
+                        .Err(error) => Result.Err(this.explain_auth(server, error.clone()))
+                    }
+                    Option.Some(typo.mcp.client.BatchEvent.Completed(index, move converted))
+                }
+                .Resource { index, server, pages } => Option.Some(this.complete_resource_request(mut batch, index, server.clone(), pages.clone(), result.clone()))
+            }
+        }
+    }
+}
+
+/// A request the server rejected for want of a sign-in says how to sign in.
+priv fn Registry.explain_auth(mut this: Registry, server: str, move error: typo.Error) -> typo.Error needs { typo.Sys } {
+    if error.message != AUTH_ERROR_TEXT { return error }
+    let configured = this.configured_sign_in_message(server)
+    this.note_auth_failure(server)
+    match move configured {
+        .Some(message) => typo.Error.new(message.clone())
+        .None => error
+    }
+}
+
+priv fn Registry.configured_sign_in_message(this: Registry, server: str) -> Option<str> {
+    match this.status_of(server) {
+        .Some(at) => Option.Some(sign_in_message(this.status_entries[at].server))
+        .None => Option.None
+    }
+}
+
+priv fn Registry.complete_resource_request(
+    mut this: Registry,
+    mut batch: ServerBatch,
+    index: u64,
+    move server: str,
+    move pages: Option<typo.mcp.client.Pages>,
+    move result: Result<typo.json.Value, typo.Error>,
+) -> typo.mcp.client.BatchEvent needs { typo.Sys } {
+    if result is .Err(error) {
+        if error.message.starts_with("MCP connection closed") { this.note_disconnected(server) }
+    }
+    let .Some(found) = batch.resource_calls.remove(index) else { return typo.unreachable<typo.mcp.client.BatchEvent>() }
+    let call = found.clone()
+    let .Some(held) = pages else {
+        let page: Result<typo.json.Value, typo.Error> = match move result {
+            .Ok(value) => Result.Ok(value.clone())
+            .Err(error) => Result.Err(this.explain_auth(server, error.clone()))
+        }
+        return typo.mcp.client.BatchEvent.Completed(index, try call.finish_page(move page))
+    }
+    let listed = held.clone()
+    let method = call.tool.method()
+    let listing: Result<Vec<typo.json.Value>, typo.Error> = match move result {
+        .Ok(page) => match try listed.append("", method, call.tool.key(), page) {
+            .Ok(more) => {
+                if more is .Some(params) {
+                    let cancel = call.cancel.clone()
+                    let request = BatchRequest.Resource { index, server: server.clone(), pages: Option.Some(move listed) }
+                    batch.resource_calls.insert(index, move call)
+                    this.enqueue_batch_request(mut batch, server, move request, method, params.clone(), move cancel)
+                    return typo.mcp.client.BatchEvent.Waiting
+                }
+                Result.Ok(listed.items.clone())
+            }
+            .Err(error) => Result.Err(error.clone())
+        }
+        .Err(error) => Result.Err(error.clone())
+    }
+    if call.record(move server, move listing) {
+        typo.mcp.client.BatchEvent.Completed(index, try call.finish_listing())
+    } else {
+        batch.resource_calls.insert(index, move call)
+        typo.mcp.client.BatchEvent.Waiting
+    }
+}
+
+priv fn Registry.poll_server_batch(
+    mut this: Registry,
+    mut batch: ServerBatch,
+    cancel: typo.provider.Cancellation,
+    move max_wait: typo.rt.Duration,
+) -> Option<typo.mcp.client.BatchEvent> needs { typo.Sys } {
+    if batch.failures.pop_front() is .Some(failure) {
+        return Option.Some(typo.mcp.client.BatchEvent.Completed(failure.0, Result.Err(typo.Error.new(failure.1.clone()))))
+    }
+    let peers = batch.peers.len()
+    let wait = if peers == 1 { max_wait } else { typo.rt.Duration.ZERO }
+    for _ in 0..peers {
+        let .Some(found) = batch.peers.pop_front() else { break }
+        let peer = found.clone()
+        let event: Result<Option<typo.mcp.client.BatchEvent>, typo.Error> = match this.connection_of(peer.server) {
+            .Some(at) => try this.connections[at].client.next_batch_event(mut peer.requests, cancel, wait)
+            .None => Result.Err(typo.Error.new("Missing MCP connection"))
+        }
+        match move event {
+            .Ok(ready) => {
+                let .Some(next) = ready else { continue }
+                batch.peers.push_back(move peer)
+                if !(next is .Waiting) { return Option.Some(next.clone()) }
+            }
+            .Err(error) => {
+                if this.connection_of(peer.server) is .Some(at) {
+                    if this.connections[at].client.is_closed() { this.note_disconnected(peer.server) }
+                }
+                for index in peer.requests.clone().pending_indices() { batch.failures.push_back((index, error.message.clone())) }
+                if batch.failures.pop_front() is .Some(failure) {
+                    return Option.Some(typo.mcp.client.BatchEvent.Completed(failure.0, Result.Err(typo.Error.new(failure.1.clone()))))
+                }
+            }
+        }
+    }
+    if batch.peers.is_empty() { return Option.None }
+    // Poll all live peers before waiting so a slow peer does not delay a ready one.
+    if peers > 1 { typo.rt.sleep(typo.rt.millis(1)) }
+    Option.Some(typo.mcp.client.BatchEvent.Waiting)
+}
+
+priv fn tool_progress(server: str, tool: str, params: typo.json.Value) -> typo.json.Value {
+    let text = match params.at("message").as_str() {
+        .Some(s) => s.clone()
+        .None => {
+            let text = "Progress ${params.at("progress").value()}"
+            if params.has_key("total") { text.push("/${params.at("total").value()}") }
+            text
+        }
+    }
+    let block = typo.json.object()
+    block.put("type", "text")
+    block.put("text", move text)
+    let details = typo.json.object()
+    details.put("server", server.clone())
+    details.put("tool", tool.clone())
+    let result = typo.json.object()
+    let content: Vec<typo.json.Value> = [move block]
+    result.put("content", move content)
+    result.put("details", move details)
+    result
+}
+
+pub fn Registry.validate_arguments(this: typo.mcp.registry.Registry, name: str, move arguments: typo.json.Value) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let .Some(tool) = this.tools.get_view(name) else { fail typo.Error.new("Unknown MCP tool") }
+    let schema = tool.definition.at("function").at("parameters").value()
+    if tool.target is .Resource(_) { return typo.tool_arguments.validate(name, move arguments, schema)? }
+    let validator = tool.validator
+    validator.with { mut cached =>
+        if cached.is_none() {
+            let built: Result<typo.mcp.arguments.Schema, typo.Error> = try typo.mcp.arguments.Schema.new(schema)
+            cached = Option.Some(move built)
+        }
+        match cached {
+            .Some(.Ok(valid)) => valid.validate(name, arguments.clone())?
+            .Some(.Err(e)) => fail typo.Error.new("Invalid input schema for $name: ${e.message}")
+            .None => typo.unreachable<typo.json.Value>()
+        }
+    }?
+}
+
+pub fn Registry.call(mut this: typo.mcp.registry.Registry, name: str, move arguments: typo.json.Value, cancel: typo.provider.Cancellation, update: (move typo.json.Value) -> () from { update } fails E) -> typo.json.Value needs { typo.Sys } fails { typo.Error, E } {
+    let arguments = this.validate_arguments(name, move arguments)?
+    match this.target_of(name)? {
+        .Resource(_) => this.call_resource(name, arguments, cancel)?
+        .Server { server, original } => {
+            this.ensure_connection(server)?
+            let .Some(at) = this.connection_of(server) else { fail typo.Error.new("Missing MCP connection") }
+            let params = typo.json.object()
+            params.put("name", original.clone())
+            params.put("arguments", move arguments)
+            let failure: Option<typo.Error> = Option.None
+            let answer: Option<typo.json.Value> = try {
+                Option.Some(this.connections[at].client.request_with_progress(
+                    "tools/call",
+                    move params,
+                    Option.Some(cancel.clone()),
+                    { progress => update(tool_progress(server, original, progress))? },
+                )?)
+            } catch {
+                typo.Error { message, kind } => {
+                    failure = Option.Some(typo.Error { message: message.clone(), kind: kind.clone() })
+                    Option.None
+                }
+                _ => ?
+            }
+            let closed = this.connections[at].client.is_closed()
+            let resources = this.connections[at].resources
+            if failure is .Some(error) {
+                if error.kind == "AuthRequired" || error.message == AUTH_ERROR_TEXT {
+                    let configured = this.configured_sign_in_message(server)
+                    this.note_auth_failure(server)
+                    match move configured {
+                        .Some(message) => fail typo.Error.new(message.clone())
+                        .None => fail error.clone()
+                    }
+                }
+                if closed { this.note_disconnected(server) }
+                fail error.clone()
+            }
+            typo.mcp.result.convert(server, original, answer ?? typo.json.Value.Null, resources)?
+        }
+    }
+}
+
+/// Read-only: Pi retries once after a transient HTTP error.
+priv fn Registry.call_resource(mut this: Registry, name: str, arguments: typo.json.Value, cancel: typo.provider.Cancellation) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let retried = false
+    while true {
+        let batch = new_batch()
+        this.enqueue_tool_call(mut batch, 0, name, arguments.clone(), Option.None)?
+        let outcome: Option<Result<typo.json.Value, typo.Error>> = Option.None
+        while this.next_server_batch_event(mut batch, cancel, typo.rt.millis(5)) is .Some(event) {
+            if event is .Completed(_, result) {
+                outcome = Option.Some(result.clone())
+                break
+            }
+        }
+        let .Some(result) = outcome else { fail typo.Error.new("MCP resource call did not complete") }
+        match result {
+            .Ok(value) => { return value.clone() }
+            .Err(error) => {
+                if retried || !is_transient_http_error(error.message) { fail error.clone() }
+                retried = true
+                typo.rt.sleep(typo.rt.millis(250))
+            }
+        }
+    }
+    fail typo.Error.new("MCP resource call did not complete")
+}
+
+pub fn new_batch() -> ServerBatch {
+    ServerBatch {
+        next_request: 0,
+        requests: Map.new(),
+        resource_calls: Map.new(),
+        peers: std.VecDeque.new(),
+        failures: std.VecDeque.new(),
+        ready: std.VecDeque.new(),
+    }
+}
