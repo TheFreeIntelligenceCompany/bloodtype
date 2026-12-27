@@ -1,0 +1,252 @@
+namespace typo.bmp_decode
+
+// BMP as the `image` crate 0.24.9 reads it: the same headers and compressions, the same
+// refusals, and pixels skipped by run-length coding left black.
+
+priv struct Head {
+    width: u64 = 0
+    height: u64 = 0
+    top_down: bool = false
+    bits: u32 = 0
+    /// 0 plain, 1 RLE8, 2 RLE4, 3 bit fields.
+    compression: u32 = 0
+    data_at: u64 = 0
+    /// Offset of the palette and the bytes in each entry; no entries for a true-colour file.
+    palette_at: u64 = 0
+    colours: u64 = 0
+    entry: u64 = 4
+    /// Shift and width of the red, green, blue and alpha fields.
+    shift: [u32; 4] = [0, 0, 0, 0]
+    size: [u32; 4] = [0, 0, 0, 0]
+}
+
+priv fn le16(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) }
+
+priv fn le32(bytes: [u8], at: u64) -> u32 { le16(bytes, at) | (le16(bytes, at + 2) << 16) }
+
+priv fn head(bytes: [u8]) -> Option<Head> {
+    if bytes.len() < 18 || bytes[0] != 'B' || bytes[1] != 'M' { return .None }
+    let out = Head {}
+    out.data_at = le32(bytes, 10).to_u64()
+    let header = le32(bytes, 14).to_u64()
+    if header != 12 && header != 40 && header != 52 && header != 56 && header != 108 && header != 124 {
+        return .None
+    }
+    if header == 12 {
+        if bytes.len() < 26 { return .None }
+        out.width = le16(bytes, 18).to_u64()
+        out.height = le16(bytes, 20).to_u64()
+        if out.width == 0 || out.height == 0 || le16(bytes, 22) != 1 { return .None }
+        out.bits = le16(bytes, 24)
+        if out.bits != 1 && out.bits != 4 && out.bits != 8 && out.bits != 24 { return .None }
+        out.entry = 3
+    } else {
+        if bytes.len() < 54 { return .None }
+        let width = le32(bytes, 18)
+        let height = le32(bytes, 22)
+        // The sign bits make both comparisons of the signed values.
+        if width == 0 || width > 65535 || height == 0 || height == 0x8000_0000 { return .None }
+        out.width = width.to_u64()
+        if height > 0x8000_0000 {
+            out.top_down = true
+            out.height = 0x1_0000_0000 - height.to_u64()
+        } else {
+            if height > 65535 { return .None }
+            out.height = height.to_u64()
+        }
+        if le16(bytes, 26) != 1 { return .None }
+        out.bits = le16(bytes, 28)
+        out.compression = le32(bytes, 30)
+        if out.top_down && out.compression != 0 && out.compression != 3 { return .None }
+        let b = out.bits
+        let fits = match out.compression {
+            0 => b == 1 || b == 2 || b == 4 || b == 8 || b == 16 || b == 24 || b == 32
+            1 => b == 8
+            2 => b == 4
+            3 => b == 16 || b == 32
+            _ => false
+        }
+        if !fits { return .None }
+    }
+    if out.compression == 3 {
+        let masks: u64 = if header >= 56 { 4 } else { 3 }
+        if bytes.len() < 54 + masks * 4 { return .None }
+        for i in 0..masks {
+            let mask = le32(bytes, 54 + i * 4)
+            if mask == 0 { continue }
+            let shift: u32 = 0
+            while (mask >> shift) & 1 == 0 { shift += 1 }
+            let run: u32 = 0
+            while shift + run < 32 && ((mask >> (shift + run)) & 1) == 1 { run += 1 }
+            let ones: u32 = 0
+            for bit in 0..32u32 { ones += (mask >> bit) & 1 }
+            if run != ones || run + shift > out.bits { return .None }
+            if run > 8 {
+                shift += run - 8
+                run = 8
+            }
+            out.shift[i] = shift
+            out.size[i] = run
+        }
+        if out.size[0] == 0 || out.size[1] == 0 || out.size[2] == 0 { return .None }
+    } else if out.compression == 0 && out.bits == 16 {
+        out.shift = [10, 5, 0, 0]
+        out.size = [5, 5, 5, 0]
+    }
+    if out.compression == 1 || out.compression == 2 || (out.compression == 0 && out.bits <= 8) {
+        let used: u64 = if header == 12 { 0 } else { le32(bytes, 46).to_u64() }
+        let most = 1u64 << out.bits
+        if used > most { return .None }
+        out.colours = if used == 0 { most } else { used }
+        out.palette_at = 14 + header
+        if out.palette_at + out.colours * out.entry > bytes.len() { return .None }
+    }
+    .Some(move out)
+}
+
+/// One field of a pixel spread over 0..255.
+priv fn field(data: u32, shift: u32, size: u32) -> u8 {
+    let top = (1u32 << size) - 1
+    let value = (data >> shift) & top
+    if size == 7 { return ((value << 1) | (value >> 6)).to_u8() }
+    ((value * 510 + top) / (top * 2)).to_u8()
+}
+
+priv fn put_index(bytes: [u8], head: Head, index: u32, mut out: [u8], at: u64) {
+    let i = index.to_u64()
+    if i < head.colours {
+        let entry = head.palette_at + i * head.entry
+        out[at] = bytes[entry + 2]
+        out[at + 1] = bytes[entry + 1]
+        out[at + 2] = bytes[entry]
+    } else {
+        out[at] = 0
+        out[at + 1] = 0
+        out[at + 2] = 0
+    }
+}
+
+/// Run-length data into RGBA rows that start out black; false when it is cut short or runs
+/// past the picture.
+priv fn run_length(bytes: [u8], head: Head, mut out: [u8]) -> bool {
+    let w = head.width
+    let h = head.height
+    let at = head.data_at
+    let four = head.compression == 2
+    let row: u64 = 0
+    while row < h {
+        let x: u64 = 0
+        loop {
+            if at + 2 > bytes.len() { return false }
+            let first = bytes[at].to_u64()
+            let second = bytes[at + 1]
+            at += 2
+            if first > 0 {
+                if x + first > w { return false }
+                let to = ((h - 1 - row) * w + x) * 4
+                for i in 0..first {
+                    let index = if !four {
+                        second.to_u32()
+                    } else if i % 2 == 0 {
+                        (second >> 4).to_u32()
+                    } else {
+                        (second & 0xf).to_u32()
+                    }
+                    put_index(bytes, head, index, mut out, to + i * 4)
+                }
+                x += first
+            } else if second == 0 {
+                break
+            } else if second == 1 {
+                return true
+            } else if second == 2 {
+                if at + 2 > bytes.len() { return false }
+                let across = bytes[at].to_u64()
+                let down = bytes[at + 1].to_u64()
+                at += 2
+                if down > 0 {
+                    row += down
+                    if row >= h || x > w { return false }
+                }
+                if x + across > w { return false }
+                x += across
+            } else {
+                let count = second.to_u64()
+                let length = if four { (count + 1) / 2 } else { count }
+                let padded = length + length % 2
+                if at + padded > bytes.len() || x + count > w { return false }
+                let to = ((h - 1 - row) * w + x) * 4
+                for i in 0..count {
+                    let index = if !four {
+                        bytes[at + i].to_u32()
+                    } else if i % 2 == 0 {
+                        (bytes[at + i / 2] >> 4).to_u32()
+                    } else {
+                        (bytes[at + i / 2] & 0xf).to_u32()
+                    }
+                    put_index(bytes, head, index, mut out, to + i * 4)
+                }
+                at += padded
+                x += count
+            }
+        }
+        row += 1
+    }
+    true
+}
+
+pub fn dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    match move head(bytes) {
+        .Some(h) => .Some((h.width.to_u32(), h.height.to_u32()))
+        .None => .None
+    }
+}
+
+pub fn decode(bytes: [u8]) -> Option<image.Image> {
+    let head = match move head(bytes) { .Some(h) => h, .None => return .None }
+    let w = head.width
+    let h = head.height
+    let channels: u64 = if head.size[3] != 0 { 4 } else { 3 }
+    // The crate's limit of 512 MiB on the picture in its own sample format.
+    if w * h > 536_870_912 / channels { return .None }
+    let run = head.compression == 1 || head.compression == 2
+    let bits = head.bits.to_u64()
+    // Bytes of one stored row, padding included.
+    let stride = if head.colours > 0 { (bits * w + 31) / 32 * 4 } else if bits == 32 { w * 4 } else { (bits / 8 * w + 3) / 4 * 4 }
+    if !run && (head.data_at > bytes.len() || stride * h > bytes.len() - head.data_at) { return .None }
+    let out = Vec.filled<u8>(w * h * 4, 0)
+    for i in 0..w * h { out[i * 4 + 3] = 255 }
+    if run {
+        if !run_length(bytes, head, mut out) { return .None }
+        return .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out })
+    }
+    for line in 0..h {
+        let from = head.data_at + line * stride
+        let y = if head.top_down { line } else { h - 1 - line }
+        let to = y * w * 4
+        if head.colours > 0 {
+            let top = (1u32 << head.bits) - 1
+            for x in 0..w {
+                let bit = x * bits
+                let index = (bytes[from + bit / 8].to_u32() >> (8 - bits - bit % 8).to_u32()) & top
+                put_index(bytes, head, index, mut out, to + x * 4)
+            }
+        } else if head.bits == 24 || (head.bits == 32 && head.compression == 0) {
+            let step = bits / 8
+            for x in 0..w {
+                let p = from + x * step
+                out[to + x * 4] = bytes[p + 2]
+                out[to + x * 4 + 1] = bytes[p + 1]
+                out[to + x * 4 + 2] = bytes[p]
+            }
+        } else {
+            for x in 0..w {
+                let data = if head.bits == 16 { le16(bytes, from + x * 2) } else { le32(bytes, from + x * 4) }
+                for c in 0..channels {
+                    out[to + x * 4 + c] = field(data, head.shift[c], head.size[c])
+                }
+            }
+        }
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out })
+}

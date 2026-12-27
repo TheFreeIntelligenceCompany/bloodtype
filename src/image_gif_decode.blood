@@ -1,0 +1,274 @@
+namespace typo.gif_decode
+
+// The first frame of a GIF as the `image` crate 0.24.9 reads it through `gif` 0.13 and
+// `weezl` 0.1: the same files are refused (unknown blocks, a frame whose pixels never arrive,
+// a bad LZW code), and a frame that does not cover the screen is placed on a transparent one.
+
+priv struct Head {
+    width: u32 = 0
+    height: u32 = 0
+    global_at: u64 = 0
+    global_len: u64 = 0
+}
+
+priv struct Frame {
+    left: u32 = 0
+    top: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    interlaced: bool = false
+    palette_at: u64 = 0
+    palette_len: u64 = 0
+    /// Index that is drawn clear; 256 when there is none.
+    transparent: u32 = 256
+    min_code: u32 = 0
+    /// Offset of the first image data sub-block's length byte.
+    data_at: u64 = 0
+}
+
+priv fn head(bytes: [u8]) -> Option<Head> {
+    if bytes.len() < 13 || bytes[0] != 'G' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != '8'
+        || (bytes[4] != '7' && bytes[4] != '9') || bytes[5] != 'a'
+    {
+        return .None
+    }
+    let out = Head {}
+    out.width = bytes[6].to_u32() + bytes[7].to_u32() * 256
+    out.height = bytes[8].to_u32() + bytes[9].to_u32() * 256
+    out.global_at = 13
+    if (bytes[10] & 0x80) != 0 { out.global_len = 3u64 << ((bytes[10] & 7).to_u32() + 1) }
+    .Some(move out)
+}
+
+/// Reads blocks up to the first image's data.
+priv fn first_frame(bytes: [u8], head: Head) -> Option<Frame> {
+    let frame = Frame {}
+    let at = head.global_at + head.global_len
+    loop {
+        if at >= bytes.len() { return .None }
+        let kind = bytes[at]
+        at += 1
+        if kind == 0x2c { break }
+        if kind != 0x21 || at + 1 >= bytes.len() { return .None }
+        let label = bytes[at]
+        if label != 0x01 && label != 0xf9 && label != 0xfe && label != 0xff { return .None }
+        // The first length byte is kept with the data, later ones are not.
+        let size = bytes[at + 1].to_u64()
+        at += 2
+        let kept: Vec<u8> = [size.to_u8()]
+        let total: u64 = 1
+        let left = size
+        loop {
+            if at + left >= bytes.len() { return .None }
+            for i in 0..left {
+                if kept.len() < 8 { kept.push(bytes[at + i]) }
+            }
+            total += left
+            if total > 50_000_000 { return .None }
+            at += left
+            left = bytes[at].to_u64()
+            at += 1
+            if left == 0 { break }
+        }
+        if label == 0xf9 {
+            if total != 5 { return .None }
+            frame.transparent = if (kept[1] & 1) != 0 { kept[4].to_u32() } else { 256 }
+        }
+    }
+    if at + 9 >= bytes.len() { return .None }
+    frame.left = bytes[at].to_u32() + bytes[at + 1].to_u32() * 256
+    frame.top = bytes[at + 2].to_u32() + bytes[at + 3].to_u32() * 256
+    frame.width = bytes[at + 4].to_u32() + bytes[at + 5].to_u32() * 256
+    frame.height = bytes[at + 6].to_u32() + bytes[at + 7].to_u32() * 256
+    let flags = bytes[at + 8]
+    frame.interlaced = (flags & 0x40) != 0
+    at += 9
+    if (flags & 0x80) != 0 {
+        frame.palette_at = at
+        frame.palette_len = 3u64 << ((flags & 7).to_u32() + 1)
+        at += frame.palette_len
+    } else {
+        if head.global_len == 0 { return .None }
+        frame.palette_at = head.global_at
+        frame.palette_len = head.global_len
+    }
+    // The minimum code size and the first sub-block length must both be there.
+    if at + 1 >= bytes.len() { return .None }
+    frame.min_code = bytes[at].to_u32()
+    if frame.min_code < 1 || frame.min_code > 11 { return .None }
+    frame.data_at = at + 1
+    .Some(move frame)
+}
+
+priv struct Bits {
+    at: u64 = 0
+    /// Bytes left in the current sub-block.
+    left: u64 = 0
+    buffer: u32 = 0
+    count: u32 = 0
+}
+
+/// The next code, taking another sub-block only when `may_refill` allows it.
+priv fn next_code(bytes: [u8], mut bits: Bits, width: u32, may_refill: bool) -> Option<u32> {
+    while bits.count < width {
+        if bits.left == 0 {
+            if !may_refill || bits.at >= bytes.len() || bytes[bits.at] == 0 { return .None }
+            bits.left = bytes[bits.at].to_u64()
+            bits.at += 1
+        }
+        if bits.at >= bytes.len() { return .None }
+        bits.buffer |= bytes[bits.at].to_u32() << bits.count
+        bits.count += 8
+        bits.at += 1
+        bits.left -= 1
+    }
+    let code = bits.buffer & ((1u32 << width) - 1)
+    bits.buffer >>= width
+    bits.count -= width
+    .Some(code)
+}
+
+/// Fills `out` with palette indices; false when the stream is bad or ends first.
+priv fn lzw(bytes: [u8], data_at: u64, min_code: u32, mut out: [u8]) -> bool {
+    let clear = 1u32 << min_code
+    let end = clear + 1
+    let prefix = Vec.filled<u16>(4096, 0)
+    let suffix = Vec.filled<u8>(4096, 0)
+    let first = Vec.filled<u8>(4096, 0)
+    let length = Vec.filled<u16>(4096, 0)
+    for i in 0..clear {
+        suffix[i.to_u64()] = i.to_u8()
+        first[i.to_u64()] = i.to_u8()
+        length[i.to_u64()] = 1
+    }
+    let bits = Bits { at: data_at }
+    let width = min_code + 1
+    let next = clear + 2
+    let previous: u32 = 4096
+    let written: u64 = 0
+    let total = out.len()
+    while written < total {
+        let code = match next_code(bytes, mut bits, width, true) { .Some(c) => c, .None => return false }
+        if code == clear {
+            width = min_code + 1
+            next = clear + 2
+            previous = 4096
+            continue
+        }
+        if code == end { return false }
+        if code > next || (previous == 4096 && code >= next) { return false }
+        if previous != 4096 && next < 4096 {
+            let n = next.to_u64()
+            prefix[n] = previous.to_u16()
+            first[n] = first[previous.to_u64()]
+            suffix[n] = if code == next { first[previous.to_u64()] } else { first[code.to_u64()] }
+            length[n] = length[previous.to_u64()] + 1
+            if next >= (1u32 << width) - 1 && width < 12 { width += 1 }
+            next += 1
+        }
+        previous = code
+        let size = length[code.to_u64()].to_u64()
+        let walk = code.to_u64()
+        let i = size
+        while i > 0 {
+            i -= 1
+            if written + i < total { out[written + i] = suffix[walk] }
+            walk = prefix[walk].to_u64()
+        }
+        if written + size > total {
+            // The part of the last code that does not fit arrives with the next call, which
+            // only happens if the stream goes on. `weezl` reads up to seven bytes ahead.
+            let at = bits.at + std.num.min(7, bits.left)
+            if at >= bytes.len() { return false }
+            if at == bits.at + bits.left && bytes[at] != 0 && at + 1 >= bytes.len() { return false }
+        } else if written + size == total {
+            // `weezl` reads one more code from the same sub-block before it stops.
+            if next_code(bytes, mut bits, width, false) is .Some(extra) {
+                if extra > next { return false }
+            }
+        }
+        written += std.num.min(size, total - written)
+    }
+    true
+}
+
+pub fn dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    match move head(bytes) {
+        .Some(h) => match move first_block(bytes, h) {
+            true => .Some((h.width, h.height))
+            false => .None
+        }
+        .None => .None
+    }
+}
+
+/// What opening the file checks: a sound header and blocks up to the first one that is not
+/// an extension.
+priv fn first_block(bytes: [u8], head: Head) -> bool {
+    let at = head.global_at + head.global_len
+    loop {
+        if at >= bytes.len() { return false }
+        if bytes[at] != 0x21 { return true }
+        if at + 2 >= bytes.len() { return false }
+        let label = bytes[at + 1]
+        if label != 0x01 && label != 0xf9 && label != 0xfe && label != 0xff { return false }
+        let left = bytes[at + 2].to_u64()
+        let total: u64 = 1
+        at += 3
+        loop {
+            if at + left >= bytes.len() { return false }
+            total += left
+            at += left
+            left = bytes[at].to_u64()
+            at += 1
+            if left == 0 { break }
+        }
+        if label == 0xf9 && total != 5 { return false }
+    }
+}
+
+pub fn decode(bytes: [u8]) -> Option<image.Image> {
+    let head = match move head(bytes) { .Some(h) => h, .None => return .None }
+    let screen = head.width.to_u64() * head.height.to_u64()
+    if screen > 134_217_728 { return .None }
+    let frame = match move first_frame(bytes, head) { .Some(f) => f, .None => return .None }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let inside = frame.left == 0 && frame.width == head.width && frame.top.to_u64() + h <= head.height.to_u64()
+    if !inside && screen + w * h > 134_217_728 { return .None }
+    // An empty frame has no line to fill, which only an interlaced one with no lines survives.
+    if w * h == 0 && !(frame.interlaced && h == 0) { return .None }
+    let indices = Vec.filled<u8>(w * h, 0)
+    if w * h > 0 && !lzw(bytes, frame.data_at, frame.min_code, mut indices) { return .None }
+
+    let out = Vec.filled<u8>(screen * 4, 0)
+    let left = frame.left.to_u64()
+    let top = frame.top.to_u64()
+    let across = if left < head.width.to_u64() { std.num.min(w, head.width.to_u64() - left) } else { 0 }
+    let colours = frame.palette_len / 3
+    let from: u64 = 0
+    let passes: [[u64; 2]; 4] = [[0, 8], [4, 8], [2, 4], [1, 2]]
+    let count: u64 = if frame.interlaced { 4 } else { 1 }
+    for p in 0..count {
+        let y = if frame.interlaced { passes[p][0] } else { 0 }
+        let step = if frame.interlaced { passes[p][1] } else { 1 }
+        while y < h {
+            if top + y < head.height.to_u64() {
+                let to = ((top + y) * head.width.to_u64() + left) * 4
+                for x in 0..across {
+                    let index = indices[from + x]
+                    if index.to_u64() < colours {
+                        let entry = frame.palette_at + index.to_u64() * 3
+                        out[to + x * 4] = bytes[entry]
+                        out[to + x * 4 + 1] = bytes[entry + 1]
+                        out[to + x * 4 + 2] = bytes[entry + 2]
+                        out[to + x * 4 + 3] = if index.to_u32() == frame.transparent { 0 } else { 255 }
+                    }
+                }
+            }
+            from += w
+            y += step
+        }
+    }
+    .Some(image.Image { w: head.width, h: head.height, pixels: move out })
+}

@@ -1,0 +1,602 @@
+// The VP8L decoder of image 0.24.9 (`codecs/webp/lossless.rs`, `huffman.rs`,
+// `lossless_transform.rs`). Where that code panics, this fails.
+namespace typo.webp_decode
+
+/// Least significant bit first reader over `data[at..end]`.
+@derive(Copy)
+priv struct Bits {
+    at: u64
+    end: u64
+    acc: u64 = 0
+    have: u64 = 0
+}
+
+@inline
+priv fn refill(data: [u8], mut b: Bits) {
+    while b.have <= 56 && b.at < b.end {
+        b.acc |= data[b.at].to_u64() << b.have
+        b.at += 1
+        b.have += 8
+    }
+}
+
+/// Up to 32 bits.
+priv fn bits(data: [u8], mut b: Bits, n: u64) -> u64 fails { Bad } {
+    if b.have < n {
+        refill(data, mut b)
+        if b.have < n { fail Bad {} }
+    }
+    let v = b.acc & ((1u64 << n) - 1)
+    b.acc >>= n
+    b.have -= n
+    v
+}
+
+// Tree nodes: 0 is empty, else a kind in the top bits and an offset or symbol.
+priv const BRANCH: u32 = 0x4000_0000
+priv const LEAF: u32 = 0x8000_0000
+priv const PAYLOAD: u32 = 0x3fff_ffff
+priv const TABLE_BITS: u64 = 8
+
+/// Every Huffman tree of one image, in shared buffers.
+priv struct Pool {
+    nodes: Vec<u32>
+    table: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Tree {
+    root: u64 = 0
+    table: u64 = 0
+    mask: u64 = 0
+}
+
+/// `HuffmanTree::add_symbol` on the `max` nodes at `root`.
+priv fn add_symbol(mut pool: Pool, root: u64, max: u64, mut used: u64, symbol: u64, code: u64, length: u64) fails { Bad } {
+    let node: u64 = 0
+    let left = length
+    while left > 0 {
+        left -= 1
+        let value = pool.nodes[root + node]
+        let offset: u64 = 0
+        if value == 0 {
+            if used == max { fail Bad {} }
+            offset = used - node
+            pool.nodes[root + node] = BRANCH | offset.to_u32()
+            used += 2
+        } else if value & LEAF != 0 {
+            fail Bad {}
+        } else {
+            offset = (value & PAYLOAD).to_u64()
+        }
+        node += offset + (if left < 64 { (code >> left) & 1 } else { 0u64 })
+    }
+    if pool.nodes[root + node] != 0 { fail Bad {} }
+    pool.nodes[root + node] = LEAF | symbol.to_u32()
+}
+
+priv fn depth_of(pool: Pool, root: u64, node: u64, depth: u64) -> u64 {
+    let value = pool.nodes[root + node]
+    if value & BRANCH == 0 || depth == TABLE_BITS { return depth }
+    let next = node + (value & PAYLOAD).to_u64()
+    let a = depth_of(pool, root, next, depth + 1)
+    if a == TABLE_BITS { return a }
+    std.num.max(a, depth_of(pool, root, next + 1, depth + 1))
+}
+
+/// Adds the lookup table of a finished tree. An entry is a leaf with its length in
+/// bits 16..24, or `BRANCH | node` for longer codes, or 0 for an empty node.
+priv fn finish(mut pool: Pool, root: u64) -> Tree {
+    let width = depth_of(pool, root, 0, 0)
+    let table = pool.table.len()
+    for index in 0..(1u64 << width) {
+        let node: u64 = 0
+        let len: u64 = 0
+        while len < width && pool.nodes[root + node] & BRANCH != 0 {
+            node += (pool.nodes[root + node] & PAYLOAD).to_u64() + ((index >> len) & 1)
+            len += 1
+        }
+        let value = pool.nodes[root + node]
+        let entry: u32 = if value & LEAF != 0 {
+            LEAF | (len.to_u32() << 16) | (value & PAYLOAD)
+        } else if value & BRANCH != 0 {
+            BRANCH | node.to_u32()
+        } else {
+            0
+        }
+        pool.table.push(entry)
+    }
+    Tree { root, table, mask: (1u64 << width) - 1 }
+}
+
+priv fn new_nodes(mut pool: Pool, leaves: u64) -> u64 fails { Bad } {
+    if leaves == 0 { fail Bad {} }
+    let root = pool.nodes.len()
+    for _i in 0..2 * leaves - 1 { pool.nodes.push(0) }
+    root
+}
+
+/// `HuffmanTree::build_implicit`: a canonical code from code lengths.
+priv fn build_implicit(mut pool: Pool, lengths: [u16]) -> Tree fails { Bad } {
+    let count: u64 = 0
+    let last: u64 = 0
+    let longest: u16 = 0
+    let hist: [u16; 16] = [0; 16]
+    for symbol in 0..lengths.len() {
+        let length = lengths[symbol]
+        if length == 0 { continue }
+        count += 1
+        last = symbol
+        if length > longest { longest = length }
+        if length <= 15 { hist[length.to_u64()] = hist[length.to_u64()].wrapping_add(1) }
+    }
+    let root = new_nodes(mut pool, count)?
+    let max = 2 * count - 1
+    let used: u64 = 1
+    if count == 1 {
+        add_symbol(mut pool, root, max, mut used, last, 0, 0)?
+    } else {
+        if longest > 15 { fail Bad {} }
+        let next: [u16; 16] = [0; 16]
+        let code: u16 = 0
+        for len in 1..longest.to_u64() + 1 {
+            code = code.wrapping_add(hist[len - 1]) << 1
+            next[len] = code
+        }
+        for symbol in 0..lengths.len() {
+            let length = lengths[symbol].to_u64()
+            if length == 0 { continue }
+            add_symbol(mut pool, root, max, mut used, symbol, next[length].to_u64(), length)?
+            next[length] = next[length].wrapping_add(1)
+        }
+    }
+    finish(mut pool, root)
+}
+
+priv fn symbol(data: [u8], mut b: Bits, pool: Pool, tree: Tree) -> u64 fails { Bad } {
+    if b.have < 24 { refill(data, mut b) }
+    let entry = pool.table[tree.table + (b.acc & tree.mask)]
+    if entry & LEAF != 0 {
+        let len = ((entry >> 16) & 0xff).to_u64()
+        if len > b.have { fail Bad {} }
+        b.acc >>= len
+        b.have -= len
+        return (entry & 0xffff).to_u64()
+    }
+    if entry == 0 { fail Bad {} }
+    // A code longer than the table: the table's bits, then one bit a step.
+    let _skipped = bits(data, mut b, TABLE_BITS)?
+    let node = (entry & PAYLOAD).to_u64()
+    loop {
+        let value = pool.nodes[tree.root + node]
+        if value & BRANCH == 0 {
+            if value == 0 { fail Bad {} }
+            break (value & PAYLOAD).to_u64()
+        }
+        node += (value & PAYLOAD).to_u64() + bits(data, mut b, 1)?
+    }
+}
+
+priv const CODE_LENGTH_ORDER: [u64; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+priv fn read_code_lengths(data: [u8], mut b: Bits, mut pool: Pool, code_lengths: [u16], count: u64) -> Vec<u16> fails { Bad } {
+    let table = build_implicit(mut pool, code_lengths)?
+    let max_symbol = count
+    if bits(data, mut b, 1)? == 1 {
+        let width = 2 + 2 * bits(data, mut b, 3)?
+        max_symbol = (2 + bits(data, mut b, width)?) & 0xffff
+    }
+    let lengths: Vec<u16> = Vec.filled(count, 0u16)
+    let previous: u16 = 8
+    let at: u64 = 0
+    while at < count {
+        if max_symbol == 0 { break }
+        max_symbol -= 1
+        let code = symbol(data, mut b, pool, table)?
+        if code < 16 {
+            lengths[at] = code.to_u16()
+            at += 1
+            if code != 0 { previous = code.to_u16() }
+            continue
+        }
+        if code > 18 { fail Bad {} }
+        let extra: u64 = if code == 16 { 2 } else if code == 17 { 3 } else { 7 }
+        let offset: u64 = if code == 18 { 11 } else { 3 }
+        let repeat = bits(data, mut b, extra)? + offset
+        if at + repeat > count { fail Bad {} }
+        let length = if code == 16 { previous } else { 0u16 }
+        for _i in 0..repeat {
+            lengths[at] = length
+            at += 1
+        }
+    }
+    lengths
+}
+
+priv fn read_tree_code(data: [u8], mut b: Bits, mut pool: Pool, alphabet: u64) -> Tree fails { Bad } {
+    if bits(data, mut b, 1)? == 1 {
+        let two = bits(data, mut b, 1)? == 1
+        let wide = bits(data, mut b, 1)?
+        let first = bits(data, mut b, 1 + 7 * wide)?
+        if !two {
+            let root = new_nodes(mut pool, 1)?
+            let used: u64 = 1
+            add_symbol(mut pool, root, 1, mut used, first, 0, 0)?
+            return finish(mut pool, root)
+        }
+        let second = bits(data, mut b, 8)?
+        let root = new_nodes(mut pool, 2)?
+        let used: u64 = 1
+        add_symbol(mut pool, root, 3, mut used, first, 0, 1)?
+        add_symbol(mut pool, root, 3, mut used, second, 1, 1)?
+        return finish(mut pool, root)
+    }
+    let code_lengths: [u16; 19] = [0; 19]
+    let n = 4 + bits(data, mut b, 4)?
+    for i in 0..n {
+        code_lengths[CODE_LENGTH_ORDER[i]] = bits(data, mut b, 3)?.to_u16()
+    }
+    let lengths = read_code_lengths(data, mut b, mut pool, code_lengths, alphabet)?
+    build_implicit(mut pool, lengths)?
+}
+
+priv const DISTANCE_X: [i64; 120] = [
+    0, 1, 1, -1, 0, 2, 1, -1, 2, -2, 2, -2, 0, 3, 1, -1, 3, -3, 2, -2,
+    3, -3, 0, 4, 1, -1, 4, -4, 3, -3, 2, -2, 4, -4, 0, 3, -3, 4, -4, 5,
+    1, -1, 5, -5, 2, -2, 5, -5, 4, -4, 3, -3, 5, -5, 0, 6, 1, -1, 6, -6,
+    2, -2, 6, -6, 4, -4, 5, -5, 3, -3, 6, -6, 0, 7, 1, -1, 5, -5, 7, -7,
+    4, -4, 6, -6, 2, -2, 7, -7, 3, -3, 7, -7, 5, -5, 6, -6, 8, 4, -4, 7,
+    -7, 8, 8, 6, -6, 8, 5, -5, 7, -7, 8, 6, -6, 7, -7, 8, 7, -7, 8, 8,
+]
+priv const DISTANCE_Y: [i64; 120] = [
+    1, 0, 1, 1, 2, 0, 2, 2, 1, 1, 2, 2, 3, 0, 3, 3, 1, 1, 3, 3,
+    2, 2, 4, 0, 4, 4, 1, 1, 3, 3, 4, 4, 2, 2, 5, 4, 4, 3, 3, 0,
+    5, 5, 1, 1, 5, 5, 2, 2, 4, 4, 5, 5, 3, 3, 6, 0, 6, 6, 1, 1,
+    6, 6, 2, 2, 5, 5, 4, 4, 6, 6, 3, 3, 7, 0, 7, 7, 5, 5, 1, 1,
+    6, 6, 4, 4, 7, 7, 2, 2, 7, 7, 3, 3, 6, 6, 5, 5, 0, 7, 7, 4,
+    4, 1, 2, 6, 6, 3, 7, 7, 5, 5, 4, 7, 7, 6, 6, 5, 7, 7, 6, 7,
+]
+
+/// `get_copy_distance`, with the wrapping arithmetic of a release build for the
+/// prefix codes that only a broken file has.
+@overflow(wrap)
+priv fn copy_distance(data: [u8], mut b: Bits, prefix: u64) -> u64 fails { Bad } {
+    if prefix < 4 { return prefix + 1 }
+    let extra = (prefix - 2) >> 1
+    let offset = (2 + (prefix & 1)) << extra
+    let value: u64 = 0
+    if extra <= 32 {
+        value = bits(data, mut b, extra)?
+    } else {
+        for i in 0..extra { value += bits(data, mut b, 1)? << i }
+    }
+    offset + value + 1
+}
+
+/// The Huffman codes of one image: five trees a group.
+priv struct Codes {
+    pool: Pool
+    trees: Vec<Tree>
+    image: Vec<u32>
+    xsize: u64
+    bits: u64
+    cache_bits: u64
+}
+
+/// First tree of the group for the pixel at `x`, `y`.
+priv fn group_at(codes: Codes, x: u64, y: u64) -> u64 fails { Bad } {
+    if codes.bits == 0 { return 0 }
+    let position = ((y >> codes.bits) * codes.xsize + (x >> codes.bits)) & 0xffff
+    if position >= codes.image.len() { fail Bad {} }
+    codes.image[position].to_u64() * 5
+}
+
+priv fn subsample(size: u64, n: u64) -> u64 {
+    (size + (1u64 << n) - 1) >> n
+}
+
+priv fn read_codes(data: [u8], mut b: Bits, read_meta: bool, xsize: u64, ysize: u64, cache_bits: u64) -> Codes fails { Bad } {
+    let groups: u64 = 1
+    let codes = Codes { pool: Pool { nodes: [], table: [] }, trees: [], image: [], xsize: 1, bits: 0, cache_bits }
+    if read_meta && bits(data, mut b, 1)? == 1 {
+        codes.bits = bits(data, mut b, 3)? + 2
+        codes.xsize = subsample(xsize, codes.bits)
+        codes.image = decode_stream(data, mut b, codes.xsize, subsample(ysize, codes.bits))?
+        for i in 0..codes.image.len() {
+            let meta = (codes.image[i] >> 8) & 0xffff
+            codes.image[i] = meta
+            if meta.to_u64() >= groups { groups = meta.to_u64() + 1 }
+        }
+    }
+    for _group in 0..groups {
+        for j in 0..5u64 {
+            let alphabet: u64 = if j == 0 {
+                280 + (if cache_bits > 0 { 1u64 << cache_bits } else { 0u64 })
+            } else if j == 4 {
+                40
+            } else {
+                256
+            }
+            let tree = read_tree_code(data, mut b, mut codes.pool, alphabet)?
+            codes.trees.push(tree)
+        }
+    }
+    codes
+}
+
+/// One entropy coded image: its color cache size, codes, then pixels.
+priv fn decode_stream(data: [u8], mut b: Bits, width: u64, height: u64) -> Vec<u32> fails { Bad } {
+    let cache_bits = read_cache_bits(data, mut b)?
+    let codes = read_codes(data, mut b, false, width, height, cache_bits)?
+    decode_pixels(data, mut b, width, height, codes)?
+}
+
+priv fn read_cache_bits(data: [u8], mut b: Bits) -> u64 fails { Bad } {
+    if bits(data, mut b, 1)? != 1 { return 0 }
+    let n = bits(data, mut b, 4)?
+    if n < 1 || n > 11 { fail Bad {} }
+    n
+}
+
+priv fn decode_pixels(data: [u8], mut b: Bits, width: u64, height: u64, codes: Codes) -> Vec<u32> fails { Bad } {
+    let total = width * height
+    let out: Vec<u32> = Vec.filled(total, 0u32)
+    let cache: Vec<u32> = Vec.filled(if codes.cache_bits > 0 { 1u64 << codes.cache_bits } else { 0u64 }, 0u32)
+    let mask: u64 = if codes.bits == 0 { 0xffff } else { (1u64 << codes.bits) - 1 }
+    let group = group_at(codes, 0, 0)?
+    let cached: u64 = 0
+    let index: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    while index < total {
+        if x & mask == 0 { group = group_at(codes, x, y)? }
+        let code = symbol(data, mut b, codes.pool, codes.trees[group])?
+        if code < 256 {
+            let red = symbol(data, mut b, codes.pool, codes.trees[group + 1])?
+            let blue = symbol(data, mut b, codes.pool, codes.trees[group + 2])?
+            let alpha = symbol(data, mut b, codes.pool, codes.trees[group + 3])?
+            out[index] = (alpha.to_u32() << 24).wrapping_add(red.to_u32() << 16).wrapping_add(code.to_u32() << 8).wrapping_add(blue.to_u32())
+        } else if code < 280 {
+            let length = copy_distance(data, mut b, code - 256)?
+            let dist_symbol = symbol(data, mut b, codes.pool, codes.trees[group + 4])?
+            let plane = copy_distance(data, mut b, dist_symbol)?
+            let dist: u64 = 0
+            if plane > 120 {
+                dist = plane - 120
+            } else {
+                if plane == 0 { fail Bad {} }
+                let d = DISTANCE_X[plane - 1] + DISTANCE_Y[plane - 1] * width.to_i64()
+                dist = if d < 1 { 1 } else { d.to_u64() }
+            }
+            if index < dist || total - index < length { fail Bad {} }
+            for i in index..index + length { out[i] = out[i - dist] }
+            index += length
+            x = (x + length) & 0xffff
+            while x >= width {
+                x -= width
+                y = (y + 1) & 0xffff
+            }
+            if index < total { group = group_at(codes, x, y)? }
+            continue
+        } else {
+            if codes.cache_bits == 0 { fail Bad {} }
+            while cached < index {
+                let color = out[cached]
+                cache[(0x1e35a7bdu32.wrapping_mul(color) >> (32 - codes.cache_bits).to_u32()).to_u64()] = color
+                cached += 1
+            }
+            let key = code - 280
+            if key >= cache.len() { fail Bad {} }
+            out[index] = cache[key]
+        }
+        index += 1
+        x = (x + 1) & 0xffff
+        if x >= width {
+            x = 0
+            y = (y + 1) & 0xffff
+        }
+    }
+    out
+}
+
+priv struct Transform {
+    kind: u64
+    size_bits: u64
+    table_size: u64
+    data: Vec<u32>
+}
+
+priv fn index_width_bits(table_size: u64) -> u64 {
+    if table_size <= 2 { 3 } else if table_size <= 4 { 2 } else if table_size <= 16 { 1 } else { 0 }
+}
+
+/// The transforms and pixels of a VP8L stream past its header.
+priv fn decode_argb(data: [u8], mut b: Bits, width: u64, height: u64) -> Vec<u32> fails { Bad } {
+    let transforms: Vec<Transform> = []
+    let seen: [bool; 4] = [false; 4]
+    let xsize = width
+    while bits(data, mut b, 1)? == 1 {
+        let kind = bits(data, mut b, 2)?
+        if seen[kind] { fail Bad {} }
+        seen[kind] = true
+        let t = Transform { kind, size_bits: 0, table_size: 0, data: [] }
+        if kind == 0 || kind == 1 {
+            t.size_bits = bits(data, mut b, 3)? + 2
+            t.data = decode_stream(data, mut b, subsample(xsize, t.size_bits), subsample(height, t.size_bits))?
+        } else if kind == 3 {
+            t.table_size = bits(data, mut b, 8)? + 1
+            t.data = decode_stream(data, mut b, t.table_size, 1)?
+            xsize = subsample(xsize, index_width_bits(t.table_size))
+            for i in 1..t.data.len() { t.data[i] = add_pixels(t.data[i], t.data[i - 1]) }
+        }
+        transforms.push(move t)
+    }
+
+    let cache_bits = read_cache_bits(data, mut b)?
+    let codes = read_codes(data, mut b, true, xsize, height, cache_bits)?
+    let out = decode_pixels(data, mut b, xsize, height, codes)?
+
+    let left = transforms.len()
+    while left > 0 {
+        left -= 1
+        if transforms[left].kind == 0 {
+            predict(transforms[left], mut out, width, height)?
+        } else if transforms[left].kind == 1 {
+            color_transform(transforms[left], mut out, width, height)?
+        } else if transforms[left].kind == 2 {
+            if out.len() < width * height { fail Bad {} }
+            for i in 0..width * height { out[i] = add_green(out[i]) }
+        } else {
+            out = color_indexing(transforms[left], out, width, height)?
+        }
+    }
+    out
+}
+
+/// Adds two pixels, each channel modulo 256.
+@overflow(wrap)
+priv fn add_pixels(a: u32, b: u32) -> u32 {
+    (((a & 0xff00ff00) >> 8) + ((b & 0xff00ff00) >> 8) << 8 & 0xff00ff00) | (((a & 0x00ff00ff) + (b & 0x00ff00ff)) & 0x00ff00ff)
+}
+
+priv fn average2(a: u32, b: u32) -> u32 {
+    (((a ^ b) & 0xfefefefe) >> 1) + (a & b)
+}
+
+priv fn channel(v: u32, shift: u32) -> i32 {
+    ((v >> shift) & 0xff).to_i32()
+}
+
+priv fn clamp_byte(v: i32) -> u32 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u32() }
+}
+
+priv fn select(left: u32, top: u32, top_left: u32) -> u32 {
+    let to_left: i32 = 0
+    let to_top: i32 = 0
+    for i in 0..4u32 {
+        let l = channel(left, i * 8)
+        let t = channel(top, i * 8)
+        let p = l + t - channel(top_left, i * 8)
+        to_left += if p > l { p - l } else { l - p }
+        to_top += if p > t { p - t } else { t - p }
+    }
+    if to_left < to_top { left } else { top }
+}
+
+priv fn add_subtract_full(a: u32, b: u32, c: u32) -> u32 {
+    let value: u32 = 0
+    for i in 0..4u32 {
+        value |= clamp_byte(channel(a, i * 8) + channel(b, i * 8) - channel(c, i * 8)) << (i * 8)
+    }
+    value
+}
+
+priv fn add_subtract_half(a: u32, b: u32) -> u32 {
+    let value: u32 = 0
+    for i in 0..4u32 {
+        let x = channel(a, i * 8)
+        value |= clamp_byte(x + (x - channel(b, i * 8)) / 2) << (i * 8)
+    }
+    value
+}
+
+priv fn predict(t: Transform, mut px: Vec<u32>, width: u64, height: u64) fails { Bad } {
+    let blocks = subsample(width, t.size_bits)
+    if px.len() < width * height { fail Bad {} }
+    px[0] = add_pixels(px[0], 0xff000000)
+    for x in 1..width { px[x] = add_pixels(px[x], px[x - 1]) }
+    for y in 1..height { px[y * width] = add_pixels(px[y * width], px[(y - 1) * width]) }
+    for y in 1..height {
+        for x in 1..width {
+            let block = (y >> t.size_bits) * blocks + (x >> t.size_bits)
+            if block >= t.data.len() { fail Bad {} }
+            let mode = (t.data[block] >> 8) & 0xff
+            let at = y * width + x
+            let l = px[at - 1]
+            let top = px[at - width]
+            let tl = px[at - width - 1]
+            // In the last column this is the first pixel of the current row.
+            let tr = px[at - width + 1]
+            let guess: u32 = match mode {
+                0 => 0xff000000,
+                1 => l,
+                2 => top,
+                3 => tr,
+                4 => tl,
+                5 => average2(average2(l, tr), top),
+                6 => average2(l, tl),
+                7 => average2(l, top),
+                8 => average2(tl, top),
+                9 => average2(top, tr),
+                10 => average2(average2(l, tl), average2(top, tr)),
+                11 => select(l, top, tl),
+                12 => add_subtract_full(l, top, tl),
+                13 => add_subtract_half(average2(l, top), tl),
+                _ => 0,
+            }
+            px[at] = add_pixels(px[at], guess)
+        }
+    }
+}
+
+/// `(i16(t as i8) * i16(c as i8)) as u32 >> 5`.
+@overflow(wrap)
+priv fn color_delta(t: u32, c: u32) -> u32 {
+    (t.to_i8().to_i32() * c.to_i8().to_i32()).to_u32() >> 5
+}
+
+@overflow(wrap)
+priv fn color_transform(t: Transform, mut px: Vec<u32>, width: u64, height: u64) fails { Bad } {
+    let blocks = subsample(width, t.size_bits)
+    if px.len() < width * height { fail Bad {} }
+    for y in 0..height {
+        for x in 0..width {
+            let block = (y >> t.size_bits) * blocks + (x >> t.size_bits)
+            if block >= t.data.len() { fail Bad {} }
+            let m = t.data[block]
+            let at = y * width + x
+            let v = px[at]
+            let green = (v >> 8) & 0xff
+            let red = ((v >> 16) & 0xff) + color_delta(m & 0xff, green)
+            let blue = (v & 0xff) + color_delta((m >> 8) & 0xff, green) + color_delta((m >> 16) & 0xff, red & 0xff)
+            px[at] = (v & 0xff00ff00) | ((red & 0xff) << 16) | (blue & 0xff)
+        }
+    }
+}
+
+priv fn add_green(v: u32) -> u32 {
+    let green = (v >> 8) & 0xff
+    let red = (((v >> 16) & 0xff) + green) & 0xff
+    let blue = ((v & 0xff) + green) & 0xff
+    (v & 0xff00ff00) | (red << 16) | blue
+}
+
+priv fn color_indexing(t: Transform, px: Vec<u32>, width: u64, height: u64) -> Vec<u32> fails { Bad } {
+    let width_bits = index_width_bits(t.table_size)
+    let per_pixel: u32 = 8u32 >> width_bits.to_u32()
+    let mask: u32 = (1u32 << per_pixel) - 1
+    let count_mask = (1u64 << width_bits) - 1
+    let out: Vec<u32> = Vec.with_capacity(width * height)
+    let source: u64 = 0
+    let packed: u32 = 0
+    for _y in 0..height {
+        for x in 0..width {
+            if x & count_mask == 0 {
+                if source >= px.len() { fail Bad {} }
+                packed = (px[source] >> 8) & 0xff
+                source += 1
+            }
+            let entry = (packed & mask).to_u64()
+            if entry >= t.table_size {
+                out.push(0)
+            } else {
+                if entry >= t.data.len() { fail Bad {} }
+                out.push(t.data[entry])
+            }
+            // A full byte shift is only reached with one pixel a byte, where the next pixel reloads.
+            packed >>= per_pixel
+        }
+    }
+    out
+}

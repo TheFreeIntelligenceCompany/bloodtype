@@ -1,0 +1,1024 @@
+// The VP8 key frame decoder of image 0.24.9 (`codecs/webp/vp8.rs`, `transform.rs`,
+// `loop_filter.rs`), reproduced bit for bit, including where it departs from libwebp.
+namespace typo.webp_decode
+
+/// Luma and chroma planes of one decoded frame. Chroma is `(w + 1) / 2` wide.
+priv struct Planes {
+    w: u64
+    h: u64
+    y: Vec<u8>
+    u: Vec<u8>
+    v: Vec<u8>
+}
+
+/// RFC 6386 boolean decoder over `data[at..end]`.
+@derive(Copy)
+priv struct Bools {
+    at: u64 = 0
+    end: u64 = 0
+    range: u32 = 0
+    value: u32 = 0
+    bit_count: u32 = 0
+}
+
+priv fn bools_new(data: [u8], at: u64, end: u64) -> Bools fails { Bad } {
+    if end - at < 2 { fail Bad {} }
+    Bools { at: at + 2, end, range: 255, value: (data[at].to_u32() << 8) | data[at + 1].to_u32(), bit_count: 0 }
+}
+
+@overflow(wrap)
+@inline
+priv fn read_bool(data: [u8], mut b: Bools, prob: u8) -> bool {
+    let split: u32 = 1 + (((b.range - 1) * prob.to_u32()) >> 8)
+    let bigsplit = split << 8
+    let bit = b.value >= bigsplit
+    if bit {
+        b.range -= split
+        b.value -= bigsplit
+    } else {
+        b.range = split
+    }
+    while b.range < 128 {
+        b.value <<= 1
+        b.range <<= 1
+        b.bit_count += 1
+        if b.bit_count == 8 {
+            b.bit_count = 0
+            if b.at < b.end {
+                b.value |= data[b.at].to_u32()
+                b.at += 1
+            }
+        }
+    }
+    bit
+}
+
+@overflow(wrap)
+priv fn read_literal(data: [u8], mut b: Bools, n: u32) -> u32 {
+    let v: u32 = 0
+    for _i in 0..n {
+        v = (v << 1) + (if read_bool(data, mut b, 128) { 1u32 } else { 0u32 })
+    }
+    v
+}
+
+priv fn read_flag(data: [u8], mut b: Bools) -> bool { read_bool(data, mut b, 128) }
+
+priv fn read_signed(data: [u8], mut b: Bools, n: u32) -> i32 {
+    let magnitude = read_literal(data, mut b, n).to_i32()
+    if read_flag(data, mut b) { 0 - magnitude } else { magnitude }
+}
+
+priv fn read_optional(data: [u8], mut b: Bools, n: u32) -> i32 {
+    if read_flag(data, mut b) { read_signed(data, mut b, n) } else { 0 }
+}
+
+priv const SEGMENT_ID_TREE: [i32; 6] = [2, 4, 0, -1, -2, -3]
+priv const YMODE_TREE: [i32; 8] = [-4, 2, 4, 6, 0, -1, -2, -3]
+priv const YMODE_PROBS: [u8; 4] = [145, 156, 163, 128]
+priv const BMODE_TREE: [i32; 18] = [0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9]
+priv const UVMODE_TREE: [i32; 6] = [0, 2, -1, 4, -2, -3]
+priv const UVMODE_PROBS: [u8; 3] = [142, 114, 183]
+priv const TOKEN_TREE: [i32; 22] = [-11, 2, 0, 4, -1, 6, 8, 12, -2, 10, -3, -4, 14, 16, -5, -6, 18, 20, -7, -8, -9, -10]
+priv const CAT_BASE: [i32; 6] = [5, 7, 11, 19, 35, 67]
+priv const BANDS: [u64; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7]
+priv const ZIGZAG: [u64; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+priv fn read_tree(data: [u8], mut b: Bools, tree: [i32], probs: [u8], base: u64) -> u32 {
+    let index: i32 = 0
+    loop {
+        let a: i32 = if read_bool(data, mut b, probs[base + (index >> 1).to_u64()]) { 1 } else { 0 }
+        index = tree[(index + a).to_u64()]
+        if index <= 0 { break }
+    }
+    (0 - index).to_u32()
+}
+
+@derive(Copy)
+priv struct Segment {
+    ydc: i32 = 0
+    yac: i32 = 0
+    y2dc: i32 = 0
+    y2ac: i32 = 0
+    uvdc: i32 = 0
+    uvac: i32 = 0
+    delta_values: bool = false
+    quantizer_level: i32 = 0
+    loopfilter_level: i32 = 0
+}
+
+priv struct Header {
+    w: u64
+    h: u64
+    segments_enabled: bool
+    segments_update_map: bool
+    segment: [Segment; 4]
+    segment_probs: [u8; 3]
+    simple_filter: bool
+    filter_level: i32
+    sharpness: i32
+    mode_delta0: i32
+    partitions: [Bools; 8]
+    num_partitions: u64
+    token_probs: Vec<u8>
+    skip_prob: Option<u8>
+    first: Bools
+}
+
+priv fn le24(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16)
+}
+
+/// `value as i8`.
+priv fn as_i8(value: i32) -> i32 {
+    value.to_i8().to_i32()
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// The frame header of a key frame in `data[start..end]`. Every other frame is an error.
+priv fn read_header(data: [u8], start: u64, end: u64) -> Header fails { Bad } {
+    let at = start
+    if end - at < 3 { fail Bad {} }
+    let tag = le24(data, at)
+    at += 3
+    // Inter frames always end in an `Unsupported` error.
+    if tag & 1 != 0 { fail Bad {} }
+    if end - at < 7 { fail Bad {} }
+    if data[at] != 0x9d || data[at + 1] != 0x01 || data[at + 2] != 0x2a { fail Bad {} }
+    let w = (data[at + 3].to_u64() | (data[at + 4].to_u64() << 8)) & 0x3fff
+    let h = (data[at + 5].to_u64() | (data[at + 6].to_u64() << 8)) & 0x3fff
+    at += 7
+    let first_size = tag >> 5
+    if end - at < first_size { fail Bad {} }
+    let b = bools_new(data, at, at + first_size)?
+    at += first_size
+    if read_flag(data, mut b) { fail Bad {} }
+    let _pixel_type = read_flag(data, mut b)
+
+    let hd = Header {
+        w, h,
+        segments_enabled: false,
+        segments_update_map: false,
+        segment: [Segment {}; 4],
+        segment_probs: [255; 3],
+        simple_filter: false,
+        filter_level: 0,
+        sharpness: 0,
+        mode_delta0: 0,
+        partitions: [Bools {}; 8],
+        num_partitions: 1,
+        token_probs: COEFF_PROBS[0..].to_vec(),
+        skip_prob: .None,
+        first: Bools {},
+    }
+
+    hd.segments_enabled = read_flag(data, mut b)
+    if hd.segments_enabled {
+        hd.segments_update_map = read_flag(data, mut b)
+        if read_flag(data, mut b) {
+            let absolute = read_flag(data, mut b)
+            for i in 0..4u64 { hd.segment[i].delta_values = !absolute }
+            for i in 0..4u64 { hd.segment[i].quantizer_level = as_i8(read_optional(data, mut b, 7)) }
+            for i in 0..4u64 { hd.segment[i].loopfilter_level = as_i8(read_optional(data, mut b, 6)) }
+        }
+        if hd.segments_update_map {
+            for i in 0..3u64 {
+                hd.segment_probs[i] = if read_flag(data, mut b) { read_literal(data, mut b, 8).to_u8() } else { 255 }
+            }
+        }
+    }
+
+    hd.simple_filter = read_flag(data, mut b)
+    hd.filter_level = read_literal(data, mut b, 6).to_i32()
+    hd.sharpness = read_literal(data, mut b, 3).to_i32()
+    if read_flag(data, mut b) && read_flag(data, mut b) {
+        for _i in 0..4u32 { let _ref_delta = read_optional(data, mut b, 6) }
+        for i in 0..4u32 {
+            let delta = read_optional(data, mut b, 6)
+            if i == 0 { hd.mode_delta0 = delta }
+        }
+    }
+
+    let n: u64 = 1u64 << read_literal(data, mut b, 2).to_u64()
+    hd.num_partitions = n
+    if n > 1 {
+        let sizes = at
+        if end - at < 3 * n - 3 { fail Bad {} }
+        at += 3 * n - 3
+        for i in 0..n - 1 {
+            let size = le24(data, sizes + 3 * i)
+            if end - at < size { fail Bad {} }
+            hd.partitions[i] = bools_new(data, at, at + size)?
+            at += size
+        }
+    }
+    hd.partitions[n - 1] = bools_new(data, at, end)?
+
+    // Quantizers. Without segments the base index stays 0, as in the Rust code.
+    let yac_abs = read_literal(data, mut b, 7).to_i32()
+    let ydc_delta = read_optional(data, mut b, 4)
+    let y2dc_delta = read_optional(data, mut b, 4)
+    let y2ac_delta = read_optional(data, mut b, 4)
+    let uvdc_delta = read_optional(data, mut b, 4)
+    let uvac_delta = read_optional(data, mut b, 4)
+    let count: u64 = if hd.segments_enabled { 4 } else { 1 }
+    for i in 0..count {
+        let base = hd.segment[i].quantizer_level + (if hd.segment[i].delta_values { yac_abs } else { 0 })
+        hd.segment[i].ydc = DC_QUANT[clamp_i32(base + ydc_delta, 0, 127).to_u64()]
+        hd.segment[i].yac = AC_QUANT[clamp_i32(base, 0, 127).to_u64()]
+        hd.segment[i].y2dc = DC_QUANT[clamp_i32(base + y2dc_delta, 0, 127).to_u64()] * 2
+        hd.segment[i].y2ac = AC_QUANT[clamp_i32(base + y2ac_delta, 0, 127).to_u64()] * 155 / 100
+        hd.segment[i].uvdc = DC_QUANT[clamp_i32(base + uvdc_delta, 0, 127).to_u64()]
+        hd.segment[i].uvac = AC_QUANT[clamp_i32(base + uvac_delta, 0, 127).to_u64()]
+        if hd.segment[i].y2ac < 8 { hd.segment[i].y2ac = 8 }
+        if hd.segment[i].uvdc > 132 { hd.segment[i].uvdc = 132 }
+    }
+
+    let _refresh = read_flag(data, mut b)
+    for t in 0..1056u64 {
+        if read_bool(data, mut b, COEFF_UPDATE_PROBS[t]) {
+            hd.token_probs[t] = read_literal(data, mut b, 8).to_u8()
+        }
+    }
+    if read_flag(data, mut b) {
+        hd.skip_prob = .Some(read_literal(data, mut b, 8).to_u8())
+    }
+    hd.first = b
+    hd
+}
+
+/// Reads one 4x4 block of coefficients into `block[base..base + 16]`.
+@overflow(wrap)
+priv fn read_coefficients(data: [u8], mut b: Bools, probs: [u8], mut block: [i32], base: u64, plane: u64, complexity: u64, dcq: i32, acq: i32) -> bool {
+    let first: u64 = if plane == 0 { 1 } else { 0 }
+    let ctx = complexity
+    let has = false
+    let skip = false
+    for i in first..16u64 {
+        let table = (plane * 8 + BANDS[i]) * 33 + ctx * 11
+        let index: i32 = if skip { 2 } else { 0 }
+        loop {
+            let a: i32 = if read_bool(data, mut b, probs[table + (index >> 1).to_u64()]) { 1 } else { 0 }
+            index = TOKEN_TREE[(index + a).to_u64()]
+            if index <= 0 { break }
+        }
+        let token = 0 - index
+        if token == 11 { break }
+        if token == 0 {
+            skip = true
+            has = true
+            ctx = 0
+            continue
+        }
+        let value: i32 = token
+        if token >= 5 {
+            let cat = (token - 5).to_u64()
+            let extra: i32 = 0
+            let j = cat * 12
+            while CAT_PROBS[j] > 0 {
+                extra = extra + extra + (if read_bool(data, mut b, CAT_PROBS[j]) { 1i32 } else { 0i32 })
+                j += 1
+            }
+            value = CAT_BASE[cat] + extra
+        }
+        skip = false
+        ctx = if value == 1 { 1 } else { 2 }
+        if read_bool(data, mut b, 128) { value = 0 - value }
+        let z = ZIGZAG[i]
+        block[base + z] = value * (if z > 0 { acq } else { dcq })
+        has = true
+    }
+    has
+}
+
+@overflow(wrap)
+priv fn idct_mul(a: i32, c: i64) -> i64 {
+    (a.to_i64() * c) >> 16
+}
+
+@overflow(wrap)
+priv fn idct4x4(mut block: [i32], base: u64) {
+    for i in 0..4u64 {
+        let p0 = block[base + i]
+        let p4 = block[base + 4 + i]
+        let p8 = block[base + 8 + i]
+        let p12 = block[base + 12 + i]
+        let a1 = p0.to_i64() + p8.to_i64()
+        let b1 = p0.to_i64() - p8.to_i64()
+        let c1 = idct_mul(p4, 35468) - (p12.to_i64() + idct_mul(p12, 20091))
+        let d1 = p4.to_i64() + idct_mul(p4, 20091) + idct_mul(p12, 35468)
+        block[base + i] = (a1 + d1).to_i32()
+        block[base + 4 + i] = (b1 + c1).to_i32()
+        block[base + 12 + i] = (a1 - d1).to_i32()
+        block[base + 8 + i] = (b1 - c1).to_i32()
+    }
+    for i in 0..4u64 {
+        let at = base + 4 * i
+        let p0 = block[at]
+        let p1 = block[at + 1]
+        let p2 = block[at + 2]
+        let p3 = block[at + 3]
+        let a1 = p0.to_i64() + p2.to_i64()
+        let b1 = p0.to_i64() - p2.to_i64()
+        let c1 = idct_mul(p1, 35468) - (p3.to_i64() + idct_mul(p3, 20091))
+        let d1 = p1.to_i64() + idct_mul(p1, 20091) + idct_mul(p3, 35468)
+        block[at] = ((a1 + d1 + 4) >> 3).to_i32()
+        block[at + 3] = ((a1 - d1 + 4) >> 3).to_i32()
+        block[at + 1] = ((b1 + c1 + 4) >> 3).to_i32()
+        block[at + 2] = ((b1 - c1 + 4) >> 3).to_i32()
+    }
+}
+
+@overflow(wrap)
+priv fn iwht4x4(mut block: [i32]) {
+    for i in 0..4u64 {
+        let a1 = block[i] + block[12 + i]
+        let b1 = block[4 + i] + block[8 + i]
+        let c1 = block[4 + i] - block[8 + i]
+        let d1 = block[i] - block[12 + i]
+        block[i] = a1 + b1
+        block[4 + i] = c1 + d1
+        block[8 + i] = a1 - b1
+        block[12 + i] = d1 - c1
+    }
+    for i in 0..4u64 {
+        let at = 4 * i
+        let a1 = block[at] + block[at + 3]
+        let b1 = block[at + 1] + block[at + 2]
+        let c1 = block[at + 1] - block[at + 2]
+        let d1 = block[at] - block[at + 3]
+        block[at] = (a1 + b1 + 3) >> 3
+        block[at + 1] = (c1 + d1 + 3) >> 3
+        block[at + 2] = (a1 - b1 + 3) >> 3
+        block[at + 3] = (d1 - c1 + 3) >> 3
+    }
+}
+
+@inline
+priv fn clip(v: i32) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+@overflow(wrap)
+priv fn add_residue(mut ws: [u8], residue: [i32], base: u64, pos: u64, stride: u64) {
+    for row in 0..4u64 {
+        let at = pos + row * stride
+        for x in 0..4u64 {
+            ws[at + x] = clip(residue[base + row * 4 + x] + ws[at + x].to_i32())
+        }
+    }
+}
+
+priv fn avg3(a: u8, b: u8, c: u8) -> u8 {
+    ((a.to_u32() + 2 * b.to_u32() + c.to_u32() + 2) >> 2).to_u8()
+}
+
+priv fn avg2(a: u8, b: u8) -> u8 {
+    ((a.to_u32() + b.to_u32() + 1) >> 1).to_u8()
+}
+
+priv fn predict_v(mut a: [u8], size: u64, origin: u64, stride: u64) {
+    for y in 0..size {
+        for x in 0..size {
+            a[origin + y * stride + x] = a[origin + y * stride + x - stride]
+        }
+    }
+}
+
+priv fn predict_h(mut a: [u8], size: u64, origin: u64, stride: u64) {
+    for y in 0..size {
+        for x in 0..size {
+            a[origin + y * stride + x] = a[origin + y * stride + x - 1]
+        }
+    }
+}
+
+priv fn predict_tm(mut a: [u8], size: u64, origin: u64, stride: u64) {
+    for y in 0..size {
+        for x in 0..size {
+            let pred = a[origin + y * stride - 1].to_i32() + a[origin - stride + x].to_i32() - a[origin - stride - 1].to_i32()
+            a[origin + y * stride + x] = clip(pred)
+        }
+    }
+}
+
+priv fn predict_dc(mut a: [u8], size: u64, stride: u64, above: bool, left: bool) {
+    let sum: u32 = 0
+    let shf: u32 = if size == 8 { 2 } else { 3 }
+    if left {
+        for y in 0..size { sum += a[(y + 1) * stride].to_u32() }
+        shf += 1
+    }
+    if above {
+        for x in 0..size { sum += a[x + 1].to_u32() }
+        shf += 1
+    }
+    let dc: u8 = if !left && !above { 128 } else { ((sum + (1u32 << (shf - 1))) >> shf).to_u8() }
+    for y in 0..size {
+        for x in 0..size {
+            a[(x + 1) + stride * (y + 1)] = dc
+        }
+    }
+}
+
+/// Writes row `y`, column `x` of the 4x4 block at `o` in the 21 wide luma workspace.
+@inline
+priv fn put(mut a: [u8], o: u64, x: u64, y: u64, v: u8) {
+    a[o + y * 21 + x] = v
+}
+
+/// The ten 4x4 luma predictors; `o` is the block's top left pixel.
+priv fn predict_sub(mut a: [u8], o: u64, mode: u8) {
+    let top = o - 21
+    if mode == 0 {
+        let v: u32 = 4
+        for i in 0..4u64 { v += a[o + i * 21 - 1].to_u32() + a[top + i].to_u32() }
+        let dc = (v >> 3).to_u8()
+        for y in 0..4u64 {
+            for x in 0..4u64 { put(mut a, o, x, y, dc) }
+        }
+        return
+    }
+    if mode == 1 {
+        predict_tm(mut a, 4, o, 21)
+        return
+    }
+    let p = a[top - 1]
+    let l0 = a[o - 1]
+    let l1 = a[o + 21 - 1]
+    let l2 = a[o + 42 - 1]
+    let l3 = a[o + 63 - 1]
+    let a0 = a[top]
+    let a1 = a[top + 1]
+    let a2 = a[top + 2]
+    let a3 = a[top + 3]
+    let a4 = a[top + 4]
+    let a5 = a[top + 5]
+    let a6 = a[top + 6]
+    let a7 = a[top + 7]
+    if mode == 2 {
+        let row: [u8; 4] = [avg3(p, a0, a1), avg3(a0, a1, a2), avg3(a1, a2, a3), avg3(a2, a3, a4)]
+        for y in 0..4u64 {
+            for x in 0..4u64 { put(mut a, o, x, y, row[x]) }
+        }
+        return
+    }
+    if mode == 3 {
+        let col: [u8; 4] = [avg3(p, l0, l1), avg3(l0, l1, l2), avg3(l1, l2, l3), avg3(l2, l3, l3)]
+        for y in 0..4u64 {
+            for x in 0..4u64 { put(mut a, o, x, y, col[y]) }
+        }
+        return
+    }
+    if mode == 4 {
+        let d: [u8; 7] = [avg3(a0, a1, a2), avg3(a1, a2, a3), avg3(a2, a3, a4), avg3(a3, a4, a5), avg3(a4, a5, a6), avg3(a5, a6, a7), avg3(a6, a7, a7)]
+        for y in 0..4u64 {
+            for x in 0..4u64 { put(mut a, o, x, y, d[x + y]) }
+        }
+        return
+    }
+    // e0..e8 run from the bottom of the left edge, through the corner, along the top.
+    let e0 = l3
+    let e1 = l2
+    let e2 = l1
+    let e3 = l0
+    let e4 = p
+    let e5 = a0
+    let e6 = a1
+    let e7 = a2
+    let e8 = a3
+    if mode == 5 {
+        let d: [u8; 7] = [avg3(e0, e1, e2), avg3(e1, e2, e3), avg3(e2, e3, e4), avg3(e3, e4, e5), avg3(e4, e5, e6), avg3(e5, e6, e7), avg3(e6, e7, e8)]
+        for y in 0..4u64 {
+            for x in 0..4u64 { put(mut a, o, x, y, d[3 - y + x]) }
+        }
+        return
+    }
+    if mode == 6 {
+        put(mut a, o, 0, 3, avg3(e1, e2, e3))
+        put(mut a, o, 0, 2, avg3(e2, e3, e4))
+        put(mut a, o, 1, 3, avg3(e3, e4, e5))
+        put(mut a, o, 0, 1, avg3(e3, e4, e5))
+        put(mut a, o, 1, 2, avg2(e4, e5))
+        put(mut a, o, 0, 0, avg2(e4, e5))
+        put(mut a, o, 2, 3, avg3(e4, e5, e6))
+        put(mut a, o, 1, 1, avg3(e4, e5, e6))
+        put(mut a, o, 2, 2, avg2(e5, e6))
+        put(mut a, o, 1, 0, avg2(e5, e6))
+        put(mut a, o, 3, 3, avg3(e5, e6, e7))
+        put(mut a, o, 2, 1, avg3(e5, e6, e7))
+        put(mut a, o, 3, 2, avg2(e6, e7))
+        put(mut a, o, 2, 0, avg2(e6, e7))
+        put(mut a, o, 3, 1, avg3(e6, e7, e8))
+        put(mut a, o, 3, 0, avg2(e7, e8))
+        return
+    }
+    if mode == 7 {
+        put(mut a, o, 0, 0, avg2(a0, a1))
+        put(mut a, o, 0, 1, avg3(a0, a1, a2))
+        put(mut a, o, 0, 2, avg2(a1, a2))
+        put(mut a, o, 1, 0, avg2(a1, a2))
+        put(mut a, o, 1, 1, avg3(a1, a2, a3))
+        put(mut a, o, 0, 3, avg3(a1, a2, a3))
+        put(mut a, o, 1, 2, avg2(a2, a3))
+        put(mut a, o, 2, 0, avg2(a2, a3))
+        put(mut a, o, 1, 3, avg3(a2, a3, a4))
+        put(mut a, o, 2, 1, avg3(a2, a3, a4))
+        put(mut a, o, 2, 2, avg2(a3, a4))
+        put(mut a, o, 3, 0, avg2(a3, a4))
+        put(mut a, o, 2, 3, avg3(a3, a4, a5))
+        put(mut a, o, 3, 1, avg3(a3, a4, a5))
+        put(mut a, o, 3, 2, avg3(a4, a5, a6))
+        put(mut a, o, 3, 3, avg3(a5, a6, a7))
+        return
+    }
+    if mode == 8 {
+        put(mut a, o, 0, 3, avg2(e0, e1))
+        put(mut a, o, 1, 3, avg3(e0, e1, e2))
+        put(mut a, o, 0, 2, avg2(e1, e2))
+        put(mut a, o, 2, 3, avg2(e1, e2))
+        put(mut a, o, 1, 2, avg3(e1, e2, e3))
+        put(mut a, o, 3, 3, avg3(e1, e2, e3))
+        put(mut a, o, 2, 2, avg2(e2, e3))
+        put(mut a, o, 0, 1, avg2(e2, e3))
+        put(mut a, o, 3, 2, avg3(e2, e3, e4))
+        put(mut a, o, 1, 1, avg3(e2, e3, e4))
+        put(mut a, o, 2, 1, avg2(e3, e4))
+        put(mut a, o, 0, 0, avg2(e3, e4))
+        put(mut a, o, 3, 1, avg3(e3, e4, e5))
+        put(mut a, o, 1, 0, avg3(e3, e4, e5))
+        put(mut a, o, 2, 0, avg3(e4, e5, e6))
+        put(mut a, o, 3, 0, avg3(e5, e6, e7))
+        return
+    }
+    put(mut a, o, 0, 0, avg2(l0, l1))
+    put(mut a, o, 1, 0, avg3(l0, l1, l2))
+    put(mut a, o, 2, 0, avg2(l1, l2))
+    put(mut a, o, 0, 1, avg2(l1, l2))
+    put(mut a, o, 3, 0, avg3(l1, l2, l3))
+    put(mut a, o, 1, 1, avg3(l1, l2, l3))
+    put(mut a, o, 2, 1, avg2(l2, l3))
+    put(mut a, o, 0, 2, avg2(l2, l3))
+    put(mut a, o, 3, 1, avg3(l2, l3, l3))
+    put(mut a, o, 1, 2, avg3(l2, l3, l3))
+    put(mut a, o, 2, 2, l3)
+    put(mut a, o, 3, 2, l3)
+    for x in 0..4u64 { put(mut a, o, x, 3, l3) }
+}
+
+@inline
+priv fn sclamp(v: i32) -> i32 {
+    if v < -128 { -128 } else if v > 127 { 127 } else { v }
+}
+
+@inline
+priv fn u2s(v: u8) -> i32 { v.to_i32() - 128 }
+
+@inline
+priv fn s2u(v: i32) -> u8 { (sclamp(v) + 128).to_u8() }
+
+@inline
+priv fn diff(a: u8, b: u8) -> i32 {
+    if a > b { (a - b).to_i32() } else { (b - a).to_i32() }
+}
+
+priv fn common_adjust(outer_taps: bool, mut px: [u8], at: u64, stride: u64) -> i32 {
+    let p1 = u2s(px[at - 2 * stride])
+    let p0 = u2s(px[at - stride])
+    let q0 = u2s(px[at])
+    let q1 = u2s(px[at + stride])
+    let outer = if outer_taps { sclamp(p1 - q1) } else { 0 }
+    let a = sclamp(outer + 3 * (q0 - p0))
+    let b = sclamp(a + 3) >> 3
+    a = sclamp(a + 4) >> 3
+    px[at] = s2u(q0 - a)
+    px[at - stride] = s2u(p0 + b)
+    a
+}
+
+priv fn simple_threshold(limit: i32, px: [u8], at: u64, stride: u64) -> bool {
+    diff(px[at - stride], px[at]) * 2 + diff(px[at - 2 * stride], px[at + stride]) / 2 <= limit
+}
+
+priv fn should_filter(interior: i32, edge: i32, px: [u8], at: u64, stride: u64) -> bool {
+    simple_threshold(edge, px, at, stride)
+        && diff(px[at - 4 * stride], px[at - 3 * stride]) <= interior
+        && diff(px[at - 3 * stride], px[at - 2 * stride]) <= interior
+        && diff(px[at - 2 * stride], px[at - stride]) <= interior
+        && diff(px[at + 3 * stride], px[at + 2 * stride]) <= interior
+        && diff(px[at + 2 * stride], px[at + stride]) <= interior
+        && diff(px[at + stride], px[at]) <= interior
+}
+
+priv fn high_variance(threshold: i32, px: [u8], at: u64, stride: u64) -> bool {
+    diff(px[at - 2 * stride], px[at - stride]) > threshold || diff(px[at + stride], px[at]) > threshold
+}
+
+/// `count` edge points, `step` apart, of the simple filter.
+priv fn simple_edge(edge: i32, mut px: [u8], start: u64, step: u64, stride: u64, count: u64) {
+    for i in 0..count {
+        let at = start + i * step
+        if simple_threshold(edge, px, at, stride) {
+            let _a = common_adjust(true, mut px, at, stride)
+        }
+    }
+}
+
+/// The normal filter on an edge between subblocks.
+priv fn inner_edge(hev: i32, interior: i32, edge: i32, mut px: [u8], start: u64, step: u64, stride: u64, count: u64) {
+    for i in 0..count {
+        let at = start + i * step
+        if !should_filter(interior, edge, px, at, stride) { continue }
+        let hv = high_variance(hev, px, at, stride)
+        let a = (common_adjust(hv, mut px, at, stride) + 1) >> 1
+        if !hv {
+            px[at + stride] = s2u(u2s(px[at + stride]) - a)
+            // Minus on both sides, as in the Rust code.
+            px[at - 2 * stride] = s2u(u2s(px[at - 2 * stride]) - a)
+        }
+    }
+}
+
+/// The normal filter on a macroblock edge.
+priv fn outer_edge(hev: i32, interior: i32, edge: i32, mut px: [u8], start: u64, step: u64, stride: u64, count: u64) {
+    for i in 0..count {
+        let at = start + i * step
+        if !should_filter(interior, edge, px, at, stride) { continue }
+        if high_variance(hev, px, at, stride) {
+            let _a = common_adjust(true, mut px, at, stride)
+            continue
+        }
+        let p2 = u2s(px[at - 3 * stride])
+        let p1 = u2s(px[at - 2 * stride])
+        let p0 = u2s(px[at - stride])
+        let q0 = u2s(px[at])
+        let q1 = u2s(px[at + stride])
+        let q2 = u2s(px[at + 2 * stride])
+        let w = sclamp(sclamp(p1 - q1) + 3 * (q0 - p0))
+        let a = sclamp((27 * w + 63) >> 7)
+        px[at] = s2u(q0 - a)
+        px[at - stride] = s2u(p0 + a)
+        a = sclamp((18 * w + 63) >> 7)
+        px[at + stride] = s2u(q1 - a)
+        px[at - 2 * stride] = s2u(p1 + a)
+        a = sclamp((9 * w + 63) >> 7)
+        px[at + 2 * stride] = s2u(q2 - a)
+        px[at - 3 * stride] = s2u(p2 + a)
+    }
+}
+
+// Per macroblock bits kept for the loop filter.
+priv const MB_SEGMENT: u8 = 3
+priv const MB_SPLIT: u8 = 4
+priv const MB_SKIPPED: u8 = 8
+
+priv fn loop_filter(hd: Header, mut img: Planes, mbx: u64, mby: u64, info: u8) {
+    let segment = hd.segment[(info & MB_SEGMENT).to_u64()]
+    let level = hd.filter_level
+    if hd.segments_enabled {
+        level = if segment.delta_values { level + segment.loopfilter_level } else { segment.loopfilter_level }
+    }
+    level = clamp_i32(level, 0, 63)
+    let split = info & MB_SPLIT != 0
+    if split { level += hd.mode_delta0 }
+    level = clamp_i32(level, 0, 63)
+    if level == 0 { return }
+
+    let interior = level
+    if hd.sharpness > 0 {
+        interior >>= if hd.sharpness > 4 { 2 } else { 1 }
+        if interior > 9 - hd.sharpness { interior = 9 - hd.sharpness }
+    }
+    if interior == 0 { interior = 1 }
+    let hev: i32 = if level >= 40 { 2 } else { 1 }
+    let mbedge = (level + 2) * 2 + interior
+    let subedge = level * 2 + interior
+
+    let w = img.w
+    let cw = (img.w + 1) / 2
+    let yl = std.num.min(img.h - 16 * mby, 16)
+    let xl = std.num.min(w - 16 * mbx, 16)
+    let cyl = std.num.min((img.h + 1) / 2 - 8 * mby, 8)
+    let cxl = std.num.min(cw - 8 * mbx, 8)
+    let at = mby * 16 * w + mbx * 16
+    let cat = mby * 8 * cw + mbx * 8
+    let inner = split || info & MB_SKIPPED == 0
+
+    if mbx > 0 {
+        if hd.simple_filter {
+            if xl >= 2 { simple_edge(mbedge, mut img.y, at, w, 1, yl) }
+        } else {
+            if xl >= 4 { outer_edge(hev, interior, mbedge, mut img.y, at, w, 1, yl) }
+            if cxl >= 4 {
+                outer_edge(hev, interior, mbedge, mut img.u, cat, cw, 1, cyl)
+                outer_edge(hev, interior, mbedge, mut img.v, cat, cw, 1, cyl)
+            }
+        }
+    }
+    if inner {
+        if hd.simple_filter {
+            let x: u64 = 4
+            while x < xl - 1 {
+                simple_edge(subedge, mut img.y, at + x, w, 1, yl)
+                x += 4
+            }
+        } else {
+            if xl > 3 {
+                let x: u64 = 4
+                while x < xl - 3 {
+                    inner_edge(hev, interior, subedge, mut img.y, at + x, w, 1, yl)
+                    x += 4
+                }
+            }
+            if cxl == 8 {
+                inner_edge(hev, interior, subedge, mut img.u, cat + 4, cw, 1, cyl)
+                inner_edge(hev, interior, subedge, mut img.v, cat + 4, cw, 1, cyl)
+            }
+        }
+    }
+    if mby > 0 {
+        if hd.simple_filter {
+            if yl >= 2 { simple_edge(mbedge, mut img.y, at, 1, w, xl) }
+        } else {
+            if yl >= 4 { outer_edge(hev, interior, mbedge, mut img.y, at, 1, w, xl) }
+            if cyl >= 4 {
+                outer_edge(hev, interior, mbedge, mut img.u, cat, 1, cw, cxl)
+                outer_edge(hev, interior, mbedge, mut img.v, cat, 1, cw, cxl)
+            }
+        }
+    }
+    if inner {
+        if hd.simple_filter {
+            let y: u64 = 4
+            while y < yl - 1 {
+                simple_edge(subedge, mut img.y, at + y * w, 1, w, xl)
+                y += 4
+            }
+        } else {
+            if yl > 3 {
+                let y: u64 = 4
+                while y < yl - 3 {
+                    inner_edge(hev, interior, subedge, mut img.y, at + y * w, 1, w, xl)
+                    y += 4
+                }
+            }
+            if cyl == 8 {
+                inner_edge(hev, interior, subedge, mut img.u, cat + 4 * cw, 1, cw, cxl)
+                inner_edge(hev, interior, subedge, mut img.v, cat + 4 * cw, 1, cw, cxl)
+            }
+        }
+    }
+}
+
+/// Fills the 9x9 chroma workspace's borders from the plane decoded so far.
+priv fn chroma_borders(mut ws: [u8], plane: [u8], w: u64, mbx: u64, mby: u64, xl: u64, yl: u64) {
+    for y in 0..8u64 {
+        ws[(y + 1) * 9] = if mbx == 0 || y >= yl { 129 } else { plane[(mby * 8 + y) * w + (mbx - 1) * 8 + 7] }
+    }
+    for x in 0..8u64 {
+        ws[x + 1] = if mby == 0 || x >= xl { 127 } else { plane[((mby - 1) * 8 + 7) * w + mbx * 8 + x] }
+    }
+    ws[0] = if mby == 0 {
+        127
+    } else if mbx == 0 {
+        129
+    } else {
+        plane[((mby - 1) * 8 + 7) * w + (mbx - 1) * 8 + 7]
+    }
+}
+
+/// Decodes the VP8 chunk in `data[start..end]`.
+priv fn decode_vp8(data: [u8], start: u64, end: u64) -> Planes fails { Bad } {
+    let hd = read_header(data, start, end)?
+    let w = hd.w
+    let h = hd.h
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    let mbw = (w + 15) / 16
+    let mbh = (h + 15) / 16
+    let img = Planes { w, h, y: Vec.filled(w * h, 0u8), u: Vec.filled(cw * ch, 0u8), v: Vec.filled(cw * ch, 0u8) }
+
+    let top_modes: Vec<u8> = Vec.filled(mbw * 4, 0u8)
+    let top_nz: Vec<u8> = Vec.filled(mbw * 9, 0u8)
+    let top_border: Vec<u8> = Vec.filled(w + 20, 127u8)
+    let left_border: [u8; 17] = [129; 17]
+    let infos: Vec<u8> = Vec.with_capacity(mbw * mbh)
+    let first = hd.first
+
+    for mby in 0..mbh {
+        let p = mby % hd.num_partitions
+        let part = hd.partitions[p]
+        let left_modes: [u8; 4] = [0; 4]
+        let left_nz: [u8; 9] = [0; 9]
+
+        for mbx in 0..mbw {
+            // Macroblock header.
+            let segment: u32 = 0
+            if hd.segments_enabled && hd.segments_update_map {
+                segment = read_tree(data, mut first, SEGMENT_ID_TREE, hd.segment_probs, 0)
+            }
+            let skipped = false
+            if hd.skip_prob is .Some(prob) {
+                skipped = read_bool(data, mut first, prob)
+            }
+            let luma = read_tree(data, mut first, YMODE_TREE, YMODE_PROBS, 0)
+            let split = luma == 4
+            let modes: [u8; 16] = [0; 16]
+            if split {
+                for y in 0..4u64 {
+                    for x in 0..4u64 {
+                        let top = top_modes[mbx * 4 + x].to_u64()
+                        let left = left_modes[y].to_u64()
+                        let mode = read_tree(data, mut first, BMODE_TREE, BMODE_PROBS, (top * 10 + left) * 9).to_u8()
+                        modes[x + y * 4] = mode
+                        top_modes[mbx * 4 + x] = mode
+                        left_modes[y] = mode
+                    }
+                }
+            } else {
+                // DC, V, H, TM as their 4x4 modes.
+                let mode: u8 = if luma == 0 { 0 } else if luma == 1 { 2 } else if luma == 2 { 3 } else { 1 }
+                for i in 0..4u64 {
+                    modes[12 + i] = mode
+                    left_modes[i] = mode
+                }
+            }
+            for x in 0..4u64 { top_modes[mbx * 4 + x] = modes[12 + x] }
+            let chroma = read_tree(data, mut first, UVMODE_TREE, UVMODE_PROBS, 0)
+
+            // Residual data.
+            let blocks: [i32; 384] = [0; 384]
+            let seg = hd.segment[segment.to_u64()]
+            let nz = mbx * 9
+            if !skipped {
+                let plane: u64 = 3
+                if !split {
+                    let y2: [i32; 16] = [0; 16]
+                    let ctx = (top_nz[nz] + left_nz[0]).to_u64()
+                    let n: u8 = if read_coefficients(data, mut part, hd.token_probs, mut y2, 0, 1, ctx, seg.y2dc, seg.y2ac) { 1 } else { 0 }
+                    left_nz[0] = n
+                    top_nz[nz] = n
+                    iwht4x4(mut y2)
+                    for k in 0..16u64 { blocks[16 * k] = y2[k] }
+                    plane = 0
+                }
+                for y in 0..4u64 {
+                    let left = left_nz[y + 1]
+                    for x in 0..4u64 {
+                        let base = (x + y * 4) * 16
+                        let ctx = (top_nz[nz + x + 1] + left).to_u64()
+                        let n = read_coefficients(data, mut part, hd.token_probs, mut blocks, base, plane, ctx, seg.ydc, seg.yac)
+                        if blocks[base] != 0 || n { idct4x4(mut blocks, base) }
+                        left = if n { 1 } else { 0 }
+                        top_nz[nz + x + 1] = left
+                    }
+                    left_nz[y + 1] = left
+                }
+                for c in 0..2u64 {
+                    let j = 5 + 2 * c
+                    for y in 0..2u64 {
+                        let left = left_nz[y + j]
+                        for x in 0..2u64 {
+                            let base = (16 + 4 * c + x + y * 2) * 16
+                            let ctx = (top_nz[nz + x + j] + left).to_u64()
+                            let n = read_coefficients(data, mut part, hd.token_probs, mut blocks, base, 2, ctx, seg.uvdc, seg.uvac)
+                            if blocks[base] != 0 || n { idct4x4(mut blocks, base) }
+                            left = if n { 1 } else { 0 }
+                            top_nz[nz + x + j] = left
+                        }
+                        left_nz[y + j] = left
+                    }
+                }
+            } else {
+                if !split {
+                    left_nz[0] = 0
+                    top_nz[nz] = 0
+                }
+                for i in 1..9u64 {
+                    left_nz[i] = 0
+                    top_nz[nz + i] = 0
+                }
+            }
+
+            // Luma prediction in a 21x17 workspace with a border above and to the left.
+            let ws: [u8; 357] = [0; 357]
+            if mby == 0 {
+                for i in 1..21u64 { ws[i] = 127 }
+            } else {
+                for i in 0..16u64 { ws[1 + i] = top_border[mbx * 16 + i] }
+                for i in 16..20u64 {
+                    ws[1 + i] = if mbx == mbw - 1 { top_border[mbx * 16 + 15] } else { top_border[mbx * 16 + i] }
+                }
+            }
+            for i in 17..21u64 {
+                ws[4 * 21 + i] = ws[i]
+                ws[8 * 21 + i] = ws[i]
+                ws[12 * 21 + i] = ws[i]
+            }
+            for i in 0..16u64 {
+                ws[(i + 1) * 21] = if mbx == 0 { 129 } else { left_border[i + 1] }
+            }
+            ws[0] = if mby == 0 { 127 } else if mbx == 0 { 129 } else { left_border[0] }
+
+            if split {
+                for i in 0..16u64 {
+                    let o = (i / 4 * 4 + 1) * 21 + i % 4 * 4 + 1
+                    predict_sub(mut ws, o, modes[i])
+                    add_residue(mut ws, blocks, i * 16, o, 21)
+                }
+            } else {
+                if luma == 0 {
+                    predict_dc(mut ws, 16, 21, mby != 0, mbx != 0)
+                } else if luma == 1 {
+                    predict_v(mut ws, 16, 22, 21)
+                } else if luma == 2 {
+                    predict_h(mut ws, 16, 22, 21)
+                } else {
+                    predict_tm(mut ws, 16, 22, 21)
+                }
+                for i in 0..16u64 {
+                    add_residue(mut ws, blocks, i * 16, (i / 4 * 4 + 1) * 21 + i % 4 * 4 + 1, 21)
+                }
+            }
+
+            left_border[0] = ws[16]
+            for i in 0..16u64 {
+                top_border[mbx * 16 + i] = ws[16 * 21 + 1 + i]
+                left_border[i + 1] = ws[(i + 1) * 21 + 16]
+            }
+            let ylen = std.num.min(h - mby * 16, 16)
+            let xlen = std.num.min(w - mbx * 16, 16)
+            for y in 0..ylen {
+                for x in 0..xlen {
+                    img.y[(mby * 16 + y) * w + mbx * 16 + x] = ws[(1 + y) * 21 + 1 + x]
+                }
+            }
+
+            // Chroma prediction.
+            let cyl = std.num.min(ch - mby * 8, 8)
+            let cxl = std.num.min(cw - mbx * 8, 8)
+            for c in 0..2u64 {
+                let cws: [u8; 81] = [0; 81]
+                if c == 0 {
+                    chroma_borders(mut cws, img.u, cw, mbx, mby, cxl, cyl)
+                } else {
+                    chroma_borders(mut cws, img.v, cw, mbx, mby, cxl, cyl)
+                }
+                if chroma == 0 {
+                    predict_dc(mut cws, 8, 9, mby != 0, mbx != 0)
+                } else if chroma == 1 {
+                    predict_v(mut cws, 8, 10, 9)
+                } else if chroma == 2 {
+                    predict_h(mut cws, 8, 10, 9)
+                } else {
+                    predict_tm(mut cws, 8, 10, 9)
+                }
+                for i in 0..4u64 {
+                    add_residue(mut cws, blocks, (16 + 4 * c + i) * 16, (i / 2 * 4 + 1) * 9 + i % 2 * 4 + 1, 9)
+                }
+                for y in 0..cyl {
+                    for x in 0..cxl {
+                        let v = cws[(1 + y) * 9 + 1 + x]
+                        let at = (mby * 8 + y) * cw + mbx * 8 + x
+                        if c == 0 { img.u[at] = v } else { img.v[at] = v }
+                    }
+                }
+            }
+
+            let info = segment.to_u8() | (if split { MB_SPLIT } else { 0u8 }) | (if skipped { MB_SKIPPED } else { 0u8 })
+            infos.push(info)
+        }
+        hd.partitions[p] = part
+        left_border = [129; 17]
+    }
+
+    for mby in 0..mbh {
+        for mbx in 0..mbw {
+            loop_filter(hd, mut img, mbx, mby, infos[mby * mbw + mbx])
+        }
+    }
+    img
+}
+
+/// `Frame::fill_rgba`: nearest chroma sample and the BT.601 integer conversion.
+/// Writes RGB into the RGBA buffer `out` and leaves alpha alone.
+@overflow(wrap)
+priv fn fill_rgb(img: Planes, mut out: [u8]) {
+    let w = img.w
+    let cw = (w + 1) / 2
+    for y in 0..img.h {
+        for x in 0..w {
+            let at = y * w + x
+            let cat = cw * (y / 2) + x / 2
+            let c = img.y[at].to_i32() - 16
+            let d = img.u[cat].to_i32() - 128
+            let e = img.v[cat].to_i32() - 128
+            out[at * 4] = clip((298 * c + 409 * e + 128) >> 8)
+            out[at * 4 + 1] = clip((298 * c - 100 * d - 208 * e + 128) >> 8)
+            out[at * 4 + 2] = clip((298 * c + 516 * d + 128) >> 8)
+        }
+    }
+}

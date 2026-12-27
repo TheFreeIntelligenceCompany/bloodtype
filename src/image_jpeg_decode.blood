@@ -1,0 +1,1299 @@
+namespace typo.jpeg_decode
+
+// Port of jpeg-decoder 0.3.2 as image 0.24.9 drives it: `load_from_memory(bytes).to_rgba8()`.
+// The Rust build on aarch64 uses no SIMD (the NEON paths need the `nightly_aarch64_neon`
+// feature) and no rayon, so this follows the scalar code. Function names follow the crate.
+
+@derive(Copy)
+struct Bad {}
+
+/// image 0.24.9 `Limits::default().max_alloc`, checked against the native output bytes.
+priv const MAX_ALLOC: u64 = 536870912
+
+priv const UNZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+@derive(Copy)
+priv struct Comp {
+    id: u8
+    h: u64
+    v: u64
+    tq: u64
+    w: u64 = 0
+    ht: u64 = 0
+    bw: u64 = 0
+    bh: u64 = 0
+}
+
+priv struct Frame {
+    baseline: bool
+    progressive: bool
+    lossless: bool
+    precision: u64
+    w: u64
+    h: u64
+    mcu_w: u64
+    mcu_h: u64
+    comps: Vec<Comp>
+}
+
+@derive(Copy)
+priv struct Scan {
+    n: u64
+    comp: [u64; 4]
+    dc: [u64; 4]
+    ac: [u64; 4]
+    ss: u64
+    se: u64
+    ah: u64
+    al: u64
+}
+
+/// One Huffman table slot. `lut` holds `value << 8 | size`; `fast` (AC only) holds
+/// `value as u16 << 8 | run << 4 | total bits`, and 0 where the fast path does not apply.
+priv struct Huff {
+    set: bool
+    lut: [u16; 256]
+    fast: [u32; 256]
+    maxcode: [i32; 16]
+    delta: [i32; 16]
+    values: Vec<u8>
+}
+
+priv struct Dec {
+    pos: u64
+    quant: Vec<u16>
+    quant_set: [bool; 4]
+    // Slots 0..4 are the DC tables, 4..8 the AC tables.
+    huff: Vec<Huff>
+    restart_interval: u64
+    // 0 none, 1 unknown (RGB or CMYK), 2 YCbCr, 3 YCCK.
+    adobe: u8
+    jfif: bool
+    mjpeg: bool
+    coefficients: Vec<Vec<i16>>
+    finished: [u64; 4]
+}
+
+/// The entropy-coded bit reader. `marker` is 0 while none was seen.
+@derive(Copy)
+priv struct Bits {
+    pos: u64
+    bits: u64
+    n: u64
+    marker: u8
+}
+
+priv fn new_huff() -> Huff {
+    Huff { set: false, lut: [0; 256], fast: [0; 256], maxcode: [0; 16], delta: [0; 16], values: [] }
+}
+
+priv fn new_dec() -> Dec {
+    let huff: Vec<Huff> = []
+    for _ in 0..8 { huff.push(new_huff()) }
+    Dec {
+        pos: 0,
+        quant: Vec.filled<u16>(256, 0),
+        quant_set: [false; 4],
+        huff: move huff,
+        restart_interval: 0,
+        adobe: 0,
+        jfif: false,
+        mjpeg: false,
+        coefficients: [],
+        finished: [0; 4],
+    }
+}
+
+// ---- byte reading and markers ----
+
+priv fn read_u8(data: [u8], mut pos: u64) -> u8 fails { Bad } {
+    if pos >= data.len() { fail Bad {} }
+    let b = data[pos]
+    pos += 1
+    b
+}
+
+priv fn read_u16(data: [u8], mut pos: u64) -> u64 fails { Bad } {
+    let hi = read_u8(data, mut pos)?.to_u64()
+    let lo = read_u8(data, mut pos)?.to_u64()
+    hi << 8 | lo
+}
+
+/// Reads a segment length and returns the payload length, all of it present.
+priv fn segment(data: [u8], mut pos: u64) -> u64 fails { Bad } {
+    let length = read_u16(data, mut pos)?
+    if length < 2 || data.len() - pos < length - 2 { fail Bad {} }
+    length - 2
+}
+
+priv fn read_marker(data: [u8], mut pos: u64) -> u8 fails { Bad } {
+    loop (i: u64 = 0) {
+        while read_u8(data, mut pos)? != 0xff {}
+        let byte = read_u8(data, mut pos)?
+        while byte == 0xff { byte = read_u8(data, mut pos)? }
+        if byte != 0 { break byte }
+        continue(i + 1)
+    }
+}
+
+// ---- Huffman tables ----
+
+priv fn huffman_table(counts: [u8], values: [u8], ac: bool) -> Huff fails { Bad } {
+    let size: [u64; 256] = [0; 256]
+    let code_of: [u64; 256] = [0; 256]
+    let n: u64 = 0
+    for i in 0..16 {
+        for _ in 0..counts[i].to_u64() {
+            size[n] = i + 1
+            n += 1
+        }
+    }
+    let code: u64 = 0
+    let code_size = size[0]
+    for i in 0..n {
+        while code_size < size[i] {
+            code <<= 1
+            code_size += 1
+        }
+        if code >= 1u64 << size[i] { fail Bad {} }
+        code_of[i] = code
+        code += 1
+    }
+    let table = new_huff()
+    table.set = true
+    for i in 0..16 { table.maxcode[i] = -1 }
+    let j: u64 = 0
+    for i in 0..16 {
+        if counts[i] != 0 {
+            table.delta[i] = j.to_i32() - code_of[j].to_i32()
+            j += counts[i].to_u64()
+            table.maxcode[i] = code_of[j - 1].to_i32()
+        }
+    }
+    for i in 0..n {
+        if size[i] > 8 { continue }
+        let spare = 8 - size[i]
+        let start = code_of[i] << spare
+        let entry = values[i].to_u16() << 8 | size[i].to_u16()
+        for k in start..start + (1u64 << spare) { table.lut[k] = entry }
+    }
+    if ac {
+        for i in 0..256 {
+            let value = table.lut[i].to_u64() >> 8
+            let bits = table.lut[i].to_u64() & 0xff
+            let run = value >> 4
+            let magnitude = value & 0x0f
+            if magnitude > 0 && bits + magnitude <= 8 {
+                let unextended = ((i << bits) & 0xff) >> (8 - magnitude)
+                let extended = extend(unextended, magnitude)
+                table.fast[i] = extended.to_u16().to_u32() << 8 | (run << 4 | (bits + magnitude)).to_u32()
+            }
+        }
+    }
+    for i in 0..values.len() { table.values.push(values[i]) }
+    table
+}
+
+priv fn default_table(mut dec: Dec, slot: u64, counts: [u8], values: [u8]) fails { Bad } {
+    if !dec.huff[slot].set {
+        dec.huff[slot] = huffman_table(counts, values, slot >= 4)?
+    }
+}
+
+/// `fill_default_mjpeg_tables` (Annex K.3.3), used after an `AVI1` APP0 segment.
+priv fn fill_default_mjpeg_tables(mut dec: Dec, scan: Scan) fails { Bad } {
+    let dc_values: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let dc0: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+    let dc1: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+    let ac0: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]
+    let ac1: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]
+    let ac0_values: [u8; 162] = [
+        0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+        0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+        0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+        0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+        0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+        0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+        0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+        0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+        0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+        0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+        0xF9, 0xFA,
+    ]
+    let ac1_values: [u8; 162] = [
+        0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+        0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+        0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+        0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+        0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+        0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+        0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+        0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+        0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+        0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+        0xF9, 0xFA,
+    ]
+    for i in 0..scan.n {
+        if scan.dc[i] == 0 { default_table(mut dec, 0, dc0, dc_values)? }
+        if scan.dc[i] == 1 { default_table(mut dec, 1, dc1, dc_values)? }
+        if scan.ac[i] == 0 { default_table(mut dec, 4, ac0, ac0_values)? }
+        if scan.ac[i] == 1 { default_table(mut dec, 5, ac1, ac1_values)? }
+    }
+}
+
+// ---- table and application segments ----
+
+priv fn parse_dqt(data: [u8], mut dec: Dec) fails { Bad } {
+    let length = segment(data, mut dec.pos)?
+    let end = dec.pos + length
+    while dec.pos < end {
+        let byte = read_u8(data, mut dec.pos)?.to_u64()
+        let precision = byte >> 4
+        let index = byte & 0x0f
+        if precision > 1 || index > 3 { fail Bad {} }
+        if end - dec.pos + 1 < 65 + 64 * precision { fail Bad {} }
+        for i in 0..64 {
+            let item = if precision == 0 {
+                read_u8(data, mut dec.pos)?.to_u64()
+            } else {
+                read_u16(data, mut dec.pos)?
+            }
+            if item == 0 { fail Bad {} }
+            dec.quant[index * 64 + UNZIGZAG[i].to_u64()] = item.to_u16()
+        }
+        dec.quant_set[index] = true
+    }
+}
+
+priv fn parse_dht(data: [u8], mut dec: Dec, baseline: bool) fails { Bad } {
+    let length = segment(data, mut dec.pos)?
+    while length > 17 {
+        let byte = read_u8(data, mut dec.pos)?.to_u64()
+        let class = byte >> 4
+        let index = byte & 0x0f
+        if class > 1 || (baseline && index > 1) || index > 3 { fail Bad {} }
+        let counts = data[dec.pos..dec.pos + 16]
+        let size: u64 = 0
+        for i in 0..16 { size += counts[i].to_u64() }
+        if size == 0 || size > 256 || size > length - 17 { fail Bad {} }
+        let values = data[dec.pos + 16..dec.pos + 16 + size]
+        dec.huff[class * 4 + index] = huffman_table(counts, values, class == 1)?
+        dec.pos += 16 + size
+        length -= 17 + size
+    }
+    if length != 0 { fail Bad {} }
+}
+
+priv fn starts(data: [u8], from: u64, tag: str) -> bool {
+    let t: [u8] = tag
+    for i in 0..t.len() {
+        if data[from + i] != t[i] { return false }
+    }
+    true
+}
+
+/// The markers that may appear anywhere: tables, restart interval, comment and APPn.
+/// Any other marker fails.
+priv fn table_marker(data: [u8], mut dec: Dec, marker: u8, baseline: bool) fails { Bad } {
+    if marker == 0xdb {
+        parse_dqt(data, mut dec)?
+    } else if marker == 0xc4 {
+        parse_dht(data, mut dec, baseline)?
+    } else if marker == 0xdd {
+        if segment(data, mut dec.pos)? != 2 { fail Bad {} }
+        dec.restart_interval = read_u16(data, mut dec.pos)?
+    } else if marker == 0xfe || (marker >= 0xe0 && marker <= 0xef) {
+        let length = segment(data, mut dec.pos)?
+        let at = dec.pos
+        if marker == 0xe0 && length >= 5 {
+            if starts(data, at, "JFIF\0") { dec.jfif = true }
+            if starts(data, at, "AVI1\0") { dec.mjpeg = true }
+        }
+        if marker == 0xee && length >= 12 && starts(data, at, "Adobe\0") {
+            if data[at + 11] > 2 { fail Bad {} }
+            dec.adobe = data[at + 11] + 1
+        }
+        dec.pos += length
+    } else {
+        fail Bad {}
+    }
+}
+
+priv fn is_sof(marker: u8) -> bool {
+    marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc
+}
+
+/// `parse_sof` plus the decoder's own checks. Only SOF0 to SOF3 can succeed.
+priv fn parse_sof(data: [u8], mut pos: u64, marker: u8) -> Frame fails { Bad } {
+    let length = segment(data, mut pos)?
+    if length <= 6 || marker > 0xc3 { fail Bad {} }
+    let baseline = marker == 0xc0
+    let lossless = marker == 0xc3
+    let precision = read_u8(data, mut pos)?.to_u64()
+    if lossless {
+        if precision < 2 || precision > 16 { fail Bad {} }
+    } else if precision != 8 {
+        fail Bad {}
+    }
+    let h = read_u16(data, mut pos)?
+    let w = read_u16(data, mut pos)?
+    if h == 0 || w == 0 { fail Bad {} }
+    let count = read_u8(data, mut pos)?.to_u64()
+    if length != 6 + 3 * count || (count != 1 && count != 3 && count != 4) { fail Bad {} }
+    let comps: Vec<Comp> = []
+    let hmax: u64 = 0
+    let vmax: u64 = 0
+    for _ in 0..count {
+        let id = read_u8(data, mut pos)?
+        for c in comps {
+            if c.id == id { fail Bad {} }
+        }
+        let byte = read_u8(data, mut pos)?.to_u64()
+        let ch = byte >> 4
+        let cv = byte & 0x0f
+        if ch == 0 || ch > 4 || cv == 0 || cv > 4 { fail Bad {} }
+        let tq = read_u8(data, mut pos)?.to_u64()
+        if tq > 3 || (lossless && tq != 0) { fail Bad {} }
+        hmax = std.num.max(hmax, ch)
+        vmax = std.num.max(vmax, cv)
+        comps.push(Comp { id, h: ch, v: cv, tq })
+    }
+    let mcu_w = (w + hmax * 8 - 1) / (hmax * 8)
+    let mcu_h = (h + vmax * 8 - 1) / (vmax * 8)
+    for c in mut comps {
+        c.w = (w * c.h * 8 + hmax * 8 - 1) / (hmax * 8)
+        c.ht = (h * c.v * 8 + vmax * 8 - 1) / (vmax * 8)
+        c.bw = mcu_w * c.h
+        c.bh = mcu_h * c.v
+        // `Upsampler::new`: reject the ratios no upsampler covers.
+        let h1 = c.h == hmax || w == 1
+        let v1 = c.v == vmax || h == 1
+        let h2 = c.h * 2 == hmax
+        let v2 = c.v * 2 == vmax
+        if !((h1 || h2) && (v1 || v2)) && (hmax % c.h != 0 || vmax % c.v != 0) { fail Bad {} }
+    }
+    Frame { baseline, progressive: marker == 0xc2, lossless, precision, w, h, mcu_w, mcu_h, comps: move comps }
+}
+
+/// The constructor (`read_info`): everything up to and including the frame header.
+priv fn read_header(data: [u8], mut dec: Dec) -> Frame fails { Bad } {
+    // `guess_format`, then the SOI check.
+    if data.len() < 3 || data[0] != 0xff || data[1] != 0xd8 || data[2] != 0xff { fail Bad {} }
+    dec.pos = 2
+    loop (i: u64 = 0) {
+        let marker = read_marker(data, mut dec.pos)?
+        if is_sof(marker) { break parse_sof(data, mut dec.pos, marker)? }
+        table_marker(data, mut dec, marker, false)?
+        continue(i + 1)
+    }
+}
+
+priv fn parse_sos(data: [u8], mut pos: u64, frame: Frame) -> Scan fails { Bad } {
+    let length = segment(data, mut pos)?
+    if length == 0 { fail Bad {} }
+    let n = read_u8(data, mut pos)?.to_u64()
+    if n == 0 || n > 4 || length != 4 + 2 * n { fail Bad {} }
+    let scan = Scan { n, comp: [0; 4], dc: [0; 4], ac: [0; 4], ss: 0, se: 0, ah: 0, al: 0 }
+    let blocks: u64 = 0
+    for i in 0..n {
+        let id = read_u8(data, mut pos)?
+        let found: u64 = frame.comps.len()
+        for k in 0..frame.comps.len() {
+            if frame.comps[k].id == id {
+                found = k
+                break
+            }
+        }
+        if found == frame.comps.len() { fail Bad {} }
+        // Unique, and in the order of the frame header.
+        for k in 0..i {
+            if scan.comp[k] >= found { fail Bad {} }
+        }
+        let byte = read_u8(data, mut pos)?.to_u64()
+        let dc = byte >> 4
+        let ac = byte & 0x0f
+        if dc > 3 || ac > 3 || (frame.baseline && (dc > 1 || ac > 1)) { fail Bad {} }
+        scan.comp[i] = found
+        scan.dc[i] = dc
+        scan.ac[i] = ac
+        blocks += frame.comps[found].h * frame.comps[found].v
+    }
+    if n > 1 && blocks > 10 { fail Bad {} }
+    scan.ss = read_u8(data, mut pos)?.to_u64()
+    scan.se = read_u8(data, mut pos)?.to_u64()
+    let byte = read_u8(data, mut pos)?.to_u64()
+    scan.ah = byte >> 4
+    scan.al = byte & 0x0f
+    if scan.al >= frame.precision { fail Bad {} }
+    if frame.progressive {
+        if scan.se > 63 || scan.ss > scan.se || (scan.ss == 0 && scan.se != 0) { fail Bad {} }
+        if scan.ss != 0 && n != 1 { fail Bad {} }
+        if scan.ah > 13 || scan.al > 13 { fail Bad {} }
+        if scan.ah != 0 && scan.ah != scan.al + 1 { fail Bad {} }
+    } else if frame.lossless {
+        if scan.se != 0 || scan.ah != 0 || scan.ss > 7 { fail Bad {} }
+    } else {
+        if scan.se == 0 { scan.se = 63 }
+        if scan.ss != 0 || scan.se != 63 || scan.ah != 0 || scan.al != 0 { fail Bad {} }
+    }
+    // Exclusive end, as `spectral_selection`.
+    scan.se += 1
+    scan
+}
+
+// ---- entropy decoding ----
+
+priv fn read_bits(data: [u8], mut b: Bits) fails { Bad } {
+    while b.n <= 56 {
+        let byte: u8 = 0
+        if b.marker == 0 {
+            byte = read_u8(data, mut b.pos)?
+            if byte == 0xff {
+                let next = read_u8(data, mut b.pos)?
+                if next != 0 {
+                    while next == 0xff { next = read_u8(data, mut b.pos)? }
+                    if next == 0 { fail Bad {} }
+                    b.marker = next
+                    continue
+                }
+            }
+        }
+        b.bits |= byte.to_u64() << (56 - b.n)
+        b.n += 8
+    }
+}
+
+/// `take_marker`: 0 when the lookahead reached no marker.
+priv fn take_marker(data: [u8], mut b: Bits) -> u8 fails { Bad } {
+    read_bits(data, mut b)?
+    let marker = b.marker
+    b.marker = 0
+    marker
+}
+
+@inline
+priv fn consume(mut b: Bits, count: u64) {
+    b.bits <<= count
+    b.n -= count
+}
+
+@inline
+priv fn decode_symbol(data: [u8], mut b: Bits, table: Huff) -> u64 fails { Bad } {
+    if b.n < 16 { read_bits(data, mut b)? }
+    let entry = table.lut[b.bits >> 56].to_u64()
+    let size = entry & 0xff
+    if size > 0 {
+        consume(mut b, size)
+        return entry >> 8
+    }
+    decode_long(mut b, table)?
+}
+
+priv fn decode_long(mut b: Bits, table: Huff) -> u64 fails { Bad } {
+    let bits = b.bits >> 48
+    for i in 8..16 {
+        let code = (bits >> (15 - i)).to_i32()
+        if code <= table.maxcode[i] {
+            consume(mut b, i + 1)
+            let index = (code + table.delta[i]).to_u64()
+            if index >= table.values.len() { fail Bad {} }
+            return table.values[index].to_u64()
+        }
+    }
+    fail Bad {}
+}
+
+/// `count` is at most 16.
+@inline
+priv fn get_bits(data: [u8], mut b: Bits, count: u64) -> u64 fails { Bad } {
+    if b.n < count { read_bits(data, mut b)? }
+    let value = b.bits >> (64 - count)
+    consume(mut b, count)
+    value
+}
+
+@inline
+priv fn extend(value: u64, count: u64) -> i32 {
+    if value < 1u64 << (count - 1) {
+        value.to_i32() - (1i32 << count.to_i32()) + 1
+    } else {
+        value.to_i32()
+    }
+}
+
+@inline
+priv fn receive_extend(data: [u8], mut b: Bits, count: u64) -> i32 fails { Bad } {
+    extend(get_bits(data, mut b, count)?, count)
+}
+
+/// First scan of a block (`ah == 0`). `out[base..base + 64]` is the block.
+priv fn decode_block(data: [u8], mut b: Bits, mut out: [i16], base: u64, dc: Huff, ac: Huff, scan: Scan, mut eob_run: u64, mut predictor: i16) fails { Bad } {
+    if scan.ss == 0 {
+        let category = decode_symbol(data, mut b, dc)?
+        if category > 11 { fail Bad {} }
+        if category > 0 {
+            predictor = predictor.wrapping_add(receive_extend(data, mut b, category)?.to_i16())
+        }
+        out[base] = predictor << scan.al.to_i16()
+    }
+    let index = std.num.max(scan.ss, 1)
+    let end = scan.se
+    if index < end && eob_run > 0 {
+        eob_run -= 1
+        return
+    }
+    let al = scan.al.to_i16()
+    while index < end {
+        if b.n < 8 { read_bits(data, mut b)? }
+        let fast = ac.fast[b.bits >> 56].to_u64()
+        if fast != 0 {
+            consume(mut b, fast & 0x0f)
+            index += (fast >> 4) & 0x0f
+            if index >= end { break }
+            out[base + UNZIGZAG[index].to_u64()] = (fast >> 8).to_u16().to_i16() << al
+            index += 1
+            continue
+        }
+        let byte = decode_symbol(data, mut b, ac)?
+        let r = byte >> 4
+        let s = byte & 0x0f
+        if s == 0 {
+            if r == 15 {
+                index += 16
+            } else {
+                eob_run = (1u64 << r) - 1
+                if r > 0 { eob_run += get_bits(data, mut b, r)? }
+                break
+            }
+        } else {
+            index += r
+            if index >= end { break }
+            out[base + UNZIGZAG[index].to_u64()] = receive_extend(data, mut b, s)?.to_i16() << al
+            index += 1
+        }
+    }
+}
+
+/// A refinement scan (`ah != 0`).
+priv fn refine_block(data: [u8], mut b: Bits, mut out: [i16], base: u64, ac: Huff, scan: Scan, mut eob_run: u64) fails { Bad } {
+    let bit: i32 = 1i32 << scan.al.to_i32()
+    if scan.ss == 0 {
+        if get_bits(data, mut b, 1)? == 1 { out[base] |= bit.to_i16() }
+        return
+    }
+    if eob_run > 0 {
+        eob_run -= 1
+        refine_non_zeroes(data, mut b, mut out, base, scan.ss, scan.se, 64, bit)?
+        return
+    }
+    let index = scan.ss
+    while index < scan.se {
+        let byte = decode_symbol(data, mut b, ac)?
+        let r = byte >> 4
+        let s = byte & 0x0f
+        let zero_run = r
+        let value: i32 = 0
+        if s == 0 {
+            if r != 15 {
+                eob_run = (1u64 << r) - 1
+                if r > 0 { eob_run += get_bits(data, mut b, r)? }
+                zero_run = 64
+            }
+        } else if s == 1 {
+            value = if get_bits(data, mut b, 1)? == 1 { bit } else { -bit }
+        } else {
+            fail Bad {}
+        }
+        index = refine_non_zeroes(data, mut b, mut out, base, index, scan.se, zero_run, bit)?
+        if value != 0 {
+            // Rust indexes `UNZIGZAG[index]` with `index` at most `se - 1`.
+            out[base + UNZIGZAG[index].to_u64()] = value.to_i16()
+        }
+        index += 1
+    }
+}
+
+priv fn refine_non_zeroes(data: [u8], mut b: Bits, mut out: [i16], base: u64, from: u64, end: u64, zero_run: u64, bit: i32) -> u64 fails { Bad } {
+    let zeros = zero_run
+    for i in from..end {
+        let at = base + UNZIGZAG[i].to_u64()
+        let coefficient = out[at].to_i32()
+        if coefficient == 0 {
+            if zeros == 0 { return i }
+            zeros -= 1
+        } else if get_bits(data, mut b, 1)? == 1 && (coefficient & bit) == 0 {
+            let refined = if coefficient > 0 { coefficient + bit } else { coefficient - bit }
+            if refined > 32767 || refined < -32768 { fail Bad {} }
+            out[at] = refined.to_i16()
+        }
+    }
+    end - 1
+}
+
+/// The restart marker due before the next MCU.
+priv fn restart(data: [u8], mut b: Bits, expected: u8) fails { Bad } {
+    if take_marker(data, mut b)? != 0xd0 + expected { fail Bad {} }
+    b.bits = 0
+    b.n = 0
+}
+
+/// The marker ending a scan, skipping stray restart markers. 0 when none was reached.
+priv fn end_of_scan(data: [u8], mut b: Bits) -> u8 fails { Bad } {
+    let marker = take_marker(data, mut b)?
+    while marker >= 0xd0 && marker <= 0xd7 {
+        marker = match (try read_marker(data, mut b.pos)) {
+            .Ok(m) => m
+            .Err(_) => 0
+        }
+    }
+    marker
+}
+
+// ---- inverse DCT (stb_image's, wrapping as in idct.rs) ----
+
+/// Odd and even halves of one 8 point transform; `scale` is the rounding term.
+@overflow(wrap)
+@inline(always)
+priv fn kernel(s0: i32, s1: i32, s2: i32, s3: i32, s4: i32, s5: i32, s6: i32, s7: i32, scale: i32) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    let e1 = (s2 + s6) * 2217
+    let e2 = e1 + s6 * -7567
+    let e3 = e1 + s2 * 3135
+    let e0 = (s0 + s4) << 12
+    let e4 = (s0 - s4) << 12
+    let x0 = e0 + e3 + scale
+    let x3 = e0 - e3 + scale
+    let x1 = e4 + e2 + scale
+    let x2 = e4 - e2 + scale
+
+    let p3 = s7 + s3
+    let p4 = s5 + s1
+    let p1 = s7 + s1
+    let p2 = s5 + s3
+    let p5 = (p3 + p4) * 4816
+    let q1 = p5 + p1 * -3685
+    let q2 = p5 + p2 * -10497
+    let q3 = p3 * -8034
+    let q4 = p4 * -1597
+    let t0 = s7 * 1223 + q1 + q3
+    let t1 = s5 * 8410 + q2 + q4
+    let t2 = s3 * 12586 + q2 + q3
+    let t3 = s1 * 6149 + q1 + q4
+    (x0, x1, x2, x3, t0, t1, t2, t3)
+}
+
+@inline(always)
+priv fn clamp(x: i32) -> u8 {
+    std.num.min(std.num.max(x, 0), 255).to_u8()
+}
+
+/// `dequantize_and_idct_block_8x8`: block `coef[at..at + 64]` with table `quant[q..q + 64]`
+/// into the 8x8 square of `out` starting at `to`.
+@overflow(wrap)
+priv fn idct(coef: [i16], at: u64, quant: [u16], q: u64, mut out: [u8], to: u64, stride: u64) {
+    let c = coef[at..at + 64]
+    let m = quant[q..q + 64]
+    let temp: [i32; 64] = [0; 64]
+    for i in 0..8 {
+        if (c[i + 8] | c[i + 16] | c[i + 24] | c[i + 32] | c[i + 40] | c[i + 48] | c[i + 56]) == 0 {
+            let dc = (c[i].to_i32() * m[i].to_i32()) << 2
+            temp[i] = dc
+            temp[i + 8] = dc
+            temp[i + 16] = dc
+            temp[i + 24] = dc
+            temp[i + 32] = dc
+            temp[i + 40] = dc
+            temp[i + 48] = dc
+            temp[i + 56] = dc
+        } else {
+            let (x0, x1, x2, x3, t0, t1, t2, t3) = kernel(
+                c[i].to_i32() * m[i].to_i32(),
+                c[i + 8].to_i32() * m[i + 8].to_i32(),
+                c[i + 16].to_i32() * m[i + 16].to_i32(),
+                c[i + 24].to_i32() * m[i + 24].to_i32(),
+                c[i + 32].to_i32() * m[i + 32].to_i32(),
+                c[i + 40].to_i32() * m[i + 40].to_i32(),
+                c[i + 48].to_i32() * m[i + 48].to_i32(),
+                c[i + 56].to_i32() * m[i + 56].to_i32(),
+                512)
+            temp[i] = (x0 + t3) >> 10
+            temp[i + 56] = (x0 - t3) >> 10
+            temp[i + 8] = (x1 + t2) >> 10
+            temp[i + 48] = (x1 - t2) >> 10
+            temp[i + 16] = (x2 + t1) >> 10
+            temp[i + 40] = (x2 - t1) >> 10
+            temp[i + 24] = (x3 + t0) >> 10
+            temp[i + 32] = (x3 - t0) >> 10
+        }
+    }
+    // 65536 rounds, 128 << 17 recentres on 128.
+    for row in 0..8 {
+        let k = row * 8
+        let line = to + row * stride
+        if (temp[k + 1] | temp[k + 2] | temp[k + 3] | temp[k + 4] | temp[k + 5] | temp[k + 6] | temp[k + 7]) == 0 {
+            let dc = clamp(((temp[k] << 12) + 16842752) >> 17)
+            for i in 0..8 { out[line + i] = dc }
+        } else {
+            let (x0, x1, x2, x3, t0, t1, t2, t3) = kernel(
+                temp[k], temp[k + 1], temp[k + 2], temp[k + 3], temp[k + 4], temp[k + 5], temp[k + 6], temp[k + 7],
+                16842752)
+            out[line + 0] = clamp((x0 + t3) >> 17)
+            out[line + 7] = clamp((x0 - t3) >> 17)
+            out[line + 1] = clamp((x1 + t2) >> 17)
+            out[line + 6] = clamp((x1 - t2) >> 17)
+            out[line + 2] = clamp((x2 + t1) >> 17)
+            out[line + 5] = clamp((x2 - t1) >> 17)
+            out[line + 3] = clamp((x3 + t0) >> 17)
+            out[line + 4] = clamp((x3 - t0) >> 17)
+        }
+    }
+}
+
+/// One MCU row of blocks (`vertical_sampling_factor` block rows) into a component plane,
+/// starting at block row `block_row`.
+priv fn idct_row(coef: [i16], at: u64, quant: [u16], q: u64, mut plane: [u8], block_row: u64, comp: Comp) {
+    let stride = comp.bw * 8
+    for y in 0..comp.v {
+        for x in 0..comp.bw {
+            idct(coef, at + (y * comp.bw + x) * 64, quant, q, mut plane, (block_row + y) * 8 * stride + x * 8, stride)
+        }
+    }
+}
+
+// ---- DCT scans ----
+
+/// `decode_scan`. Planes of the components this scan completes are written to `planes`.
+priv fn decode_scan(data: [u8], mut dec: Dec, frame: Frame, scan: Scan, finished: [bool; 4], mut planes: Vec<Vec<u8>>) -> u8 fails { Bad } {
+    let n = scan.n
+    for i in 0..n {
+        if !dec.quant_set[frame.comps[scan.comp[i]].tq] { fail Bad {} }
+    }
+    if dec.mjpeg { fill_default_mjpeg_tables(mut dec, scan)? }
+    for i in 0..n {
+        if scan.ss == 0 && !dec.huff[scan.dc[i]].set { fail Bad {} }
+    }
+    for i in 0..n {
+        if scan.se > 1 && !dec.huff[4 + scan.ac[i]].set { fail Bad {} }
+    }
+
+    let interleaved = n > 1
+    // One MCU row of coefficients per component, for sequential frames.
+    let rows: Vec<Vec<i16>> = []
+    let out: Vec<Vec<u8>> = []
+    for i in 0..4 {
+        let row_len: u64 = 0
+        let plane_len: u64 = 0
+        if i < n && finished[i] {
+            let comp = frame.comps[scan.comp[i]]
+            plane_len = comp.bw * comp.bh * 64
+            if !frame.progressive { row_len = comp.bw * comp.v * 64 }
+        }
+        rows.push(Vec.filled<i16>(row_len, 0))
+        out.push(Vec.zeroed_u8(plane_len))
+    }
+    let sent: [u64; 4] = [0; 4]
+    let dummy: [i16; 64] = [0; 64]
+    let b = Bits { pos: dec.pos, bits: 0, n: 0, marker: 0 }
+    let predictor: [i16; 4] = [0; 4]
+    let until_restart = dec.restart_interval
+    let expected: u8 = 0
+    let eob_run: u64 = 0
+
+    let max_x = if interleaved { frame.mcu_w } else { frame.comps[scan.comp[0]].bw }
+    let max_y = if interleaved { frame.mcu_h } else { frame.comps[scan.comp[0]].bh }
+    for mcu_y in 0..max_y {
+        // The Rust compares u16 values, which wrap.
+        if ((mcu_y * 8) & 0xffff) >= frame.h { break }
+        for mcu_x in 0..max_x {
+            if ((mcu_x * 8) & 0xffff) >= frame.w { break }
+            if dec.restart_interval > 0 {
+                if until_restart == 0 {
+                    restart(data, mut b, expected)?
+                    for i in 0..4 { predictor[i] = 0 }
+                    eob_run = 0
+                    expected = (expected + 1) % 8
+                    until_restart = dec.restart_interval
+                }
+                until_restart -= 1
+            }
+            for i in 0..n {
+                let index = scan.comp[i]
+                let comp = frame.comps[index]
+                let mcu_h = if interleaved { comp.h } else { 1 }
+                let mcu_v = if interleaved { comp.v } else { 1 }
+                for v in 0..mcu_v {
+                    for h in 0..mcu_h {
+                        let block_x = mcu_x * mcu_h + h
+                        if frame.progressive {
+                            let at = ((mcu_y * mcu_v + v) * comp.bw + block_x) * 64
+                            if scan.ah == 0 {
+                                decode_block(data, mut b, mut dec.coefficients[index].view_of_mut(), at, dec.huff[scan.dc[i]], dec.huff[4 + scan.ac[i]], scan, mut eob_run, mut predictor[i])?
+                            } else {
+                                refine_block(data, mut b, mut dec.coefficients[index].view_of_mut(), at, dec.huff[4 + scan.ac[i]], scan, mut eob_run)?
+                            }
+                        } else if finished[i] {
+                            let batch_row = if interleaved { 0 } else { mcu_y % comp.v }
+                            let at = ((batch_row * mcu_v + v) * comp.bw + block_x) * 64
+                            decode_block(data, mut b, mut rows[i].view_of_mut(), at, dec.huff[scan.dc[i]], dec.huff[4 + scan.ac[i]], scan, mut eob_run, mut predictor[i])?
+                        } else {
+                            decode_block(data, mut b, mut dummy, 0, dec.huff[scan.dc[i]], dec.huff[4 + scan.ac[i]], scan, mut eob_run, mut predictor[i])?
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dequantize and transform the rows of this MCU row (the Rust worker's job).
+        for i in 0..n {
+            if !finished[i] { continue }
+            let index = scan.comp[i]
+            let comp = frame.comps[index]
+            if !interleaved && (((mcu_y + 1) * 8) & 0xffff) < frame.h && (mcu_y + 1) % comp.v > 0 { continue }
+            let block_row = sent[i] * comp.v
+            sent[i] += 1
+            if frame.progressive {
+                let worker_y = if interleaved { mcu_y } else { mcu_y / comp.v }
+                idct_row(dec.coefficients[index], worker_y * comp.bw * comp.v * 64, dec.quant, comp.tq * 64, mut out[i].view_of_mut(), block_row, comp)
+            } else {
+                idct_row(rows[i], 0, dec.quant, comp.tq * 64, mut out[i].view_of_mut(), block_row, comp)
+                for x in mut rows[i] { x = 0 }
+            }
+        }
+    }
+
+    let marker = end_of_scan(data, mut b)?
+    dec.pos = b.pos
+    for i in 0..n {
+        if finished[i] { std.mem.swap(mut planes[scan.comp[i]], mut out[i]) }
+    }
+    marker
+}
+
+// ---- lossless scans ----
+
+/// `decode_scan_lossless`. Plane `i` belongs to the scan's `i`th component, as in Rust.
+priv fn decode_scan_lossless(data: [u8], mut dec: Dec, frame: Frame, scan: Scan, mut planes: Vec<Vec<u16>>) -> u8 fails { Bad } {
+    let n = scan.n
+    let pixels = frame.w * frame.h
+    for i in 0..n {
+        if !dec.huff[scan.dc[i]].set { fail Bad {} }
+    }
+    let b = Bits { pos: dec.pos, bits: 0, n: 0, marker: 0 }
+    let until_restart = dec.restart_interval
+    let expected: u8 = 0
+    let differences: Vec<Vec<i32>> = []
+    for _ in 0..n { differences.push(Vec.with_capacity<i32>(std.num.min(pixels, 1048576))) }
+    for _ in 0..pixels {
+        if dec.restart_interval > 0 {
+            if until_restart == 0 {
+                restart(data, mut b, expected)?
+                expected = (expected + 1) % 8
+                until_restart = dec.restart_interval
+            }
+            until_restart -= 1
+        }
+        for i in 0..n {
+            let category = decode_symbol(data, mut b, dec.huff[scan.dc[i]])?
+            if category > 16 { fail Bad {} }
+            let diff: i32 = 0
+            if category == 16 {
+                diff = 32768
+            } else if category > 0 {
+                diff = receive_extend(data, mut b, category)?
+            }
+            differences[i].push(diff)
+        }
+    }
+
+    let results: Vec<Vec<u16>> = []
+    for _ in 0..n { results.push(Vec.filled<u16>(pixels, 0)) }
+    let w = frame.w
+    let pt = scan.al.to_u16()
+    let initial: i32 = 1i32 << (frame.precision - scan.al - 1).to_i32()
+    if scan.ss == 1 {
+        for i in 0..n {
+            for y in 0..frame.h {
+                let at = y * w
+                let prediction = if y == 0 { initial } else { results[i][at - w].to_i32() }
+                results[i][at] = ((prediction + differences[i][at]) & 0xffff).to_u16() << pt
+            }
+            for y in 0..frame.h {
+                for x in 1..w {
+                    let at = y * w + x
+                    results[i][at] = ((results[i][at - 1].to_i32() + differences[i][at]) & 0xffff).to_u16() << pt
+                }
+            }
+        }
+    } else {
+        let ra: [i32; 4] = [0; 4]
+        let rb: [i32; 4] = [0; 4]
+        let rc: [i32; 4] = [0; 4]
+        // Evaluated once after all reading, so it holds for every sample or for none.
+        // Unlike the branch above, `predict` starts from 0 when one bit or none is left.
+        let start = if frame.precision > 1 + scan.al { initial } else { 0 }
+        let restarted = dec.restart_interval > 0 && until_restart + 1 == dec.restart_interval
+        for y in 0..frame.h {
+            for x in 0..w {
+                for i in 0..n {
+                    let at = y * w + x
+                    if x > 0 { ra[i] = results[i][at - 1].to_i32() }
+                    if y > 0 {
+                        rb[i] = results[i][at - w].to_i32()
+                        if x > 0 { rc[i] = results[i][at - w - 1].to_i32() }
+                    }
+                    let prediction = predict(ra[i], rb[i], rc[i], scan.ss, start, x, y, restarted)
+                    results[i][at] = ((prediction + differences[i][at]) & 0xffff).to_u16() << pt
+                }
+            }
+        }
+    }
+
+    let marker = end_of_scan(data, mut b)?
+    dec.pos = b.pos
+    for i in 0..n { std.mem.swap(mut planes[i], mut results[i]) }
+    marker
+}
+
+priv fn predict(ra: i32, rb: i32, rc: i32, predictor: u64, initial: i32, x: u64, y: u64, restarted: bool) -> i32 {
+    if (x == 0 && y == 0) || restarted { return initial }
+    if y == 0 { return ra }
+    if x == 0 { return rb }
+    match predictor {
+        1 => ra,
+        2 => rb,
+        3 => rc,
+        4 => ra + rb - rc,
+        5 => ra + ((rb - rc) >> 1),
+        6 => rb + ((ra - rc) >> 1),
+        7 => (ra + rb) / 2,
+        _ => 0,
+    }
+}
+
+// ---- colour and upsampling ----
+
+/// 0 copy, 1 RGB from YCbCr, 2 CMYK, 3 YCCK.
+priv fn color_transform(dec: Dec, frame: Frame) -> u8 fails { Bad } {
+    if frame.comps.len() == 4 {
+        // Adobe YCbCr is refused for four components.
+        if dec.adobe == 2 { fail Bad {} }
+        return if dec.adobe == 3 { 3 } else { 2 }
+    }
+    let a = frame.comps[0].id
+    let b = frame.comps[1].id
+    let c = frame.comps[2].id
+    if a == 1 && b == 2 && c == 3 { return 1 }
+    // The big gamut spaces are unsupported.
+    if a == 1 && b == 34 && c == 35 { fail Bad {} }
+    if a == 82 && b == 71 && c == 66 { return 0 }
+    if a == 114 && b == 103 && c == 98 { fail Bad {} }
+    if dec.jfif { return 1 }
+    if dec.adobe == 1 { return 0 }
+    if dec.adobe == 3 { fail Bad {} }
+    1
+}
+
+/// Upsamples image row `row` of one component into `line`.
+priv fn upsample_row(input: [u8], comp: Comp, hmax: u64, vmax: u64, width: u64, height: u64, row: u64, mut line: [u8]) {
+    let stride = comp.bw * 8
+    let h1 = comp.h == hmax || width == 1
+    let v1 = comp.v == vmax || height == 1
+    let h2 = comp.h * 2 == hmax
+    let v2 = comp.v * 2 == vmax
+    if h1 && v1 {
+        let src = input[row * stride..row * stride + width]
+        for i in 0..width { line[i] = src[i] }
+    } else if h2 && v1 {
+        let w = comp.w
+        let src = input[row * stride..row * stride + std.num.max(w, 1)]
+        if w == 1 {
+            line[0] = src[0]
+            line[1] = src[0]
+            return
+        }
+        line[0] = src[0]
+        line[1] = ((src[0].to_u32() * 3 + src[1].to_u32() + 2) >> 2).to_u8()
+        for i in 1..w - 1 {
+            let sample = 3 * src[i].to_u32() + 2
+            line[i * 2] = ((sample + src[i - 1].to_u32()) >> 2).to_u8()
+            line[i * 2 + 1] = ((sample + src[i + 1].to_u32()) >> 2).to_u8()
+        }
+        line[(w - 1) * 2] = ((src[w - 1].to_u32() * 3 + src[w - 2].to_u32() + 2) >> 2).to_u8()
+        line[(w - 1) * 2 + 1] = src[w - 1]
+    } else if v2 && (h1 || h2) {
+        // row_near = row / 2; row_far is the row above on even rows, below on odd ones.
+        let near = row / 2
+        let far: u64 = if (row & 1) == 1 { near + 1 } else if near == 0 { 0 } else { near - 1 }
+        far = std.num.min(far, comp.ht - 1)
+        if h1 {
+            let a = input[near * stride..near * stride + width]
+            let c = input[far * stride..far * stride + width]
+            for i in 0..width { line[i] = ((3 * a[i].to_u32() + c[i].to_u32() + 2) >> 2).to_u8() }
+        } else {
+            let w = comp.w
+            let a = input[near * stride..near * stride + w]
+            let c = input[far * stride..far * stride + w]
+            let t1 = 3 * a[0].to_u32() + c[0].to_u32()
+            if w == 1 {
+                line[0] = ((t1 + 2) >> 2).to_u8()
+                line[1] = line[0]
+                return
+            }
+            line[0] = ((t1 + 2) >> 2).to_u8()
+            for i in 1..w {
+                let t0 = t1
+                t1 = 3 * a[i].to_u32() + c[i].to_u32()
+                line[i * 2 - 1] = ((3 * t0 + t1 + 8) >> 4).to_u8()
+                line[i * 2] = ((3 * t1 + t0 + 8) >> 4).to_u8()
+            }
+            line[w * 2 - 1] = ((t1 + 2) >> 2).to_u8()
+        }
+    } else {
+        // Nearest neighbour.
+        let hs = hmax / comp.h
+        let start = (row / (vmax / comp.v)) * stride
+        let src = input[start..start + comp.w]
+        let k: u64 = 0
+        for x in 0..comp.w {
+            for _ in 0..hs {
+                line[k] = src[x]
+                k += 1
+            }
+        }
+    }
+}
+
+/// `ycbcr_to_rgb` with the 20 bit fixed point constants of decoder.rs.
+@inline(always)
+priv fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    let l = y.to_i32() * 1048576 + 524288
+    let u = cb.to_i32() - 128
+    let v = cr.to_i32() - 128
+    let r = clamp((l + 1470104 * v) >> 20)
+    let g = clamp((l - 360857 * u - 748830 * v) >> 20)
+    let b = clamp((l + 1858077 * u) >> 20)
+    (r, g, b)
+}
+
+/// image's `cmyk_to_rgb` for one channel, taking ink as `255 - byte`.
+@inline(always)
+priv fn ink(channel: u8, black: u8) -> u8 {
+    (channel.to_u32() * black.to_u32() / 255).to_u8()
+}
+
+/// Converts one row of component samples into RGBA.
+priv fn convert_line(transform: u8, c0: [u8], c1: [u8], c2: [u8], c3: [u8], mut out: Vec<u8>, at: u64, width: u64) {
+    if transform == 1 {
+        for x in 0..width {
+            let (r, g, b) = ycbcr_to_rgb(c0[x], c1[x], c2[x])
+            out[at + x * 4] = r
+            out[at + x * 4 + 1] = g
+            out[at + x * 4 + 2] = b
+        }
+    } else if transform == 0 {
+        for x in 0..width {
+            out[at + x * 4] = c0[x]
+            out[at + x * 4 + 1] = c1[x]
+            out[at + x * 4 + 2] = c2[x]
+        }
+    } else if transform == 2 {
+        // The decoder inverts all four, then image inverts them back.
+        for x in 0..width {
+            out[at + x * 4] = ink(c0[x], c3[x])
+            out[at + x * 4 + 1] = ink(c1[x], c3[x])
+            out[at + x * 4 + 2] = ink(c2[x], c3[x])
+        }
+    } else {
+        for x in 0..width {
+            let (r, g, b) = ycbcr_to_rgb(c0[x], c1[x], c2[x])
+            out[at + x * 4] = ink(255 - r, c3[x])
+            out[at + x * 4 + 1] = ink(255 - g, c3[x])
+            out[at + x * 4 + 2] = ink(255 - b, c3[x])
+        }
+    }
+}
+
+priv fn compute_image(frame: Frame, planes: Vec<Vec<u8>>, transform: u8, mut pixels: Vec<u8>) {
+    let width = frame.w
+    let n = frame.comps.len()
+    if n == 1 {
+        // The plane's rows are `bw * 8` wide; the image is its top left corner.
+        let stride = frame.comps[0].bw * 8
+        for y in 0..frame.h {
+            let src = planes[0].view_of()[y * stride..y * stride + width]
+            let at = y * width * 4
+            for x in 0..width {
+                pixels[at + x * 4] = src[x]
+                pixels[at + x * 4 + 1] = src[x]
+                pixels[at + x * 4 + 2] = src[x]
+                pixels[at + x * 4 + 3] = 255
+            }
+        }
+        return
+    }
+    let hmax: u64 = 0
+    let vmax: u64 = 0
+    let wmax: u64 = 0
+    for c in frame.comps {
+        hmax = std.num.max(hmax, c.h)
+        vmax = std.num.max(vmax, c.v)
+        wmax = std.num.max(wmax, c.w)
+    }
+    let size = wmax * hmax
+    let lines: Vec<Vec<u8>> = []
+    for _ in 0..4 { lines.push(Vec.zeroed_u8(size)) }
+    for y in 0..frame.h {
+        for i in 0..n {
+            upsample_row(planes[i], frame.comps[i], hmax, vmax, width, frame.h, y, mut lines[i].view_of_mut())
+        }
+        let at = y * width * 4
+        convert_line(transform, lines[0], lines[1], lines[2], lines[3], mut pixels, at, width)
+        for x in 0..width { pixels[at + x * 4 + 3] = 255 }
+    }
+}
+
+/// `compute_image_lossless`, `cmyk_to_rgb` and `to_rgba8` in one pass.
+priv fn compute_image_lossless(frame: Frame, planes: Vec<Vec<u16>>, mut pixels: Vec<u8>) {
+    let n = frame.comps.len()
+    for p in 0..frame.w * frame.h {
+        let at = p * 4
+        if n == 1 {
+            let sample = planes[0][p]
+            let value = if frame.precision == 8 { sample.to_u8() } else { ((sample.to_u32() + 128) / 257).to_u8() }
+            pixels[at] = value
+            pixels[at + 1] = value
+            pixels[at + 2] = value
+        } else if n == 3 {
+            pixels[at] = planes[0][p].to_u8()
+            pixels[at + 1] = planes[1][p].to_u8()
+            pixels[at + 2] = planes[2][p].to_u8()
+        } else {
+            let black = 255 - planes[3][p].to_u8()
+            pixels[at] = ink(255 - planes[0][p].to_u8(), black)
+            pixels[at + 1] = ink(255 - planes[1][p].to_u8(), black)
+            pixels[at + 2] = ink(255 - planes[2][p].to_u8(), black)
+        }
+        pixels[at + 3] = 255
+    }
+}
+
+// ---- the decoder ----
+
+/// `decode`: the markers after the frame header, then the planes into RGBA.
+priv fn decode_body(data: [u8], mut dec: Dec, frame: Frame) -> Vec<u8> fails { Bad } {
+    let n = frame.comps.len()
+    let planes: Vec<Vec<u8>> = []
+    let planes16: Vec<Vec<u16>> = []
+    for _ in 0..n {
+        planes.push([])
+        planes16.push([])
+    }
+    let previous: u8 = 0xd8
+    let pending: u8 = 0
+    let scans: u64 = 0
+    while true {
+        let marker = pending
+        pending = 0
+        if marker == 0 { marker = read_marker(data, mut dec.pos)? }
+        if marker == 0xda {
+            let scan = parse_sos(data, mut dec.pos, frame)?
+            if frame.progressive && dec.coefficients.len() == 0 {
+                for c in frame.comps { dec.coefficients.push(Vec.filled<i16>(c.bw * c.bh * 64, 0)) }
+            }
+            if frame.lossless {
+                pending = decode_scan_lossless(data, mut dec, frame, scan, mut planes16)?
+            } else {
+                let finished: [bool; 4] = [false; 4]
+                if scan.al == 0 {
+                    for i in 0..scan.n {
+                        let index = scan.comp[i]
+                        if dec.finished[index] == 0xffffffffffffffff { continue }
+                        for j in scan.ss..scan.se { dec.finished[index] |= 1u64 << j }
+                        finished[i] = dec.finished[index] == 0xffffffffffffffff
+                    }
+                }
+                pending = decode_scan(data, mut dec, frame, scan, finished, mut planes)?
+            }
+            scans += 1
+        } else if marker == 0xd9 {
+            break
+        } else if marker >= 0xd0 && marker <= 0xd7 {
+            // One trailing restart marker after a scan is ignored.
+            if previous != 0xda { fail Bad {} }
+        } else {
+            // A second frame, DNL, hierarchical and unknown markers all fail.
+            table_marker(data, mut dec, marker, frame.baseline)?
+        }
+        previous = marker
+    }
+
+    // Progressive components that never completed are rendered from what arrived.
+    if frame.progressive && dec.coefficients.len() == n {
+        for i in 0..n {
+            let comp = frame.comps[i]
+            if dec.finished[i] == 0xffffffffffffffff || !dec.quant_set[comp.tq] { continue }
+            let plane = Vec.zeroed_u8(comp.bw * comp.bh * 64)
+            for y in 0..frame.mcu_h {
+                idct_row(dec.coefficients[i], y * comp.bw * comp.v * 64, dec.quant, comp.tq * 64, mut plane.view_of_mut(), y * comp.v, comp)
+            }
+            std.mem.swap(mut planes[i], mut plane)
+        }
+    }
+
+    for i in 0..n {
+        let empty = if frame.lossless { planes16[i].len() == 0 } else { planes[i].len() == 0 }
+        if empty { fail Bad {} }
+    }
+    let pixels = Vec.zeroed_u8(frame.w * frame.h * 4)
+    if frame.lossless {
+        compute_image_lossless(frame, planes16, mut pixels)
+    } else {
+        let transform: u8 = if n == 1 { 0 } else { color_transform(dec, frame)? }
+        compute_image(frame, planes, transform, mut pixels)
+    }
+    pixels
+}
+
+priv fn load(data: [u8]) -> image.Image fails { Bad } {
+    let dec = new_dec()
+    let frame = read_header(data, mut dec)?
+    let n = frame.comps.len()
+    let wide = frame.lossless && frame.precision > 8
+    // The Rust writes two bytes per sample for any lossless precision but 8, and panics on
+    // the buffer length unless that is what the image holds (16 bit gray).
+    if frame.lossless && (frame.precision < 8 || (wide && n > 1)) { fail Bad {} }
+    let bytes: u64 = if n > 1 { 3 } else if wide { 2 } else { 1 }
+    if frame.w * frame.h * bytes > MAX_ALLOC { fail Bad {} }
+    let pixels = decode_body(data, mut dec, frame)?
+    image.Image { w: frame.w.to_u32(), h: frame.h.to_u32(), pixels: move pixels }
+}
+
+priv fn size_of_image(data: [u8]) -> (u32, u32) fails { Bad } {
+    let dec = new_dec()
+    let frame = read_header(data, mut dec)?
+    (frame.w.to_u32(), frame.h.to_u32())
+}
+
+/// `image_codec::load_from_memory(bytes).to_rgba8()` for a JPEG; `.None` where it errors.
+pub fn decode(bytes: [u8]) -> Option<image.Image> {
+    match (try load(bytes)) {
+        .Ok(picture) => .Some(picture)
+        .Err(_) => .None
+    }
+}
+
+/// `image_codec::io::Reader::into_dimensions` for a JPEG: the header only.
+pub fn dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    match (try size_of_image(bytes)) {
+        .Ok(size) => .Some(size)
+        .Err(_) => .None
+    }
+}
