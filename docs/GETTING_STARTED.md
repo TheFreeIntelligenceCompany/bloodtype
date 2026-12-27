@@ -1,39 +1,17 @@
 # Getting Started with Typo
 
-Typo is a standalone Rust coding-agent CLI and RPC harness originally ported from [Pi 1.0.0](https://github.com/earendil-works/pi/tree/v1.0.0).
+Typo is a standalone coding-agent CLI and RPC harness written in Blood, originally ported from [Pi 1.0.0](https://github.com/earendil-works/pi/tree/v1.0.0).
 
 ## 1. Install or Build
 
-### Prebuilt Installers (Recommended)
-
-- **macOS & Linux** (installs managed `releases-v1` layout with built-in `typo update --self`):
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/typo/main/install.sh | sh
-  ```
-- **Windows (PowerShell)**:
-  ```powershell
-  irm https://raw.githubusercontent.com/TheFreeIntelligenceCompany/typo/main/install.ps1 | iex
-  ```
-- **Homebrew**:
-  ```sh
-  brew install TheFreeIntelligenceCompany/tap/free-typo-code
-  ```
-- **npm** (downloads the prebuilt program): `npm i -g free-typo-code`
-- **Cargo** (from a source checkout): `cargo install --locked --path .`
-
-The package is named `free-typo-code`; the command is `typo`. There is no prebuilt Intel macOS binary yet. The `find` tool needs a recent `fd`: Ubuntu 22.04 ships 8.3, which is too old, so install a newer release or remove the distro package and let Typo download one.
-
-### Build from Source
-
-Requires **Rust 1.89+** and **`curl`** on `PATH`.
+Requires [Blood](https://blood-lang.org/) 0.0.24, **`curl`** on `PATH`, and about 34 GB of free memory for the compiler.
 
 ```sh
-# Build an optimized release binary at target/release/typo
-cargo build --locked --release
-
-# Or install onto your PATH
-cargo install --locked --path .
+blood pkg fetch
+blood build --release
 ```
+
+The program is `./typo`. Copy it to a folder on your `PATH`. The `find` tool needs a recent `fd`: Ubuntu 22.04 ships 8.3, which is too old, so install a newer release or remove the distro package and let Typo download one.
 
 Verify the install:
 
@@ -164,7 +142,7 @@ In a trusted FreePi session, use [`/dream`](FREEPI.md#reviewing-past-sessions) t
 Runs one or more prompts to completion, executes tool calls, and prints the final assistant reply:
 
 ```sh
-typo -p --no-session "Count the Rust files in src/"
+typo -p --no-session "Count the Blood files in src/"
 
 # Attach files directly with @file or pipe stdin
 git diff | typo -p --no-session @Cargo.toml "Review this diff"
@@ -241,7 +219,7 @@ typo -t read,write,edit,bash,grep,find,ls
 typo -t read,grep,find,ls -p "Trace how sessions are saved"
 
 # Text-only (no tools)
-typo --no-tools -p "Explain Rust lifetimes in 3 bullets"
+typo --no-tools -p "Explain Blood effects in 3 bullets"
 ```
 
 ### Delegate work within Typo

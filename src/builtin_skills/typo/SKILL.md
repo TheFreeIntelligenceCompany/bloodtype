@@ -55,4 +55,4 @@ The user can type `/dream` to have an agent read a digest of recent sessions (`t
 
 ## When the current folder is the Typo source repository
 
-Read its `AGENTS.md` first. Build and test with `cargo build --locked` and `cargo test --locked`, change docs together with code, and never add simulated or mock modes: test with the real binary.
+Read its `AGENTS.md` first. Build and test with `blood build --release` and `blood test`, change docs together with code, and never add simulated or mock modes: test with the real binary.

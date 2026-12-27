@@ -1,13 +1,13 @@
 # Distribution and attribution
 
-Independent Rust port of Pi 1.0.0 (upstream credit: Mario Zechner and the
+Blood port of typo, an independent port of Pi 1.0.0 (upstream credit: Mario Zechner and the
 Pi contributors; reference tag `v1.0.0`, pinned commit
 `a13d35a742c6ef8462812a28fbe1d8c8b7431c32`). This file covers installable
 artifacts, staged docs/examples and notices, and clean-install verification.
 
 The `/changelog` command reads `CHANGELOG.md` from the same package directory
 as the bundled docs. A standalone binary without release notes displays
-“No changelog entries found.” The archive ships the Rust project's own
+“No changelog entries found.” The archive ships Typo's own
 release notes as `CHANGELOG.typo.md`.
 
 On interactive startup the compatibility marker in `lastChangelogVersion`
@@ -66,8 +66,8 @@ same binary and payload yields the same SHA-256.
 ## Commands
 
 ```sh
-cargo build --locked --release
-python3 scripts/package_distribution.py --binary target/release/typo \
+blood build --release
+python3 scripts/package_distribution.py --binary ./typo \
   --target aarch64-apple-darwin \
   --pinned-coding-agent /tmp/pi-v100-tag-current/packages/coding-agent \
   --pinned-root /tmp/pi-v100-tag-current --out-dir dist \
@@ -75,14 +75,14 @@ python3 scripts/package_distribution.py --binary target/release/typo \
 python3 scripts/verify_installed.py dist/typo-*-aarch64-apple-darwin.tar.gz \
   --reference /tmp/pi-v100-darwin-reference/pi/pi
 python3 benchmarks/verify_release.py /tmp/pi-v100-darwin-reference/pi/pi \
-  target/release/typo --candidate-revision "$(git rev-parse HEAD)" --strict
+  ./typo --candidate-revision "$(git rev-parse HEAD)" --strict
 python3 -m unittest scripts.test_package_distribution benchmarks.test_verify_release
 python3 scripts/test_distribution_pipeline.py
 ```
 
 `scripts/test_distribution_pipeline.py` installs the built binary with
 `install.sh` and updates it with `typo update --self`. It needs
-`target/release/typo` or `target/debug/typo`; `distribution.yml` runs it after
+`./typo` or `target/debug/typo`; `distribution.yml` runs it after
 the native release build on macOS and Linux.
 
 `scripts/verify_installed.py` extracts to a fresh directory and, from the
