@@ -17,7 +17,16 @@ namespace typo.coordinator.audit
     Instructions
 }
 
-pub fn RewriteField.label(move this: typo.coordinator.audit.RewriteField) -> str { typo.todo() }
+priv const SYSTEM_IMPROVE: str = "You are a prompt-engineering specialist helping a user configure a multi-agent Coordinator in Typo. Respond ONLY with a valid JSON object matching: {\"improved\": string, \"rationale\": string}. No markdown prose outside JSON."
+
+priv const SYSTEM_AUDIT: str = "You are auditing a multi-agent Coordinator configuration for Typo. Check for conflicting instructions, overlapping `whenToUse` delegation triggers, missing handoff rules, or tool/role mismatches. Respond ONLY with a valid JSON object: {\"summary\": string, \"issues\": [{\"severity\": \"error\"|\"warning\"|\"info\", \"agents\": [string], \"message\": string, \"suggestion\": string}], \"proposedRewrites\": [{\"agent\": string, \"field\": \"whenToUse\"|\"instructions\", \"value\": string}]}."
+
+pub fn RewriteField.label(move this: typo.coordinator.audit.RewriteField) -> str {
+    match this {
+        .WhenToUse => "when_to_use"
+        .Instructions => "instructions"
+    }
+}
 
 @derive(Show) pub struct AuditReport {
     summary: str
@@ -26,18 +35,231 @@ pub fn RewriteField.label(move this: typo.coordinator.audit.RewriteField) -> str
     model_used: str
 }
 
-pub fn AuditReport.apply_rewrites(this: typo.coordinator.audit.AuditReport, mut profile: typo.coordinator.CoordinatorProfile) -> u64 { typo.todo() }
+pub fn AuditReport.apply_rewrites(this: typo.coordinator.audit.AuditReport, mut profile: typo.coordinator.CoordinatorProfile) -> u64 {
+    let applied: u64 = 0
+    for rw in this.rewrites {
+        let value = typo.text.trim(rw.value)
+        if value.is_empty() { continue }
+        if std.text.eq_ignore_ascii_case(rw.agent, "coordinator") {
+            if rw.field == .Instructions {
+                profile.coordinator.instructions = value.clone()
+                applied += 1
+            }
+            continue
+        }
+        for i in 0..profile.agents.len() {
+            if std.text.eq_ignore_ascii_case(profile.agents[i].name, rw.agent) {
+                match rw.field {
+                    .WhenToUse => profile.agents[i].when_to_use = value.clone()
+                    .Instructions => profile.agents[i].instructions = value.clone()
+                }
+                applied += 1
+                break
+            }
+        }
+    }
+    applied
+}
+
+/// The configured default model, if the settings name one that is available.
+priv fn configured_connection(agent: typo.agent.Agent) -> Option<typo.connection.Connection> needs { typo.Sys } {
+    let .Ok(resources) = try typo.resources.Resources.load(agent.settings.shell.cwd, .Some(agent.prompt_resources.trusted)) else { return Option.None }
+    let .Some(p) = resources.setting("defaultProvider").as_str() else { return Option.None }
+    let .Some(m) = resources.setting("defaultModel").as_str() else { return Option.None }
+    if p.is_empty() || m.is_empty() { return Option.None }
+    let .Ok(models) = try typo.catalog.available(agent.prompt_resources.providers) else { return Option.None }
+    for entry in models {
+        if entry.at("provider").is(p) && entry.at("id").is(m) {
+            return (try typo.connection.Connection.catalog_model(entry, agent.prompt_resources.providers)).ok()
+        }
+    }
+    Option.None
+}
 
 /// Resolve the user's configured default model (`defaultProvider` / `defaultModel`
 /// in `settings.json`), falling back to the active session connection.
-pub fn resolve_default_connection(agent: typo.agent.Agent) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn resolve_default_connection(agent: typo.agent.Agent) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } {
+    if configured_connection(agent) is .Some(conn) { return conn.clone() }
+    match agent.connection {
+        .Some(conn) => conn.clone()
+        .None => fail typo.Error.new("No authenticated model available. Run /setup or /model first.")
+    }
+}
 
 /// Ask the default agent/model to improve a specialist's `when_to_use` description
 /// so it is concise, actionable, and clearly distinct from sibling specialists.
-pub fn improve_description(agent: typo.agent.Agent, profile: typo.coordinator.CoordinatorProfile, specialist_name: str) -> typo.coordinator.audit.DescriptionSuggestion needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn improve_description(agent: typo.agent.Agent, profile: typo.coordinator.CoordinatorProfile, specialist_name: str) -> typo.coordinator.audit.DescriptionSuggestion needs { typo.Sys } fails { typo.Error } {
+    let .Some(target) = profile.find_agent(specialist_name) else { fail typo.Error.new("Specialist `$specialist_name` not found in profile `${profile.name}`.") }
+    let conn = resolve_default_connection(agent)?
+    let model_used = "${conn.provider}/${conn.model}"
+
+    let siblings: Vec<str> = []
+    for a in profile.agents {
+        if !std.text.eq_ignore_ascii_case(a.name, target.name) {
+            siblings.push("- `${a.name}` (read_only=${a.read_only}): ${a.when_to_use}")
+        }
+    }
+    let siblings_block = if siblings.is_empty() { "(no other specialists configured)" } else { std.text.join(siblings.clone(), "\n") }
+
+    let system = SYSTEM_IMPROVE
+    let tools = std.text.join(target.effective_tools(), ", ")
+    let user_msg = "Improve the `when_to_use` routing description for specialist `${target.name}` so the top-level Coordinator knows unambiguously when to delegate to it vs. its siblings.\n\nTarget agent: `${target.name}`\nRead-only: ${target.read_only}\nTools: $tools\nCurrent when_to_use: ${target.when_to_use}\nCurrent instructions: ${target.instructions}\n\nSibling specialists:\n$siblings_block\n\nRequirements:\n- Keep `improved` to 1-2 crisp sentences (<= 240 chars).\n- Make boundaries explicit so it does not overlap with sibling agents.\n- Mention concrete triggers (inputs, task phases, or deliverables).\n- Return ONLY JSON: {\"improved\": \"...\", \"rationale\": \"...\"}"
+
+    let raw = run_one_shot(conn, system, user_msg, 800)?
+    let parsed = parse_json_payload(raw)?
+    let improved = typo.text.trim(parsed.at("improved").as_str() ?? "")
+    if improved.is_empty() { fail typo.Error.new("Model did not return an `improved` description: $raw") }
+    let rationale = typo.text.trim(parsed.at("rationale").as_str() ?? "")
+    typo.coordinator.audit.DescriptionSuggestion { improved, rationale, model_used }
+}
 
 /// Run static validation plus a default-model semantic audit over the entire
 /// coordinator profile to catch conflicting instructions, overlapping routing
 /// triggers, or unclear handoffs.
-pub fn audit_profile(agent: typo.agent.Agent, store: typo.coordinator.CoordinatorStore, profile: typo.coordinator.CoordinatorProfile) -> typo.coordinator.audit.AuditReport needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn audit_profile(agent: typo.agent.Agent, store: typo.coordinator.CoordinatorStore, profile: typo.coordinator.CoordinatorProfile) -> typo.coordinator.audit.AuditReport needs { typo.Sys } fails { typo.Error } {
+    let available = (try typo.catalog.available(agent.prompt_resources.providers)).ok()
+    let issues = store.validate_profile(profile, move available)
 
+    let conn = resolve_default_connection(agent)?
+    let model_used = "${conn.provider}/${conn.model}"
+
+    let system = SYSTEM_AUDIT
+    let user_msg = "Audit this coordinator profile JSON for clarity, non-overlapping delegation boundaries, and instruction consistency:\n\n${profile.to_json().pretty(2)}\n\nOnly include `proposedRewrites` when a concrete rewrite improves clarity or resolves a conflict. Use \"coordinator\" as the agent name to rewrite the top-level coordinator instructions."
+
+    let raw = run_one_shot(conn, system, user_msg, 1800)?
+    let parsed = parse_json_payload(raw)?
+    let (summary, llm_issues, rewrites) = parse_audit_response(parsed)
+    for found in llm_issues { issues.push(found.clone()) }
+
+    typo.coordinator.audit.AuditReport { summary: summary.clone(), issues, rewrites: rewrites.clone(), model_used }
+}
+
+priv fn message(role: str, content: str) -> typo.json.Value {
+    let o = typo.json.object()
+    o.put("role", role.clone())
+    o.put("content", content.clone())
+    o
+}
+
+priv fn run_one_shot(conn: typo.connection.Connection, system: str, user_prompt: str, output_limit: u64) -> str needs { typo.Sys } fails { typo.Error } {
+    let list: Vec<typo.json.Value> = [message("system", system), message("user", user_prompt)]
+    let messages = typo.json.array(move list)
+    let none: Vec<typo.json.Value> = []
+    let defs = typo.json.array(move none)
+    let options = typo.provider.RequestOptions {
+        message_start: .None,
+        observer: .None,
+        output_limit,
+        block_images: true,
+        cache_retention: .Some("none"),
+        cache_session: .None,
+        sdk_hooks: .None,
+        request_metadata: .None,
+    }
+    let stream = typo.stream.Stream.default()
+    let sink = typo.events.Events.new(false)
+    let (reply, _) = typo.provider.complete(conn, messages, defs, options, mut stream, sink)?
+    let text = extract_reply_text(reply)
+    if typo.text.trim(text).is_empty() { fail typo.Error.new("Default model returned an empty response.") }
+    text
+}
+
+priv fn extract_reply_text(reply: typo.json.Value) -> str {
+    if reply.at("content").as_str() is .Some(s) { return s.clone() }
+    let out = ""
+    if reply.at("content").is_array() {
+        for block in reply.at("content").members() {
+            if block.at("type").is("text") && block.at("text").as_str() is .Some(t) {
+                if !out.is_empty() { out.push("\n") }
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_object(text: str) -> Option<typo.json.Value> {
+    match try typo.json.parse(text) {
+        .Ok(v) => if v.is_object() { Option.Some(v.clone()) } else { Option.None }
+        .Err(_) => Option.None
+    }
+}
+
+/// The text inside a ```` ```json ```` fence, or `trimmed` itself when it has none.
+priv fn without_fence(trimmed: str) -> str {
+    let rest: Option<str> = match typo.text.strip_prefix(trimmed, "```json") {
+        .Some(s) => Option.Some(s.clone())
+        .None => typo.text.strip_prefix(trimmed, "```")
+    }
+    let .Some(s) = rest else { return trimmed.clone() }
+    match typo.text.strip_suffix(typo.text.trim_start(s), "```") {
+        .Some(inner) => typo.text.trim(inner)
+        .None => trimmed.clone()
+    }
+}
+
+priv fn parse_json_payload(raw: str) -> typo.json.Value fails { typo.Error } {
+    let trimmed = typo.text.trim(raw)
+    if parse_object(trimmed) is .Some(v) { return v.clone() }
+    // Strip ```json ... ``` fences or locate the outermost JSON object.
+    let body = without_fence(trimmed)
+    if parse_object(body) is .Some(v) { return v.clone() }
+    if typo.text.find(body, "{") is .Some(start) && typo.text.rsplit_once(body, "}") is .Some((head, _)) {
+        let end = head.len()
+        if start < end && parse_object(body[start..end + 1]) is .Some(v) { return v.clone() }
+    }
+    fail typo.Error.new("Could not parse JSON from model response: $trimmed")
+}
+
+priv fn filled(v: typo.json.Value) -> Option<str> {
+    let .Some(s) = v.as_str() else { return Option.None }
+    let s = typo.text.trim(s)
+    if s.is_empty() { Option.None } else { Option.Some(s.clone()) }
+}
+
+priv fn parse_audit_response(v: typo.json.Value) -> (str, Vec<typo.coordinator.ValidationIssue>, Vec<typo.coordinator.audit.ProposedRewrite>) {
+    let summary = filled(v.at("summary").value()) ?? "Audit complete."
+    let issues: Vec<typo.coordinator.ValidationIssue> = []
+    if v.at("issues").is_array() {
+        for item in v.at("issues").members() {
+            let .Some(msg) = filled(item.at("message").value()) else { continue }
+            let level = std.text.ascii_lower_str(item.at("severity").as_str() ?? "warning")
+            let severity: typo.coordinator.Severity = if level == "error" || level == "conflict" || level == "high" {
+                .Error
+            } else if level == "info" || level == "low" {
+                .Info
+            } else {
+                .Warning
+            }
+            let agents: Vec<str> = []
+            if item.at("agents").is_array() {
+                for a in item.at("agents").members() {
+                    if filled(a) is .Some(name) { agents.push(name.clone()) }
+                }
+            }
+            issues.push(typo.coordinator.ValidationIssue {
+                severity,
+                agents,
+                message: msg.clone(),
+                suggestion: filled(item.at("suggestion").value()),
+            })
+        }
+    }
+    let rewrites: Vec<typo.coordinator.audit.ProposedRewrite> = []
+    if v.at("proposedRewrites").is_array() {
+        for item in v.at("proposedRewrites").members() {
+            let .Some(agent) = filled(item.at("agent").value()) else { continue }
+            let .Some(value) = filled(item.at("value").value()) else { continue }
+            let kind = std.text.ascii_lower_str(item.at("field").as_str() ?? "")
+            let field: typo.coordinator.audit.RewriteField = if kind == "whentouse" || kind == "when_to_use" {
+                .WhenToUse
+            } else if kind == "instructions" {
+                .Instructions
+            } else {
+                continue
+            }
+            rewrites.push(typo.coordinator.audit.ProposedRewrite { agent: agent.clone(), field, value: value.clone() })
+        }
+    }
+    (summary, issues, rewrites)
+}

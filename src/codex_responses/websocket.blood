@@ -1,4 +1,118 @@
+/// Connection reuse and request continuation for Codex Responses.
+///
+/// A socket is owned by a thread of its own (`run_socket`) for its whole life, because a socket
+/// cannot live in shared state. The cache holds the `Peer` that talks to that thread.
 namespace typo.codex_responses.websocket
+
+priv const IDLE: typo.rt.Duration = typo.rt.Duration { ns: 300_000_000_000 }
+priv const MAX_AGE: typo.rt.Duration = typo.rt.Duration { ns: 3_300_000_000_000 }
+
+/// How the thread of a socket gets it.
+pub enum Open {
+    Connect(str, Vec<(str, str)>, typo.rt.Duration, typo.provider.Cancellation)
+    Upgraded(typo.rt.File)
+}
+
+pub enum Command {
+    Reusable
+    Send(str, typo.provider.Cancellation)
+    Next(typo.rt.Duration, typo.provider.Cancellation)
+    Close
+}
+
+pub enum Answer {
+    Done
+    Reusable(bool)
+    Text(str)
+    Failed(typo.Error)
+}
+
+/// The cache's end of one socket. `close` is Rust dropping the `Socket`.
+pub struct Peer {
+    commands: typo.world.ChanCodexSocketCommand
+    answers: typo.world.ChanCodexSocketAnswer
+}
+
+// ponytail: the two channel slots of a closed socket stay in the world; reuse them if a run ever opens thousands.
+fn Peer.open(move open: typo.codex_responses.websocket.Open) -> typo.codex_responses.websocket.Peer needs { typo.Sys } fails { typo.Error } {
+    let commands = typo.world.ChanCodexSocketCommand.new()
+    let answers = typo.world.ChanCodexSocketAnswer.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.CodexSocket(move open, commands, answers))
+    let peer = typo.codex_responses.websocket.Peer { commands, answers }
+    if peer.answer() is .Failed(error) { fail error.clone() }
+    peer
+}
+
+fn Peer.answer(this: typo.codex_responses.websocket.Peer) -> typo.codex_responses.websocket.Answer needs { typo.Sys } {
+    this.answers.recv() ?? typo.codex_responses.websocket.Answer.Failed(typo.Error.new("WebSocket connection worker exited"))
+}
+
+fn Peer.ask(this: typo.codex_responses.websocket.Peer, move command: typo.codex_responses.websocket.Command) -> typo.codex_responses.websocket.Answer needs { typo.Sys } {
+    let _ = this.commands.send(move command)
+    this.answer()
+}
+
+fn Peer.reusable(this: typo.codex_responses.websocket.Peer) -> bool needs { typo.Sys } {
+    this.ask(.Reusable) is .Reusable(true)
+}
+
+fn Peer.send_text(this: typo.codex_responses.websocket.Peer, text: str, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    if this.ask(.Send(text.clone(), cancel.clone())) is .Failed(error) { fail error.clone() }
+}
+
+fn Peer.next_text(this: typo.codex_responses.websocket.Peer, timeout: typo.rt.Duration, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } fails { typo.Error } {
+    match this.ask(.Next(timeout, cancel.clone())) {
+        .Text(text) => text.clone()
+        .Failed(error) => fail error.clone()
+        _ => fail typo.Error.new("WebSocket connection worker exited")
+    }
+}
+
+/// Returns once the socket is closed.
+fn Peer.close(this: typo.codex_responses.websocket.Peer) needs { typo.Sys } {
+    let _ = this.ask(.Close)
+    this.commands.close()
+    this.answers.close()
+}
+
+/// The thread that owns one socket.
+pub fn run_socket(move open: typo.codex_responses.websocket.Open, commands: typo.world.ChanCodexSocketCommand, answers: typo.world.ChanCodexSocketAnswer) needs { typo.Sys } {
+    let opened = match move open {
+        .Connect(url, headers, timeout, cancel) => try typo.codex_responses.socket.Socket.connect(url, headers, timeout, cancel)
+        .Upgraded(stream) => try typo.codex_responses.socket.Socket.from_upgraded(stream)
+    }
+    match move opened {
+        .Ok(socket) => {
+            let _ = answers.send(.Done)
+            serve(move socket, commands, answers)
+        }
+        .Err(error) => { let _ = answers.send(.Failed(error.clone())) }
+    }
+}
+
+priv fn serve(move socket: typo.codex_responses.socket.Socket, commands: typo.world.ChanCodexSocketCommand, answers: typo.world.ChanCodexSocketAnswer) needs { typo.Sys } {
+    let ws = move socket
+    while true {
+        let answer: typo.codex_responses.websocket.Answer = match commands.recv() {
+            .None => break
+            .Some(command) => match command {
+                .Close => break
+                .Reusable => .Reusable(ws.reusable())
+                .Send(text, cancel) => match try ws.send_text(text, cancel.clone()) {
+                    .Ok(_) => .Done
+                    .Err(error) => .Failed(error.clone())
+                }
+                .Next(timeout, cancel) => match try ws.next_text(timeout, cancel.clone()) {
+                    .Ok(text) => .Text(text.clone())
+                    .Err(error) => .Failed(error.clone())
+                }
+            }
+        }
+        let _ = answers.send(move answer)
+    }
+    ws.dispose()
+    let _ = answers.send(.Done)
+}
 
 pub struct Continuation {
     request: typo.json.Value
@@ -6,20 +120,48 @@ pub struct Continuation {
     response_id: str
 }
 
+fn Continuation.request(this: typo.codex_responses.websocket.Continuation, body: typo.json.Value) -> Option<typo.json.Value> {
+    for (k, v) in body.entries() {
+        if !(k == "input" || this.request.has_key(k) && this.request.at(k).value() == v.clone()) { return Option.None }
+    }
+    for (k, _) in this.request.entries() {
+        if !(k == "input" || body.has_key(k)) { return Option.None }
+    }
+    let input: Vec<typo.json.Value> = [v.to_owned() for v in body.at("input").members()]
+    let expected: Vec<typo.json.Value> = [v.to_owned() for v in this.request.at("input").members()]
+    expected.append_cloned(this.output)
+    if input.len() < expected.len() { return Option.None }
+    for i in 0..expected.len() {
+        if input[i] != expected[i] { return Option.None }
+    }
+    let request = body.clone()
+    request.put("previous_response_id", this.response_id.clone())
+    request.put("input", typo.json.array(input[expected.len()..].to_vec()))
+    Option.Some(move request)
+}
+
 pub struct Entry {
     session: str
     account: str
-    socket: typo.codex_responses.socket.Socket
+    socket: typo.codex_responses.websocket.Peer
     opened: typo.rt.Instant
     last_used: typo.rt.Instant
     previous: Option<typo.codex_responses.websocket.Continuation>
     idle: typo.rt.Duration
 }
 
+fn Entry.reusable(this: typo.codex_responses.websocket.Entry) -> bool needs { typo.Sys } {
+    this.opened.elapsed() < MAX_AGE && this.last_used.elapsed() < this.idle && this.socket.reusable()
+}
+
+fn Entry.dispose(this: typo.codex_responses.websocket.Entry) needs { typo.Sys } { this.socket.close() }
+
 pub struct Cache {
-    entries: Map<str, typo.codex_responses.websocket.Entry>
-    busy: Set<str>
-    closed: bool
+    entries: Map<str, typo.codex_responses.websocket.Entry> = Map.new()
+    busy: Set<str> = Set.new()
+    closed: bool = false
+    /// How many `Options` hold this cache: what `Arc::strong_count` tells Rust beyond the registry.
+    holders: u64 = 0
 }
 
 pub const CACHES: typo.world.CellMapStrTypoWorldCellCodexResponsesWebsocketCache = typo.world.CODEX_RESPONSES_WEBSOCKET_CACHES
@@ -35,7 +177,97 @@ pub struct Lease {
     session: Option<str>
 }
 
-pub fn Lease.dispose(mut this: typo.codex_responses.websocket.Lease) needs { typo.Sys } { typo.todo() }
+pub fn Lease.dispose(mut this: typo.codex_responses.websocket.Lease) needs { typo.Sys } {
+    if this.cache is .Some(cache) {
+        this.cache = Option.None
+        let schedule: Option<typo.rt.Instant> = Option.None
+        let displaced: Option<typo.codex_responses.websocket.Entry> = Option.None
+        cache.with { mut state =>
+            let _ = state.busy.remove(this.account)
+            if this.keep && !state.closed {
+                if std.mem.replace(mut this.entry, Option.None) is .Some(found) {
+                    let entry = found.clone()
+                    entry.last_used = typo.rt.Instant.now()
+                    schedule = Option.Some(entry.last_used.plus(entry.idle))
+                    displaced = state.entries.lookup(entry.account)
+                    state.entries.insert(entry.account.clone(), move entry)
+                }
+            }
+        }
+        if displaced is .Some(old) { old.dispose() }
+        if schedule is .Some(deadline) {
+            schedule_expiry(deadline)
+        } else if this.session is .Some(session) {
+            // The lease was discarded without a cached entry. Drop an empty
+            // session cache immediately instead of waiting for a later lookup.
+            remove_cache_if_empty(session, cache, 1)
+        }
+    }
+    if std.mem.replace(mut this.entry, Option.None) is .Some(entry) { entry.dispose() }
+}
+
+priv fn non_empty(session: Option<str>) -> Option<str> {
+    match session {
+        .Some(s) => if s.is_empty() { Option.None } else { Option.Some(s.clone()) }
+        .None => Option.None
+    }
+}
+
+fn Lease.acquire(options: typo.codex_responses.websocket.Options, cancel: typo.provider.Cancellation) -> typo.codex_responses.websocket.Lease needs { typo.Sys } fails { typo.Error } {
+    let lease = typo.codex_responses.websocket.Lease {
+        cache: .None,
+        entry: .None,
+        keep: false,
+        reused: false,
+        account: options.account.clone(),
+        session: non_empty(options.session),
+    }
+    errdefer lease.dispose()
+    if non_empty(options.session) is .Some(session) {
+        let taken = false
+        let entry: Option<typo.codex_responses.websocket.Entry> = Option.None
+        options.cache.with { mut state =>
+            if !state.closed && !state.busy.contains(options.account) {
+                let _ = state.busy.insert(options.account.clone())
+                taken = true
+                entry = state.entries.remove(options.account)
+            }
+        }
+        if taken {
+            lease.cache = Option.Some(options.cache)
+            if std.mem.replace(mut entry, Option.None) is .Some(found) {
+                if found.session == session && found.reusable() {
+                    lease.entry = Option.Some(found.clone())
+                } else {
+                    found.dispose()
+                }
+            }
+            lease.reused = lease.entry.is_some()
+        }
+    }
+    if lease.entry.is_none() {
+        let socket = match try Peer.open(.Connect(options.url.clone(), options.headers.clone(), options.connect_timeout, cancel.clone())) {
+            .Ok(socket) => socket.clone()
+            .Err(error) => {
+                if error.message.contains("timed out") {
+                    fail typo.Error.new("WebSocket connect timeout after ${options.connect_timeout.as_millis()}ms")
+                }
+                fail error.clone()
+            }
+        }
+        let now = typo.rt.Instant.now()
+        lease.entry = Option.Some(typo.codex_responses.websocket.Entry {
+            session: options.session.clone() ?? "",
+            account: options.account.clone(),
+            socket,
+            opened: now,
+            last_used: now,
+            previous: .None,
+            idle: options.cache_idle,
+        })
+    }
+    lease
+}
 
 pub struct Options {
     cache: typo.world.CellCodexResponsesWebsocketCache
@@ -50,28 +282,311 @@ pub struct Options {
     cache_idle: typo.rt.Duration
 }
 
-pub fn Options.new(connection: typo.connection.Connection, move session: Option<str>, headers: Vec<str>, account: str) -> typo.codex_responses.websocket.Options needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn Options.new(connection: typo.connection.Connection, move session: Option<str>, headers: Vec<str>, account: str) -> typo.codex_responses.websocket.Options needs { typo.Sys } fails { typo.Error } {
+    let id = match non_empty(session) {
+        .Some(id) => typo.text.take_chars(id, 64)
+        .None => typo.session.uuid()?
+    }
+    let ws_headers: Vec<(str, str)> = []
+    for line in headers {
+        let pair: Option<(str, str)> = match typo.text.split_once(line, ":") {
+            .Some(found) => Option.Some(found.clone())
+            .None => match typo.text.strip_suffix(line, ";") {
+                .Some(k) => Option.Some((k.clone(), ""))
+                .None => .None
+            }
+        }
+        if pair is .Some((name, value)) {
+            let skipped = ["openai-beta", "session-id", "x-client-request-id", "accept", "content-type"]
+            let skip = false
+            for s in skipped { if std.text.eq_ignore_ascii_case(name, s) { skip = true } }
+            if skip { continue }
+            ws_headers.push((name.clone(), typo.text.trim(value)))
+        }
+    }
+    ws_headers.push(("OpenAI-Beta", "responses_websockets=2026-02-06"))
+    ws_headers.push(("session-id", id.clone()))
+    ws_headers.push(("x-client-request-id", id.clone()))
+    let url = match typo.text.strip_prefix(connection.url, "https://") {
+        .Some(s) => "wss://$s"
+        .None => match typo.text.strip_prefix(connection.url, "http://") {
+            .Some(s) => "ws://$s"
+            .None => fail typo.Error.new("Invalid Codex Responses URL")
+        }
+    }
+    let connect_timeout = typo.rt.millis(connection.websocket_connect_timeout_ms ?? 15_000)
+    // The same limit on silence as over SSE: the provider timeout, else `httpIdleTimeoutMs`.
+    let idle_timeout: Option<typo.rt.Duration> = Option.Some(typo.rt.millis(connection.http_timeouts.request_ms()))
+    // Upstream gates continuation reuse on the transport the caller asked
+    // for, not on the effective default: SDK callers that omit it get a
+    // full-context request. Non-SDK calls have no caller options, so they
+    // keep the configured transport's behavior.
+    let cache_context = match connection.operation_transport {
+        .Some(transport) => transport == "auto" || transport == "websocket-cached"
+        .None => !connection.sdk_call && (connection.transport == "auto" || connection.transport == "websocket-cached")
+    }
+    typo.codex_responses.websocket.Options {
+        cache: shared_cache(session),
+        transport: connection.transport.clone(),
+        cache_context,
+        session: session.clone(),
+        account: account.clone(),
+        url,
+        headers: ws_headers,
+        connect_timeout,
+        idle_timeout,
+        cache_idle: IDLE,
+    }
+}
+
+priv fn shared_cache(session: Option<str>) -> typo.world.CellCodexResponsesWebsocketCache needs { typo.Sys } {
+    let .Some(session) = non_empty(session) else { return typo.world.CellCodexResponsesWebsocketCache.new(Cache { holders: 1 }) }
+    CACHES.with { mut caches =>
+        // Rust replaces an empty cache nobody holds with a new one, which is the same thing.
+        let cache = match caches.lookup(session) {
+            .Some(cache) => cache
+            .None => {
+                let cache = typo.world.CellCodexResponsesWebsocketCache.new(Cache {})
+                caches.insert(session.clone(), cache)
+                cache
+            }
+        }
+        cache.with { mut state => state.holders += 1 }
+        cache
+    }
+}
 
 pub struct Expiry {
-    deadline: Option<typo.rt.Instant>
-    started: bool
+    deadline: Option<typo.rt.Instant> = .None
+    started: bool = false
 }
 
 pub const EXPIRY: typo.world.CellOptionTypoWorldCellCodexResponsesWebsocketExpiryTypoRtSignal = typo.world.CODEX_RESPONSES_WEBSOCKET_EXPIRY
 
+priv fn expiry_state() -> (typo.world.CellCodexResponsesWebsocketExpiry, typo.rt.Signal) needs { typo.Sys } {
+    EXPIRY.with { mut slot =>
+        match slot {
+            .Some((lock, ready)) => (lock, ready)
+            .None => {
+                let lock = typo.world.CellCodexResponsesWebsocketExpiry.new(Expiry {})
+                let ready = typo.rt.Signal.new()
+                slot = Option.Some((lock, ready))
+                (lock, ready)
+            }
+        }
+    }
+}
+
+/// Ask the idle sweeper to wake at `deadline`.
+///
+/// One process-wide thread handles every cached entry, like upstream's
+/// per-entry `setTimeout` but without leaving a sleeping thread behind for each
+/// reuse. It re-reads deadlines after every wake, so extending an entry's idle
+/// time never accumulates obsolete timers.
+priv fn schedule_expiry(deadline: typo.rt.Instant) needs { typo.Sys } {
+    let (lock, ready) = expiry_state()
+    lock.with { mut state =>
+        let earlier = match state.deadline {
+            .Some(current) => deadline < current
+            .None => true
+        }
+        if earlier {
+            state.deadline = Option.Some(deadline)
+            ready.notify()
+        }
+        if !state.started {
+            state.started = true
+            let _ = typo.rt.spawn(typo.jobs.Job.CodexExpiry)
+        }
+    }
+}
+
+/// Whether any registered session still caches a socket.
+priv fn any_entry() -> bool needs { typo.Sys } {
+    CACHES.with { mut caches =>
+        let found = false
+        for (_, cache) in caches.entries() {
+            cache.with { mut state => if state.entries.len() > 0 { found = true } }
+        }
+        found
+    }
+}
+
+/// The idle sweeper. Unlike Rust's, it ends when no socket is cached (the next one starts it
+/// again), so that a run which joins its threads can end.
+pub fn expiry_loop() needs { typo.Sys } {
+    let (lock, ready) = expiry_state()
+    while true {
+        while true {
+            let seen = ready.epoch()
+            let wait: Option<u64> = lock.with { mut state =>
+                if !any_entry() {
+                    state.deadline = Option.None
+                    state.started = false
+                    Option.Some(0u64)
+                } else {
+                    match state.deadline {
+                        .None => Option.Some(typo.rt.FOREVER)
+                        .Some(deadline) => {
+                            let now = typo.rt.Instant.now()
+                            if deadline > now {
+                                Option.Some(deadline.since(now).ns)
+                            } else {
+                                state.deadline = Option.None
+                                Option.None
+                            }
+                        }
+                    }
+                }
+            }
+            match wait {
+                .Some(0) => { return }
+                .Some(ns) => { let _ = ready.wait(seen, ns) }
+                .None => break
+            }
+        }
+        let next = expire_idle_entries()
+        lock.with { mut state =>
+            state.deadline = match (state.deadline, next) {
+                (.Some(current), .Some(next)) => Option.Some(std.num.min(current, next))
+                (.Some(current), .None) => Option.Some(current)
+                (.None, next) => next
+            }
+        }
+    }
+}
+
+/// Drop every cached entry whose idle time has elapsed and return the next
+/// deadline. Sockets are closed after the cache locks are released.
+priv fn expire_idle_entries() -> Option<typo.rt.Instant> needs { typo.Sys } {
+    let expired: Vec<typo.codex_responses.websocket.Entry> = []
+    let empty: Vec<(str, typo.world.CellCodexResponsesWebsocketCache)> = []
+    let next: Option<typo.rt.Instant> = Option.None
+    CACHES.with { mut caches =>
+        for (session, cache) in caches.entries() {
+            cache.with { mut state =>
+                let accounts: Vec<str> = []
+                for (account, entry) in state.entries.entries() {
+                    if entry.last_used.elapsed() >= entry.idle { accounts.push(account.clone()) }
+                }
+                for account in accounts {
+                    if state.entries.remove(account) is .Some(entry) { expired.push(entry.clone()) }
+                }
+                for (_, entry) in state.entries.entries() {
+                    let deadline = entry.last_used.plus(entry.idle)
+                    next = match next {
+                        .Some(next) => Option.Some(std.num.min(next, deadline))
+                        .None => Option.Some(deadline)
+                    }
+                }
+                if state.entries.len() == 0 && state.busy.len() == 0 && !state.closed {
+                    empty.push((session.clone(), cache))
+                }
+            }
+        }
+    }
+    for entry in expired { entry.dispose() }
+    for (session, cache) in empty { remove_cache_if_empty(session, cache, 1) }
+    next
+}
+
+/// `held` counts the caller's own references besides the `Options` ones.
+priv fn remove_cache_if_empty(session: str, cache: typo.world.CellCodexResponsesWebsocketCache, held: u64) needs { typo.Sys } {
+    CACHES.with { mut caches =>
+        if caches.lookup(session) is .Some(current) && current == cache {
+            let remove = cache.with { mut state =>
+                state.entries.len() == 0 && state.busy.len() == 0 && !state.closed && 1 + state.holders + held <= 2
+            }
+            if remove { let _ = caches.remove(session) }
+        }
+    }
+}
+
+/// Takes every entry out of a cache that is being closed.
+priv fn close_cache(cache: typo.world.CellCodexResponsesWebsocketCache, mut entries: Vec<typo.codex_responses.websocket.Entry>) needs { typo.Sys } {
+    cache.with { mut state =>
+        state.closed = true
+        state.busy = Set.new()
+        for (_, entry) in state.entries.entries() { entries.push(entry.clone()) }
+        state.entries = Map.new()
+    }
+}
+
+/// Closes the sockets taken out of the caches and lets the sweeper look again.
+priv fn drop_entries(entries: Vec<typo.codex_responses.websocket.Entry>) needs { typo.Sys } {
+    for entry in entries { entry.dispose() }
+    let (_, ready) = expiry_state()
+    ready.notify()
+}
+
 /// Close all sockets cached for a session without disabling its SSE fallback.
 /// This mirrors upstream `closeOpenAICodexWebSocketSessions(sessionId)`: the
 /// fallback set is session policy, not socket state, and survives disposal.
-pub fn close_session(session: str) needs { typo.Sys } { typo.todo() }
+pub fn close_session(session: str) needs { typo.Sys } {
+    let entries: Vec<typo.codex_responses.websocket.Entry> = []
+    CACHES.with { mut caches =>
+        if caches.remove(session) is .Some(cache) { close_cache(cache, mut entries) }
+    }
+    drop_entries(entries)
+}
 
 /// Close every cached socket for every session, like upstream
 /// `closeOpenAICodexWebSocketSessions()` with no argument. Fallback policy is
 /// untouched.
-pub fn close_all() needs { typo.Sys } { typo.todo() }
+pub fn close_all() needs { typo.Sys } {
+    let entries: Vec<typo.codex_responses.websocket.Entry> = []
+    let taken: Map<str, typo.world.CellCodexResponsesWebsocketCache> = CACHES.with { mut caches => std.mem.replace(mut caches, Map.new()) }
+    for (_, cache) in taken.entries() { close_cache(cache, mut entries) }
+    drop_entries(entries)
+}
 
 /// Forget the permanent SSE fallback for one session, or for every session
 /// when `session` is `None`. Upstream's reset accessor does exactly this.
-pub fn clear_fallback(move session: Option<str>) needs { typo.Sys } { typo.todo() }
+pub fn clear_fallback(move session: Option<str>) needs { typo.Sys } {
+    FALLBACKS.with { mut fallbacks =>
+        match non_empty(session) {
+            .Some(session) => { let _ = fallbacks.remove(session) }
+            .None => fallbacks = Set.new()
+        }
+    }
+}
+
+priv fn is_fallback_session(session: Option<str>) -> bool needs { typo.Sys } {
+    match non_empty(session) {
+        .Some(session) => FALLBACKS.with { mut fallbacks => fallbacks.contains(session) }
+        .None => false
+    }
+}
+
+priv fn record_fallback(session: Option<str>) needs { typo.Sys } {
+    if non_empty(session) is .Some(session) {
+        FALLBACKS.with { mut fallbacks => let _ = fallbacks.insert(session.clone()) }
+    }
+}
+
+pub fn fallback_active_for_test(session: str) -> bool needs { typo.Sys } { is_fallback_session(Option.Some(session.clone())) }
+
+pub fn cached_entry_count_for_test(session: str) -> u64 needs { typo.Sys } {
+    let cache: Option<typo.world.CellCodexResponsesWebsocketCache> = CACHES.with { mut caches => caches.lookup(session) }
+    match cache {
+        .Some(cache) => cache.with { mut state => state.entries.len() }
+        .None => 0
+    }
+}
+
+pub fn clear_fallback_for_test(session: str) needs { typo.Sys } { clear_fallback(Option.Some(session.clone())) }
+
+pub fn age_session_cache_for_test(_provider: str, account: str, session: str, age: typo.rt.Duration) needs { typo.Sys } {
+    let cache = shared_cache(Option.Some(session.clone()))
+    cache.with { mut state =>
+        state.holders -= 1
+        if state.entries.remove(account) is .Some(found) {
+            let entry = found.clone()
+            entry.opened = typo.rt.Instant { ns: if entry.opened.ns > age.ns { entry.opened.ns - age.ns } else { 0 } }
+            state.entries.insert(account.clone(), move entry)
+        }
+    }
+}
 
 pub enum Failure {
     Transport(typo.Error)
@@ -79,5 +594,190 @@ pub enum Failure {
     Retry(str, typo.Error)
 }
 
-pub fn complete(move options: typo.codex_responses.websocket.Options, body: typo.json.Value, mut response: typo.responses.Response, model: typo.json.Value, sink: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move sdk_hook: Option<typo.extensions.ModelHooks>, move start: Option<typo.provider.MessageStart>) -> Option<(typo.json.Value, str)> needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// Push the session's current counters to the extension host, which answers the
+/// public synchronous accessors from this snapshot.
+priv fn publish_stats(hooks: Option<typo.extensions.ModelHooks>, session: Option<str>) needs { typo.Sys } {
+    let .Some(hooks) = hooks else { return }
+    let .Some(session) = session else { return }
+    if typo.codex_responses.stats.snapshot(session) is .Some(snapshot) {
+        let o = typo.json.object()
+        o.put("op", "codex_websocket_stats")
+        o.put("session", session.clone())
+        o.put("stats", snapshot.clone())
+        hooks.notify(o)
+    }
+}
 
+/// The text of one request frame, with lone surrogates removed as on the HTTP paths.
+priv fn frame_text(frame: typo.json.Value) -> str needs { typo.Sys } {
+    typo.unicode.sanitized_dump(frame)
+}
+
+priv fn provider_failure<T>(move result: Result<T, typo.Error>) -> T fails { typo.codex_responses.websocket.Failure } {
+    match move result {
+        .Ok(value) => move value
+        .Err(error) => fail .Provider(error.clone())
+    }
+}
+
+/// One request over one leased socket.
+priv fn attempt(options: typo.codex_responses.websocket.Options, body: typo.json.Value, mut response: typo.responses.Response, model: typo.json.Value, sink: typo.events.Events, observer: Option<typo.extensions.ProviderObserver>, sdk_hook: Option<typo.extensions.ModelHooks>, start: Option<typo.provider.MessageStart>, mut started: bool) -> (typo.json.Value, str) needs { typo.Sys } fails { typo.codex_responses.websocket.Failure } {
+    let stats_session = non_empty(options.session)
+    let lease = match try Lease.acquire(options, sink.cancel) {
+        .Ok(lease) => lease
+        .Err(error) => fail .Transport(error.clone())
+    }
+    defer lease.dispose()
+    let cache_context = lease.cache.is_some() && options.cache_context
+    assert lease.entry.is_some()
+    let .Some(found) = lease.entry else { return (typo.json.Value.Null, "") }
+    let socket = found.socket.clone()
+    let continued: Option<typo.json.Value> = if cache_context {
+        match found.previous {
+            .Some(previous) => previous.request(body)
+            .None => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let frame = continued ?? body.clone()
+    frame.put("type", "response.create")
+    if stats_session is .Some(session) {
+        typo.codex_responses.stats.record_request(session, lease.reused, options.cache_context, frame)
+        publish_stats(sdk_hook, stats_session)
+    }
+    match try socket.send_text(frame_text(frame), sink.cancel) {
+        .Ok(_) => {}
+        .Err(error) => fail .Transport(error.clone())
+    }
+    while true {
+        let idle = options.idle_timeout ?? typo.rt.secs(180)
+        let text = match try socket.next_text(idle, sink.cancel) {
+            .Ok(text) => text.clone()
+            .Err(error) => {
+                if error.message.contains("timed out") {
+                    fail .Transport(typo.Error.new("WebSocket idle timeout after ${idle.as_millis()}ms"))
+                }
+                fail .Transport(error.clone())
+            }
+        }
+        let event = match try typo.json.parse(text) {
+            .Ok(event) => event.clone()
+            .Err(error) => fail .Provider(typo.Error.new("Invalid Codex WebSocket JSON: ${error.message}"))
+        }
+        if sdk_hook is .Some(hook) && hook.has_stream_event() {
+            match try hook.on_stream_event(mut event, model, sink.cancel) {
+                .Ok(_) => {}
+                .Err(error) => fail .Provider(typo.model_call.hook_error(error.clone()))
+            }
+        }
+        if observer is .Some(observer) {
+            let o = typo.json.object()
+            o.put("type", "provider_stream_event")
+            o.put("provider", model.at("provider").value())
+            o.put("api", model.at("api").value())
+            o.put("model", model.at("id").value())
+            o.put("data", event.clone())
+            let _ = provider_failure(try observer.dispatch(o, sink))?
+        }
+        let .Some(kind) = event.at("type").as_str() else { continue }
+        if kind == "error" || kind == "response.failed" {
+            let detail = if kind == "error" { event.at("error").value() } else { event.at("response").at("error").value() }
+            let code = event.at("code").as_str() ?? (detail.at("code").as_str() ?? "")
+            let error = if kind == "error" {
+                typo.codex_responses.event_error(event)
+            } else {
+                typo.Error.new(detail.at("message").as_str() ?? "Codex response failed")
+            }
+            fail .Retry(code.clone(), error)
+        }
+        started = true
+        if start is .Some(start) { provider_failure(try start.publish(Option.None, sink))? }
+        let result = try response.event(event, model, sink)
+        let published = try sink.publish_message_updates() { mut partial =>
+            let failure: Option<typo.Error> = match result {
+                .Ok(_) => Option.None
+                .Err(error) => Option.Some(error.clone())
+            }
+            response.clone().apply_partial(mut partial, model, move failure)
+        }
+        provider_failure(move published)?
+        provider_failure(move result)?
+        if kind == "response.completed" || kind == "response.incomplete" || kind == "response.done" {
+            let done = provider_failure(try response.finish(model))?
+            let previous: Option<typo.codex_responses.websocket.Continuation> = Option.None
+            if cache_context {
+                if provider_failure(try response.replay_completed(model, done.0))? is .Some((response_id, output)) {
+                    previous = Option.Some(typo.codex_responses.websocket.Continuation {
+                        request: body.clone(),
+                        output: output.clone(),
+                        response_id: response_id.clone(),
+                    })
+                }
+            }
+            if std.mem.replace(mut lease.entry, Option.None) is .Some(taken) {
+                let entry = taken.clone()
+                entry.previous = move previous
+                lease.entry = Option.Some(move entry)
+            }
+            lease.keep = true
+            return done
+        }
+    }
+    (typo.json.Value.Null, "")
+}
+
+priv fn complete_on(options: typo.codex_responses.websocket.Options, body: typo.json.Value, mut response: typo.responses.Response, model: typo.json.Value, sink: typo.events.Events, observer: Option<typo.extensions.ProviderObserver>, sdk_hook: Option<typo.extensions.ModelHooks>, start: Option<typo.provider.MessageStart>) -> Option<(typo.json.Value, str)> needs { typo.Sys } fails { typo.Error } {
+    let stats_session = non_empty(options.session)
+    if is_fallback_session(options.session) {
+        if stats_session is .Some(session) {
+            typo.codex_responses.stats.record_sse_fallback(session)
+            publish_stats(sdk_hook, stats_session)
+            remove_cache_if_empty(session, options.cache, 0)
+        }
+        return Option.None
+    }
+    let retry_limit = true
+    let retry_missing = true
+    while true {
+        let started = false
+        let failure = match try attempt(options, body, mut response, model, sink, observer, sdk_hook, start, mut started) {
+            .Ok(done) => { return Option.Some(done.clone()) }
+            .Err(failure) => failure
+        }
+        if sink.cancel.aborted() { fail typo.Error.new("Request aborted") }
+        let error = match failure {
+            .Retry(code, e) => {
+                if code == "previous_response_not_found" && retry_missing {
+                    retry_missing = false
+                    continue
+                }
+                if !started && code == "websocket_connection_limit_reached" && retry_limit {
+                    retry_limit = false
+                    continue
+                }
+                if started || code != "websocket_connection_limit_reached" { fail e.clone() }
+                e.clone()
+            }
+            .Provider(e) => fail e.clone()
+            .Transport(e) => e.clone()
+        }
+        response.transport_failure(options.transport, error.message, started, body.dump().len())
+        if stats_session is .Some(session) {
+            typo.codex_responses.stats.record_failure(session, error.message)
+            if !started { typo.codex_responses.stats.record_sse_fallback(session) }
+            publish_stats(sdk_hook, stats_session)
+        }
+        record_fallback(options.session)
+        if started { fail error }
+        return Option.None
+    }
+    Option.None
+}
+
+pub fn complete(move options: typo.codex_responses.websocket.Options, body: typo.json.Value, mut response: typo.responses.Response, model: typo.json.Value, sink: typo.events.Events, move observer: Option<typo.extensions.ProviderObserver>, move sdk_hook: Option<typo.extensions.ModelHooks>, move start: Option<typo.provider.MessageStart>) -> Option<(typo.json.Value, str)> needs { typo.Sys } fails { typo.Error } {
+    // The options go away with this call, as in Rust.
+    let cache = options.cache
+    defer cache.with { mut state => if state.holders > 0 { state.holders -= 1 } }
+    complete_on(options, body, mut response, model, sink, observer, sdk_hook, start)?
+}
