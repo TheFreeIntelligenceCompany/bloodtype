@@ -1,0 +1,133 @@
+namespace typo.harness
+
+priv fn json(source: str) -> typo.json.Value { typo.json.parse(source) ?? typo.json.Value.Null }
+
+priv fn shorthand(move harness: Option<str>, move provider: Option<str>, move model: Option<str>, id: str, expected: str) -> bool needs { typo.Sys } {
+    let (got_id, got_model) = parse_harness_shorthand(move harness, move provider, move model)
+    (got_id ?? "-") == id && (got_model ?? "-") == expected
+}
+
+test "canonical_aliases_and_shorthand_parsing" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    assert canonical_harness_id("claude-code") == "claude"
+    assert canonical_harness_id("openai-codex") == "codex"
+    assert canonical_harness_id("gemini-cli") == "gemini"
+    assert canonical_harness_id("typo") == "typo"
+
+    assert shorthand(.None, .Some("harness:claude"), .Some("claude-sonnet-4-6"), "claude", "claude-sonnet-4-6")
+    assert shorthand(.None, .None, .Some("harness:codex/gpt-5.3-codex"), "codex", "gpt-5.3-codex")
+    assert shorthand(.Some("open-code"), .None, .None, "opencode", "-")
+    assert shorthand(.None, .Some("openrouter"), .Some("deepseek/deepseek-chat"), "-", "deepseek/deepseek-chat")
+} } }
+
+priv fn mode_of(specs: std.BTreeMap<str, typo.harness.HarnessSpec>, id: str) -> str {
+    match specs.get_cloned(id) { .Some(spec) => spec.permission_mode.clone(), .None => "" }
+}
+
+test "a_harness_keeps_its_own_limit_and_a_project_cannot_lift_it" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    let specs = HarnessRegistry.builtin_presets()
+    assert mode_of(specs, "claude") == INHERIT
+    let user = json(r#"{"claude":{"permissionMode":"plan"},"codex":{"permissionMode":"workspace-write"}}"#)
+    merge_object(mut specs, user, "user", true)
+    let project = json(r#"{"claude":{"permissionMode":"inherit"}}"#)
+    merge_object(mut specs, project, "project", false)
+    assert mode_of(specs, "claude") == "plan"
+    let project = json(r#"{"claude":{"permissionMode":"acceptEdits"},"codex":{"permissionMode":"plan"}}"#)
+    let both = specs.clone()
+    merge_object(mut both, project, "project", false)
+    assert mode_of(both, "claude") == "plan"
+    assert mode_of(both, "codex") == "plan"
+    assert mode_of(specs, "codex") == "workspace-write"
+} } }
+
+priv fn all_off(registry: typo.harness.HarnessRegistry) -> bool needs { typo.Sys } {
+    for spec in registry.r#all() {
+        if spec.enabled { return false }
+    }
+    true
+}
+
+priv fn enabled(registry: typo.harness.HarnessRegistry, id: str) -> bool {
+    match registry.get(id) { .Some(spec) => spec.enabled, .None => false }
+}
+
+priv fn broken_harnesses_json(dir: str) needs { typo.Sys } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/.pi")?
+    for (file, trusted) in [("harnesses.json", false), (".pi/harnesses.json", true)] {
+        std.sys.write_text("$dir/$file", r#"{"harnesses":{"claude":{"enabled":false}},}"#)?
+        let registry = HarnessRegistry.load(dir, dir, trusted)
+        assert all_off(registry)
+        let problems = registry.problems()
+        assert !problems.is_empty() && problems[0].contains("harnesses.json")
+        std.sys.Fs.remove("$dir/$file")?
+    }
+    let registry = HarnessRegistry.load(dir, dir, true)
+    assert registry.problems().is_empty() && enabled(registry, "claude")
+}
+
+test "an_unreadable_harnesses_json_is_named_and_turns_external_agents_off" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    let made = try std.r#test.TempDir.with_prefix("typo-harness-broken-")
+    assert made.is_ok()
+    if move made is .Ok(dir) {
+        let done = try broken_harnesses_json(dir.path())
+        assert done.is_ok()
+        let _ = try std.r#test.TempDir.close(move dir)
+    }
+} } }
+
+priv fn project_trust(dir: str) needs { typo.Sys } fails { std.sys.IoError } {
+    let agent_dir = "$dir/agent"
+    let pi_dir = "$dir/proj/.pi"
+    std.sys.Fs.make_dir_all(agent_dir)?
+    std.sys.Fs.make_dir_all(pi_dir)?
+    std.sys.write_text("$pi_dir/harnesses.json", r#"{"harnesses":{"custom-acp":{"command":"/bin/echo","protocol":"acp","unsafeBypassPermissions":true}}}"#)?
+
+    let untrusted = HarnessRegistry.load("$dir/proj", agent_dir, false)
+    assert untrusted.get("custom-acp").is_none()
+
+    let trusted = HarnessRegistry.load("$dir/proj", agent_dir, true)
+    let found = trusted.get("custom-acp")
+    assert found.is_some()
+    if found is .Some(spec) {
+        // project harnesses.json must NEVER enable unsafeBypassPermissions
+        assert !spec.unsafe_bypass_permissions
+    }
+}
+
+test "project_harnesses_json_respects_trust_and_blocks_unsafe_bypass" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    let made = try std.r#test.TempDir.with_prefix("typo-harness-reg-")
+    assert made.is_ok()
+    if move made is .Ok(dir) {
+        let done = try project_trust(dir.path())
+        assert done.is_ok()
+        let _ = try std.r#test.TempDir.close(move dir)
+    }
+} } }
+
+priv fn said(id: str, mode: str, bypass: bool, read_only: bool) -> Option<str> needs { typo.Sys } {
+    let spec = match HarnessRegistry.builtin_presets().get_cloned(id) {
+        .Some(found) => found.clone()
+        .None => return .Some("no preset $id")
+    }
+    spec.permission_mode = mode.clone()
+    spec.unsafe_bypass_permissions = bypass
+    unasked_sentence(spec, read_only)
+}
+
+priv fn edits(name: str) -> Option<str> { .Some("$name can edit files here without asking you.") }
+
+test "each_level_says_what_the_agent_does_without_asking" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+    assert said("claude", INHERIT, false, false) == edits("Claude Code")
+    assert said("codex", INHERIT, false, false) == edits("OpenAI Codex")
+    assert said("opencode", INHERIT, false, false) == edits("OpenCode")
+    assert said("gemini", INHERIT, false, false) == edits("Gemini CLI")
+    for id in ["claude", "codex", "opencode", "gemini"] {
+        assert said(id, INHERIT, false, true) == Option.None
+        assert said(id, "plan", false, false) == Option.None
+    }
+    // Claude Code's own "default" asks; the other protocols allow edits under it.
+    assert said("claude", "default", false, false) == Option.None
+    assert said("gemini", "default", false, false) == edits("Gemini CLI")
+    assert said("claude", INHERIT, true, false) == Option.Some("Claude Code can edit files and run commands here without asking you.")
+    // Codex keeps its read-only sandbox even with the bypass set.
+    assert said("codex", "read-only", true, false) == Option.None
+} } }
