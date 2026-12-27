@@ -61,9 +61,14 @@ pub enum Trust {
     Pem(Vec<u8>)
 }
 
+/// The kind of a failed handshake that `Conn.secure_as` can make after all, on a new connection.
+pub const TLS12_KIND: str = "Tls12Only"
+
 priv linear enum TlsState {
     Start { hs: tls.TlsHandshake }
     Open { session: tls.Session }
+    /// TLS 1.2, from the start of its handshake on.
+    Old { session: typo.crates.tls12.Session }
     Dead
 }
 
@@ -296,7 +301,7 @@ pub fn Conn.flush(mut this: typo.crates.socket.Conn) needs { typo.Sys } fails { 
 pub fn Conn.pending(this: typo.crates.socket.Conn) -> u64 { this.out.len() - this.out_at }
 
 /// Encrypts `data` through the layers under `level` and appends it to the wire queue.
-priv fn Conn.queue_below(mut this: typo.crates.socket.Conn, level: u64, move data: std.bytes.Bytes) fails { typo.Error } {
+priv fn Conn.queue_below(mut this: typo.crates.socket.Conn, level: u64, move data: std.bytes.Bytes) needs { typo.Sys } fails { typo.Error } {
     let bytes = move data
     for k in 0..level {
         let i = level - 1 - k
@@ -306,6 +311,13 @@ priv fn Conn.queue_below(mut this: typo.crates.socket.Conn, level: u64, move dat
                 let sealed = std.bytes.Bytes.with_capacity(tls.sealed_len(bytes.len()))
                 let done = session.seal(bytes.view_of(), mut sealed)
                 this.put(i, typo.crates.socket.TlsState.Open { session })
+                if done is .Err(e) { fail tls_failure(e, this.layers[i].name) }
+                bytes = move sealed
+            }
+            .Old { session } => {
+                let sealed = std.bytes.Bytes.new()
+                let done = try session.seal(bytes.view_of(), mut sealed)
+                this.put(i, typo.crates.socket.TlsState.Old { session })
                 if done is .Err(e) { fail tls_failure(e, this.layers[i].name) }
                 bytes = move sealed
             }
@@ -320,11 +332,12 @@ priv fn Conn.queue_below(mut this: typo.crates.socket.Conn, level: u64, move dat
 }
 
 /// Puts a state back where `std.mem.replace` left `Dead`.
-priv fn Conn.put(mut this: typo.crates.socket.Conn, i: u64, move state: typo.crates.socket.TlsState) {
+priv fn Conn.put(mut this: typo.crates.socket.Conn, i: u64, move state: typo.crates.socket.TlsState) needs { typo.Sys } {
     match move std.mem.replace(mut this.layers[i].state, move state) {
         .Dead => {}
         .Start { hs } => { let _ = hs.abort() }
         .Open { session } => session.abort()
+        .Old { session } => session.dispose()
     }
 }
 
@@ -334,23 +347,30 @@ priv fn Conn.pull(mut this: typo.crates.socket.Conn, level: u64, max: u64) -> u6
     let i = level - 1
     while true {
         let state = std.mem.replace(mut this.layers[i].state, typo.crates.socket.TlsState.Dead)
-        let session = match move state {
-            .Open { session } => session
+        let rx = std.mem.replace(mut this.inputs[i], std.bytes.Bytes.new())
+        let plain = std.mem.replace(mut this.inputs[level], std.bytes.Bytes.new())
+        let tx = std.bytes.Bytes.new()
+        let before = plain.len()
+        let opened: Result<tls.Opened, tls.Error> = match move state {
+            .Open { session } => {
+                let r = try session.open(mut rx, mut plain, mut tx)
+                this.put(i, typo.crates.socket.TlsState.Open { session })
+                r
+            }
+            .Old { session } => {
+                let r = try session.open(mut rx, mut plain, mut tx)
+                this.put(i, typo.crates.socket.TlsState.Old { session })
+                r
+            }
             .Start { hs } => {
                 let _ = hs.abort()
                 fail typo.Error.of("NotConnected", "TLS handshake not finished")
             }
             .Dead => fail typo.Error.of("UnexpectedEof", EOF_TEXT.clone())
         }
-        let rx = std.mem.replace(mut this.inputs[i], std.bytes.Bytes.new())
-        let plain = std.mem.replace(mut this.inputs[level], std.bytes.Bytes.new())
-        let tx = std.bytes.Bytes.new()
-        let before = plain.len()
-        let opened = try session.open(mut rx, mut plain, mut tx)
         let got = plain.len() - before
         this.inputs[i] = move rx
         this.inputs[level] = move plain
-        this.put(i, typo.crates.socket.TlsState.Open { session })
         // A key update or an alert: best effort, the next write flushes what stays.
         if tx.len() > 0 {
             this.queue_below(i, move tx)?
@@ -386,7 +406,11 @@ priv fn Conn.handshake(mut this: typo.crates.socket.Conn, i: u64, move hs: tls.T
             typo.Error { message, kind } => Option.Some(typo.Error { message, kind })
         }
         match move step {
-            .Err(e) => fail tls_failure(e, this.layers[i].name)
+            .Err(e) => {
+                let error = tls_failure(e, this.layers[i].name)
+                if typo.crates.tls12.needed(e) && typo.crates.tls12.Library.load().is_some() { error.kind = TLS12_KIND.clone() }
+                fail error
+            }
             .Ok(progress) => match move progress {
                 .Established { session, peer } => {
                     this.put(i, typo.crates.socket.TlsState.Open { session })
@@ -418,6 +442,22 @@ priv fn Conn.handshake(mut this: typo.crates.socket.Conn, i: u64, move hs: tls.T
     }
 }
 
+/// Runs layer `i`'s TLS 1.2 handshake.
+priv fn Conn.handshake_old(mut this: typo.crates.socket.Conn, i: u64, mut session: typo.crates.tls12.Session) needs { typo.Sys } fails { typo.Error } {
+    while !session.done {
+        let rx = std.mem.replace(mut this.inputs[i], std.bytes.Bytes.new())
+        let tx = std.bytes.Bytes.new()
+        let step = try session.step(mut rx, mut tx)
+        let sent: Result<(), typo.Error> = try {
+            this.queue_below(i, move tx)?
+            this.flush()?
+        }
+        if step is .Err(e) { fail tls_failure(e, this.layers[i].name) }
+        if sent is .Err(e) { fail e.clone() }
+        if step is .Ok(false) && this.pull(i, 65536)? == 0 { fail typo.Error.of("UnexpectedEof", "tls handshake eof") }
+    }
+}
+
 /// Finishes any handshake `secure` left pending.
 priv fn Conn.ready(mut this: typo.crates.socket.Conn) needs { typo.Sys } fails { typo.Error } {
     for i in 0..this.layers.len() {
@@ -425,14 +465,27 @@ priv fn Conn.ready(mut this: typo.crates.socket.Conn) needs { typo.Sys } fails {
         match move state {
             .Start { hs } => this.handshake(i, move hs)?
             .Open { session } => this.put(i, typo.crates.socket.TlsState.Open { session })
+            .Old { session } => {
+                let done: Result<(), typo.Error> = try this.handshake_old(i, mut session)
+                if done is .Err(e) {
+                    session.dispose()
+                    fail e.clone()
+                }
+                this.put(i, typo.crates.socket.TlsState.Old { session })
+            }
             .Dead => {}
         }
     }
 }
 
 /// Adds a TLS layer to `name`. As with rustls, the handshake runs on the first read or write.
-/// TLS 1.3 only.
+/// TLS 1.3; a server that lacks it fails the handshake with `TLS12_KIND`.
 pub fn Conn.secure(mut this: typo.crates.socket.Conn, name: str, trust: typo.crates.socket.Trust) needs { typo.Sys } fails { typo.Error } {
+    this.secure_as(name, trust, false)?
+}
+
+/// `secure`, or with `old` the same in TLS 1.2, for a server found to lack 1.3.
+pub fn Conn.secure_as(mut this: typo.crates.socket.Conn, name: str, trust: typo.crates.socket.Trust, old: bool) needs { typo.Sys } fails { typo.Error } {
     let server_name = match try tls.ServerName.parse(name) {
         .Ok(n) => n
         .Err(_) => fail typo.Error.of("InvalidDnsNameError", "invalid dns name")
@@ -449,6 +502,13 @@ pub fn Conn.secure(mut this: typo.crates.socket.Conn, name: str, trust: typo.cra
         .Err(_) => fail typo.Error.new("No trusted root certificates are available for WebSocket TLS")
     }
     if roots.len() == 0 { fail typo.Error.new("No trusted root certificates are available for WebSocket TLS") }
+    if old {
+        let .Some(lib) = typo.crates.tls12.Library.load() else { fail typo.Error.new("Could not start TLS 1.2") }
+        let session = typo.crates.tls12.Session.client(lib, server_name, roots)?
+        this.layers.push_linear(Layer { state: typo.crates.socket.TlsState.Old { session }, name: name.clone() })
+        this.inputs.push(std.bytes.Bytes.new())
+        return
+    }
     let random = match try std.sys.Random.bytes(32) {
         .Ok(b) => b
         .Err(e) => fail typo.Error.os(e.code)
@@ -490,12 +550,13 @@ pub fn Conn.read_exact(mut this: typo.crates.socket.Conn, n: u64) -> Vec<u8> nee
 /// `shutdown(Both)`.
 pub fn Conn.shutdown(mut this: typo.crates.socket.Conn) needs { typo.Sys } { this.file.shutdown() }
 
-priv fn end_layer(move layer: typo.crates.socket.Layer) {
+priv fn end_layer(move layer: typo.crates.socket.Layer) needs { typo.Sys } {
     let Layer { state, name } = layer
     match move state {
         .Dead => {}
         .Start { hs } => { let _ = hs.abort() }
         .Open { session } => session.abort()
+        .Old { session } => session.dispose()
     }
 }
 

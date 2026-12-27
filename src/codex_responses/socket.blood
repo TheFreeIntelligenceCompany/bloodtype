@@ -92,9 +92,12 @@ priv fn request(url: str, headers: Vec<(str, str)>) -> typo.crates.socket.Reques
     request
 }
 
+/// Which ends of the connection turned out to speak only TLS 1.2.
+@derive(Copy) priv struct Old { proxy: bool = false, server: bool = false }
+
 /// The TLS layer to an HTTPS proxy, then its CONNECT tunnel.
-priv fn through_proxy(mut conn: typo.crates.socket.Conn, proxy: std.url.Url, address: str, host: str, port: u16) needs { typo.Sys } fails { typo.Error } {
-    if proxy.scheme == "https" { conn.secure(address, typo.crates.socket.Trust.System)? }
+priv fn through_proxy(mut conn: typo.crates.socket.Conn, proxy: std.url.Url, address: str, host: str, port: u16, old: bool) needs { typo.Sys } fails { typo.Error } {
+    if proxy.scheme == "https" { conn.secure_as(address, typo.crates.socket.Trust.System, old)? }
     typo.codex_responses.socket.proxy.tunnel(mut conn, proxy, host, port)?
 }
 
@@ -127,36 +130,61 @@ pub fn Socket.connect(url: str, headers: Vec<(str, str)>, timeout: typo.rt.Durat
     let opening = request(url, headers)?
     let secure = target.scheme == "wss"
     let proxy = typo.codex_responses.socket.proxy.resolve(host, port, secure) { name => typo.process_env.var(name) }?
+    let old = Old {}
+    // One connection, and one more for each end that must be spoken to in TLS 1.2.
+    loop {
+        match try attempt(opening, proxy, host, port, secure, operation, timeout, mut old) {
+            .Ok(socket) => return socket
+            .Err(e) => { if e.kind != typo.crates.socket.TLS12_KIND { fail e } }
+        }
+        continue
+    }
+}
+
+/// Connects once. A failure of kind `TLS12_KIND` has set the end of `old` it is about.
+priv fn attempt(opening: typo.crates.socket.Request, proxy: Option<std.url.Url>, host: str, port: u16, secure: bool, operation: typo.codex_responses.socket.Operation, timeout: typo.rt.Duration, mut old: typo.codex_responses.socket.Old) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
     match proxy {
         .Some(via) => {
             let address = bare_host(via)
             if address.is_empty() { fail typo.Error.new("Missing WebSocket proxy hostname") }
             let proxy_port: u16 = via.port ?? default_port(via.scheme)
             let conn = connect_tcp(address, proxy_port, operation)?
-            let tunnelled: Result<(), typo.Error> = try through_proxy(mut conn, via, address, host, port)
+            let tunnelled: Result<(), typo.Error> = try through_proxy(mut conn, via, address, host, port, old.proxy)
             if tunnelled is .Err(e) {
                 conn.dispose()
+                if e.kind == typo.crates.socket.TLS12_KIND { old.proxy = true }
                 fail e
             }
-            finish_connect(opening, move conn, secure, host, timeout)?
+            finish_connect(opening, move conn, secure, host, timeout, mut old)?
         }
         .None => {
             let conn = connect_tcp(host, port, operation)?
-            finish_connect(opening, move conn, secure, host, timeout)?
+            finish_connect(opening, move conn, secure, host, timeout, mut old)?
         }
     }
 }
 
-priv fn finish_connect(opening: typo.crates.socket.Request, move conn: typo.crates.socket.Conn, secure: bool, host: str, timeout: typo.rt.Duration) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
+priv fn finish_connect(opening: typo.crates.socket.Request, move conn: typo.crates.socket.Conn, secure: bool, host: str, timeout: typo.rt.Duration, mut old: typo.codex_responses.socket.Old) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
     let tls: Option<(typo.crates.socket.Trust, str)> = if secure { .Some((typo.crates.socket.Trust.System, host.clone())) } else { .None }
-    Socket.upgrade(opening, move conn, move tls, timeout)?
+    match try Socket.upgrade_as(opening, move conn, move tls, timeout, old.server) {
+        .Ok(socket) => socket
+        .Err(e) => {
+            if e.kind == typo.crates.socket.TLS12_KIND { old.server = true }
+            fail e
+        }
+    }
 }
 
 /// Adds the server's TLS layer when `tls` names it, then the opening handshake. `conn` is closed
 /// when either fails.
 pub fn Socket.upgrade(opening: typo.crates.socket.Request, move conn: typo.crates.socket.Conn, move tls: Option<(typo.crates.socket.Trust, str)>, timeout: typo.rt.Duration) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
+    Socket.upgrade_as(opening, move conn, move tls, timeout, false)?
+}
+
+/// `upgrade`, in TLS 1.2 when `old`.
+priv fn Socket.upgrade_as(opening: typo.crates.socket.Request, move conn: typo.crates.socket.Conn, move tls: Option<(typo.crates.socket.Trust, str)>, timeout: typo.rt.Duration, old: bool) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
     if move tls is .Some((trust, name)) {
-        let secured: Result<(), typo.Error> = try conn.secure(name, trust)
+        let secured: Result<(), typo.Error> = try conn.secure_as(name, trust, old)
         if secured is .Err(e) {
             conn.dispose()
             fail e
@@ -165,7 +193,7 @@ pub fn Socket.upgrade(opening: typo.crates.socket.Request, move conn: typo.crate
     match try typo.crates.socket.WebSocket.client(move conn, opening, typo.crates.socket.Config {}) {
         .Ok(ws) => Socket { ws, timeout }
         .Err(typo.crates.socket.WsError.Interrupted) => fail typo.Error.new("WebSocket handshake interrupted")
-        .Err(e) => fail typo.Error.new(e.display())
+        .Err(e) => fail typo.Error.of(if e.kind() == typo.crates.socket.TLS12_KIND { e.kind() } else { "" }, e.display())
     }
 }
 
