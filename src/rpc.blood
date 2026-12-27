@@ -430,6 +430,7 @@ pub enum Job {
     Compact { agent: Box<typo.agent.Agent>, instructions: Option<str>, sink: typo.events.Events, tx: typo.world.ChanRpcInput, cmd: typo.json.Value, operation_id: Option<typo.json.Value> }
     Extension { commands: typo.extensions.Commands, request: typo.rpc.ExtensionRequest, cmd: typo.json.Value, context: typo.json.Value, cancel: typo.provider.Cancellation, operation: typo.provider.Cancellation, tx: typo.world.ChanRpcInput, seq: u64 }
     Stdin(typo.world.ChanRpcInput)
+    Signals(typo.world.ChanRpcInput, typo.rt.Flag, typo.rt.Flag)
 }
 
 pub fn run_job(move job: typo.rpc.Job) needs { typo.Sys } {
@@ -442,6 +443,16 @@ pub fn run_job(move job: typo.rpc.Job) needs { typo.Sys } {
         .Compact { agent, instructions, sink, tx, cmd, operation_id } => compact_thread(move agent, move instructions, sink, tx, move cmd, move operation_id)
         .Extension { commands, request, cmd, context, cancel, operation, tx, seq } => extension_thread(commands, move request, move cmd, move context, cancel, operation, tx, seq)
         .Stdin(tx) => read_commands(tx)
+        .Signals(tx, started, closed) => watch_signals(tx, started, closed)
+    }
+}
+
+priv fn watch_signals(sender: typo.world.ChanRpcInput, started: typo.rt.Flag, closed: typo.rt.Flag) needs { typo.Sys } {
+    let _ = try typo.stop_on_signals([std.os.SIGTERM, std.os.SIGHUP, std.os.SIGINT, std.os.SIGQUIT], started, closed) { signal =>
+        let first = typo.rpc.output.EXIT_SIGNAL.swap(signal.to_i64()) == 0
+        // The channel never blocks, so this thread stays free to see a second signal.
+        if first { let _ = sender.send(typo.rpc.Input.Eof) }
+        first
     }
 }
 
@@ -3066,7 +3077,7 @@ priv fn release_flags(mut flags: Vec<typo.rpc.output.StdoutFlags>) needs { typo.
 pub fn run(move args: typo.Args, move agent: typo.agent.Agent) needs { typo.Sys } fails { typo.Error } {
     // A delegated child whose parent has a user asks there instead of refusing.
     if typo.rt.var("TYPO_SUBAGENT_ID").is_some() && typo.rt.var(typo.subagent.ask.ENV_SUBAGENT_ASK).is_some() {
-        agent.set_permission_prompter(.Some(typo.subagent.ask.child_prompter()))
+        agent.set_permission_prompter(.Some(typo.agent.PermissionPrompter.Parent))
     }
     let stdout_flags: Vec<typo.rpc.output.StdoutFlags> = []
     if typo.rpc.output.StdoutFlags.nonblocking()? is .Some(flags) { stdout_flags.push(flags.clone()) }
@@ -3105,13 +3116,11 @@ pub fn run(move args: typo.Args, move agent: typo.agent.Agent) needs { typo.Sys 
     s.discover_resources("startup")?
     s.startup_active = false
     if !s.agent.is_empty() { s.agent[0].warn_unknown_tools(s.args) }
-    let sender = s.sender
-    let _signals = typo.stop_on_signals("typo-rpc-signals", [std.os.SIGTERM, std.os.SIGHUP, std.os.SIGINT, std.os.SIGQUIT]) { signal =>
-        let first = typo.rpc.output.EXIT_SIGNAL.swap(signal.to_i64()) == 0
-        // The channel never blocks, so this thread stays free to see a second signal.
-        if first { let _ = sender.send(typo.rpc.Input.Eof) }
-        first
-    }?
+    let started = typo.rt.Flag.new(false)
+    let signals_closed = typo.rt.Flag.new(false)
+    let _ = typo.rt.spawn(typo.jobs.Job.Rpc(typo.rpc.Job.Signals(s.sender, started, signals_closed)))
+    typo.await_signals(started)
+    defer signals_closed.store(true)
     let detached_subagent = typo.rt.var("TYPO_SUBAGENT_DETACHED") == .Some("1")
     DETACHED_SUBAGENT.store(detached_subagent)
     let result_file: Option<str> = Option.None
