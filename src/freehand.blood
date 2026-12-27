@@ -27,35 +27,361 @@ pub const INSTANCE_SEQ: typo.rt.Counter = typo.world.FREEHAND_INSTANCE_SEQ
     started_at: typo.rt.Instant
 }
 
-pub fn FreehandState.new(enabled: bool, move session_path: Option<str>) -> typo.freehand.FreehandState needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.new(enabled: bool, move session_path: Option<str>) -> typo.freehand.FreehandState needs { typo.Sys } {
+    let (transcript_path, last_good_path) = derive_paths(session_path)
+    typo.freehand.FreehandState {
+        enabled,
+        transcript_path,
+        last_good_path,
+        saved_sha: .None,
+        last_good_sha: .None,
+        saved_len: 0,
+        edited_pending: false,
+        edit_count: 0,
+        turn_count: 0,
+        last_context_tokens: 0,
+        total_input_tokens: 0,
+        total_cached_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: 0.0,
+        started_at: typo.rt.Instant.now(),
+    }
+}
 
 /// Re-bind transcript paths when the session file changes (e.g., `/new`, `/resume`, `/fork`).
-pub fn FreehandState.rebind_session(mut this: typo.freehand.FreehandState, move session_path: Option<str>) needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.rebind_session(mut this: typo.freehand.FreehandState, move session_path: Option<str>) needs { typo.Sys } {
+    let (transcript_path, last_good_path) = derive_paths(session_path)
+    this.transcript_path = transcript_path
+    this.last_good_path = last_good_path
+    this.saved_sha = .None
+    this.last_good_sha = .None
+    this.saved_len = 0
+    this.edited_pending = false
+}
 
 /// Descriptive ~160-word prompt describing only the minimal runtime contract.
-pub fn FreehandState.system_prompt(this: typo.freehand.FreehandState) -> str needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.system_prompt(this: typo.freehand.FreehandState) -> str needs { typo.Sys } {
+    let tool = "bash"
+    let path = this.transcript_path.clone()
+    "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n\nTool: $tool (you may set `timeout` in seconds per call; for long jobs you can also detach or set a longer timeout).\n\nYour editable context is stored in $path. The framework writes it after every turn as `{\"items\": [...]}`. You can edit it to remove, shorten, or reorganize anything; if the file changes, your version is what gets sent next (and if the provider API rejects an edit, the framework reverts to the last accepted version and shows you the error). Good context management reduces overhead and removes irrelevant information so you stay focused and do better work. To view an image, add `{\"type\": \"image_url\", \"image_url\": {\"url\": \"data:<mime>;base64,<b64>\"}}` to a user message in $path; you will see it on the next turn.\n\nAfter each turn the framework appends one `[harness]` line with the turn number, current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where."
+}
 
 /// Filter tool definitions down to the single shell tool (`bash` / `powershell`).
-pub fn FreehandState.filter_definitions(definitions: typo.json.Value) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.filter_definitions(definitions: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    let preferred = "bash"
+    let out: Vec<typo.json.Value> = []
+    for def in definitions.members() {
+        if def.at("function").at("name").is(preferred) {
+            out.push(def.to_owned())
+            break()
+        }
+    }
+    if out.is_empty() {
+        for def in definitions.members() {
+            if def.at("function").at("name").is("bash") || def.at("function").at("name").is("powershell") {
+                out.push(def.to_owned())
+                break()
+            }
+        }
+    }
+    typo.json.array(move out)
+}
 
 /// Persist `messages[1..]` (all non-system items) to `transcript_path`.
 /// When `good && !self.edited_pending`, also snapshots `last_good_path`.
-pub fn FreehandState.save_transcript(mut this: typo.freehand.FreehandState, messages: typo.json.Value, good: bool) needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.save_transcript(mut this: typo.freehand.FreehandState, messages: typo.json.Value, good: bool) needs { typo.Sys } {
+    if !this.enabled { return }
+    let items = non_system_items(messages)
+    let count = items.len()
+    let payload = typo.json.object()
+    payload.put("items", move items)
+    let raw = payload.pretty(2)
+    let digest = sha256_hex(std.bytes.of_str(raw).view_of())
+    let need_main = this.saved_sha != Option.Some(digest.clone())
+    let need_good = good && !this.edited_pending && this.last_good_sha != Option.Some(digest.clone())
+    if !need_main && !need_good { return }
+    let parent = std.path.parent(this.transcript_path) ?? ""
+    if !parent.is_empty() {
+        let _ = try create_private_dir(parent)
+    }
+    if need_main {
+        if (try write_atomic_0600(this.transcript_path, std.bytes.of_str(raw).view_of())) is .Err(_) { return }
+        this.saved_sha = .Some(digest.clone())
+        this.saved_len = count
+    }
+    if need_good && (try write_atomic_0600(this.last_good_path, std.bytes.of_str(raw).view_of())) is .Ok(_) {
+        this.last_good_sha = .Some(digest)
+    }
+}
 
 /// Check whether `transcript_path` was modified since our last write.
 /// If so, adopt the edited items while preserving any tail items appended
 /// during the current turn (`messages[1 + saved_len..]`).
-pub fn FreehandState.adopt_if_edited(mut this: typo.freehand.FreehandState, mut messages: typo.json.Value) -> Option<typo.freehand.TranscriptEdit> needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.adopt_if_edited(mut this: typo.freehand.FreehandState, mut messages: typo.json.Value) -> Option<typo.freehand.TranscriptEdit> needs { typo.Sys } {
+    if !this.enabled { return .None }
+    let .Ok(raw) = try std.sys.Fs.read(this.transcript_path) else { return .None }
+    let digest = sha256_hex(raw.view_of())
+    if this.saved_sha == Option.Some(digest.clone()) { return .None }
+    let label = file_label(this)
+    if utf8_error(raw.view_of()) is .Some(err) {
+        this.saved_sha = .Some(digest)
+        return .Some(parse_error_notice(label, err))
+    }
+    let parsed = match try typo.json.parse(typo.rt.lossy(raw)) {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            this.saved_sha = .Some(digest)
+            return .Some(parse_error_notice(label, e.message))
+        }
+    }
+    let edited_items = if parsed.is_object() && parsed.at("items").is_array() {
+        parsed.at("items").value()
+    } else if parsed.is_array() {
+        parsed.clone()
+    } else {
+        this.saved_sha = .Some(digest)
+        return .Some(parse_error_notice(label, "expected {\"items\": [{...}, ...]}"))
+    }
+    if validate_items(edited_items) is .Some(reason) {
+        this.saved_sha = .Some(digest)
+        return .Some(parse_error_notice(label, reason))
+    }
+
+    let system_msg = system_message(this, messages)
+    let current_non_system = non_system_items(messages)
+    let split_at = std.num.min(this.saved_len, current_non_system.len())
+    let current = current_non_system.members()
+    let old_slice: Vec<typo.json.Value> = []
+    let tail_slice: Vec<typo.json.Value> = []
+    for i in 0..current.len() {
+        if i < split_at { old_slice.push(current[i].to_owned()) } else { tail_slice.push(current[i].to_owned()) }
+    }
+
+    let before_items = old_slice.len()
+    let after_items = edited_items.len()
+    let before_chars = approx_chars(old_slice)
+    let after_chars = approx_chars([v.to_owned() for v in edited_items.members()])
+    let kept_tail = tail_slice.len()
+
+    let rebuilt: Vec<typo.json.Value> = [system_msg]
+    for item in edited_items.members() { rebuilt.push(item.to_owned()) }
+    for item in tail_slice { rebuilt.push(item.clone()) }
+    messages = typo.json.array(move rebuilt)
+    this.saved_sha = .Some(digest)
+    this.saved_len = after_items
+    this.edited_pending = true
+    this.edit_count = this.edit_count.saturating_add(1)
+
+    let kept = if kept_tail > 0 { "; kept $kept_tail current-turn item(s) after them" } else { "" }
+    let harness_note = "[harness] loaded your edited $label ($before_items -> $after_items items$kept)."
+    let tui_notice = "Freehand: model edited $label ($before_items -> $after_items items, ~${format_compact(before_chars)} -> ~${format_compact(after_chars)} chars)"
+    .Some(typo.freehand.TranscriptEdit { harness_note, tui_notice })
+}
 
 /// Mark an edited transcript as accepted by the provider API and snapshot `last_good`.
-pub fn FreehandState.mark_accepted(mut this: typo.freehand.FreehandState, messages: typo.json.Value) needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.mark_accepted(mut this: typo.freehand.FreehandState, messages: typo.json.Value) needs { typo.Sys } {
+    if !this.enabled { return }
+    this.edited_pending = false
+    this.save_transcript(messages, true)
+}
 
 /// Roll back to `last_good_path` if the provider API rejected a model-edited transcript.
-pub fn FreehandState.rollback_last_good(mut this: typo.freehand.FreehandState, mut messages: typo.json.Value, api_error: str) -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.rollback_last_good(mut this: typo.freehand.FreehandState, mut messages: typo.json.Value, api_error: str) -> Option<str> needs { typo.Sys } {
+    if !this.enabled || !this.edited_pending { return .None }
+    let .Ok(raw) = try std.sys.Fs.read(this.last_good_path) else { return .None }
+    if utf8_error(raw.view_of()) is .Some(_) { return .None }
+    let .Ok(parsed) = try typo.json.parse(typo.rt.lossy(raw)) else { return .None }
+    if !(parsed.is_object() && parsed.at("items").is_array()) { return .None }
+    let items = parsed.at("items").value()
+    let label = file_label(this)
+    let rebuilt: Vec<typo.json.Value> = [system_message(this, messages)]
+    for item in items.members() { rebuilt.push(item.to_owned()) }
+    messages = typo.json.array(move rebuilt)
+    this.edited_pending = false
+    this.save_transcript(messages, false)
+    .Some("[harness] provider rejected your edited $label ($api_error); reverted to last accepted transcript (tool output from the editing turn was also dropped).")
+}
 
 /// Record turn usage and return the one-line `[harness]` meter string.
-pub fn FreehandState.record_turn_and_meter(mut this: typo.freehand.FreehandState, assistant: typo.json.Value, move context_window: Option<u64>) -> str needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.record_turn_and_meter(mut this: typo.freehand.FreehandState, assistant: typo.json.Value, move context_window: Option<u64>) -> str needs { typo.Sys } {
+    this.turn_count = this.turn_count.saturating_add(1)
+    let inp = assistant.at("usage").at("input").as_u64() ?? 0
+    let cache_read = assistant.at("usage").at("cacheRead").as_u64() ?? 0
+    let cache_write = assistant.at("usage").at("cacheWrite").as_u64() ?? 0
+    let out = assistant.at("usage").at("output").as_u64() ?? 0
+    let cost = assistant.at("usage").at("cost").at("total").as_f64() ?? 0.0
+
+    let ctx = inp.saturating_add(cache_read).saturating_add(cache_write)
+    if ctx > 0 { this.last_context_tokens = ctx }
+    this.total_input_tokens = this.total_input_tokens.saturating_add(ctx)
+    this.total_cached_tokens = this.total_cached_tokens.saturating_add(cache_read)
+    this.total_output_tokens = this.total_output_tokens.saturating_add(out)
+    this.total_cost_usd += cost
+
+    let window = if context_window is .Some(w) && w > 0 { " / ${format_commas(w)}" } else { "" }
+    let cost_part = if this.total_cost_usd > 0.0 {
+        if this.total_cost_usd < 0.001 {
+            " | ${typo.usage.money(this.total_cost_usd)}"
+        } else {
+            " | $$${std.text.fmt_f64_fixed_ties_even(this.total_cost_usd, 2)}"
+        }
+    } else {
+        ""
+    }
+    let mins = this.started_at.elapsed().as_secs_f64() / 60.0
+    "[harness] turn ${this.turn_count} | context ${format_commas(this.last_context_tokens)}$window tokens | total in ${format_commas(this.total_input_tokens)} (cached ${format_commas(this.total_cached_tokens)}) out ${format_commas(this.total_output_tokens)}$cost_part | ${std.text.fmt_f64_fixed_ties_even(mins, 1)} min elapsed"
+}
 
 /// Human-readable status summary for `/freehand status`.
-pub fn FreehandState.status_summary(this: typo.freehand.FreehandState) -> str needs { typo.Sys } { typo.todo() }
+pub fn FreehandState.status_summary(this: typo.freehand.FreehandState) -> str needs { typo.Sys } {
+    let state = if this.enabled { "ON" } else { "OFF" }
+    "Freehand mode: $state\n  Transcript: ${this.transcript_path}\n  Turns: ${this.turn_count} · Context edits: ${this.edit_count} · Last context: ${format_commas(this.last_context_tokens)} tokens"
+}
 
+
+priv fn file_label(this: typo.freehand.FreehandState) -> str {
+    let name = std.path.file_name(this.transcript_path) ?? ""
+    if name.is_empty() { "freehand.json" } else { name }
+}
+
+priv fn system_message(this: typo.freehand.FreehandState, messages: typo.json.Value) -> typo.json.Value needs { typo.Sys } {
+    if !messages.is_empty() { return messages.idx(0).value() }
+    let msg = typo.json.object()
+    msg.put("role", "system")
+    msg.put("content", this.system_prompt())
+    msg
+}
+
+/// `Path::file_stem`.
+priv fn file_stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let dot: u64 = 0
+    for i in 1..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == 0 || name == ".." { name } else { name[0..dot].clone() }
+}
+
+priv fn derive_paths(move session_path: Option<str>) -> (str, str) needs { typo.Sys } {
+    if session_path is .Some(p) && !p.is_empty() {
+        let found = file_stem(p)
+        let stem = if found.is_empty() { "session" } else { found }
+        // A bare file name has an empty parent in Rust, and joining to it adds nothing.
+        if !p.contains("/") { return ("$stem.freehand.json", "$stem.freehand.last_good.json") }
+        let dir = std.path.parent(p) ?? "."
+        return (std.path.join(dir, "$stem.freehand.json"), std.path.join(dir, "$stem.freehand.last_good.json"))
+    }
+    let pid = std.sys.Process.pid()
+    let seq = INSTANCE_SEQ.add(1)
+    let base = match try typo.resources.agent_dir() {
+        .Ok(dir) => dir.clone()
+        .Err(_) => std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "typo-freehand-$pid")
+    }
+    let dir = std.path.join(base, "freehand")
+    (std.path.join(dir, "ephemeral-$pid-$seq.freehand.json"), std.path.join(dir, "ephemeral-$pid-$seq.freehand.last_good.json"))
+}
+
+/// The reason the items are refused, or `None` when they are usable.
+priv fn validate_items(items: typo.json.Value) -> Option<str> {
+    for item in items.members() {
+        if !item.is_object() { return .Some("each item must be a JSON object") }
+        let .Some(role) = item.at("role").as_str() else { return .Some("each item must have a string \"role\"") }
+        if !(role == "user" || role == "assistant" || role == "tool" || role == "system") {
+            return .Some("item \"role\" must be one of user, assistant, tool, or system")
+        }
+        if !content_ok(item.at("content").value()) {
+            return .Some("item \"content\" must be a string, null, or array of content objects")
+        }
+    }
+    .None
+}
+
+priv fn content_ok(content: typo.json.Value) -> bool {
+    if content.is_null() || content.is_string() { return true }
+    if !content.is_array() { return false }
+    for part in content.members() {
+        if !part.is_object() { return false }
+    }
+    true
+}
+
+priv fn non_system_items(messages: typo.json.Value) -> typo.json.Value {
+    let all = messages.members()
+    let items: Vec<typo.json.Value> = []
+    for i in 1..all.len() { items.push(all[i].to_owned()) }
+    typo.json.array(move items)
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_str(digest)
+}
+
+priv fn create_private_dir(dir: str) needs { typo.Sys } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(dir)) is .Ok(name) { let _ = try typo.rt.Posix.chmod(name, 448u32) }
+    }
+}
+
+priv fn write_atomic_0600(path: str, bytes: [u8]) needs { typo.Sys } fails { std.sys.IoError } {
+    let seq = INSTANCE_SEQ.add(1)
+    let ext = "tmp.${std.sys.Process.pid()}.$seq"
+    let tmp = std.path.with_extension(path, ext) ?? "$path.$ext"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    if move wrote is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn approx_chars(items: Vec<typo.json.Value>) -> u64 {
+    let total: u64 = 0
+    for v in items { total += v.dump().len() }
+    total
+}
+
+priv fn parse_error_notice(label: str, err: str) -> typo.freehand.TranscriptEdit {
+    let harness_note = "[harness] $label was edited but could not be loaded ($err); the previous transcript is used."
+    typo.freehand.TranscriptEdit { harness_note: harness_note.clone(), tui_notice: harness_note }
+}
+
+/// What Rust's `Utf8Error` prints for these bytes, or `None` when they are UTF-8.
+priv fn utf8_error(b: [u8]) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= b.len() { return .None }
+        let lead = b[i]
+        if lead < 128 {
+            i += 1
+            continue()
+        }
+        let width: u64 = if lead >= 194 && lead <= 223 { 2 } else if lead >= 224 && lead <= 239 { 3 } else if lead >= 240 && lead <= 244 { 4 } else { 0 }
+        if width == 0 { return .Some("invalid utf-8 sequence of 1 bytes from index $i") }
+        for k in 1..width {
+            if i + k >= b.len() { return .Some("incomplete utf-8 byte sequence from index $i") }
+            let c = b[i + k]
+            let lo: u8 = if k == 1 && lead == 224 { 160 } else if k == 1 && lead == 240 { 144 } else { 128 }
+            let hi: u8 = if k == 1 && lead == 237 { 159 } else if k == 1 && lead == 244 { 143 } else { 191 }
+            if c < lo || c > hi { return .Some("invalid utf-8 sequence of $k bytes from index $i") }
+        }
+        i += width
+    }
+}
+
+priv fn format_commas(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn format_compact(n: u64) -> str {
+    if n >= 1000 { "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1000.0, 1)}k" } else { "$n" }
+}
