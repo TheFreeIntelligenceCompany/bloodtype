@@ -6,7 +6,7 @@ usage: tools/embed.py            (run from the repository root)
 Text files become `str` constants. Other files become base64 text; read them with `typo.assets.bytes`.
 tools/embedded.txt lists the files, one repository path on each line.
 """
-import base64, pathlib, re
+import base64, json, pathlib, re, zlib
 
 def name(path):
     return re.sub(r"[^A-Za-z0-9]+", "_", path).strip("_").upper()
@@ -33,4 +33,59 @@ for path in pathlib.Path("tools/embedded.txt").read_text().split():
     except UnicodeDecodeError:
         text, kind = base64.b64encode(data).decode(), "base64"
     lines += [f"/// `{path}` ({kind})", f"pub const {name(path)}: str = {literal(text)}", ""]
+
+def catalog(source, prefix):
+    """The provider index: one group for each kind and provider, rows in file order, last definition kept."""
+    groups = {}
+    for position, line in enumerate(pathlib.Path(source).read_text().splitlines()):
+        model = json.loads(line)
+        rows = groups.setdefault((model["type"], model["provider"]), {})
+        first = rows[model["id"]][0] if model["id"] in rows else position
+        public = "headers" not in model and "apiKey" not in model
+        rows[model["id"]] = (first, model["name"], model["api"], line, public)
+    entries = []
+    for i, ((kind, provider), rows) in enumerate(sorted(groups.items())):
+        ordered = sorted(rows.items(), key=lambda row: row[1][0])
+        public = "true" if all(row[4] for row in rows.values()) else "false"
+        lines.append(f"const {prefix}_{i}: str = {literal(''.join(row[3] + chr(10) for _, row in ordered))}")
+        summaries = ", ".join(f"({literal(id)}, {literal(row[1])}, {literal(row[2])})" for id, row in ordered)
+        lines.append(f"priv fn {prefix.lower()}_{i}() -> Vec<(str, str, str)> {{ [{summaries}] }}")
+        entries.append((kind, provider, public, i))
+    lines.append("")
+    lines.append(f"/// (kind, provider, public) of each group of `{source}`, in index order.")
+    lines.append(f"pub fn {prefix.lower()}_groups() -> Vec<(str, str, bool)> {{ [{', '.join(f'({literal(k)}, {literal(p)}, {u})' for k, p, u, _ in entries)}] }}")
+    for what, result, body in (("source", "str", "{0}_{1}"), ("summaries", "Vec<(str, str, str)>", "{2}_{1}()")):
+        lines.append(f"pub fn {prefix.lower()}_{what}(group: u64) -> {result} {{")
+        lines.append("    match group {")
+        for *_, i in entries:
+            lines.append(f"        {i} => " + body.format(prefix, i, prefix.lower()))
+        lines.append("        _ => " + ('""' if what == "source" else "[]"))
+        lines.append("    }")
+        lines.append("}")
+    lines.append("")
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+def extension_modules():
+    """The worker's modules, packed as typo's build.rs packs them (raw deflate of one JSON object)."""
+    groups = {}
+    for source in ("data/chat-models.jsonl", "data/additional-models.jsonl"):
+        for line in pathlib.Path(source).read_text().splitlines():
+            model = json.loads(line)
+            groups.setdefault(model["type"], {}).setdefault(model["provider"], []).append(line)
+    data = {kind: {p: "\n".join(rows) for p, rows in sorted(providers.items())} for kind, providers in sorted(groups.items())}
+    read = lambda path: pathlib.Path(path).read_text()
+    sources = {name: "".join(read(f) + "\n" for f in files) for name, files in json.loads(read("src/extensions/modules.json")).items()}
+    sources["builtinCatalog"] = f"const __PI_BUILTIN_CATALOG_DATA__ = {dump(data)};\n" + "".join(
+        read(f) + "\n" for f in ("vendor/pi-ai/models.mjs", "src/extensions/builtin-oauth.mjs", "src/extensions/builtin-catalog.mjs"))
+    packer = zlib.compressobj(6, zlib.DEFLATED, -15)
+    packed = packer.compress(dump(sources).encode()) + packer.flush()
+    lines.append("/// Raw deflate of the extension worker's modules (base64).")
+    lines.append(f"pub const EXTENSION_MODULES_DEFLATE: str = {literal(base64.b64encode(packed).decode())}")
+    lines.append("")
+
+catalog("data/chat-models.jsonl", "CHAT")
+catalog("data/additional-models.jsonl", "ADDITIONAL")
+extension_modules()
 pathlib.Path("src/assets.blood").write_text("\n".join(lines))

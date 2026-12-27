@@ -1,2 +1,753 @@
+/// typo's JSON value: a port of `vendor/json` (json-rust 0.12.4 with typo's changes).
+///
+/// Objects keep insertion order, numbers keep their decimal form, and lone surrogates survive a round trip.
+/// Build:  `let o = typo.json.object()`, `o.put("id", 5)`, `o.put("tags", typo.json.array(["a", "b"]))`
+/// Read:   `v.at("usage").at("input").as_u64()`; a missing key or index reads as `Null`, as in Rust.
+/// Change: `v.edit("usage") { mut u => u.put("input", 1) }` for Rust's `v["usage"]["input"] = 1`.
 namespace typo.json
-@derive(Eq, Show) pub enum Value { Null, Bool(bool), Str(str), Array(Vec<Value>) }
+
+/// A decimal number: `mantissa * 10^exponent`. `nan` has no other content.
+@derive(Copy) pub struct Number {
+    nan: bool = false,
+    positive: bool = true,
+    mantissa: u64 = 0,
+    exponent: i64 = 0,
+}
+
+/// Keys and values side by side, in insertion order.
+/// ponytail: lookups scan the keys; add a hash index if objects of many thousands of keys appear.
+pub struct Object {
+    keys: Vec<str> = [],
+    values: Vec<Value> = [],
+}
+
+pub enum Value { Null, Str(str), Number(Number), Bool(bool), Object(Object), Array(Vec<Value>) }
+
+const DEPTH_LIMIT: u64 = 512
+/// Above this a further digit may not fit in 64 bits.
+const MAX_PRECISION: u64 = 576460752303423500
+/// Marks a lone surrogate (`h` or `l` and four hex digits) or, before `0`, itself.
+const MARKER: u32 = 0xFDD0
+
+// Building
+
+/// What `put`, `push` and `of` accept.
+pub trait ToJson { fn json(move x: Self) -> Value }
+impl ToJson for Value { fn json(move x: Self) -> Value { x } }
+impl ToJson for str { fn json(move x: Self) -> Value { Value.Str(x) } }
+impl ToJson for bool { fn json(move x: Self) -> Value { Value.Bool(x) } }
+impl ToJson for u64 { fn json(move x: Self) -> Value { Value.Number(Number { mantissa: x }) } }
+impl ToJson for u32 { fn json(move x: Self) -> Value { Value.Number(Number { mantissa: x.to_u64() }) } }
+impl ToJson for u16 { fn json(move x: Self) -> Value { Value.Number(Number { mantissa: x.to_u64() }) } }
+impl ToJson for u8 { fn json(move x: Self) -> Value { Value.Number(Number { mantissa: x.to_u64() }) } }
+impl ToJson for i64 { fn json(move x: Self) -> Value { Value.Number(Number.from_i64(x)) } }
+impl ToJson for i32 { fn json(move x: Self) -> Value { Value.Number(Number.from_i64(x.to_i64())) } }
+impl ToJson for f64 { fn json(move x: Self) -> Value { Value.Number(Number.from_f64(x)) } }
+impl<T: ToJson> ToJson for Option<T> {
+    fn json(move x: Self) -> Value { match move x { .Some(v) => ToJson.json(move v), .None => Value.Null } }
+}
+impl<T: ToJson> ToJson for Vec<T> { fn json(move x: Self) -> Value { array(move x) } }
+
+pub fn of<T: ToJson>(move x: T) -> Value { ToJson.json(move x) }
+pub fn object() -> Value { Value.Object(Object {}) }
+pub fn array<T: ToJson>(move items: Vec<T>) -> Value {
+    let out: Vec<Value> = []
+    for x in move items { out.push(ToJson.json(move x)) }
+    Value.Array(move out)
+}
+
+pub fn Number.from_i64(x: i64) -> Number {
+    if x < 0 { Number { positive: false, mantissa: (-(x + 1)).to_u64() + 1 } } else { Number { mantissa: x.to_u64() } }
+}
+/// The shortest decimal that reads back as `x`, with no trailing zeros in the mantissa: 100.0 is 1 and 2.
+/// ponytail: std's shortest digits, where the original's Grisu2 can print one digit more in rare cases.
+pub fn Number.from_f64(x: f64) -> Number {
+    if !std.f64.is_finite(x) { return Number { nan: true } }
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    let positive = !text.starts_with("-")
+    let at: u64 = if positive { 1 } else { 2 }
+    let n = number(text, mut at, text.byte(at - 1)) ?? Number { nan: true }
+    while n.mantissa > 0 && n.mantissa % 10 == 0 {
+        n.mantissa /= 10
+        n.exponent += 1
+    }
+    n.positive = positive
+    if n.mantissa == 0 { n.exponent = 0 }
+    n
+}
+
+// Numbers
+
+pub fn Number.is_zero(n: Number) -> bool { n.mantissa == 0 && !n.nan }
+pub fn Number.as_f64(n: Number) -> f64 {
+    if n.nan { return 0.0 / 0.0 }
+    let v = n.mantissa.to_f64()
+    let e = n.exponent
+    if e < -308 {
+        v = scale(v, e + 308)
+        e = -308
+    }
+    let f = scale(v, e)
+    if n.positive { f } else { -f }
+}
+priv fn scale(n: f64, e: i64) -> f64 {
+    let p = ten(if e < 0 { -e } else { e })
+    if e < 0 { n / p } else { n * p }
+}
+priv fn ten(e: i64) -> f64 {
+    if e >= 23 { return std.f64.pow(10.0, e.to_f64()) }
+    let p = 1.0
+    for _ in 0..e { p *= 10.0 }
+    p
+}
+impl std.Eq for Number {
+    fn eq(a: Self, b: Self) -> bool {
+        if (a.is_zero() && b.is_zero()) || (a.nan && b.nan) { return true }
+        if a.nan != b.nan || a.positive != b.positive { return false }
+        let d = a.exponent - b.exponent
+        if d >= 0 { times_ten(a.mantissa, d) == b.mantissa } else { a.mantissa == times_ten(b.mantissa, -d) }
+    }
+}
+/// Wraps on overflow, as the original does. 2^64 divides 10^64, so more factors change nothing.
+priv fn times_ten(m: u64, e: i64) -> u64 {
+    let r = m
+    for _ in 0..(if e > 64 { 64 } else { e }) { r = r.wrapping_mul(10) }
+    r
+}
+impl std.Show for Number {
+    fn show(x: Self, mut s: str) { if x.nan { s.push("nan") } else { put_number(mut s, x) } }
+}
+priv fn put_number(mut s: str, n: Number) {
+    if !n.positive { s.push("-") }
+    if n.mantissa == 0 {
+        s.push("0")
+        return
+    }
+    let digits = "${n.mantissa}"
+    let count = digits.len().to_i64()
+    if n.exponent == 0 { s.push(digits) }
+    else if n.exponent < 0 && n.exponent > -18 {
+        let places = -n.exponent
+        let whole = if count > places { count - places } else { 0 }
+        s.push(if whole > 0 { digits[0..whole.to_u64()] } else { "0" })
+        s.push(".")
+        s.push(std.text.repeat("0", (places - (count - whole)).to_u64()))
+        s.push(digits[whole.to_u64()..digits.len()])
+    }
+    else if n.exponent > 0 && count + n.exponent <= 20 {
+        s.push(digits)
+        s.push(std.text.repeat("0", n.exponent.to_u64()))
+    }
+    else {
+        s.push(digits[0..1])
+        if count > 1 {
+            s.push(".")
+            s.push(digits[1..digits.len()])
+        }
+        let e = n.exponent + count - 1
+        if n.exponent > 0 { s.push("e$e") }
+        else if e < 0 { s.push("e$e") }
+        else if e > 0 { s.push("e+$e") }
+    }
+}
+
+// Reading
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+pub fn Value.is_string(v: Value) -> bool { v is .Str(_) }
+pub fn Value.is_number(v: Value) -> bool { v is .Number(_) }
+pub fn Value.is_boolean(v: Value) -> bool { v is .Bool(_) }
+pub fn Value.is_object(v: Value) -> bool { v is .Object(_) }
+pub fn Value.is_array(v: Value) -> bool { v is .Array(_) }
+pub fn Value.is_empty(v: Value) -> bool {
+    match v {
+        .Null => true
+        .Str(s) => s.is_empty()
+        .Number(n) => n.mantissa == 0 || n.nan
+        .Bool(b) => !b
+        .Array(a) => a.is_empty()
+        .Object(o) => o.keys.is_empty()
+    }
+}
+pub fn Value.as_str(v: Value) -> Option<str> { match v { .Str(s) => .Some(s.clone()), _ => .None } }
+/// The text without a copy.
+pub fn Value.str_view(v: Value) -> Option<view str> { match v { .Str(s) => .Some(s), _ => .None } }
+/// Whether this is exactly the string `s`: Rust's `value == "s"`.
+pub fn Value.is(v: Value, s: str) -> bool { match v { .Str(t) => t == s, _ => false } }
+pub fn Value.as_number(v: Value) -> Option<Number> { match v { .Number(n) => .Some(n), _ => .None } }
+pub fn Value.as_f64(v: Value) -> Option<f64> { match v { .Number(n) => .Some(n.as_f64()), _ => .None } }
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Number(n) => if n.positive && !n.nan && n.exponent == 0 { .Some(n.mantissa) } else { .None }
+        _ => .None
+    }
+}
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Number(n) => {
+            if n.nan || n.exponent != 0 { return .None }
+            let m = n.mantissa.to_i64()
+            .Some(if n.positive { m } else { 0i64.wrapping_sub(m) })
+        }
+        _ => .None
+    }
+}
+pub fn Value.as_u32(v: Value) -> Option<u32> {
+    match v.as_u64() { .Some(n) => if n <= 4294967295 { .Some(n.to_u32()) } else { .None }, .None => .None }
+}
+pub fn Value.as_u16(v: Value) -> Option<u16> {
+    match v.as_u64() { .Some(n) => if n <= 65535 { .Some(n.to_u16()) } else { .None }, .None => .None }
+}
+pub fn Value.as_u8(v: Value) -> Option<u8> {
+    match v.as_u64() { .Some(n) => if n <= 255 { .Some(n.to_u8()) } else { .None }, .None => .None }
+}
+pub fn Value.as_i32(v: Value) -> Option<i32> {
+    match v.as_i64() { .Some(n) => if n >= -2147483648 && n <= 2147483647 { .Some(n.to_i32()) } else { .None }, .None => .None }
+}
+pub fn Value.as_bool(v: Value) -> Option<bool> { match v { .Bool(b) => .Some(b), _ => .None } }
+pub fn Value.len(v: Value) -> u64 { match v { .Array(a) => a.len(), .Object(o) => o.keys.len(), _ => 0 } }
+
+pub fn Object.find(o: Object, key: str) -> Option<u64> {
+    for i in 0..o.keys.len() { if o.keys[i] == key { return .Some(i) } }
+    .None
+}
+pub fn Value.has_key(v: Value, key: str) -> bool { match v { .Object(o) => o.find(key) is .Some(_), _ => false } }
+/// A member that may be missing, borrowed from its document. It reads as `Null` when missing.
+pub struct Ref { it: Option<view Value> }
+
+/// `v[key]`
+pub fn Value.at(v: Value, key: str) -> Ref {
+    match v {
+        .Object(o) => match o.find(key) { .Some(i) => Ref { it: .Some(o.values[i]) }, .None => Ref { it: .None } }
+        _ => Ref { it: .None }
+    }
+}
+/// `v[i]`
+pub fn Value.idx(v: Value, i: u64) -> Ref {
+    match v {
+        .Array(a) => if i < a.len() { Ref { it: .Some(a[i]) } } else { Ref { it: .None } }
+        _ => Ref { it: .None }
+    }
+}
+/// The elements of an array; nothing for any other value. `for x in v.members() { ... }`
+pub fn Value.members(v: Value) -> Vec<view Value> {
+    match v {
+        .Array(a) => {
+            let out: Vec<view Value> = []
+            for i in 0..a.len() { if a.get_view(i) is .Some(x) { out.push(move x) } }
+            out
+        }
+        _ => []
+    }
+}
+/// The keys of an object, in order. `for k in v.keys() { let x = v.at(k) ... }`
+pub fn Value.keys(v: Value) -> Vec<str> { match v { .Object(o) => o.keys.clone(), _ => [] } }
+/// The members of an object, in order. `for (key, x) in v.entries() { ... }`
+pub fn Value.entries(v: Value) -> Vec<(str, view Value)> {
+    match v {
+        .Object(o) => {
+            let out: Vec<(str, view Value)> = []
+            for i in 0..o.keys.len() { if o.values.get_view(i) is .Some(x) { out.push((o.keys[i].clone(), move x)) } }
+            out
+        }
+        _ => []
+    }
+}
+pub fn Value.contains(v: Value, item: Value) -> bool {
+    for x in v.members() { if x == item { return true } }
+    false
+}
+
+// The same reads on a member that may be missing
+
+/// An owned copy; `Null` when missing.
+pub fn Ref.value(r: Ref) -> Value {
+    if r.it is .Some(v) { return v.to_owned() }
+    Value.Null
+}
+pub fn Ref.at(r: Ref, key: str) -> Ref { match r.it { .Some(v) => v.at(key), .None => Ref { it: .None } } }
+pub fn Ref.idx(r: Ref, i: u64) -> Ref { match r.it { .Some(v) => v.idx(i), .None => Ref { it: .None } } }
+pub fn Ref.is(r: Ref, s: str) -> bool { match r.it { .Some(v) => v.is(s), .None => false } }
+pub fn Ref.has_key(r: Ref, key: str) -> bool { match r.it { .Some(v) => v.has_key(key), .None => false } }
+pub fn Ref.pretty(r: Ref, spaces: u64) -> str { match r.it { .Some(v) => v.pretty(spaces), .None => "null" } }
+pub fn Ref.is_null(r: Ref) -> bool { match r.it { .Some(v) => v.is_null(), .None => true } }
+pub fn Ref.is_string(r: Ref) -> bool { match r.it { .Some(v) => v.is_string(), .None => false } }
+pub fn Ref.is_number(r: Ref) -> bool { match r.it { .Some(v) => v.is_number(), .None => false } }
+pub fn Ref.is_boolean(r: Ref) -> bool { match r.it { .Some(v) => v.is_boolean(), .None => false } }
+pub fn Ref.is_object(r: Ref) -> bool { match r.it { .Some(v) => v.is_object(), .None => false } }
+pub fn Ref.is_array(r: Ref) -> bool { match r.it { .Some(v) => v.is_array(), .None => false } }
+pub fn Ref.is_empty(r: Ref) -> bool { match r.it { .Some(v) => v.is_empty(), .None => true } }
+pub fn Ref.as_str(r: Ref) -> Option<str> { match r.it { .Some(v) => v.as_str(), .None => .None } }
+pub fn Ref.str_view(r: Ref) -> Option<view str> { match r.it { .Some(v) => v.str_view(), .None => .None } }
+pub fn Ref.as_number(r: Ref) -> Option<Number> { match r.it { .Some(v) => v.as_number(), .None => .None } }
+pub fn Ref.as_f64(r: Ref) -> Option<f64> { match r.it { .Some(v) => v.as_f64(), .None => .None } }
+pub fn Ref.as_u64(r: Ref) -> Option<u64> { match r.it { .Some(v) => v.as_u64(), .None => .None } }
+pub fn Ref.as_i64(r: Ref) -> Option<i64> { match r.it { .Some(v) => v.as_i64(), .None => .None } }
+pub fn Ref.as_u32(r: Ref) -> Option<u32> { match r.it { .Some(v) => v.as_u32(), .None => .None } }
+pub fn Ref.as_u16(r: Ref) -> Option<u16> { match r.it { .Some(v) => v.as_u16(), .None => .None } }
+pub fn Ref.as_u8(r: Ref) -> Option<u8> { match r.it { .Some(v) => v.as_u8(), .None => .None } }
+pub fn Ref.as_i32(r: Ref) -> Option<i32> { match r.it { .Some(v) => v.as_i32(), .None => .None } }
+pub fn Ref.as_bool(r: Ref) -> Option<bool> { match r.it { .Some(v) => v.as_bool(), .None => .None } }
+pub fn Ref.len(r: Ref) -> u64 { match r.it { .Some(v) => v.len(), .None => 0 } }
+pub fn Ref.members(r: Ref) -> Vec<view Value> { match r.it { .Some(v) => v.members(), .None => [] } }
+pub fn Ref.keys(r: Ref) -> Vec<str> { match r.it { .Some(v) => v.keys(), .None => [] } }
+pub fn Ref.entries(r: Ref) -> Vec<(str, view Value)> { match r.it { .Some(v) => v.entries(), .None => [] } }
+pub fn Ref.dump(r: Ref) -> str { match r.it { .Some(v) => v.dump(), .None => "null" } }
+impl std.Show for Ref { fn show(x: Self, mut s: str) { match x.it { .Some(v) => { std.Show.show(v, mut s) }, .None => { s.push("null") } } } }
+
+// Changing
+
+pub fn Object.insert(mut o: Object, key: str, move value: Value) {
+    match o.find(key) {
+        .Some(i) => { o.values[i] = move value }
+        .None => {
+            o.keys.push(key.clone())
+            o.values.push(move value)
+        }
+    }
+}
+/// Blood edits an enum's content by taking it out and putting it back: these two take it out.
+priv fn open_object(mut v: Value) -> Object {
+    match std.mem.replace(mut v, Value.Null) { .Object(o) => o, _ => Object {} }
+}
+priv fn open_array(mut v: Value) -> Vec<Value> {
+    match std.mem.replace(mut v, Value.Null) { .Array(a) => a, _ => [] }
+}
+/// `v[key] = x`. A value that is not an object becomes one.
+pub fn Value.put<T: ToJson>(mut v: Value, key: str, move x: T) {
+    let o = open_object(mut v)
+    o.insert(key, ToJson.json(move x))
+    v = Value.Object(move o)
+}
+/// Changes `v[key]` in place, which starts as `Null` when absent.
+pub fn Value.edit(mut v: Value, key: str, f: (mut Value) -> () from { f }) {
+    let o = open_object(mut v)
+    if o.find(key) is .None { o.insert(key, Value.Null) }
+    if o.find(key) is .Some(i) { f(mut o.values[i]) }
+    v = Value.Object(move o)
+}
+/// Changes the element at `i` in place; one past the end adds an element, as in Rust.
+pub fn Value.edit_at(mut v: Value, i: u64, f: (mut Value) -> () from { f }) {
+    let a = open_array(mut v)
+    if i >= a.len() { a.push(Value.Null) }
+    let at = std.num.min<u64>(i, a.len() - 1)
+    f(mut a[at])
+    v = Value.Array(move a)
+}
+/// Changes every element of an array or every value of an object in place.
+pub fn Value.edit_each(mut v: Value, f: (mut Value) -> () from { f }) {
+    if v.is_array() {
+        let a = open_array(mut v)
+        for i in 0..a.len() { f(mut a[i]) }
+        v = Value.Array(move a)
+    }
+    else if v.is_object() {
+        let o = open_object(mut v)
+        for i in 0..o.values.len() { f(mut o.values[i]) }
+        v = Value.Object(move o)
+    }
+}
+/// Appends to an array. Any other value is left alone and gives `false`.
+pub fn Value.push<T: ToJson>(mut v: Value, move x: T) -> bool {
+    if !v.is_array() { return false }
+    let a = open_array(mut v)
+    a.push(ToJson.json(move x))
+    v = Value.Array(move a)
+    true
+}
+pub fn Value.pop(mut v: Value) -> Value {
+    if !v.is_array() { return Value.Null }
+    let a = open_array(mut v)
+    let last = a.pop() ?? Value.Null
+    v = Value.Array(move a)
+    last
+}
+pub fn Value.remove(mut v: Value, key: str) -> Value {
+    if !v.has_key(key) { return Value.Null }
+    let o = open_object(mut v)
+    let gone = Value.Null
+    if o.find(key) is .Some(i) {
+        let _ = try o.keys.remove(i)
+        gone = o.values.remove(i) ?? Value.Null
+    }
+    v = Value.Object(move o)
+    gone
+}
+pub fn Value.array_remove(mut v: Value, i: u64) -> Value {
+    if !v.is_array() || i >= v.len() { return Value.Null }
+    let a = open_array(mut v)
+    let gone = a.remove(i) ?? Value.Null
+    v = Value.Array(move a)
+    gone
+}
+pub fn Value.take(mut v: Value) -> Value { std.mem.replace(mut v, Value.Null) }
+pub fn Value.clear(mut v: Value) {
+    v = match v { .Str(_) => Value.Str(""), .Object(_) => object(), .Array(_) => Value.Array([]), _ => Value.Null }
+}
+
+/// Objects are equal when they hold the same members in any order.
+impl std.Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Null => b is .Null
+            .Str(x) => match b { .Str(y) => x == y, _ => false }
+            .Number(x) => match b { .Number(y) => x == y, _ => false }
+            .Bool(x) => match b { .Bool(y) => x == y, _ => false }
+            .Array(x) => match b { .Array(y) => x == y, _ => false }
+            .Object(x) => match b {
+                .Object(y) => {
+                    if x.keys.len() != y.keys.len() { return false }
+                    for i in 0..x.keys.len() {
+                        match y.find(x.keys[i]) {
+                            .Some(j) => { if x.values[i] != y.values[j] { return false } }
+                            .None => { return false }
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+// Writing
+
+/// A string shows as its text, `Null` as `null`, a list or object as compact JSON.
+impl std.Show for Value {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Str(t) => { s.push(t) }
+            .Number(n) => { std.Show.show(n, mut s) }
+            _ => { write(mut s, x, 0, 0) }
+        }
+    }
+}
+pub fn Value.dump(v: Value) -> str {
+    let s = ""
+    write(mut s, v, 0, 0)
+    s
+}
+pub fn Value.pretty(v: Value, spaces: u64) -> str {
+    let s = ""
+    write(mut s, v, spaces, 0)
+    s
+}
+priv fn line(mut s: str, spaces: u64, depth: u64) {
+    if spaces > 0 {
+        s.push("\n")
+        s.push(std.text.repeat(" ", spaces * depth))
+    }
+}
+priv fn write(mut s: str, v: Value, spaces: u64, depth: u64) {
+    match v {
+        .Null => { s.push("null") }
+        .Str(t) => { quote(mut s, t) }
+        .Number(n) => { if n.nan { s.push("null") } else { put_number(mut s, n) } }
+        .Bool(b) => { s.push(if b { "true" } else { "false" }) }
+        .Array(a) => {
+            s.push("[")
+            for i in 0..a.len() {
+                if i > 0 { s.push(",") }
+                line(mut s, spaces, depth + 1)
+                write(mut s, a[i], spaces, depth + 1)
+            }
+            if a.len() > 0 { line(mut s, spaces, depth) }
+            s.push("]")
+        }
+        .Object(o) => {
+            s.push("{")
+            for i in 0..o.keys.len() {
+                if i > 0 { s.push(",") }
+                line(mut s, spaces, depth + 1)
+                quote(mut s, o.keys[i])
+                s.push(if spaces > 0 { ": " } else { ":" })
+                write(mut s, o.values[i], spaces, depth + 1)
+            }
+            if o.keys.len() > 0 { line(mut s, spaces, depth) }
+            s.push("}")
+        }
+    }
+}
+/// Writes `t` as a JSON string.
+pub fn quote(mut s: str, t: str) {
+    s.push("\"")
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 0xEF && marker_at(t, i) is .Some(text) {
+            s.push(t[from..i])
+            s.push(text)
+            i += if t.byte(i + 3) == '0' { 4 } else { 8 }
+            from = i
+            continue
+        }
+        if c < 0x20 || c == '"' || c == '\\' {
+            s.push(t[from..i])
+            match c {
+                '"' => { s.push("\\\"") }
+                '\\' => { s.push("\\\\") }
+                8 => { s.push("\\b") }
+                9 => { s.push("\\t") }
+                10 => { s.push("\\n") }
+                12 => { s.push("\\f") }
+                13 => { s.push("\\r") }
+                _ => {
+                    s.push("\\u")
+                    std.text.push_hex_u64(mut s, c.to_u64(), 4)
+                }
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    s.push(t[from..t.len()])
+    s.push("\"")
+}
+/// The escape that a surrogate marker at `i` stands for.
+priv fn marker_at(t: str, i: u64) -> Option<str> {
+    if i + 3 >= t.len() || t.byte(i + 1) != 0xB7 || t.byte(i + 2) != 0x90 { return .None }
+    let kind = t.byte(i + 3)
+    if kind == '0' { return .Some("\\ufdd0") }
+    if (kind != 'h' && kind != 'l') || i + 8 > t.len() { return .None }
+    let unit: u64 = 0
+    for k in 4..8 {
+        let d = hex(t.byte(i + k))
+        if d > 15 { return .None }
+        unit = unit * 16 + d
+    }
+    let out = "\\u"
+    std.text.push_hex_u64(mut out, unit, 4)
+    .Some(out)
+}
+/// The value of a hex digit, or 16.
+priv fn hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+    else { 16 }
+}
+pub fn stringify<T: ToJson>(move x: T) -> str { ToJson.json(move x).dump() }
+pub fn stringify_pretty<T: ToJson>(move x: T, spaces: u64) -> str { ToJson.json(move x).pretty(spaces) }
+
+// Parsing
+
+/// Reads one JSON value. The error's `kind` is the name of the Rust error variant.
+pub fn parse(source: str) -> Value fails { typo.Error } {
+    let i: u64 = 0
+    let first = token(source, mut i)?
+    let v = value(source, mut i, first, 0)?
+    while i < source.len() {
+        i += 1
+        if !space(source.byte(i - 1)) { fail unexpected(source, i) }
+    }
+    v
+}
+priv fn space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+priv fn next(s: str, mut i: u64) -> u8 fails { typo.Error } {
+    if i >= s.len() { fail typo.Error { message: "Unexpected end of JSON", kind: "UnexpectedEndOfJson" } }
+    i += 1
+    s.byte(i - 1)
+}
+/// The next byte that is not white space.
+priv fn token(s: str, mut i: u64) -> u8 fails { typo.Error } {
+    let c = next(s, mut i)?
+    while space(c) { c = next(s, mut i)? }
+    c
+}
+/// The error for the character that was just read.
+priv fn unexpected(s: str, i: u64) -> typo.Error {
+    let at = i - 1
+    let row: u64 = 1
+    let from: u64 = 0
+    for k in 0..at {
+        // Rust's `lines` has no empty last line, so a break right before the character does not count.
+        if s.byte(k) == '\n' && k + 1 < at {
+            row += 1
+            from = k + 1
+        }
+    }
+    let to = at
+    if to > from && s.byte(to - 1) == '\n' {
+        to -= 1
+        if to > from && s.byte(to - 1) == '\r' { to -= 1 }
+    }
+    let column: u64 = 1
+    for k in from..to { if s.byte(k) & 0xC0 != 0x80 { column += 1 } }
+    let end = at + 1
+    while end < s.len() && s.byte(end) & 0xC0 == 0x80 { end += 1 }
+    typo.Error { message: "Unexpected character: ${s[at..end]} at ($row:$column)", kind: "UnexpectedCharacter" }
+}
+priv fn word(s: str, mut i: u64, rest: str) fails { typo.Error } {
+    for k in 0..rest.len() { if next(s, mut i)? != rest.byte(k) { fail unexpected(s, i) } }
+}
+priv fn deeper(depth: u64) -> u64 fails { typo.Error } {
+    if depth == DEPTH_LIMIT { fail typo.Error { message: "Exceeded depth limit", kind: "ExceededDepthLimit" } }
+    depth + 1
+}
+priv fn value(s: str, mut i: u64, first: u8, depth: u64) -> Value fails { typo.Error } {
+    match first {
+        '"' => Value.Str(string(s, mut i)?)
+        '{' => {
+            let o = Object {}
+            let c = token(s, mut i)?
+            if c == '}' { return Value.Object(move o) }
+            let inner = deeper(depth)?
+            loop {
+                if c != '"' { fail unexpected(s, i) }
+                let key = string(s, mut i)?
+                if token(s, mut i)? != ':' { fail unexpected(s, i) }
+                let start = token(s, mut i)?
+                o.insert(key, value(s, mut i, start, inner)?)
+                c = token(s, mut i)?
+                if c == '}' { break }
+                if c != ',' { fail unexpected(s, i) }
+                c = token(s, mut i)?
+                continue()
+            }
+            Value.Object(move o)
+        }
+        '[' => {
+            let a: Vec<Value> = []
+            let c = token(s, mut i)?
+            if c == ']' { return Value.Array(move a) }
+            let inner = deeper(depth)?
+            loop {
+                a.push(value(s, mut i, c, inner)?)
+                c = token(s, mut i)?
+                if c == ']' { break }
+                if c != ',' { fail unexpected(s, i) }
+                c = token(s, mut i)?
+                continue()
+            }
+            Value.Array(move a)
+        }
+        't' => {
+            word(s, mut i, "rue")?
+            Value.Bool(true)
+        }
+        'f' => {
+            word(s, mut i, "alse")?
+            Value.Bool(false)
+        }
+        'n' => {
+            word(s, mut i, "ull")?
+            Value.Null
+        }
+        '-' => {
+            let c = next(s, mut i)?
+            if !digit(c) { fail unexpected(s, i) }
+            let n = number(s, mut i, c)?
+            n.positive = false
+            Value.Number(n)
+        }
+        _ => {
+            if !digit(first) { fail unexpected(s, i) }
+            Value.Number(number(s, mut i, first)?)
+        }
+    }
+}
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn number(s: str, mut i: u64, first: u8) -> Number fails { typo.Error } {
+    let n = Number { mantissa: (first - '0').to_u64() }
+    // After a leading zero only a fraction or an exponent may follow.
+    while first != '0' && i < s.len() && digit(s.byte(i)) {
+        if !add_digit(mut n, s.byte(i)) {
+            if n.exponent == 32767 { fail typo.Error { message: "Exceeded depth limit", kind: "ExceededDepthLimit" } }
+            n.exponent += 1
+        }
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        if !digit(next(s, mut i)?) { fail unexpected(s, i) }
+        i -= 1
+        while i < s.len() && digit(s.byte(i)) {
+            if add_digit(mut n, s.byte(i)) { n.exponent -= 1 }
+            i += 1
+        }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        let c = next(s, mut i)?
+        let minus = c == '-'
+        if minus || c == '+' { c = next(s, mut i)? }
+        if !digit(c) { fail unexpected(s, i) }
+        let e = (c - '0').to_i64()
+        while i < s.len() && digit(s.byte(i)) {
+            e = std.num.min<i64>(e * 10 + (s.byte(i) - '0').to_i64(), 32767)
+            i += 1
+        }
+        n.exponent = std.num.clamp<i64>(n.exponent + (if minus { -e } else { e }), -32768, 32767)
+    }
+    n
+}
+/// Takes one more digit unless 64 bits cannot hold it.
+priv fn add_digit(mut n: Number, c: u8) -> bool {
+    let d = (c - '0').to_u64()
+    if n.mantissa >= MAX_PRECISION && n.mantissa > (18446744073709551615 - d) / 10 { return false }
+    n.mantissa = n.mantissa * 10 + d
+    true
+}
+/// The rest of a string whose opening quote was read.
+priv fn string(s: str, mut i: u64) -> str fails { typo.Error } {
+    let out = ""
+    let from = i
+    loop {
+        let c = next(s, mut i)?
+        if c == '"' { break }
+        if c == '\\' {
+            out.push(s[from..i - 1])
+            escape(s, mut i, mut out)?
+            from = i
+        }
+        else if c < 0x20 { fail unexpected(s, i) }
+        continue()
+    }
+    out.push(s[from..i - 1])
+    out
+}
+priv fn escape(s: str, mut i: u64, mut out: str) fails { typo.Error } {
+    match next(s, mut i)? {
+        '"' => { out.push("\"") }
+        '\\' => { out.push("\\") }
+        '/' => { out.push("/") }
+        'b' => { out.push_byte(8) }
+        'f' => { out.push_byte(12) }
+        'n' => { out.push("\n") }
+        'r' => { out.push("\r") }
+        't' => { out.push("\t") }
+        'u' => {
+            let unit = code_unit(s, mut i)?
+            if unit < 0xD800 || unit > 0xDFFF {
+                out.push_scalar(unit)
+                if unit == MARKER { out.push("0") }
+                return
+            }
+            if unit <= 0xDBFF && i + 2 <= s.len() && s.byte(i) == '\\' && s.byte(i + 1) == 'u' {
+                let after = i + 2
+                let low = code_unit(s, mut after)?
+                if low >= 0xDC00 && low <= 0xDFFF {
+                    i = after
+                    out.push_scalar(0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00))
+                    return
+                }
+            }
+            out.push_scalar(MARKER)
+            out.push(if unit <= 0xDBFF { "h" } else { "l" })
+            std.text.push_hex_u64(mut out, unit.to_u64(), 4)
+        }
+        _ => { fail unexpected(s, i) }
+    }
+}
+priv fn code_unit(s: str, mut i: u64) -> u32 fails { typo.Error } {
+    let unit: u64 = 0
+    for _ in 0..4 {
+        let d = hex(next(s, mut i)?)
+        if d > 15 { fail unexpected(s, i) }
+        unit = unit * 16 + d
+    }
+    unit.to_u32()
+}

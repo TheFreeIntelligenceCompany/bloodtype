@@ -48,7 +48,38 @@ A body that is not ported yet is `{ typo.todo() }`, which traps. Port by replaci
 | `impl Drop` | `dispose()`, called with `defer` where the Rust value goes out of scope |
 | a function that touches the system | `needs { typo.Sys }`; a pure function has no `needs` |
 
+## JSON
+
+`typo.json` keeps insertion order and number text like the Rust crate. Read the top of `src/json.blood`.
+
+| Rust | Blood |
+|---|---|
+| `json::parse(s)?`, `v.dump()`, `v.pretty(2)` | `typo.json.parse(s)?`, `v.dump()`, `v.pretty(2)` |
+| `v["a"]["b"].as_str()` | `v.at("a").at("b").as_str()` (borrows; missing reads as null) |
+| `v["a"].clone()` | `v.at("a").value()` |
+| `v["a"] == "x"` | `v.at("a").is("x")` |
+| `object! { a: 1, b: x }` | `let o = typo.json.object()`, `o.put("a", 1u64)`, `o.put("b", x)` |
+| `array![..]` | `typo.json.array(items)` |
+| `v["a"]["b"] = x` | `v.edit("a") { mut a => a.put("b", x) }` |
+| `for x in v.members()`, `v.entries()` | the same; each `x` is a borrowed value |
+
+## Tests
+
+Each test provides the system in its own body, because Blood wants it there:
+
+    test "name" { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() { ... } } }
+
+A test of pure code needs none of that. Built-in files are constants in `typo.assets`; shared statics are
+constants such as `typo.x.STATE`, whose first values `typo.world.statics` pushes.
+
 ## Traps
+
+- `pub const`s hold no heap state. Zero-argument trailing closures are called `f() { ... }`.
+- A failing call takes a fallback directly: `call() ?? value`, not `(try call()) ?? value`.
+- Blood cannot edit an enum's content in place: `std.mem.replace` it out, change it, put it back.
+- A struct may hold a `view`; a `view` of a constant cannot be returned.
+- `Map.remove` moves the last entry into the hole. Use `shift_remove` where order matters.
+- `mut` self calls need no marker, but arguments do: `f(mut x)`.
 
 - `cell.with` holds that cell's lock, as a Rust guard does. Taking the same cell again inside deadlocks.
 - A closure that captures can only be passed directly to a call. It cannot be stored.
