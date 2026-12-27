@@ -17,28 +17,382 @@ namespace typo.feedback
 
 /// Redact vault secrets and common API key/token patterns before truncation or
 /// persistence so secrets never leak to models, saved docs, or clipboard.
-pub fn redact_text(input: str) -> str needs { typo.Sys } { typo.todo() }
+pub fn redact_text(input: str) -> str needs { typo.Sys } {
+    let after_vault = typo.secret_command.redact(input) ?? input.clone()
+    typo.freepi.ads.redact_secrets(after_vault)
+}
 
 /// Build a compact, redacted, token-bounded digest of the current session branch
 /// emphasizing user messages, tool errors, retries, denials, and corrections.
-pub fn build_session_digest(move entries: Vec<typo.json.Value>, max_chars: u64) -> (str, u64) needs { typo.Sys } { typo.todo() }
+pub fn build_session_digest(move entries: Vec<typo.json.Value>, max_chars: u64) -> (str, u64) needs { typo.Sys } {
+    let lines: Vec<str> = []
+    let tool_calls: u64 = 0
+    let tool_errors: u64 = 0
+    let user_turns: u64 = 0
+    let message_count: u64 = 0
+
+    for entry in entries {
+        if !entry.at("type").is("message") { continue }
+        message_count += 1
+        let msg = entry.at("message").value()
+        let role = msg.at("role").as_str() ?? ""
+        if role == "user" {
+            user_turns += 1
+            let text = preview_content_redacted(msg.at("content").value(), 320)
+            if !text.is_empty() { lines.push("[USER #$user_turns] $text") }
+        } else if role == "assistant" {
+            let stop = msg.at("stopReason").as_str() ?? ""
+            let err_msg = msg.at("errorMessage").as_str() ?? ""
+            if !err_msg.is_empty() {
+                let red = redact_text(err_msg)
+                lines.push("[ASSISTANT ERROR stop=$stop] ${truncate(red, 240)}")
+            }
+            if msg.at("content").is_array() {
+                let calls: Vec<str> = []
+                let text_parts: Vec<str> = []
+                for block in msg.at("content").members() {
+                    let kind = block.at("type").as_str() ?? ""
+                    if kind == "toolCall" {
+                        tool_calls += 1
+                        let name = block.at("name").as_str() ?? "tool"
+                        let arg_hint = block.at("arguments").at("path").as_str()
+                            ?? (block.at("arguments").at("command").as_str()
+                                ?? (block.at("arguments").at("agent").as_str() ?? ""))
+                        if arg_hint.is_empty() {
+                            calls.push(name.clone())
+                        } else {
+                            let red = redact_text(arg_hint)
+                            calls.push("$name(${truncate(red, 80)})")
+                        }
+                    } else if kind == "text" {
+                        if block.at("text").as_str() is .Some(t) {
+                            let clean = collapse(redact_text(t))
+                            if !clean.is_empty() { text_parts.push(truncate(clean, 240)) }
+                        }
+                    }
+                }
+                if !calls.is_empty() { lines.push("[ASSISTANT CALLS] ${std.text.join(calls, ", ")}") }
+                if !text_parts.is_empty() { lines.push("[ASSISTANT] ${std.text.join(text_parts, " ")}") }
+            } else {
+                let text = preview_content_redacted(msg.at("content").value(), 240)
+                if !text.is_empty() { lines.push("[ASSISTANT] $text") }
+            }
+        } else if role == "toolResult" {
+            let name = msg.at("toolName").as_str() ?? "tool"
+            let is_err = msg.at("isError").as_bool() ?? false
+            if is_err {
+                tool_errors += 1
+                let text = preview_content_redacted(msg.at("content").value(), 360)
+                lines.push("[TOOL ERROR $name] $text")
+            } else {
+                let text = preview_content_redacted(msg.at("content").value(), 120)
+                if !text.is_empty() { lines.push("[tool ok $name] $text") }
+            }
+        }
+    }
+
+    let out = "Session stats: $user_turns user turns, $tool_calls tool calls, $tool_errors tool errors.\n\n"
+    let kept: Vec<str> = []
+    let used = out.len()
+    for k in 0..lines.len() {
+        let line = lines[lines.len() - 1 - k].clone()
+        if used + line.len() + 1 > max_chars {
+            if (line.starts_with("[TOOL ERROR") || line.starts_with("[ASSISTANT ERROR"))
+                && used + line.len() + 1 <= max_chars + 4000 {
+                used += line.len() + 1
+                kept.push(move line)
+            }
+            continue
+        }
+        used += line.len() + 1
+        kept.push(move line)
+    }
+    kept.reverse()
+    out.push(std.text.join(kept, "\n"))
+    (out, message_count)
+}
+
+/// Use the session's active model connection so a local or private session is
+/// never unexpectedly sent to a different cloud provider.
+priv fn active_session_connection(agent: typo.agent.Agent) -> typo.connection.Connection needs { typo.Sys } fails { typo.Error } {
+    let .Some(connection) = agent.connection else {
+        fail typo.Error.new("No active model in this session. Run /model to pick one first.")
+    }
+    connection.clone()
+}
+
+priv fn trimmed_field(value: typo.json.Value, key: str) -> Option<str> {
+    let .Some(s) = value.at(key).as_str() else { return .None }
+    let t = typo.text.trim(s)
+    if t.is_empty() { .None } else { .Some(t) }
+}
 
 /// Run the active model over the current session branch to produce a structured
 /// postmortem / triage Markdown document and save it (`0600`) under
 /// `~/.typo/agent/feedback/`.
-pub fn triage_session(agent: typo.agent.Agent, focus: str, cancel: typo.provider.Cancellation) -> typo.feedback.TriageReport needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn triage_session(agent: typo.agent.Agent, focus: str, cancel: typo.provider.Cancellation) -> typo.feedback.TriageReport needs { typo.Sys } fails { typo.Error } {
+    let .Some(session) = agent.session else {
+        fail typo.Error.new("Current session has no messages to triage yet.")
+    }
+    let branch = session.branch_entries()
+    branch.reverse()
+    let digest = build_session_digest(move branch, 28_000)
+    if digest.1 == 0 { fail typo.Error.new("Current session has no messages to triage yet.") }
+
+    let conn = active_session_connection(agent)?
+    let model_used = "${conn.provider}/${conn.model}"
+    let focus_note = if typo.text.trim(focus).is_empty() {
+        ""
+    } else {
+        "\nUser focus note: ${redact_text(typo.text.trim(focus))}\n"
+    }
+
+    let system = "You are a senior engineering postmortem analyst reviewing an AI coding-agent session transcript from Typo. Identify concrete things that went wrong (tool failures, wasted loops, misunderstandings, UI/harness bugs, permission friction, wrong assumptions, or missed requirements). Never include secrets or credentials. Respond ONLY with a valid JSON object matching:\n{\"title\": string, \"suggestedSkillName\": string, \"suggestedSkillDescription\": string, \"markdown\": string}\n- `suggestedSkillName` must be lowercase kebab-case (e.g. `verify-before-claiming`).\n- `markdown` must be a crisp, ready-to-share Markdown document with sections: `# <title>`, `## Summary`, `## What Went Wrong`, `## Root Causes`, `## Recommended Fixes`, and `## Prevention Checklist`."
+
+    let user_msg = "Triage everything that went wrong in this Typo session and produce a shareable postmortem document.$focus_note\nWorkspace: ${agent.settings.shell.cwd}\n\nTranscript digest:\n${digest.0}"
+
+    let raw = run_one_shot(conn, system, user_msg, 3500, cancel)?
+    let parsed = parse_json_object(raw)?
+    let title = redact_text(trimmed_field(parsed, "title") ?? "Session feedback & triage")
+    let .Some(raw_md) = trimmed_field(parsed, "markdown") else {
+        fail typo.Error.new("Model did not return a `markdown` triage document.")
+    }
+    let markdown = redact_text(raw_md)
+    let suggested_skill_name = sanitize_skill_name(parsed.at("suggestedSkillName").as_str() ?? "session-lessons")
+    let suggested_skill_description = redact_text(trimmed_field(parsed, "suggestedSkillDescription")
+        ?? "Prevent recurring issues identified during session triage.")
+
+    let saved_path = save_feedback_doc(title, markdown)?
+    TriageReport {
+        title,
+        markdown,
+        suggested_skill_name,
+        suggested_skill_description,
+        saved_path,
+        model_used,
+    }
+}
 
 /// Draft a reusable `SKILL.md` in memory (with canonical code-generated YAML
 /// frontmatter) so the user can preview and approve it before writing to disk.
-pub fn draft_prevention_skill(agent: typo.agent.Agent, report: typo.feedback.TriageReport, skill_name: str, cancel: typo.provider.Cancellation) -> typo.feedback.DraftSkill needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn draft_prevention_skill(agent: typo.agent.Agent, report: typo.feedback.TriageReport, skill_name: str, cancel: typo.provider.Cancellation) -> typo.feedback.DraftSkill needs { typo.Sys } fails { typo.Error } {
+    let clean_name = sanitize_skill_name(skill_name)
+    let conn = active_session_connection(agent)?
+
+    let system = "You write concise, high-signal Markdown skill instructions for Typo coding agents. Output ONLY the Markdown body (rules, checklist, and anti-patterns) with NO YAML frontmatter."
+    let user_msg = "Turn this session triage report into reusable prevention instructions for skill `$clean_name` so the coding agent avoids these mistakes in future sessions.\n\nDescription: ${report.suggested_skill_description}\n\nTriage report:\n${report.markdown}"
+
+    let raw = run_one_shot(conn, system, user_msg, 2000, cancel)?
+    let body = strip_fences_and_frontmatter(redact_text(raw))
+    let safe_desc = report.suggested_skill_description.replace("\r", " ").replace("\n", " ").replace("\"", "'")
+    let content = "---\nname: $clean_name\ndescription: \"$safe_desc\"\n---\n\n$body\n"
+    DraftSkill {
+        name: clean_name,
+        description: safe_desc,
+        content,
+    }
+}
 
 /// Resolve the destination path for a prevention skill, refusing untrusted
 /// projects and symlinked directories/files.
-pub fn resolve_skill_path(agent: typo.agent.Agent, skill_name: str, project_scope: bool) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn resolve_skill_path(agent: typo.agent.Agent, skill_name: str, project_scope: bool) -> str needs { typo.Sys } fails { typo.Error } {
+    let clean_name = sanitize_skill_name(skill_name)
+    if project_scope && !agent.prompt_resources.trusted {
+        fail typo.Error.new("This project folder is not trusted. Run /trust first or save the skill to User scope.")
+    }
+    let root = if project_scope {
+        std.path.join(std.path.join(agent.settings.shell.cwd, ".pi"), "skills")
+    } else {
+        std.path.join(typo.resources.agent_dir()?, "skills")
+    }
+    reject_symlink(root)?
+    let dir = std.path.join(root, clean_name)
+    reject_symlink(dir)?
+    let path = std.path.join(dir, "SKILL.md")
+    reject_symlink(path)?
+    path
+}
 
 /// Write a previously previewed skill to disk (`overwrite` must be explicitly
 /// confirmed by the user when the file already exists).
-pub fn write_prevention_skill(path: str, content: str, overwrite: bool) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn write_prevention_skill(path: str, content: str, overwrite: bool) needs { typo.Sys } fails { typo.Error } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        reject_symlink(parent)?
+        make_dir_all(parent)?
+    }
+    reject_symlink(path)?
+    if overwrite {
+        try { std.sys.Fs.write(path, std.bytes.of_str(content))? } catch {
+            std.sys.IoError { kind, path: at } => fail typo.rt.io_error(std.sys.IoError { kind, path: at })
+        }
+    } else {
+        create_new(path, std.bytes.of_str(content), 0o666)?
+    }
+}
 
-pub fn sanitize_skill_name(raw: str) -> str needs { typo.Sys } { typo.todo() }
+priv fn make_dir_all(dir: str) needs { std.sys.Fs } fails { typo.Error } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path })
+    }
+}
 
+priv fn create_new(path: str, bytes: Vec<u8>, mode: u32) needs { std.sys.Fs } fails { typo.Error } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail typo.rt.io_error(std.sys.IoError { kind, path: at })
+    }
+}
+
+priv fn reject_symlink(path: str) needs { std.sys.Fs } fails { typo.Error } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) && meta.kind == std.sys.FileKind.Symlink {
+        fail typo.Error.new("Refusing to follow symlink at $path")
+    }
+}
+
+priv fn save_feedback_doc(title: str, markdown: str) -> str needs { typo.Sys } fails { typo.Error } {
+    let dir = std.path.join(typo.resources.agent_dir()?, "feedback")
+    make_dir_all(dir)?
+    let ts = typo.session.millis()
+    let slug = sanitize_skill_name(title)
+    let path = std.path.join(dir, "feedback-$ts-$slug.md")
+    create_new(path, std.bytes.of_str(markdown), 0o600)?
+    path
+}
+
+priv fn source_char(byte: u8) -> str { std.bytes.to_str([byte]) ?? "" }
+
+pub fn sanitize_skill_name(raw: str) -> str needs { typo.Sys } {
+    let out = ""
+    let prev_dash = false
+    // Every byte of a non-ASCII character is not alphanumeric, so it collapses into one dash.
+    let source = typo.text.trim(raw)
+    for i in 0..source.len() {
+        let byte = source.byte(i)
+        let lower = if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+        if (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) {
+            out.push(source_char(lower))
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push("-")
+            prev_dash = true
+        }
+        if out.len() >= 40 { break }
+    }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && out.byte(from) == 45 { from += 1 }
+    while to > from && out.byte(to - 1) == 45 { to -= 1 }
+    if from == to { "session-lessons" } else { out[from..to].clone() }
+}
+
+priv fn strip_fences_and_frontmatter(raw: str) -> str needs { typo.Sys } {
+    let s = typo.text.trim(raw)
+    let fenced = typo.text.strip_prefix(s, "```markdown")
+    if fenced.is_none() { fenced = typo.text.strip_prefix(s, "```md") }
+    if fenced.is_none() { fenced = typo.text.strip_prefix(s, "```") }
+    if fenced is .Some(rest) {
+        s = typo.text.trim_start(rest)
+        if typo.text.strip_suffix(s, "```") is .Some(stripped) { s = typo.text.trim(stripped) }
+    }
+    // Strip any model-emitted YAML frontmatter so our code-generated frontmatter is authoritative.
+    if typo.text.strip_prefix(s, "---\n") is .Some(rest) && typo.text.find(rest, "\n---\n") is .Some(end) {
+        let after: view str = rest[end + 5..]
+        s = typo.text.trim(after.clone())
+    }
+    s
+}
+
+priv fn run_one_shot(conn: typo.connection.Connection, system: str, user_prompt: str, output_limit: u64, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } fails { typo.Error } {
+    let first = typo.json.object()
+    first.put("role", "system")
+    first.put("content", system.clone())
+    let second = typo.json.object()
+    second.put("role", "user")
+    second.put("content", user_prompt.clone())
+    let messages = typo.json.array([move first, move second].to_vec())
+    let defs = typo.json.array(Vec.new<typo.json.Value>())
+    let options = typo.provider.RequestOptions {
+        message_start: Option.None,
+        observer: Option.None,
+        output_limit,
+        block_images: true,
+        cache_retention: .Some("none"),
+        cache_session: Option.None,
+        sdk_hooks: Option.None,
+        request_metadata: Option.None,
+    }
+    let stream = typo.stream.Stream.default()
+    let sink = typo.events.Events.new(false)
+    sink.cancel = cancel.clone()
+    let (reply, _) = typo.provider.complete(conn, messages, defs, options, mut stream, sink)?
+    if reply.at("stopReason").is("length") {
+        fail typo.Error.new("Model response was truncated at output limit; try narrowing the focus with `/feedback triage <topic>`.")
+    }
+    let text = extract_text(reply)
+    if typo.text.trim(text).is_empty() { fail typo.Error.new("Model returned an empty triage response.") }
+    text
+}
+
+priv fn extract_text(reply: typo.json.Value) -> str {
+    if reply.at("content").as_str() is .Some(s) { return s.clone() }
+    let out = ""
+    if reply.at("content").is_array() {
+        for block in reply.at("content").members() {
+            if block.at("type").is("text") && block.at("text").as_str() is .Some(t) {
+                if !out.is_empty() { out.push("\n") }
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+priv fn object_of(text: str) -> Option<typo.json.Value> {
+    match try typo.json.parse(text) {
+        .Ok(v) => if v.is_object() { .Some(v.clone()) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_json_object(raw: str) -> typo.json.Value needs { typo.Sys } fails { typo.Error } {
+    let trimmed = typo.text.trim(raw)
+    if object_of(trimmed) is .Some(v) { return v.clone() }
+    let unfenced = trimmed.clone()
+    let opened = typo.text.strip_prefix(trimmed, "```json")
+    if opened.is_none() { opened = typo.text.strip_prefix(trimmed, "```") }
+    if opened is .Some(rest) && typo.text.strip_suffix(typo.text.trim_start(rest), "```") is .Some(inner) {
+        unfenced = typo.text.trim(inner)
+    }
+    if object_of(unfenced) is .Some(v) { return v.clone() }
+    if typo.text.find(unfenced, "{") is .Some(start) && typo.text.rsplit_once(unfenced, "}") is .Some(parts) {
+        let end = parts.0.len()
+        if start < end && object_of(unfenced[start..end + 1].clone()) is .Some(v) { return v.clone() }
+    }
+    fail typo.Error.new("Could not parse JSON triage report from model response.")
+}
+
+priv fn preview_content_redacted(content: typo.json.Value, max_chars: u64) -> str needs { typo.Sys } {
+    if content.as_str() is .Some(s) { return truncate(collapse(redact_text(s)), max_chars) }
+    if content.is_array() {
+        let buf = ""
+        for b in content.members() {
+            if b.at("text").as_str() is .Some(t) {
+                if !buf.is_empty() { buf.push(" ") }
+                buf.push(t)
+            }
+        }
+        return truncate(collapse(redact_text(buf)), max_chars)
+    }
+    ""
+}
+
+priv fn collapse(s: str) -> str { std.text.join(typo.text.words(s), " ") }
+
+priv fn truncate(s: str, max_chars: u64) -> str {
+    let out = typo.text.take_chars(s, max_chars)
+    if out.len() < s.len() { out.push("…") }
+    out
+}
