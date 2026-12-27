@@ -1,2 +1,201 @@
-namespace typo.agent.spend
+namespace typo.agent
 
+//! Where the spending limit is enforced: before a model request and before an agent starts.
+
+priv const STOP: str = "Stop here"
+
+/// Everything this session has spent, as the footer counts it: saved entries plus what
+/// agents have spent that no entry holds yet.
+pub fn Agent.session_spent(this: typo.agent.Agent) -> f64 needs { typo.Sys } {
+    let saved: f64 = 0.0
+    if this.session is .Some(session) {
+        let report = typo.usage.Report.from_entries(session.transcript) { provider, model => 0.0 }
+        for model in report.models { saved += model.cost }
+    }
+    saved + this.agents_uncounted()
+}
+
+priv fn Agent.agents_uncounted(this: typo.agent.Agent) -> f64 needs { typo.Sys } {
+    match this.subagents.uncounted_usage(false) {
+        .Some(u) => u.at("cost").at("total").as_f64() ?? 0.0
+        .None => 0.0
+    }
+}
+
+/// The state for the current session: what "Continue" and "Stop" answered.
+priv fn Agent.spend_run(this: typo.agent.Agent) -> typo.world.CellSpendLimitRun needs { typo.Sys } {
+    let id: str = match this.session {
+        .Some(s) => s.header.at("id").as_str() ?? ""
+        .None => ""
+    }
+    this.spend.with { mut run =>
+        if run.session != id {
+            run = typo.spend_limit.Run { session: id.clone(), ceiling: .None, stopped: .None, told: run.told }
+        }
+    }
+    this.spend
+}
+
+/// The amount spent since `spend_baseline` and where to pause, when a limit is set.
+priv fn Agent.spend_state(this: typo.agent.Agent) -> Option<(f64, f64, f64)> needs { typo.Sys } {
+    let limit = match this.settings.spend_limit {
+        .Some(limit) => limit
+        .None => return .None
+    }
+    let since = this.session_spent() - this.spend_baseline
+    let spent = if since > 0.0 { since } else { 0.0 }
+    let ceiling = this.spend_run().get().ceiling ?? limit
+    .Some((spent, limit, ceiling))
+}
+
+/// The limit is reached and applies to the current model. For requests Typo starts on
+/// its own, which are skipped rather than asked about.
+pub fn Agent.over_spend_limit(this: typo.agent.Agent) -> bool needs { typo.Sys } {
+    if !this.spend_applies() { return false }
+    match this.spend_state() {
+        .Some(state) => state.0 >= state.2
+        .None => false
+    }
+}
+
+/// A new message from the user: ask again if the limit is still reached.
+pub fn Agent.new_spend_run(this: typo.agent.Agent) needs { typo.Sys } {
+    this.spend_run().with { mut run => run.stopped = .None }
+}
+
+/// What was said when this run stopped at the limit.
+pub fn Agent.spend_stopped(this: typo.agent.Agent) -> Option<str> needs { typo.Sys } {
+    this.spend_run().get().stopped.clone()
+}
+
+/// The limit changed: forget earlier answers.
+pub fn Agent.set_spend_limit(mut this: typo.agent.Agent, move limit: Option<f64>) needs { typo.Sys } {
+    this.settings.spend_limit = move limit
+    this.spend.set(typo.spend_limit.Run { session: "", ceiling: .None, stopped: .None, told: false })
+}
+
+/// An agent's limit is the money its parent has left, counted from now.
+pub fn Agent.set_child_spend_limit(mut this: typo.agent.Agent, move left: Option<f64>) needs { typo.Sys } {
+    this.spend_baseline = this.session_spent()
+    let finite: Option<f64> = match left {
+        .Some(left) => if left.is_finite() { .Some(left) } else { .None }
+        .None => .None
+    }
+    this.set_spend_limit(move finite)
+}
+
+/// The money agents started now may spend. `None` when no limit is set anywhere; endless
+/// when `--spend-limit off` removed the one in settings, which agents would read again.
+pub fn Agent.spend_left_for_agents(this: typo.agent.Agent) -> Option<f64> needs { typo.Sys } {
+    if this.settings.spend_limit.is_none() {
+        return if this.args.spend_limit.is_some() { .Some(1.0 / 0.0) } else { .None }
+    }
+    // This model costs nothing, so an agent on it must start. One billed per token gets
+    // next to nothing, and stops after its first request.
+    let least: f64 = if this.spend_applies() { 0.0 } else { 0.00001 }
+    // Agents' unsaved spending is taken off when each one starts.
+    match this.spend_state() {
+        .Some(state) => {
+            let remaining = typo.spend_limit.left(state.0, state.2)
+            .Some((if remaining > least { remaining } else { least }) + this.agents_uncounted())
+        }
+        .None => .None
+    }
+}
+
+priv fn Agent.spend_applies(this: typo.agent.Agent) -> bool needs { typo.Sys } {
+    let connection = match this.connection {
+        .Some(connection) => connection
+        .None => return false
+    }
+    match typo.footer.not_billed(connection, this.prompt_resources.providers) {
+        .None => true
+        // A router can report a charge for a model that lists no price.
+        .Some(gap) => {
+            if !gap.1 { return false }
+            if this.session is .Some(session) {
+                for entry in session.transcript {
+                    if entry.at("message").at("provider").is(connection.provider)
+                        && entry.at("message").at("model").is(connection.model)
+                        && (entry.at("message").at("usage").at("cost").at("total").as_f64() ?? 0.0) > 0.0 {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Say once that the limit cannot apply to the current model.
+pub fn Agent.tell_spend_gap(this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    if this.settings.spend_limit.is_none() || this.subagents.config.depth > 0 || this.spend_applies() { return }
+    let gap = match this.connection {
+        .Some(connection) => typo.footer.not_billed(connection, this.prompt_resources.providers)
+        .None => return
+    }
+    let why: str = match gap {
+        .Some(gap) => gap.0.clone()
+        .None => return
+    }
+    let cell = this.spend_run()
+    let run = cell.get()
+    if run.told { return }
+    cell.with { mut run => run.told = true }
+    let text = "The spending limit does not apply here: $why. It applies to models billed per token."
+    match sink.mode() {
+        "tui" => {
+            let markdown = typo.interactive.markdown.Markdown.for_agent(this)
+            sink.notice(typo.interactive.notice_text(markdown, text))?
+        }
+        "print" | "json" => std.sys.Stdio.eprintln(text)
+        _ => {}
+    }
+}
+
+/// Pause before spending more. With someone to ask, ask; otherwise, or on "Stop here"
+/// or Esc, fail with what to say.
+pub fn Agent.check_spend_limit(this: typo.agent.Agent, sink: typo.events.Events) needs { typo.Sys } fails { typo.Error } {
+    let (spent, limit, ceiling) = match this.spend_state() {
+        .Some(state) => state
+        .None => return
+    }
+    if spent < ceiling || !this.spend_applies() || sink.cancel.aborted() { return }
+    if this.spend_stopped() is .Some(said) { fail typo.Error.new(said.clone()) }
+    let spent_shown: str = if spent < 0.001 { typo.usage.money(spent) } else { typo.spend_limit.dollars(spent) }
+    let child = this.subagents.config.depth > 0
+    let amounts = "this session has spent $spent_shown and the limit is ${typo.spend_limit.dollars(limit)}"
+    if !child && sink.mode() == "tui" && this.interactive_prompt_available {
+        let more = "Continue, and ask again after another ${typo.spend_limit.dollars(limit)}"
+        // "Stop here" is preselected: an Enter typed too early spends nothing.
+        let answer: Option<str> = match try typo.session_picker.select_dialog_inner(
+            "Spending limit reached",
+            .Some("This session has spent $spent_shown and the limit is ${typo.spend_limit.dollars(limit)}."),
+            [more.clone(), STOP],
+            .Some(1),
+            true,
+            .None,
+            .None,
+            true, // the conversation stays in view
+        ) {
+            .Ok(answer) => move answer
+            .Err(_) => .None
+        }
+        if answer is .Some(choice) && choice == more {
+            this.spend_run().with { mut run => run.ceiling = .Some(spent + limit) }
+            return
+        }
+    }
+    let said: str = if child {
+        "stopped at the spending limit"
+    } else {
+        let change: str = if sink.mode() == "tui" {
+            "Change it in /settings under Spending limit per session."
+        } else {
+            "Change it with --spend-limit or ${typo.spend_limit.KEY} in settings.json."
+        }
+        "Stopped at the spending limit: $amounts. $change"
+    }
+    this.spend_run().with { mut run => run.stopped = .Some(said.clone()) }
+    fail typo.Error.new(move said)
+}
