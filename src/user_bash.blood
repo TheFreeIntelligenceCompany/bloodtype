@@ -5,7 +5,12 @@ pub enum Execution {
     Streamed(typo.json.Value)
 }
 
-pub fn Execution.into_result(move this: typo.user_bash.Execution) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn Execution.into_result(move this: typo.user_bash.Execution) -> typo.json.Value needs { typo.Sys } {
+    match move this {
+        .Supplied(value) => value
+        .Streamed(value) => value
+    }
+}
 
 pub struct Hook {
     commands: typo.extensions.Commands
@@ -13,9 +18,101 @@ pub struct Hook {
     event: typo.json.Value
 }
 
-pub fn Hook.new(commands: typo.extensions.Commands, move context: typo.json.Value, settings: typo.shell.Settings, script: str, excluded: bool) -> typo.user_bash.Hook needs { typo.Sys } { typo.todo() }
+pub fn Hook.new(commands: typo.extensions.Commands, move context: typo.json.Value, settings: typo.shell.Settings, script: str, excluded: bool) -> typo.user_bash.Hook needs { typo.Sys } {
+    context.put("shellCommand", settings.prefixed(script))
+    let event = typo.json.object()
+    event.put("type", "user_bash")
+    event.put("command", script.clone())
+    event.put("cwd", settings.cwd.clone())
+    event.put("excludeFromContext", excluded)
+    typo.user_bash.Hook { commands: commands.clone(), context, event }
+}
 
-pub fn run(settings: typo.shell.Settings, script: str, move hook: Option<typo.user_bash.Hook>, cancel: typo.provider.Cancellation, chunks: (str) -> () from { chunks }, notify: (move typo.json.Value) -> () from { notify } fails E) -> typo.user_bash.Execution needs { typo.Sys } fails { typo.Error, E } { typo.todo() }
+pub fn run(settings: typo.shell.Settings, script: str, move hook: Option<typo.user_bash.Hook>, cancel: typo.provider.Cancellation, chunks: (str) -> () from { chunks }, notify: (move typo.json.Value) -> () from { notify } fails E) -> typo.user_bash.Execution needs { typo.Sys } fails { typo.Error, E } {
+    if hook is .Some(h) {
+        if intercept(h.commands, h.context.clone(), h.event.clone(), cancel, { s => chunks(s) }, { move v => notify(move v)? })? is .Some(result) {
+            return result
+        }
+    }
+    typo.user_bash.Execution.Streamed(typo.shell.run(settings, script, Option.None, cancel.clone(), { s => chunks(s) })?)
+}
 
-pub fn message(script: str, result: typo.json.Value, move excluded: Option<bool>) -> typo.json.Value needs { typo.Sys } { typo.todo() }
+pub fn message(script: str, result: typo.json.Value, move excluded: Option<bool>) -> typo.json.Value needs { typo.Sys } {
+    let message = typo.json.object()
+    message.put("role", "bashExecution")
+    message.put("command", script.clone())
+    message.put("timestamp", typo.session.millis())
+    for name in ["output", "exitCode", "cancelled", "truncated", "fullOutputPath"] {
+        if result.has_key(name) { message.put(name, result.at(name).value()) }
+    }
+    // The message is what gets saved and sent to the model, so vault values are replaced here.
+    if message.at("output").as_str() is .Some(output) {
+        if typo.secret_command.redact(output) is .Some(redacted) { message.put("output", redacted.clone()) }
+    }
+    if excluded is .Some(value) { message.put("excludeFromContext", value) }
+    message
+}
 
+/// The thread that decodes what the extension prints, with the same limits as local commands.
+pub fn capture_output(pipe: typo.rt.File, chunks: typo.world.ChanStr, done: typo.world.ChanResultTypoJsonValueTypoError) needs { typo.Sys } {
+    let reader = pipe.reader()
+    let output = try typo.shell.capture(mut reader, Option.None, { s => let _ = chunks.send(s.clone()) })
+    pipe.close()
+    chunks.close()
+    let _ = match output {
+        .Ok(value) => done.send(.Ok(value.clone()))
+        .Err(error) => done.send(.Err(error.clone()))
+    }
+}
+
+/// Hands on what the capture thread has decoded so far.
+priv fn forward(rx: typo.world.ChanStr, chunks: (str) -> () from { chunks }) needs { typo.Sys } {
+    while rx.recv_timeout(1_000_000) is .Ok(chunk) { chunks(chunk) }
+}
+
+/// Closes the extension's end and hands on the rest of the output.
+priv fn finish(writer: typo.rt.File, rx: typo.world.ChanStr, chunks: (str) -> () from { chunks }) needs { typo.Sys } {
+    writer.close()
+    while rx.recv() is .Some(chunk) { chunks(chunk) }
+}
+
+priv fn intercept(commands: typo.extensions.Commands, move context: typo.json.Value, move event: typo.json.Value, cancel: typo.provider.Cancellation, chunks: (str) -> () from { chunks }, notify: (move typo.json.Value) -> () from { notify } fails E) -> Option<typo.user_bash.Execution> needs { typo.Sys } fails { typo.Error, E } {
+    let (reader, writer) = typo.rt.pipe()?
+    let rx = typo.world.ChanStr.new()
+    let done = typo.world.ChanResultTypoJsonValueTypoError.new()
+    let thread = typo.rt.spawn(typo.jobs.Job.UserBashCapture(reader, rx, done))
+    let finished = false
+    // A failed hook still shows everything the extension printed before it failed.
+    defer { if !finished { finish(writer, rx, { s => chunks(s) }) } }
+    let reply = commands.lifecycle(event, move context, cancel, { move update =>
+        if update.at("bashData").as_str() is .Some(data) {
+            let bytes: Vec<u8> = match try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) {
+                .Ok(bytes) => bytes.clone()
+                .Err(_) => fail typo.Error.new("Invalid base64 in shell output")
+            }
+            writer.write_all(bytes)?
+            forward(rx, { s => chunks(s) })
+        } else {
+            notify(move update)?
+        }
+    })?
+    finished = true
+    finish(writer, rx, { s => chunks(s) })
+    thread.join()
+    let captured = done.recv()
+    done.close()
+    let .Some(captured) = captured else { fail typo.Error.new("Shell output reader failed") }
+    let output: typo.json.Value = match move captured {
+        .Ok(value) => value
+        .Err(error) => fail error
+    }
+    if reply.has_key("result") {
+        return .Some(typo.user_bash.Execution.Supplied(reply.remove("result")))
+    }
+    if reply.at("executed").as_bool() != Option.Some(true) { return Option.None }
+    output.put("cancelled", cancel.aborted())
+    if !cancel.aborted() && reply.has_key("exitCode") {
+        output.put("exitCode", reply.remove("exitCode"))
+    }
+    .Some(typo.user_bash.Execution.Streamed(output))
+}
