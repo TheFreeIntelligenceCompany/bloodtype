@@ -121,6 +121,14 @@ Use it instead of writing these again.
 
 ## Traps
 
+- The version is `typo.VERSION`. A default provider reply is `typo.stream.Stream.default()`.
+- A stored callback is an enum of its known receivers with a `call`: see `typo.events.Callback`, `typo.agent.PermissionPrompter`,
+  `typo.bus.BusObserver`. A stored paint function is `typo.session_picker.HeadStyle`. Replace any `typo.rt.Callback` you meet the same way.
+- A Rust `static LazyLock<Regex>` is `typo.rx.cached("...")` (`cached_lite` for `regex_lite`). Libraries that are ready:
+  `typo.crates.{cmark, schema, glob, unicode, yaml, socket}`.
+- A server that watches signals spawns its own job, calls `typo.stop_on_signals` there and waits with `typo.await_signals`;
+  see `watch_signals` in src/acp_server.blood.
+
 - `std::env::current_exe` is `std.os.self_path()`.
 - `fs::canonicalize` is `typo.rt.canonicalize` and `env::current_dir` is `typo.rt.current_dir`. `Fs.resolve` also answers
   for a path that does not exist.
