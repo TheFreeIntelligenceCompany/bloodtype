@@ -1,0 +1,297 @@
+namespace typo.tools_manager
+
+test "asset_names_match_pi_for_every_supported_platform" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        assert asset_name(Tool.Fd, "10.4.2", "darwin", "arm64") == .Some("fd-v10.4.2-aarch64-apple-darwin.tar.gz")
+        assert asset_name(Tool.Fd, "10.4.2", "darwin", "x64") == .Some("fd-v10.4.2-x86_64-apple-darwin.tar.gz")
+        assert asset_name(Tool.Fd, "10.4.2", "linux", "arm64") == .Some("fd-v10.4.2-aarch64-unknown-linux-musl.tar.gz")
+        assert asset_name(Tool.Fd, "10.4.2", "win32", "x64") == .Some("fd-v10.4.2-x86_64-pc-windows-msvc.zip")
+        assert asset_name(Tool.Rg, "15.2.0", "darwin", "arm64") == .Some("ripgrep-15.2.0-aarch64-apple-darwin.tar.gz")
+        assert asset_name(Tool.Rg, "15.2.0", "linux", "x64") == .Some("ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz")
+        assert asset_name(Tool.Rg, "15.2.0", "win32", "arm64") == .Some("ripgrep-15.2.0-aarch64-pc-windows-msvc.zip")
+        assert asset_name(Tool.Rg, "15.2.0", "freebsd", "x64") == .None
+    } }
+}
+
+test "release_tags_strip_a_v_prefix_and_query" {
+    assert tag_from_location("https://github.com/sharkdp/fd/releases/tag/v10.4.2") == .Some("10.4.2")
+    assert tag_from_location("/BurntSushi/ripgrep/releases/tag/15.2.0?x=1") == .Some("15.2.0")
+    assert tag_from_location("https://github.com/sharkdp/fd") == .None
+}
+
+test "only_408_425_429_and_5xx_are_retried" {
+    assert retryable(503) && retryable(429) && retryable(425) && retryable(408)
+    assert !retryable(404) && !retryable(400) && !retryable(501)
+    assert null_device() == "/dev/null"
+}
+
+/// The fixture server's request counts and settings.
+@derive(Copy) priv struct Fixture {
+    latest: typo.rt.Counter
+    downloads: typo.rt.Counter
+    failed: typo.rt.Counter
+    /// Holds the archives by asset name, and the statuses a test collects.
+    dir: typo.world.CellStr
+    failure_status: u64
+    fail_first: u64
+}
+
+priv fn temporary_bin(prefix: str) -> str needs { typo.Sys } {
+    let directory = std.path.join(typo.rt.var("TMPDIR") ?? "/tmp", "$prefix-${unique_suffix()}")
+    assert (try make_dirs(directory)) is .Ok(_)
+    directory
+}
+
+priv fn write_script(path: str) needs { typo.Sys } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\nexit 0\n"))) is .Ok(_)
+    assert (try make_executable(path)) is .Ok(_)
+}
+
+/// Writes `dir/asset`: a tar.gz of one directory that holds the script.
+priv fn archive_for(dir: str, asset: str, binary: str) needs { typo.Sys } {
+    let stem = typo.text.strip_suffix(asset, ".tar.gz") ?? asset.clone()
+    let contents = std.path.join(dir, stem)
+    assert (try make_dirs(contents)) is .Ok(_)
+    write_script(std.path.join(contents, binary))
+    let tar = typo.rt.Command.new("tar")
+    tar.args = ["czf", std.path.join(dir, asset), "-C", dir.clone(), stem.clone()]
+    assert (try tar.status()) is .Ok(status) && status.success()
+}
+
+priv fn answer(fixture: Fixture, port: u16, path: str) -> (u64, str, Vec<u8>) needs { typo.Sys } {
+    if path.ends_with("/releases/latest") {
+        let _ = fixture.latest.add(1)
+        (302, "Location: http://127.0.0.1:$port/sharkdp/fd/releases/tag/v9.9.9\r\n", [])
+    } else if path.contains("/releases/download/") {
+        let number = fixture.downloads.add(1).to_u64()
+        if number < fixture.fail_first {
+            let _ = fixture.failed.add(1)
+            (fixture.failure_status, "", [])
+        } else {
+            let parts = path.split("/")
+            let asset = parts[parts.len() - 1].clone()
+            let payload = match try std.sys.Fs.read(std.path.join(fixture.dir.get(), asset)) {
+                .Ok(bytes) => bytes
+                .Err(_) => []
+            }
+            (200, "", payload)
+        }
+    } else {
+        (404, "", [])
+    }
+}
+
+/// Serves until a request for `/quit`.
+priv fn serve(listener: typo.rt.File, port: u16, fixture: Fixture) needs { typo.Sys } {
+    while true {
+        let _ = listener.wait_readable(typo.rt.FOREVER)
+        let .Ok(stream) = try listener.accept() else { break }
+        // macOS gives the accepted socket the listener's nonblocking mode.
+        let _ = try std.os.fcntl_nonblocking(stream.fd, false)
+        let reader = stream.reader()
+        let request = match try reader.line() {
+            .Ok(.Some(line)) => line.clone()
+            _ => ""
+        }
+        while true {
+            let .Ok(.Some(line)) = try reader.line() else { break }
+            if line.is_empty() { break }
+        }
+        let words = typo.text.words(request)
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        if path == "/quit" {
+            stream.close()
+            break
+        }
+        let (status, headers, body) = answer(fixture, port, path)
+        let _ = try stream.write_str("HTTP/1.1 $status X\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+        let _ = try stream.write_all(body)
+        stream.close()
+    }
+}
+
+priv fn quit(port: u16) needs { typo.Sys } {
+    let .Ok(fd) = try std.os.tcp_connect(0x7f00_0001, port, .None) else { return }
+    let client = typo.rt.File { fd: std.os.into_raw(move fd) }
+    let _ = try client.write_str("GET /quit HTTP/1.1\r\n\r\n")
+    client.close()
+}
+
+priv fn start_server(failure_status: u64, fail_first: u64) -> (typo.rt.File, u16, Fixture) needs { typo.Sys } {
+    let dir = temporary_bin("pi-tools-archive")
+    let fd_version = if platform_key() == "darwin" && x86_64() { "10.3.0" } else { "9.9.9" }
+    let rg_asset = asset_name(Tool.Rg, "9.9.9", platform_key(), architecture_key()) ?? ""
+    let fd_asset = asset_name(Tool.Fd, fd_version, platform_key(), architecture_key()) ?? ""
+    archive_for(dir, rg_asset, "rg")
+    archive_for(dir, fd_asset, "fd")
+    let fixture = Fixture {
+        latest: typo.rt.Counter.new(0),
+        downloads: typo.rt.Counter.new(0),
+        failed: typo.rt.Counter.new(0),
+        dir: typo.world.CellStr.new(dir.clone()),
+        failure_status,
+        fail_first,
+    }
+    let port: u16 = 0
+    let listener = typo.rt.File { fd: -1 }
+    let listening = try std.os.tcp_listen(0x7f00_0001, 0, 16)
+    assert listening is .Ok(_)
+    if move listening is .Ok(fd) {
+        port = std.sys.Net.local_port(fd) ?? 0
+        listener = typo.rt.File { fd: std.os.into_raw(move fd) }
+    }
+    (listener, port, fixture)
+}
+
+priv fn run_ensure(dir: typo.world.CellStr, port: u16) -> Option<str> needs { typo.Sys } {
+    ensure_with(Tool.Fd, dir.get(), "http://127.0.0.1:$port", false, .None) { move _status => }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) }
+
+priv fn remove_all(directory: str) needs { std.sys.Fs } { assert (try std.sys.Fs.remove_tree(directory)) is .Ok(_) }
+
+test "concurrent_ensure_downloads_once_and_installs_the_binary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (listener, port, fixture) = start_server(503, 0)
+        let directory = temporary_bin("pi-tools-concurrent")
+        let target = typo.world.CellStr.new(directory.clone())
+        scope {
+            let server = fork { serve(listener, port, fixture) }
+            let first = fork { run_ensure(target, port) }
+            let second = fork { run_ensure(target, port) }
+            let a = first.join()
+            let b = second.join()
+            quit(port)
+            let _ = server.join()
+            assert a is .Ok(x) && b is .Ok(y) && x.is_some() && y.is_some() && x == y
+        }
+        listener.close()
+        assert fixture.downloads.load() == 1
+        assert fixture.latest.load() == (if platform_key() == "darwin" && x86_64() { 0i64 } else { 1i64 })
+        assert is_file(std.path.join(directory, "fd"))
+        remove_all(directory)
+        remove_all(fixture.dir.get())
+    } }
+}
+
+priv fn collect(port: u16, tool: Tool, directory: str, offline: bool) -> (Option<str>, Vec<ToolStatus>) needs { typo.Sys } {
+    let statuses: Vec<ToolStatus> = []
+    let installed = ensure_with(tool, directory, "http://127.0.0.1:$port", offline, .None) { move status => statuses.push(move status) }
+    (installed, statuses)
+}
+
+test "download_retries_twice_before_succeeding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (listener, port, fixture) = start_server(503, 2)
+        let directory = temporary_bin("pi-tools-retry")
+        scope {
+            let server = fork { serve(listener, port, fixture) }
+            let (installed, statuses) = collect(port, Tool.Fd, directory, false)
+            quit(port)
+            let _ = server.join()
+            assert installed is .Some(_)
+            assert fixture.downloads.load() == 3
+            assert fixture.failed.load() == 2
+            assert statuses[0].message.ends_with("not found. Downloading...")
+            assert statuses[1].message.contains("installed to")
+            assert !statuses[1].warning
+        }
+        listener.close()
+        remove_all(directory)
+        remove_all(fixture.dir.get())
+    } }
+}
+
+test "permanent_download_failure_reports_and_leaves_no_binary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (listener, port, fixture) = start_server(404, std.u64.MAX)
+        let directory = temporary_bin("pi-tools-fail")
+        scope {
+            let server = fork { serve(listener, port, fixture) }
+            let (installed, statuses) = collect(port, Tool.Fd, directory, false)
+            quit(port)
+            let _ = server.join()
+            assert installed.is_none()
+            assert !exists(std.path.join(directory, "fd"))
+            assert statuses[0].message.ends_with("not found. Downloading...")
+            assert statuses[1].warning
+            assert statuses[1].message.starts_with("Failed to download fd: Download failed with HTTP 404:")
+            assert fixture.downloads.load() == 1
+        }
+        listener.close()
+        remove_all(directory)
+        remove_all(fixture.dir.get())
+    } }
+}
+
+test "offline_mode_warns_without_network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let (listener, port, fixture) = start_server(503, 0)
+        let directory = temporary_bin("pi-tools-offline")
+        scope {
+            let server = fork { serve(listener, port, fixture) }
+            let (installed, statuses) = collect(port, Tool.Rg, directory, true)
+            quit(port)
+            let _ = server.join()
+            assert installed.is_none()
+            assert statuses == [warning("ripgrep not found. Offline mode enabled, skipping download.")]
+            assert fixture.latest.load() == 0
+            assert fixture.downloads.load() == 0
+        }
+        listener.close()
+        remove_all(directory)
+        remove_all(fixture.dir.get())
+    } }
+}
+
+test "agent_bin_wins_over_path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let directory = temporary_bin("pi-tools-bin")
+        let bin = std.path.join(directory, "bin")
+        let path_dir = std.path.join(directory, "path")
+        assert (try make_dirs(bin)) is .Ok(_)
+        assert (try make_dirs(path_dir)) is .Ok(_)
+        let local = std.path.join(bin, "rg")
+        write_script(local)
+        let search = std.path.join(path_dir, "rg")
+        write_script(search)
+        // Exercises the agent-bin half of find_tool; PATH precedence is
+        // covered end to end by tests/tools_manager.rs.
+        assert find_tool(Tool.Rg, .Some(bin.clone()), .Some(path_dir.clone())) == .Some(local)
+        assert find_tool(Tool.Rg, .None, .Some(path_dir.clone())) == .Some(search)
+        remove_all(directory)
+    } }
+}
+
+test "release_asset_sha256_parsing_and_verification" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temporary_bin("pi-tools-sha256")
+        let archive = std.path.join(dir, "sample.tar.gz")
+        assert (try std.sys.Fs.write(archive, std.bytes.of_str("fixture-archive-bytes"))) is .Ok(_)
+        let expected = typo.bus.hex_encode(std.crypto.sha256(std.bytes.of_str("fixture-archive-bytes")).to_vec())
+        let zeros = ""
+        let fs = ""
+        for _i in 0..64 {
+            zeros.push("0")
+            fs.push("f")
+        }
+        let release_json = "{\"assets\":[{\"name\":\"other.tar.gz\",\"digest\":\"sha256:$zeros\"},{\"name\":\"sample.tar.gz\",\"digest\":\"sha256:$expected\"}]}"
+        assert parse_release_asset_sha256(release_json, "sample.tar.gz") == .Some(expected.clone())
+        assert parse_release_asset_sha256(release_json, "missing.tar.gz") == .None
+        assert (try verify_archive_sha256(archive, expected)) is .Ok(_)
+        assert (try verify_archive_sha256(archive, fs)) is .Err(_)
+        remove_all(dir)
+    } }
+}
+
+test "a_failed_checksum_lookup_is_an_error_not_a_missing_checksum" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let dir = temporary_bin("typo-digest")
+        let listing = std.path.join(dir, "release.json")
+        assert (try std.sys.Fs.write(listing, std.bytes.of_str("{\"assets\":[{\"name\":\"other.tar.gz\"}]}"))) is .Ok(_)
+        assert (try release_digest("file://$listing", "rg.tar.gz")) is .Ok(.None)
+        assert (try release_digest("file://${std.path.join(dir, "absent")}", "rg.tar.gz")) is .Err(_)
+        remove_all(dir)
+    } }
+}

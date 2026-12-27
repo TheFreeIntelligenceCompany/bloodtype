@@ -1,12 +1,35 @@
+/// Triggers: a local HTTP endpoint other apps can call to start a Typo run.
+///
+/// `typo trigger serve` listens on the loopback interface. `POST /trigger/<name>` starts a
+/// headless run (the same engine as `typo cron`) whose prompt is the trigger's template filled
+/// in from the request. Every trigger needs credentials: a bearer token, or a GitHub-style
+/// HMAC-SHA256 signature of the body. Both secrets live in the vault (`typo secret`).
 namespace typo.trigger
 
+pub const HELP: str = "Usage:\n  typo trigger add <name> <prompt> [options]   Define a trigger (use - to read the prompt from stdin)\n  typo trigger list                            Triggers and how they authenticate\n  typo trigger rm <name>                       Delete one (and the token add generated for it)\n  typo trigger fire <name> [--data JSON|-]     Run one now, as a request would (no HTTP, no auth)\n  typo trigger serve [--port N] [--bind ADDR]  Listen for requests (default 127.0.0.1:7717)\n  typo trigger install | uninstall | status    Keep the listener running: at login, restarted if it stops\n\nA request is `POST /trigger/<name>` with a JSON body and `Authorization: Bearer <token>` (or an\n`X-Hub-Signature-256: sha256=<hmac>` header, as GitHub sends). It answers 202 and runs in the\nbackground; add `?wait=1` to wait and get the result. A run that is still going makes the next\nrequest answer 409.\n\nThe prompt template can use {{body}} (the whole body), {{body.a.b}} (a field of a JSON body),\n{{header.x-name}} and {{query.name}}. Treat the payload as untrusted text: a trigger's runs\ndefault to the read-only permission mode. Re-adding an existing name updates the trigger and\nkeeps its credentials unless you pass a secret flag.\n\nOptions for add:\n  --token-secret NAME     Existing vault secret holding the bearer token (default: a new one is generated)\n  --hmac-secret NAME      Existing vault secret to verify X-Hub-Signature-256 / X-Typo-Signature with\n  --cwd DIR               Working directory (default: the current one)\n  --model PROVIDER/MODEL  Model for its runs\n  --permission-mode MODE  unrestricted, ask, auto or read-only (default: read-only)\n  --tools a,b,c           Limit the built-in tools\n  --timeout DURATION      Stop a run after this long (default: 30m)"
+
+priv const MAX_HEADER: u64 = 16 * 1024
+priv const MAX_BODY: u64 = 1024 * 1024
+priv const MAX_CONNECTIONS: i64 = 64
+/// The whole request, headers and body, must arrive within this long.
+priv const REQUEST_DEADLINE: typo.rt.Duration = typo.rt.Duration { ns: 15_000_000_000 }
 pub const CONNECTIONS: typo.rt.Counter = typo.world.TRIGGER_CONNECTIONS
 
 /// Counts an open connection and gives the slot back however the handler ends, a panic included.
 pub struct Slot {
 }
 
-pub fn Slot.dispose(mut this: typo.trigger.Slot) needs { typo.Sys } { typo.todo() }
+priv fn Slot.take() -> Option<Slot> needs { typo.Sys } {
+    if CONNECTIONS.add(1) >= MAX_CONNECTIONS {
+        let _ = CONNECTIONS.add(-1)
+        return .None
+    }
+    .Some(Slot {})
+}
+
+pub fn Slot.dispose(mut this: typo.trigger.Slot) needs { typo.Sys } {
+    let _ = CONNECTIONS.add(-1)
+}
 
 @derive(Eq, Show) pub struct Trigger {
     name: str
@@ -20,6 +43,111 @@ pub fn Slot.dispose(mut this: typo.trigger.Slot) needs { typo.Sys } { typo.todo(
     timeout_secs: u64
 }
 
+priv fn Trigger.to_json(this: Trigger) -> typo.json.Value {
+    let v = typo.json.object()
+    v.put("prompt", this.prompt.clone())
+    v.put("cwd", this.cwd.clone())
+    v.put("permissionMode", this.permission_mode.clone())
+    v.put("timeoutSecs", this.timeout_secs)
+    for (key, value) in [("tokenSecret", this.token_secret.clone()), ("hmacSecret", this.hmac_secret.clone()), ("model", this.model.clone()), ("tools", this.tools.clone())] {
+        if value is .Some(value) { v.put(key, value.clone()) }
+    }
+    v
+}
+
+priv fn Trigger.from_json(name: str, v: typo.json.Value) -> Option<Trigger> {
+    let .Some(prompt) = v.at("prompt").as_str() else { return .None }
+    let .Some(cwd) = v.at("cwd").as_str() else { return .None }
+    .Some(Trigger {
+        name: name.clone(),
+        prompt,
+        token_secret: v.at("tokenSecret").as_str(),
+        hmac_secret: v.at("hmacSecret").as_str(),
+        cwd,
+        model: v.at("model").as_str(),
+        permission_mode: v.at("permissionMode").as_str() ?? "read-only",
+        tools: v.at("tools").as_str(),
+        timeout_secs: v.at("timeoutSecs").as_u64() ?? typo.automation.DEFAULT_TIMEOUT_SECS,
+    })
+}
+
+priv fn path() -> str needs { typo.Sys } fails { typo.Error } { std.path.join(typo.resources.agent_dir()?, "triggers.json") }
+
+/// `fs::read_to_string`, with `None` for a file that is not there.
+priv fn read_text(file: str) -> Option<str> needs { typo.Sys } fails { typo.Error } {
+    let bytes = match try std.sys.Fs.read(file) {
+        .Ok(bytes) => bytes
+        .Err(error) => {
+            let error = typo.rt.io_error(error)
+            if error.kind == "NotFound" { return .None }
+            fail error
+        }
+    }
+    .Some(typo.rt.utf8(bytes)?)
+}
+
+/// The stored triggers. Anything short of all of them is an error: the next save would erase the rest.
+pub fn load() -> Vec<Trigger> needs { typo.Sys } fails { typo.Error } {
+    let file = path()?
+    let text = match try read_text(file) {
+        .Ok(.Some(text)) => text.clone()
+        .Ok(.None) => { return [] }
+        .Err(error) => fail typo.Error.new("Cannot read $file: ${error.display()}")
+    }
+    if typo.text.trim(text).is_empty() { return [] }
+    let document = match try typo.json.parse(text) {
+        .Ok(document) => document
+        .Err(e) => fail typo.Error.new("Cannot read $file: ${e.display()}")
+    }
+    if !(document.is_object() && (document.is_empty() || document.len() == 1 && document.at("triggers").is_object())) {
+        fail typo.Error.new("$file is not a list of triggers this version of Typo can read, so it is left alone. Fix or remove it by hand.")
+    }
+    let triggers: Vec<Trigger> = []
+    for name in document.at("triggers").keys() {
+        if Trigger.from_json(name, document.at("triggers").at(name).value()) is .Some(t) { triggers.push(t.clone()) }
+    }
+    if triggers.len() != document.at("triggers").len() {
+        fail typo.Error.new("$file holds entries this version of Typo cannot read, so it is left alone. Fix or remove them by hand.")
+    }
+    triggers
+}
+
+/// Held from reading the list to saving it, so two commands cannot drop each other's change.
+priv fn lock_list() -> Option<typo.rt.File> needs { typo.Sys } fails { typo.Error } {
+    let file = path()?
+    let folder = std.path.parent(file) ?? ""
+    if !folder.is_empty() {
+        try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+    }
+    typo.fsutil.lock(std.path.join(folder, ".triggers.lock"), true)?
+}
+
+priv fn save(triggers: Vec<Trigger>) needs { typo.Sys } fails { typo.Error } {
+    let map = typo.json.object()
+    for trigger in triggers { map.put(trigger.name, trigger.to_json()) }
+    let document = typo.json.object()
+    document.put("triggers", map)
+    typo.fsutil.write_private(path()?, std.bytes.of_str(document.pretty(2)))?
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// Environment first, then the vault: the same order `$${NAME}` uses in configuration.
+priv fn secret_value(name: str) -> Option<str> needs { typo.Sys } {
+    if typo.rt.var(name) is .Some(v) { if !v.is_empty() { return .Some(v.clone()) } }
+    typo.secret_command.lookup(name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request handling
+// ---------------------------------------------------------------------------------------------
+
 pub struct Request {
     method: str
     path: str
@@ -28,14 +156,895 @@ pub struct Request {
     body: Vec<u8>
 }
 
-pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn authorized(trigger: Trigger, request: Request, secret: (str) -> Option<str> from { secret }) -> bool needs { typo.Sys } {
+    if trigger.token_secret is .Some(name) {
+        let header = request.headers.lookup("authorization") ?? ""
+        let given = typo.text.strip_prefix(header, "Bearer ") ?? typo.text.strip_prefix(header, "bearer ") ?? ""
+        if secret(name) is .Some(expected) {
+            if !expected.is_empty() && typo.bus.constant_time_eq(std.bytes.of_str(typo.text.trim(given)), std.bytes.of_str(expected)) {
+                return true
+            }
+        }
+    }
+    if trigger.hmac_secret is .Some(name) {
+        let header = request.headers.lookup("x-hub-signature-256")
+        if header.is_none() { header = request.headers.lookup("x-typo-signature") }
+        if header is .Some(header) {
+            if secret(name) is .Some(key) {
+                if !key.is_empty() {
+                    let expected = "sha256=${typo.bus.hex_encode(typo.bus.hmac_sha256(std.bytes.of_str(key), request.body).to_vec())}"
+                    if typo.bus.constant_time_eq(std.bytes.of_str(typo.text.trim(header)), std.bytes.of_str(expected)) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    // A trigger with no credentials configured is never open.
+    false
+}
+
+priv fn lookup_path(value: typo.json.Value, path: str) -> typo.json.Value {
+    let current = value.clone()
+    for part in path.split(".") {
+        if part.is_empty() { continue }
+        let index: Option<u64> = try std.num.parse_u64(part)
+        let next = match index {
+            .Some(i) => if current.is_array() { current.idx(i).value() } else { current.at(part).value() }
+            .None => current.at(part).value()
+        }
+        current = next
+    }
+    current
+}
+
+priv fn scalar(value: typo.json.Value) -> str {
+    match value {
+        .Null => ""
+        .Str(s) => s.clone()
+        _ => value.dump()
+    }
+}
+
+/// Fill `{{body}}`, `{{body.a.b}}`, `{{header.x}}` and `{{query.x}}` from the request.
+priv fn render(template: str, request: Request) -> str {
+    let text = typo.rt.lossy(request.body)
+    let body = (try typo.json.parse(text)).ok()
+    let out = ""
+    let rest = template.clone()
+    while true {
+        let .Some((before, after)) = typo.text.split_once(rest, "{{") else { break }
+        out.push(before)
+        let .Some((expression, next)) = typo.text.split_once(after, "}}") else {
+            out.push("{{")
+            rest = after.clone()
+            continue
+        }
+        let key = typo.text.trim(expression)
+        let value = ""
+        if key == "body" {
+            value = match body {
+                .Some(b) => b.pretty(2)
+                .None => text.clone()
+            }
+        } else if typo.text.strip_prefix(key, "body.") is .Some(path) {
+            if body is .Some(b) { value = scalar(lookup_path(b, path)) }
+        } else if typo.text.strip_prefix(key, "header.") is .Some(name) {
+            value = request.headers.lookup(std.text.ascii_lower_str(name)) ?? ""
+        } else if typo.text.strip_prefix(key, "query.") is .Some(name) {
+            value = request.query.lookup(name) ?? ""
+        }
+        out.push(value)
+        rest = next.clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn spec(trigger: Trigger, move prompt: str) -> typo.automation.RunSpec {
+    typo.automation.RunSpec {
+        key: "trigger-${trigger.name}",
+        prompt,
+        cwd: trigger.cwd.clone(),
+        model: trigger.model.clone(),
+        permission_mode: trigger.permission_mode.clone(),
+        tools: trigger.tools.clone(),
+        timeout: typo.rt.Duration { ns: trigger.timeout_secs.saturating_mul(1_000_000_000) },
+        env: [("TYPO_TRIGGER", trigger.name.clone())],
+    }
+}
+
+priv fn file_text(path: str) -> str needs { typo.Sys } {
+    match try read_text(path) {
+        .Ok(.Some(text)) => text.clone()
+        _ => ""
+    }
+}
+
+priv fn tail(path: str, max: u64) -> str needs { typo.Sys } {
+    let text = file_text(path)
+    let start = if text.len() > max { text.len() - max } else { 0 }
+    while !text.is_char_boundary(start) { start += 1 }
+    text[start..text.len()].clone()
+}
+
+priv fn respond(stream: typo.rt.File, code: u16, body: typo.json.Value) needs { typo.Sys } {
+    let reason = match code {
+        200 => "OK"
+        202 => "Accepted"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        411 => "Length Required"
+        413 => "Payload Too Large"
+        503 => "Service Unavailable"
+        _ => "Error"
+    }
+    let payload = body.dump()
+    let _ = try stream.write_str("HTTP/1.1 $code $reason\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload")
+    // Closing with request bytes still unread makes the operating system reset the connection,
+    // and the client then never sees this answer. Say we are done, then let the client finish.
+    let _ = try std.os.Libc.shutdown(stream.fd, 1)
+    // One deadline for all of it: a timeout per read lets a byte every second hold a slot for days.
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(2))
+    let drained: u64 = 0
+    while drained < 4 * MAX_BODY {
+        match try read_within(stream, 16 * 1024, deadline) {
+            .Ok(part) => drained += part.len()
+            .Err(_) => break
+        }
+    }
+}
+
+/// Why a request is refused: the status and the text of the answer.
+priv struct Refusal {
+    code: u16
+    message: str
+}
+
+priv fn refusal(code: u16, message: str) -> Refusal { Refusal { code, message: message.clone() } }
+
+/// One read, but never past the request's overall deadline: a client sending a byte every few
+/// seconds must not be able to hold a connection for hours.
+priv fn read_within(stream: typo.rt.File, max: u64, deadline: typo.rt.Instant) -> Vec<u8> needs { typo.Sys } fails { Refusal } {
+    let remaining = deadline.since(typo.rt.Instant.now())
+    if remaining.ns == 0 { fail refusal(408, "request took too long") }
+    if !stream.wait_readable(std.num.min<u64>(remaining.ns, 10_000_000_000)) { fail refusal(408, "request took too long") }
+    match try stream.read(max) {
+        .Ok(part) => {
+            if part.is_empty() { fail refusal(400, "incomplete request") }
+            part
+        }
+        .Err(error) => if error.kind == "WouldBlock" || error.kind == "TimedOut" {
+            fail refusal(408, "request took too long")
+        } else {
+            fail refusal(400, "incomplete request")
+        }
+    }
+}
+
+priv fn header_end(buffer: Vec<u8>) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= buffer.len() {
+        if buffer[i] == 13 && buffer[i + 1] == 10 && buffer[i + 2] == 13 && buffer[i + 3] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_request(stream: typo.rt.File) -> Request needs { typo.Sys } fails { Refusal } {
+    let deadline = typo.rt.Instant.now().plus(REQUEST_DEADLINE)
+    let buffer: Vec<u8> = []
+    let end: u64 = 0
+    while true {
+        if header_end(buffer) is .Some(position) {
+            end = position
+            break
+        }
+        if buffer.len() > MAX_HEADER { fail refusal(413, "headers too large") }
+        buffer.append_move(read_within(stream, 4096, deadline)?)
+    }
+    let head = typo.rt.lossy(buffer[0..end].to_vec())
+    let lines = typo.text.lines(head)
+    let first = typo.text.words(lines.get_cloned(0) ?? "")
+    if first.len() < 2 { fail refusal(400, "bad request line") }
+    let method = first[0].clone()
+    let target = first[1].clone()
+    let headers: Map<str, str> = Map.new()
+    let n: u64 = 1
+    while n < lines.len() {
+        if typo.text.split_once(lines[n], ":") is .Some((k, v)) {
+            headers.insert(std.text.ascii_lower_str(typo.text.trim(k)), typo.text.trim(v))
+        }
+        n += 1
+    }
+    if headers.contains("transfer-encoding") { fail refusal(411, "send a Content-Length instead of chunked encoding") }
+    let length: u64 = 0
+    if headers.lookup("content-length") is .Some(raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        let .Some(n) = parsed else { fail refusal(400, "bad Content-Length") }
+        length = n
+    }
+    if length > MAX_BODY { fail refusal(413, "body too large") }
+    let body = buffer[end + 4..buffer.len()].to_vec()
+    while body.len() < length { body.append_move(read_within(stream, 4096, deadline)?) }
+    body.truncate(length)
+    let parts = typo.text.split_once(target, "?")
+    let path = target.clone()
+    let query_text = ""
+    if parts is .Some((p, q)) {
+        path = p.clone()
+        query_text = q.clone()
+    }
+    Request { method, path, query: form_pairs(query_text), headers, body }
+}
+
+/// `url::form_urlencoded::parse`.
+priv fn form_pairs(query: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for piece in query.split("&") {
+        if piece.is_empty() { continue }
+        let key = piece.clone()
+        let value = ""
+        if typo.text.split_once(piece, "=") is .Some((k, v)) {
+            key = k.clone()
+            value = v.clone()
+        }
+        let name = ""
+        std.enc.push_percent_decode_form_lossy(mut name, key)
+        let text = ""
+        std.enc.push_percent_decode_form_lossy(mut text, value)
+        out.insert(name, text)
+    }
+    out
+}
+
+priv fn error_body(message: str) -> typo.json.Value {
+    let body = typo.json.object()
+    body.put("error", message.clone())
+    body
+}
+
+priv fn handle(stream: typo.rt.File) needs { typo.Sys } {
+    let request = match try read_request(stream) {
+        .Ok(request) => request
+        .Err(refused) => { return respond(stream, refused.code, error_body(refused.message)) }
+    }
+    if request.path == "/health" {
+        let body = typo.json.object()
+        body.put("status", "ok")
+        return respond(stream, 200, body)
+    }
+    let name = typo.text.strip_prefix(request.path, "/trigger/") ?? ""
+    if !valid_name(name) { return respond(stream, 404, error_body("not found")) }
+    if request.method != "POST" { return respond(stream, 405, error_body("use POST")) }
+    let found: Option<Trigger> = Option.None
+    if (try load()) is .Ok(all) {
+        for t in all {
+            if found.is_none() && t.name == name { found = .Some(t.clone()) }
+        }
+    }
+    // An unknown trigger and a failed login get the same answer.
+    let .Some(trigger) = found else { return respond(stream, 401, error_body("unauthorized")) }
+    if !authorized(trigger, request, { n: str => secret_value(n) }) { return respond(stream, 401, error_body("unauthorized")) }
+    let prompt = render(trigger.prompt, request)
+    let asked = request.query.lookup("wait") ?? ""
+    if asked == "1" || asked == "true" || asked == "yes" {
+        match try typo.automation.execute(spec(trigger, prompt)) {
+            .Ok(record) => {
+                if record.status.starts_with("skipped") {
+                    respond(stream, 409, error_body("the previous run is still going"))
+                } else {
+                    let body = typo.json.object()
+                    body.put("status", record.status.clone())
+                    body.put("exitCode", record.exit_code)
+                    body.put("durationMs", record.duration_ms)
+                    body.put("output", tail(record.log, 8000))
+                    respond(stream, 200, body)
+                }
+            }
+            .Err(error) => respond(stream, 503, error_body(error.display()))
+        }
+        return
+    }
+    // Claim the run before answering, so a request that arrives while one is going gets a 409.
+    let started = typo.world.ChanOptionStr.new()
+    let _ = typo.rt.spawn(typo.jobs.Job.Trigger(Job.Run(trigger.clone(), prompt, started)))
+    match started.recv_timeout(10_000_000_000) {
+        .Ok(.Some(log)) => {
+            let body = typo.json.object()
+            body.put("status", "started")
+            body.put("trigger", name.clone())
+            body.put("log", log.clone())
+            respond(stream, 202, body)
+        }
+        .Ok(.None) => respond(stream, 409, error_body("the previous run is still going"))
+        .Err(_) => respond(stream, 503, error_body("could not start the run"))
+    }
+}
+
+/// The threads of the listener.
+pub enum Job {
+    /// One connection, which holds a slot until its handler ends.
+    Serve(typo.rt.File)
+    /// The run a request started; the channel reports the log, or `None` for a skipped run.
+    Run(typo.trigger.Trigger, str, typo.world.ChanOptionStr)
+}
+
+pub fn run_job(move job: Job) needs { typo.Sys } {
+    match move job {
+        .Serve(stream) => {
+            let slot = Slot {}
+            defer slot.dispose()
+            defer stream.close()
+            handle(stream)
+        }
+        .Run(runner, prompt, sender) => {
+            let outcome = try typo.automation.execute_with_start(spec(runner, prompt)) { move log: Option<str> => let _ = sender.send(move log) }
+            sender.close()
+            if outcome is .Err(error) { std.sys.Stdio.eprintln("trigger ${runner.name}: ${error.display()}") }
+        }
+    }
+}
+
+priv fn say(text: str) needs { typo.Sys } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))
+}
+
+/// Binds `bind:port`, as `TcpListener::bind` does with a name or an address.
+priv fn listen(bind: str, port: u16) -> std.os.Fd needs { typo.Sys } fails { typo.Error } {
+    let found: Result<Vec<str>, std.sys.DnsError> = provide { std.sys.Dns.Live } { try std.sys.Dns.resolve(bind) }
+    let hosts = match found {
+        .Ok(h) => h
+        .Err(e) => fail typo.Error.new("failed to lookup address information: $e")
+    }
+    let last = typo.Error.new("could not resolve to any addresses")
+    for h in hosts {
+        let .Ok(address) = try std.sys.SocketAddr.parse_ip(h, port) else { continue }
+        match try std.os.tcp_listen_with(address, std.sys.ListenOptions {}) {
+            .Ok(fd) => { return move fd }
+            .Err(e) => last = typo.Error.os(e.code)
+        }
+    }
+    fail last
+}
+
+priv fn serve(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let port: u16 = 7717
+    let bind = "127.0.0.1"
+    let i: u64 = 0
+    while i < args.len() {
+        let value = args.get_cloned(i + 1)
+        match args[i].clone() {
+            "--port" => {
+                let parsed: Option<u64> = try std.num.parse_u64(value ?? "")
+                let .Some(n) = parsed else { fail typo.Error.new("--port needs a number") }
+                if n > 65535 { fail typo.Error.new("--port needs a number") }
+                port = n.to_u16()
+            }
+            "--bind" => {
+                let .Some(v) = value else { fail typo.Error.new("--bind needs an address") }
+                bind = v.clone()
+            }
+            other => fail typo.Error.new("Unknown option $other\n\n$HELP")
+        }
+        i += 2
+    }
+    let triggers = load()?
+    let open: Vec<str> = []
+    for t in triggers { if t.token_secret.is_none() && t.hmac_secret.is_none() { open.push(t.name.clone()) } }
+    if !open.is_empty() {
+        fail typo.Error.new("These triggers have no credentials and would be open: ${std.text.join(open, ", ")}. Recreate them with --token-secret or --hmac-secret.")
+    }
+    let fd = match try listen(bind, port) {
+        .Ok(fd) => move fd
+        .Err(e) => fail typo.Error.new("Cannot listen on $bind:$port: ${e.display()}")
+    }
+    let resolved: Result<Vec<str>, std.sys.DnsError> = provide { std.sys.Dns.Live } { try std.sys.Dns.resolve(bind) }
+    let ip = match resolved {
+        .Ok(hosts) => hosts.get_cloned(0) ?? bind.clone()
+        .Err(_) => bind.clone()
+    }
+    let actual = std.sys.Net.local_port(fd) ?? port
+    let address = match try std.sys.SocketAddr.parse_ip(ip, actual) {
+        .Ok(a) => a.text()
+        .Err(_) => "$ip:$actual"
+    }
+    let listener = typo.rt.File { fd: std.os.into_raw(move fd) }
+    say("listening on $address (${triggers.len()} trigger${if triggers.len() == 1 { "" } else { "s" }})")
+    if !(address.starts_with("127.") || address.starts_with("[::1]")) {
+        std.sys.Stdio.eprintln("warning: $address is reachable from other machines. Put TLS in front of it (a reverse proxy or tunnel); tokens travel in cleartext.")
+    }
+    while true {
+        let _ = listener.wait_readable(typo.rt.FOREVER)
+        let .Ok(stream) = try listener.accept() else { continue }
+        // macOS gives the accepted socket the listener's nonblocking mode.
+        let _ = try std.os.fcntl_nonblocking(stream.fd, false)
+        let .Some(_slot) = Slot.take() else {
+            // Too many open connections: say so and drop this one, without waiting on it.
+            let _ = try stream.write_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            stream.close()
+            continue
+        }
+        // The job gives the slot back.
+        let _ = typo.rt.spawn(typo.jobs.Job.Trigger(Job.Serve(stream)))
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+/// The vault name `add` gives the bearer token it generates for `name`.
+priv fn generated_secret_name(name: str) -> str {
+    let upper = ""
+    for c in name.chars() {
+        let u: u32 = c
+        if u >= 'a' && u <= 'z' { upper.push(std.text.from_scalar(std.text.Char(u - 32))) } else if u == '-' { upper.push("_") } else { upper.push(std.text.from_scalar(c)) }
+    }
+    "TYPO_TRIGGER_${upper}_TOKEN"
+}
+
+priv fn taken(candidate: str, triggers: Vec<Trigger>) -> bool needs { typo.Sys } {
+    if secret_value(candidate).is_some() { return true }
+    for t in triggers {
+        if t.token_secret == .Some(candidate.clone()) || t.hmac_secret == .Some(candidate.clone()) { return true }
+    }
+    false
+}
+
+/// A vault name for a new token that no trigger, secret or environment variable already has:
+/// `a-b`, `a_b` and `A-B` would otherwise all write the same one.
+priv fn free_secret_name(name: str, triggers: Vec<Trigger>) -> str needs { typo.Sys } {
+    let base = generated_secret_name(name)
+    let candidate = base.clone()
+    let n: u64 = 2
+    while taken(candidate, triggers) {
+        candidate = "${base}_$n"
+        n += 1
+    }
+    candidate
+}
+
+/// Whether `add` could have made `secret` for the trigger `name`.
+priv fn is_generated_for(name: str, secret: str) -> bool {
+    let .Some(rest) = typo.text.strip_prefix(secret, generated_secret_name(name)) else { return false }
+    if rest.is_empty() { return true }
+    let .Some(n) = typo.text.strip_prefix(rest, "_") else { return false }
+    let number: Option<u32> = try std.num.parse_u32(n)
+    number.is_some()
+}
+
+priv fn random_token() -> str needs { typo.Sys } {
+    let bytes = match try typo.bus.random_bytes(24) {
+        .Ok(bytes) => bytes
+        .Err(_) => Vec.filled<u8>(24, 0)
+    }
+    typo.bus.hex_encode(bytes)
+}
+
+priv fn read_stdin() -> str needs { typo.Sys } fails { typo.Error } {
+    let stdin = typo.rt.stdin()
+    typo.rt.utf8(stdin.rest()?)?
+}
+
+/// `std::path::absolute`: no links are followed and `..` stays.
+priv fn absolute(path: str) -> str needs { typo.Sys } fails { typo.Error } {
+    if path.is_empty() { fail typo.Error.new("cannot make an empty path absolute") }
+    let full = if path.starts_with("/") { path.clone() } else { "${typo.rt.current_dir()?}/$path" }
+    let parts: Vec<str> = []
+    for part in full.split("/") { if !part.is_empty() && part != "." { parts.push(part.clone()) } }
+    let out = "/${std.text.join(parts, "/")}"
+    if path.ends_with("/") && !parts.is_empty() { out.push("/") }
+    out
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind == std.sys.FileKind.Dir
+        .Err(_) => false
+    }
+}
+
+priv fn add(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let positional: Vec<str> = []
+    let token_secret: Option<str> = Option.None
+    let hmac_secret: Option<str> = Option.None
+    let cwd_flag: Option<str> = Option.None
+    let model: Option<str> = Option.None
+    let tools: Option<str> = Option.None
+    let mode = "read-only"
+    let timeout = typo.automation.DEFAULT_TIMEOUT_SECS
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--token-secret" || arg == "--hmac-secret" || arg == "--cwd" || arg == "--model" || arg == "--tools" || arg == "--permission-mode" || arg == "--timeout" {
+            let .Some(value) = args.get_cloned(i) else { fail typo.Error.new("$arg needs a value") }
+            i += 1
+            match arg {
+                "--token-secret" => token_secret = .Some(value.clone())
+                "--hmac-secret" => hmac_secret = .Some(value.clone())
+                "--cwd" => cwd_flag = .Some(value.clone())
+                "--model" => model = .Some(value.clone())
+                "--tools" => tools = .Some(value.clone())
+                "--permission-mode" => mode = value.clone()
+                _ => {
+                    let .Some(seconds) = typo.automation.parse_duration(value) else { fail typo.Error.new("Invalid --timeout `$value` (try 90s, 30m, 2h)") }
+                    timeout = seconds
+                }
+            }
+        } else if arg == "-" {
+            positional.push("-")
+        } else if arg.starts_with("--") {
+            fail typo.Error.new("Unknown option $arg\n\n$HELP")
+        } else {
+            positional.push(arg)
+        }
+    }
+    if positional.is_empty() { fail typo.Error.new("Give a name and a prompt\n\n$HELP") }
+    let name = positional[0].clone()
+    if !valid_name(name) { fail typo.Error.new("A trigger name is letters, digits, `-` and `_` (at most 64).") }
+    let prompt = std.text.join(positional[1..positional.len()].to_vec(), " ")
+    if prompt == "-" { prompt = read_stdin()? }
+    prompt = typo.text.trim(prompt)
+    if prompt.is_empty() { fail typo.Error.new("The prompt is empty.") }
+    if typo.permissions.PermissionMode.parse(mode).is_none() {
+        fail typo.Error.new("Invalid --permission-mode `$mode` (unrestricted, ask, auto or read-only)")
+    }
+    for named in [token_secret.clone(), hmac_secret.clone()] {
+        let .Some(secret) = named else { continue }
+        if !typo.secret_command.valid_name(secret) {
+            fail typo.Error.new("`$secret` is not a secret name (letters, digits and underscores)")
+        }
+        // A trigger whose secret is unset rejects every request; say so now, not at the first call.
+        if secret_value(secret).is_none() {
+            fail typo.Error.new("No secret named $secret in the vault or the environment. Create it first with: typo secret set $secret")
+        }
+    }
+    let lock = lock_list()?
+    defer unlock(lock)
+    let all = load()?
+    let existed = false
+    let prior_token: Option<str> = Option.None
+    let prior_hmac: Option<str> = Option.None
+    for t in all {
+        if !existed && t.name == name {
+            existed = true
+            prior_token = t.token_secret.clone()
+            prior_hmac = t.hmac_secret.clone()
+        }
+    }
+    let generated: Option<(str, str)> = Option.None
+    let kept = false
+    if token_secret.is_none() && hmac_secret.is_none() {
+        // Re-adding a trigger without secret flags keeps its credentials: rotating the
+        // token would start failing its callers' requests with no warning.
+        if existed && (prior_token.is_some() || prior_hmac.is_some()) {
+            token_secret = prior_token.clone()
+            hmac_secret = prior_hmac.clone()
+            kept = true
+        } else {
+            let secret = free_secret_name(name, all)
+            let token = random_token()
+            typo.secret_command.store(secret, token)?
+            token_secret = .Some(secret.clone())
+            generated = .Some((secret.clone(), token.clone()))
+        }
+    }
+    let cwd = match cwd_flag {
+        .Some(c) => absolute(c)?
+        .None => absolute(typo.rt.current_dir()?)?
+    }
+    if !is_dir(cwd) { fail typo.Error.new("$cwd is not a directory") }
+    let trigger = Trigger { name: name.clone(), prompt, token_secret, hmac_secret, cwd, model, permission_mode: mode, tools, timeout_secs: timeout }
+    all.retain { t => t.name != trigger.name }
+    all.push(trigger)
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    save(all)?
+    if existed && kept {
+        say("Updated trigger `$name`: POST /trigger/$name (kept its existing credentials)")
+    } else if existed {
+        say("Updated trigger `$name`: POST /trigger/$name")
+    } else {
+        say("Added trigger `$name`: POST /trigger/$name")
+    }
+    if generated is .Some((secret, token)) {
+        if std.sys.Stdio.is_tty(1) {
+            say("Bearer token (shown once, kept in the vault as $secret):\n  $token")
+        } else {
+            say("A bearer token was generated and stored in the vault as $secret. Show it yourself with: typo secret get $secret --show")
+        }
+    }
+    say("Start the listener with: typo trigger serve")
+    0
+}
+
+priv fn unlock(lock: Option<typo.rt.File>) needs { typo.Sys } {
+    if lock is .Some(file) { file.close() }
+}
+
+priv fn list() -> u8 needs { typo.Sys } fails { typo.Error } {
+    let all = load()?
+    if all.is_empty() {
+        say("No triggers. Add one with: typo trigger add deploy 'A deploy finished: {{body}}'")
+    }
+    for t in all {
+        let auth = match t.token_secret {
+            .Some(a) => match t.hmac_secret {
+                .Some(b) => "token $a or signature $b"
+                .None => "token $a"
+            }
+            .None => match t.hmac_secret {
+                .Some(b) => "signature $b"
+                .None => "NO CREDENTIALS (will not be served)"
+            }
+        }
+        say("${t.name}  POST /trigger/${t.name}  ·  $auth  ·  ${t.permission_mode}  ·  ${t.cwd}")
+    }
+    0
+}
+
+priv fn fire(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let found: Option<str> = Option.None
+    for a in args { if found.is_none() && !a.starts_with("--") && a != "-" { found = .Some(a.clone()) } }
+    let .Some(name) = found else { fail typo.Error.new("Give a trigger name") }
+    let data = ""
+    for i in 0..args.len() {
+        if args[i] == "--data" {
+            if args.get_cloned(i + 1) is .Some(d) { data = if d == "-" { read_stdin()? } else { d.clone() } }
+            break
+        }
+    }
+    let chosen: Option<Trigger> = Option.None
+    for t in load()? { if chosen.is_none() && t.name == name { chosen = .Some(t.clone()) } }
+    let .Some(trigger) = chosen else { fail typo.Error.new("No trigger `$name`") }
+    let request = Request { method: "POST", path: "/trigger/$name", query: Map.new(), headers: Map.new(), body: std.bytes.of_str(data) }
+    let record = typo.automation.execute(spec(trigger, render(trigger.prompt, request)))?
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(file_text(record.log)))
+    say("\n${record.status} · ${std.text.fmt_f64_fixed(record.duration_ms.to_f64() / 1000.0, 1)}s · ${record.log}")
+    if record.status == "ok" { 0 } else { 1 }
+}
+
+/// Delete a trigger. The bearer token `add` generated for it goes too, since nothing else can use
+/// it; a secret the user named with --token-secret or --hmac-secret stays in the vault.
+priv fn remove(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let .Some(name) = args.get_cloned(0) else { fail typo.Error.new("Give a trigger name") }
+    let lock = lock_list()?
+    defer unlock(lock)
+    let all = load()?
+    let found: Option<u64> = Option.None
+    for i in 0..all.len() { if found.is_none() && all[i].name == name { found = .Some(i) } }
+    let .Some(index) = found else { fail typo.Error.new("No trigger `$name`") }
+    let token = all[index].token_secret.clone()
+    let _ = try all.remove(index)
+    save(all)?
+    // Another trigger may name it with --token-secret, so keep it while one still does.
+    let generated: Option<str> = Option.None
+    if token is .Some(secret) {
+        if is_generated_for(name, secret) {
+            let used = false
+            for t in all { if t.token_secret == .Some(secret.clone()) { used = true } }
+            if !used { generated = .Some(secret.clone()) }
+        }
+    }
+    let forgot = match generated {
+        .Some(secret) => typo.secret_command.forget(secret)?
+        .None => false
+    }
+    if forgot {
+        say("Removed trigger `$name` and its generated token ${generated ?? ""}.")
+    } else {
+        say("Removed trigger `$name`.")
+    }
+    0
+}
+
+pub fn run(move args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    if args.is_empty() {
+        say(HELP)
+        return 0
+    }
+    let command = args[0].clone()
+    let rest = args[1..args.len()].to_vec()
+    match command {
+        "-h" | "--help" | "help" => {
+            say(HELP)
+            0
+        }
+        "add" => add(rest)?
+        "list" | "ls" => list()?
+        "rm" | "remove" | "delete" => remove(rest)?
+        "fire" | "test" => fire(rest)?
+        "serve" => serve(rest)?
+        "install" => typo.trigger.r#service.install(rest)?
+        "uninstall" => typo.trigger.r#service.uninstall()?
+        "status" => typo.trigger.r#service.status()?
+        other => fail typo.Error.new("Unknown trigger command `$other`\n\n$HELP")
+    }
+}
 
 
+/// Run `typo trigger serve` as a background service: launchd on macOS, a systemd user unit on Linux.
 namespace typo.trigger.r#service
 
-pub fn install(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv const LABEL: str = "com.typo.trigger"
 
-pub fn uninstall() -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn port_number(text: str) -> bool {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed is .Some(n) && n > 0 && n <= 65535
+}
 
-pub fn status() -> u8 needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// The extra arguments to `serve`, validated here so a bad value fails now, not at login.
+priv fn serve_arguments(args: Vec<str>) -> Vec<str> fails { typo.Error } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i].clone() {
+            "--port" => {
+                let valid = match args.get_cloned(i + 1) {
+                    .Some(p) => port_number(p)
+                    .None => false
+                }
+                if !valid { fail typo.Error.new("--port needs a number from 1 to 65535") }
+                out.push("--port")
+                out.push(args[i + 1].clone())
+            }
+            "--bind" => {
+                let .Some(address) = args.get_cloned(i + 1) else { fail typo.Error.new("--bind needs an address") }
+                out.push("--bind")
+                out.push(address.clone())
+            }
+            other => fail typo.Error.new("Unknown option $other\n\n${typo.trigger.HELP}")
+        }
+        i += 2
+    }
+    out
+}
 
+priv fn environment() -> Vec<(str, str)> needs { typo.Sys } {
+    let out: Vec<(str, str)> = []
+    for n in ["PATH", "TYPO_AGENT_DIR", "PI_CODING_AGENT_DIR", "HOME"] {
+        if typo.rt.var(n) is .Some(v) { out.push((n.clone(), v.clone())) }
+    }
+    out
+}
+
+priv fn log() -> str needs { typo.Sys } fails { typo.Error } {
+    let path = std.path.join(typo.automation.dir()?, "trigger.log")
+    // launchd and systemd append to this file themselves, so create it owner-only first
+    // rather than letting them leave a world-readable file.
+    typo.automation.private_log(path)?.close()
+    path
+}
+
+priv fn plist_path() -> str needs { typo.Sys } fails { typo.Error } {
+    let .Some(home) = typo.rt.var("HOME") else { fail typo.Error.new("HOME is not set") }
+    std.path.join(std.path.join(home, "Library/LaunchAgents"), "$LABEL.plist")
+}
+
+priv fn unit_path() -> str needs { typo.Sys } fails { typo.Error } {
+    let config = match typo.rt.var("XDG_CONFIG_HOME") {
+        .Some(c) => c.clone()
+        .None => {
+            let .Some(h) = typo.rt.var("HOME") else { fail typo.Error.new("HOME is not set") }
+            std.path.join(h, ".config")
+        }
+    }
+    std.path.join(config, "systemd/user/typo-trigger.service")
+}
+
+/// Quote one word for a systemd unit: double quotes and backslashes are escaped, and `%` and `$$`,
+/// which systemd would otherwise expand as specifiers and variables, are doubled.
+pub fn systemd_quote(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$$", "$$$$")
+    "\"$escaped\""
+}
+
+/// Runs a service manager command; `quiet` hides what it says on standard error.
+priv fn manager(program: str, args: Vec<str>, quiet: bool) -> bool needs { typo.Sys } fails { typo.Error } {
+    let command = typo.rt.Command.new(program)
+    command.args = args.clone()
+    if quiet { command.stderr = .Null }
+    match try command.status() {
+        .Ok(status) => status.success()
+        .Err(e) => fail typo.Error.new("$program failed: ${e.display()}")
+    }
+}
+
+priv fn write_unit(path: str, text: str, no_folder: str) needs { typo.Sys } fails { typo.Error } {
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() { fail typo.Error.new(no_folder.clone()) }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } catch { std.sys.IoError { kind, path } => fail typo.rt.io_error(std.sys.IoError { kind, path }) }
+}
+
+pub fn install(args: Vec<str>) -> u8 needs { typo.Sys } fails { typo.Error } {
+    let extra = serve_arguments(args)?
+    let program = typo.automation.scheduled_program()?
+    for t in typo.trigger.load()? {
+        if t.token_secret.is_none() && t.hmac_secret.is_none() {
+            fail typo.Error.new("Some triggers have no credentials, so the listener would refuse to start. Fix them first (see `typo trigger list`).")
+        }
+    }
+    if std.os.macos() {
+        let words: Vec<str> = ["trigger", "serve"]
+        words.append_move(extra)
+        let arguments = ""
+        for a in words { arguments.push("<string>${typo.automation.xml(a)}</string>") }
+        let environment_xml = ""
+        for (k, v) in environment() { environment_xml.push("<key>$k</key><string>${typo.automation.xml(v)}</string>") }
+        let log_xml = typo.automation.xml(log()?)
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>$LABEL</string>\n<key>ProgramArguments</key><array><string>${typo.automation.xml(program)}</string>$arguments</array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>$log_xml</string>\n<key>StandardErrorPath</key><string>$log_xml</string>\n<key>EnvironmentVariables</key><dict>$environment_xml</dict>\n</dict></plist>\n"
+        let path = plist_path()?
+        write_unit(path, text, "No LaunchAgents folder")?
+        let target = "gui/${typo.rt.Posix.getuid()}"
+        let _ = try manager("launchctl", ["bootout", "$target/$LABEL"], true)
+        if !manager("launchctl", ["bootstrap", target.clone(), path.clone()], false)? {
+            fail typo.Error.new("launchctl could not load the service. The file is at $path")
+        }
+    } else {
+        let words: Vec<str> = [program.clone(), "trigger", "serve"]
+        words.append_move(extra)
+        let command = std.text.join([systemd_quote(a) for a in words], " ")
+        let environment_lines = ""
+        for (k, v) in environment() { environment_lines.push("Environment=${systemd_quote("$k=$v")}\n") }
+        let log_file = log()?
+        let text = "[Unit]\nDescription=Typo trigger listener\n\n[Service]\nExecStart=$command\n${environment_lines}Restart=always\nRestartSec=3\nStandardOutput=append:$log_file\nStandardError=append:$log_file\n\n[Install]\nWantedBy=default.target\n"
+        let path = unit_path()?
+        write_unit(path, text, "No systemd user folder")?
+        let reload: Vec<str> = ["--user", "daemon-reload"]
+        let enable: Vec<str> = ["--user", "enable", "--now", "typo-trigger.service"]
+        let steps: Vec<Vec<str>> = [reload, enable]
+        for step in steps {
+            if !manager("systemctl", step.clone(), false)? {
+                fail typo.Error.new("systemctl ${std.text.join(step, " ")} failed. The unit is at $path")
+            }
+        }
+    }
+    say("Installed. The listener starts at login and restarts if it stops; its output goes to ${log()?}.\nRemove it with: typo trigger uninstall")
+    say("Scheduled and triggered runs do not see your shell's environment: keep API keys in /login or the vault.")
+    0
+}
+
+priv fn say(text: str) needs { typo.Sys } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))
+}
+
+pub fn uninstall() -> u8 needs { typo.Sys } fails { typo.Error } {
+    if std.os.macos() {
+        let _ = try manager("launchctl", ["bootout", "gui/${typo.rt.Posix.getuid()}/$LABEL"], true)
+        let removed = (try std.sys.Fs.remove(plist_path()?)) is .Ok(_)
+        say(if removed { "Uninstalled." } else { "It was not installed." })
+    } else {
+        let _ = try manager("systemctl", ["--user", "disable", "--now", "typo-trigger.service"], true)
+        let existed = (try std.sys.Fs.remove(unit_path()?)) is .Ok(_)
+        let _ = try manager("systemctl", ["--user", "daemon-reload"], true)
+        say(if existed { "Uninstalled." } else { "It was not installed." })
+    }
+    0
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+pub fn status() -> u8 needs { typo.Sys } fails { typo.Error } {
+    let unit = try { if std.os.macos() { plist_path()? } else { unit_path()? } }
+    let installed = match unit {
+        .Ok(p) => is_file(p)
+        .Err(_) => false
+    }
+    say("service     ${if installed { "installed (starts at login, restarted if it stops)" } else { "not installed: run `typo trigger install`" }}")
+    say("log         ${log()?}")
+    0
+}
