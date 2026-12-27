@@ -1,42 +1,50 @@
+/// Synchronous, cancellable WebSocket transport for the Codex Responses API.
+///
+/// Rust's `TimedTcp` and `Transport` are `typo.crates.socket.Conn`. A `Socket` is linear: end it
+/// with `dispose` where Rust drops it. `typo.codex_responses.websocket` gives each one a thread.
 namespace typo.codex_responses.socket
+
+priv const POLL: typo.rt.Duration = typo.rt.Duration { ns: 50_000_000 }
 
 pub struct Operation {
     deadline: typo.rt.Instant
     cancel: typo.provider.Cancellation
 }
 
-pub enum Wire {
-    Tcp(typo.rt.File)
+priv fn Operation.new(timeout: typo.rt.Duration, cancel: typo.provider.Cancellation) -> typo.codex_responses.socket.Operation needs { typo.Sys } fails { typo.Error } {
+    let now = typo.rt.Instant.now()
+    if timeout.ns > std.u64.MAX - now.ns { fail typo.Error.new("WebSocket timeout is too long") }
+    Operation { deadline: now.plus(timeout), cancel: cancel.clone() }
 }
 
-/// TODO: closed enum over the implementations of the Rust trait.
-pub struct ReadWrite { tag: u64 }
-
-pub struct TimedTcp {
-    socket: typo.codex_responses.socket.Wire
-    polling: bool
-    operation: typo.codex_responses.socket.Operation
+priv fn Operation.remaining(this: typo.codex_responses.socket.Operation) -> typo.rt.Duration needs { typo.Sys } fails { typo.Error } {
+    if this.cancel.aborted() { fail typo.Error.of("ConnectionAborted", "WebSocket operation aborted") }
+    let left = this.deadline.since(typo.rt.Instant.now())
+    if left.ns == 0 { fail typo.Error.of("TimedOut", "WebSocket operation timed out") }
+    left
 }
 
-pub fn TimedTcp.read(mut this: typo.codex_responses.socket.TimedTcp, mut out: Vec<u8>) -> u64 fails { typo.Error } { typo.todo() }
-
-pub fn TimedTcp.write(mut this: typo.codex_responses.socket.TimedTcp, data: Vec<u8>) -> u64 fails { typo.Error } { typo.todo() }
-
-pub fn TimedTcp.flush(mut this: typo.codex_responses.socket.TimedTcp) needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
-pub enum Transport {
-    Plain(typo.codex_responses.socket.TimedTcp)
-    Tls(typo.rt.Opaque)
+/// Puts the deadline and cancellation of `operation` on the connection.
+priv fn use_operation(mut conn: typo.crates.socket.Conn, operation: typo.codex_responses.socket.Operation) {
+    conn.set_operation(Option.Some(operation.deadline), typo.crates.socket.Cancel.Request(operation.cancel.clone()))
 }
 
-pub fn Transport.read(mut this: typo.codex_responses.socket.Transport, mut out: Vec<u8>) -> u64 fails { typo.Error } { typo.todo() }
+/// `TimedTcp::connect`.
+priv fn connect_tcp(host: str, port: u16, operation: typo.codex_responses.socket.Operation) -> typo.crates.socket.Conn needs { typo.Sys } fails { typo.Error } {
+    operation.remaining()?
+    let conn = typo.crates.socket.Conn.connect(host, port, Option.Some(operation.deadline), typo.crates.socket.Cancel.Request(operation.cancel.clone()), false)?
+    let fd = std.os.from_raw(conn.file.fd)
+    let set = try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)
+    let _ = std.os.into_raw(move fd)
+    if set is .Err(e) {
+        conn.dispose()
+        fail typo.Error.os(e.code)
+    }
+    conn
+}
 
-pub fn Transport.write(mut this: typo.codex_responses.socket.Transport, data: Vec<u8>) -> u64 fails { typo.Error } { typo.todo() }
-
-pub fn Transport.flush(mut this: typo.codex_responses.socket.Transport) needs { typo.Sys } fails { typo.Error } { typo.todo() }
-
-pub struct Socket {
-    ws: typo.rt.Opaque
+pub linear struct Socket {
+    ws: typo.crates.socket.WebSocket
     timeout: typo.rt.Duration
 }
 
@@ -45,11 +53,199 @@ pub fn Socket.from_upgraded(stream: typo.rt.File) -> typo.codex_responses.socket
 
 pub fn Socket.connect(url: str, headers: Vec<(str, str)>, timeout: typo.rt.Duration, cancel: typo.provider.Cancellation) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } { typo.todo() }
 
-pub fn Socket.reusable(mut this: typo.codex_responses.socket.Socket) -> bool needs { typo.Sys } { typo.todo() }
+priv fn default_port(scheme: str) -> u16 { if scheme == "wss" || scheme == "https" { 443 } else { 80 } }
 
-pub fn Socket.send_text(mut this: typo.codex_responses.socket.Socket, text: str, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } { typo.todo() }
+/// `url::Url::parse`, with the crate's words for what `std.url` only calls malformed.
+priv fn parse_target(url: str) -> std.url.Url fails { typo.Error } {
+    match try std.url.parse(url) {
+        .Ok(parsed) => parsed.clone()
+        .Err(_) => {
+            let message = match typo.text.split_once(url, "://") {
+                .None => "relative URL without a base"
+                .Some((_, rest)) => if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") { "empty host" } else { "invalid port number" }
+            }
+            fail typo.Error.new(message)
+        }
+    }
+}
 
-pub fn Socket.next_text(mut this: typo.codex_responses.socket.Socket, timeout: typo.rt.Duration, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } fails { typo.Error } { typo.todo() }
+priv fn request(url: str, headers: Vec<(str, str)>) -> typo.crates.socket.Request fails { typo.Error } {
+    let request = match try typo.crates.socket.Request.new(url) {
+        .Ok(r) => r.clone()
+        .Err(e) => fail e.to_error()
+    }
+    for (name, value) in headers {
+        let lowered = std.text.ascii_lower_str(name)
+        if lowered == "host" || lowered == "connection" || lowered == "upgrade" || lowered == "sec-websocket-key" || lowered == "sec-websocket-version" {
+            continue
+        }
+        match try request.insert(name, value) {
+            .Ok(_) => {}
+            // `http`'s header errors print without tungstenite's prefix.
+            .Err(typo.crates.socket.WsError.HttpFormat { text }) => fail typo.Error.new(text.clone())
+            .Err(e) => fail e.to_error()
+        }
+    }
+    request
+}
 
-pub fn Socket.dispose(mut this: typo.codex_responses.socket.Socket) needs { typo.Sys } { typo.todo() }
+/// The TLS layer to an HTTPS proxy, then its CONNECT tunnel.
+priv fn through_proxy(mut conn: typo.crates.socket.Conn, proxy: std.url.Url, address: str, host: str, port: u16) needs { typo.Sys } fails { typo.Error } {
+    if proxy.scheme == "https" { conn.secure(address, typo.crates.socket.Trust.System)? }
+    typo.codex_responses.socket.proxy.tunnel(mut conn, proxy, host, port)?
+}
+
+/// A client over a stream that is already upgraded; the tests connect one to a socket pair.
+pub fn Socket.from_upgraded(stream: typo.rt.File) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
+    let timeout = typo.rt.secs(15)
+    let operation = Operation {
+        deadline: typo.rt.Instant.now().plus(timeout),
+        cancel: typo.provider.Cancellation {
+            v0: typo.world.CellProviderActiveRequest.new(typo.provider.ActiveRequest { retry_wait: false, aborted: false, children: [] }),
+            v1: typo.rt.Signal.new(),
+            v2: Option.None,
+        },
+    }
+    let conn = typo.crates.socket.Conn.from_file(stream)
+    use_operation(mut conn, operation)
+    Socket { ws: typo.crates.socket.WebSocket.from_conn(move conn, typo.crates.socket.Config {}), timeout }
+}
+
+pub fn Socket.connect(url: str, headers: Vec<(str, str)>, timeout: typo.rt.Duration, cancel: typo.provider.Cancellation) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
+    let operation = Operation.new(timeout, cancel)?
+    operation.remaining()?
+    let target = parse_target(url)?
+    if !(target.scheme == "ws" || target.scheme == "wss") || !target.username().is_empty() || !target.password().is_empty() || target.fragment.is_some() {
+        fail typo.Error.new("Invalid WebSocket endpoint")
+    }
+    let host = bare_host(target)
+    if host.is_empty() { fail typo.Error.new("Missing WebSocket hostname") }
+    let port: u16 = target.port ?? default_port(target.scheme)
+    let opening = request(url, headers)?
+    let secure = target.scheme == "wss"
+    let proxy = typo.codex_responses.socket.proxy.resolve(host, port, secure) { name => typo.process_env.var(name) }?
+    match proxy {
+        .Some(via) => {
+            let address = bare_host(via)
+            if address.is_empty() { fail typo.Error.new("Missing WebSocket proxy hostname") }
+            let proxy_port: u16 = via.port ?? default_port(via.scheme)
+            let conn = connect_tcp(address, proxy_port, operation)?
+            let tunnelled: Result<(), typo.Error> = try through_proxy(mut conn, via, address, host, port)
+            if tunnelled is .Err(e) {
+                conn.dispose()
+                fail e
+            }
+            finish_connect(opening, move conn, secure, host, timeout)?
+        }
+        .None => {
+            let conn = connect_tcp(host, port, operation)?
+            finish_connect(opening, move conn, secure, host, timeout)?
+        }
+    }
+}
+
+priv fn finish_connect(opening: typo.crates.socket.Request, move conn: typo.crates.socket.Conn, secure: bool, host: str, timeout: typo.rt.Duration) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
+    let tls: Option<(typo.crates.socket.Trust, str)> = if secure { .Some((typo.crates.socket.Trust.System, host.clone())) } else { .None }
+    Socket.upgrade(opening, move conn, move tls, timeout)?
+}
+
+/// Adds the server's TLS layer when `tls` names it, then the opening handshake. `conn` is closed
+/// when either fails.
+pub fn Socket.upgrade(opening: typo.crates.socket.Request, move conn: typo.crates.socket.Conn, move tls: Option<(typo.crates.socket.Trust, str)>, timeout: typo.rt.Duration) -> typo.codex_responses.socket.Socket needs { typo.Sys } fails { typo.Error } {
+    if move tls is .Some((trust, name)) {
+        let secured: Result<(), typo.Error> = try conn.secure(name, trust)
+        if secured is .Err(e) {
+            conn.dispose()
+            fail e
+        }
+    }
+    match try typo.crates.socket.WebSocket.client(move conn, opening, typo.crates.socket.Config {}) {
+        .Ok(ws) => Socket { ws, timeout }
+        .Err(typo.crates.socket.WsError.Interrupted) => fail typo.Error.new("WebSocket handshake interrupted")
+        .Err(e) => fail typo.Error.new(e.display())
+    }
+}
+
+pub fn Socket.reusable(mut this: typo.codex_responses.socket.Socket) -> bool needs { typo.Sys } {
+    if !this.ws.can_read() || !this.ws.can_write() { return false }
+    // Read through TLS and the WebSocket decoder so buffered close frames
+    // are visible and routine ping/pong traffic can keep the connection.
+    this.ws.conn.set_polling(true)
+    let reusable = true
+    for _ in 0..32 {
+        match try this.ws.read() {
+            .Ok(.Ping(_)) => continue
+            .Ok(.Pong(_)) => continue
+            .Err(e) => {
+                reusable = e.kind() == "WouldBlock"
+                break
+            }
+            .Ok(_) => {
+                reusable = false
+                break
+            }
+        }
+    }
+    this.ws.conn.set_polling(false)
+    reusable
+}
+
+pub fn Socket.send_text(mut this: typo.codex_responses.socket.Socket, text: str, cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    let operation = Operation.new(this.timeout, cancel)?
+    operation.remaining()?
+    use_operation(mut this.ws.conn, operation)
+    match try this.ws.send(typo.crates.socket.Message.Text(text.clone())) {
+        .Ok(_) => {}
+        .Err(e) => fail e.to_error()
+    }
+}
+
+/// Worded so that a reply cut off on the way is tried again.
+priv fn read_error(error: typo.crates.socket.WsError) -> typo.Error {
+    match error {
+        .Io { error: io } => if io.message.contains("timed out") { error.to_error() } else { typo.Error.new("WebSocket error: ${error.display()}") }
+        .Protocol { .. } | .ConnectionClosed | .AlreadyClosed => typo.Error.new("WebSocket error: ${error.display()}")
+        _ => error.to_error()
+    }
+}
+
+pub fn Socket.next_text(mut this: typo.codex_responses.socket.Socket, timeout: typo.rt.Duration, cancel: typo.provider.Cancellation) -> str needs { typo.Sys } fails { typo.Error } {
+    let operation = Operation.new(timeout, cancel)?
+    use_operation(mut this.ws.conn, operation)
+    while true {
+        operation.remaining()?
+        let message = match try this.ws.read() {
+            .Ok(m) => m.clone()
+            .Err(e) => fail read_error(e)
+        }
+        match message {
+            .Text(s) => return s.clone()
+            .Binary(b) => return typo.rt.utf8(b.clone())?
+            .Ping(_) => {
+                match try this.ws.flush() {
+                    .Ok(_) => {}
+                    .Err(e) => fail e.to_error()
+                }
+            }
+            .Pong(_) => {}
+            .Close(frame) => {
+                let text = match frame {
+                    .Some(f) => "WebSocket closed ${f.code} ${f.reason}"
+                    .None => "WebSocket closed by the server"
+                }
+                fail typo.Error.new(typo.text.trim_end(text).clone())
+            }
+        }
+    }
+    fail typo.Error.new("WebSocket closed by the server")
+}
+
+/// A dropped session never waits for a close reply from its peer.
+pub fn Socket.dispose(move this: typo.codex_responses.socket.Socket) needs { typo.Sys } {
+    let Socket { ws, .. } = this
+    ws.conn.set_operation(Option.Some(typo.rt.Instant.now().plus(POLL)), typo.crates.socket.Cancel.Never)
+    let _ = try ws.close(Option.None)
+    ws.conn.shutdown()
+    ws.dispose()
+}
 
