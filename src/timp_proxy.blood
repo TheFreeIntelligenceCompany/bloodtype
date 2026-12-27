@@ -1,4 +1,17 @@
+/// Runs `timp up` for the TIMP provider: one port and one random token for each start.
+///
+/// Every Typo that uses the proxy shares a lock on its users file. The system releases that lock
+/// when a Typo ends, however it ends. A small watcher process stops the proxy when nobody holds the
+/// lock any more, so the proxy can outlive the Typo that started it.
 namespace typo.timp_proxy
+
+/// The oldest `timp` that has the options and the messages used here.
+const NEEDS: str = "timp-protocol 0.1.0 or later"
+
+/// `timp` loads its libraries and asks the blockchain node before it is ready.
+const START_LIMIT: u64 = 90
+
+const POLL: u64 = 50
 
 pub struct Endpoint {
     /// Ends with `/v1`.
@@ -25,9 +38,40 @@ pub enum State {
 
 pub const STATE: typo.world.CellTimpProxyState = typo.world.TIMP_PROXY_STATE
 
+/// Set while somebody works on [`STATE`]: Rust's `try_lock` answers without waiting, a cell does not.
+pub const STATE_BUSY: typo.rt.Flag = typo.world.TIMP_PROXY_STATE_BUSY
+
 pub const PROBLEM: typo.world.CellOptionStr = typo.world.TIMP_PROXY_PROBLEM
 
 pub const BALANCE: typo.world.CellOptionTypoTimpProxyBalance = typo.world.TIMP_PROXY_BALANCE
+
+/// Numbers the balance requests.
+pub const LATEST: typo.rt.Counter = typo.world.TIMP_PROXY_LATEST
+
+/// Set once [`warm`] has started the proxy.
+pub const STARTED: typo.rt.Flag = typo.world.TIMP_PROXY_STARTED
+
+/// The work of the threads this module starts.
+pub enum Job {
+    /// Collects a watcher that ends before this Typo.
+    Reap(typo.rt.Child)
+    Balance(typo.timp_proxy.Endpoint, i64)
+    Start(typo.connection.Connection)
+}
+
+pub fn run_job(move job: typo.timp_proxy.Job) needs { typo.Sys } {
+    match move job {
+        .Reap(watcher) => {
+            let _ = try watcher.wait()
+        }
+        .Balance(endpoint, sequence) => read_balance(endpoint, sequence)
+        .Start(connection) => {
+            if (try connection.timp_endpoint(typo.provider.Cancellation.new())) is .Ok(endpoint) {
+                refresh_balance(endpoint)
+            }
+        }
+    }
+}
 
 /// Money in the wallet and money that is locked in deposits, in micro-USDC.
 @derive(Copy, Eq, Show) pub struct Balance {
@@ -35,30 +79,484 @@ pub const BALANCE: typo.world.CellOptionTypoTimpProxyBalance = typo.world.TIMP_P
     locked: u64
 }
 
-pub fn balance() -> Option<typo.timp_proxy.Balance> needs { typo.Sys } { typo.todo() }
+pub fn balance() -> Option<typo.timp_proxy.Balance> needs { typo.Sys } { BALANCE.get() }
 
 /// Why the proxy could not start last time.
-pub fn problem() -> Option<str> needs { typo.Sys } { typo.todo() }
+pub fn problem() -> Option<str> needs { typo.Sys } { PROBLEM.get() }
 
 /// The proxy to ask about status and proofs, without starting one.
-pub fn current() -> typo.timp_proxy.Endpoint needs { typo.Sys } { typo.todo() }
+pub fn current() -> typo.timp_proxy.Endpoint needs { typo.Sys } {
+    if !STATE_BUSY.swap(true) {
+        let known: Option<Endpoint> = STATE.with { mut state =>
+            match state {
+                .Own(own) => Option.Some(own.endpoint.clone())
+                .Shared { endpoint, .. } => Option.Some(endpoint.clone())
+                _ => Option.None
+            }
+        }
+        STATE_BUSY.store(false)
+        if known is .Some(endpoint) { return endpoint.clone() }
+    }
+    if typo.timp.manages(typo.timp.base_url()) && (try typo.timp_command.wallet_dir()) is .Ok(dir) {
+        if recorded(dir, settings(dir)) is .Some(endpoint) { return endpoint.clone() }
+    }
+    Endpoint { url: typo.timp.base_url(), token: typo.timp.api_key() }
+}
 
 /// Return a proxy that runs and accepts the returned token. Start one if there is none.
-pub fn ensure(token: str, cancel: typo.provider.Cancellation) -> typo.timp_proxy.Endpoint needs { typo.Sys } fails { typo.Error } { typo.todo() }
+pub fn ensure(token: str, cancel: typo.provider.Cancellation) -> typo.timp_proxy.Endpoint needs { typo.Sys } fails { typo.Error } {
+    while STATE_BUSY.swap(true) { pause(cancel)? }
+    defer STATE_BUSY.store(false)
+    let result = try locked_ensure(token, cancel)
+    if !cancel.aborted() {
+        PROBLEM.set(match result { .Ok(_) => Option.None, .Err(e) => Option.Some(e.message.clone()) })
+    }
+    match move result {
+        .Ok(endpoint) => endpoint
+        .Err(e) => fail e
+    }
+}
+
+priv fn locked_ensure(token: str, cancel: typo.provider.Cancellation) -> Endpoint needs { typo.Sys } fails { typo.Error } {
+    STATE.with { mut state => ensure_locked(mut state, token, cancel)? }?
+}
+
+priv fn pause(cancel: typo.provider.Cancellation) needs { typo.Sys } fails { typo.Error } {
+    if cancel.aborted() { fail typo.Error.new("Request aborted") }
+    typo.rt.sleep(typo.rt.millis(POLL))
+}
+
+/// Puts `next` in the state and drops the old one, which releases its lock on the users file.
+priv fn set_state(mut state: State, move next: State) needs { typo.Sys } {
+    match std.mem.replace(mut state, move next) {
+        .Own(own) => own._users.close()
+        .Shared { endpoint: _, _users } => _users.close()
+        _ => {}
+    }
+}
+
+priv fn ensure_locked(mut state: State, token: str, cancel: typo.provider.Cancellation) -> Endpoint needs { typo.Sys } fails { typo.Error } {
+    match std.mem.replace(mut state, State.Idle) {
+        .Own(own) => {
+            let runs = (try own.child.try_wait()) is .Ok(.None)
+            let endpoint = own.endpoint.clone()
+            state = State.Own(move own)
+            if runs { return endpoint }
+        }
+        other => state = move other
+    }
+    // Its process number alone proves nothing: a crashed proxy keeps it until its Typo looks.
+    let shared: Option<Endpoint> = match state {
+        .Shared { endpoint, .. } => Option.Some(endpoint.clone())
+        _ => Option.None
+    }
+    if shared is .Some(endpoint) && accepts(endpoint.url, endpoint.token) { return endpoint.clone() }
+    if token != typo.timp.DEFAULT_API_KEY {
+        if accepts(typo.timp.DEFAULT_PROXY_URL, token) {
+            set_state(mut state, State.External)
+            return Endpoint { url: typo.timp.DEFAULT_PROXY_URL.clone(), token: token.clone() }
+        }
+        // It may use another wallet file, which alone knows what is already paid.
+        if state is .External {
+            fail typo.Error.new("${typo.timp.FINAL}the proxy that you started at ${typo.timp.DEFAULT_PROXY_URL} does not answer any more. Start it again.")
+        }
+    }
+    set_state(mut state, State.Idle)
+    let dir = typo.timp_command.wallet_dir()?
+    let key = std.path.join(dir, "wallet.key")
+    let has_key = is_file(key)
+    if !has_key && !is_set("TIMP_BUYER_PRIVATE_KEY") {
+        fail typo.Error.new("${typo.timp.FINAL}there is no wallet yet. Create one with `typo timp setup` or /timp fund, then add USDC and a little ETH.")
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { fail typo.rt.io_error(e) }
+    // Two Typos that start together share one proxy.
+    let _lock = loop {
+        if typo.fsutil.lock(std.path.join(dir, "timp-proxy.lock"), false)? is .Some(lock) { break lock }
+        pause(cancel)?
+    }
+    defer _lock.close()
+    let settings = settings(dir)
+    // Hold the lock before asking the proxy, so that it cannot stop between the answer and its use.
+    // While a watcher stops a proxy, this waits.
+    let short: view str = settings[0..16]
+    let users_path = std.path.join(dir, "timp-proxy-${short.clone()}.users")
+    let users = loop {
+        if typo.fsutil.lock_shared(users_path)? is .Some(users) { break users }
+        pause(cancel)?
+    }
+    if recorded(dir, settings) is .Some(endpoint) && accepts(endpoint.url, endpoint.token) {
+        state = State.Shared { endpoint: endpoint.clone(), _users: users }
+        return endpoint.clone()
+    }
+    let key_file: Option<str> = if has_key { Option.Some(key.clone()) } else { Option.None }
+    match move try start(dir, move key_file, settings, users, users_path, cancel) {
+        .Ok(own) => {
+            let endpoint = own.endpoint.clone()
+            state = State.Own(move own)
+            endpoint
+        }
+        .Err(error) => {
+            users.close()
+            fail error
+        }
+    }
+}
 
 /// Stop using the proxy. Its watcher stops it if nobody else uses it.
-pub fn stop() needs { typo.Sys } { typo.todo() }
+pub fn stop() needs { typo.Sys } {
+    // A start in progress holds the state. The end of Typo releases its lock.
+    if STATE_BUSY.swap(true) { return }
+    STATE.with { mut state => set_state(mut state, State.Idle) }
+    STATE_BUSY.store(false)
+}
+
+/// Stop a proxy that nobody uses.
+priv fn Own.stop(mut this: Own) needs { typo.Sys } {
+    if this.child.pid > 0 && (try this.child.try_wait()) is .Ok(.None) {
+        // If it does not end by itself, the watcher ends it.
+        let _ = typo.rt.kill_group(this.child.pid, std.os.SIGTERM)
+    }
+}
+
+priv fn is_set(name: str) -> bool needs { typo.Sys } {
+    typo.rt.var(name) is .Some(value) && !value.is_empty()
+}
+
+priv fn is_file(path: str) -> bool needs { typo.Sys } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) && st.kind == std.sys.FileKind.File
+}
+
+priv fn alive(pid: u32) -> bool needs { typo.Sys } {
+    // A process of another user does not count.
+    pid > 0 && pid <= 2147483647 && typo.rt.kill(pid.to_i32(), 0)
+}
+
+/// Rust's `{:?}` of a string.
+priv fn debug_str(raw: str) -> str {
+    let out = "\""
+    for c in raw.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if c < 32 || (c >= 127 && c < 160) {
+            let digits = std.enc.hex_str([c.to_u8()])
+            let from: u64 = if c < 16 { 1 } else { 0 }
+            let short: view str = digits[from..2]
+            out.push("\\u{${short.clone()}}")
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// A fingerprint of the wallet and of every setting of `timp`. A proxy with another wallet, limit
+/// or provider must not get the requests of this Typo.
+priv fn settings(dir: str) -> str needs { typo.Sys } {
+    let all: Vec<(str, str)> = []
+    for (name, value) in typo.rt.vars() {
+        if !name.starts_with("TIMP_") { continue }
+        if name == "TIMP_API_KEY" || name == "TIMP_PROXY_TOKEN" || name == "TIMP_PROXY_ALLOW_ORIGIN" || name == "TIMP_PYTHON" { continue }
+        // `policy.json` is another file in another folder.
+        let path = std.path.join((try typo.rt.current_dir()).ok() ?? "", value)
+        let kept = if !value.is_empty() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) { path.clone() } else { value.clone() }
+        all.push((name.clone(), move kept))
+    }
+    all.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let key: Vec<u8> = (try std.sys.Fs.read(std.path.join(dir, "wallet.key"))).ok() ?? []
+    let pairs = std.text.join(["(${debug_str(name)}, ${debug_str(value)})" for (name, value) in all], ", ")
+    let bytes = std.text.join(["$byte" for byte in key], ", ")
+    typo.timp_command.sha256_hex(std.bytes.of_str("[$pairs][$bytes]"))
+}
+
+/// The proxy that a Typo on this computer started last, if it has these settings and still runs.
+priv fn recorded(dir: str, settings: str) -> Option<Endpoint> needs { typo.Sys } {
+    let found: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "timp-proxy.json"))
+    let text = match move found {
+        .Some(text) => text
+        .None => return .None
+    }
+    let record = match try typo.json.parse(text) {
+        .Ok(record) => record
+        .Err(_) => return .None
+    }
+    let pid = match record.at("pid").as_u32() { .Some(pid) => pid, .None => return .None }
+    if !alive(pid) || !record.at("settings").is(settings) { return .None }
+    let port = match record.at("port").as_u16() { .Some(port) => port, .None => return .None }
+    let token = match record.at("token").as_str() { .Some(token) => token, .None => return .None }
+    .Some(Endpoint { url: "http://127.0.0.1:$port/v1", token: token.clone() })
+}
+
+/// Is this a TIMP proxy that accepts `token`? It must also refuse a wrong token, so that a
+/// program that accepts everything does not get prompts. Neither question costs anything.
+priv fn accepts(url: str, token: str) -> bool needs { typo.Sys } {
+    let wrong = match try random_token() {
+        .Ok(wrong) => wrong
+        .Err(_) => return false
+    }
+    token_status(url, wrong) == .Some(401) && token_status(url, token) == .Some(404)
+}
+
+priv fn token_status(url: str, token: str) -> Option<u16> needs { typo.Sys } {
+    match try typo.timp_command.http_get_json_auth("$url/token-check", .Some(token.clone()), 3) {
+        .Ok((status, _, _)) => .Some(status)
+        .Err(_) => .None
+    }
+}
+
+priv fn random_token() -> str needs { typo.Sys } fails { typo.Error } {
+    match try std.sys.Random.bytes(32) {
+        .Ok(bytes) => std.enc.hex_str(bytes)
+        .Err(e) => fail typo.Error.new("Failed to generate a random token: ${typo.Error.os(e.code).message}")
+    }
+}
+
+/// `timp` next to `TIMP_PYTHON`, on the `PATH`, or where the TIMP setup script puts it.
+priv fn find_timp() -> Option<str> needs { typo.Sys } {
+    let name = "timp"
+    let candidates: Vec<str> = []
+    if typo.rt.var("TIMP_PYTHON") is .Some(python) { candidates.push(with_file_name(python, name)) }
+    if typo.rt.var("PATH") is .Some(path) {
+        for dir in path.split(":") { candidates.push(std.path.join(dir, name)) }
+    }
+    if typo.path_input.home_dir() is .Some(home) {
+        candidates.push(std.path.join(std.path.join(std.path.join(home, ".timp-demo/protocol"), ".venv/bin"), name))
+    }
+    for path in candidates {
+        if path.starts_with("/") && is_file(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn with_file_name(path: str, name: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    let parent: view str = path[0..end]
+    "${parent.clone()}$name"
+}
+
+priv fn start(dir: str, move key: Option<str>, settings: str, users: typo.rt.File, users_path: str, cancel: typo.provider.Cancellation) -> Own needs { typo.Sys } fails { typo.Error } {
+    let program = match find_timp() {
+        .Some(program) => program
+        .None => fail typo.Error.new("${typo.timp.FINAL}the `timp` program is not installed. Install $NEEDS from https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol, or set TIMP_PYTHON to the Python that has it.")
+    }
+    if !(is_set("TIMP_PROVIDERS") || is_set("TIMP_REGISTRY_PATH") || is_set("TIMP_REGISTRY_URL") || is_set("TIMP_MARKET_ADDRESS")) {
+        fail typo.Error.new("${typo.timp.FINAL}no provider is set. Set TIMP_MARKET_ADDRESS and TIMP_MARKET_POLICY for the open market, or TIMP_REGISTRY_URL or TIMP_PROVIDERS.")
+    }
+    let token = random_token()?
+    let token_file = std.path.join(dir, "timp-proxy.token")
+    typo.fsutil.write_private(token_file, std.bytes.of_str(token))?
+    // The proxy can live longer than this Typo, so it writes to a file and not to a pipe.
+    let log_path = std.path.join(dir, "timp-proxy-${typo.rt.Posix.getpid()}.log")
+    typo.fsutil.write_private(log_path, [])?
+    let log = typo.rt.open(log_path, .Append)?
+    defer log.close()
+    let output = typo.rt.File.open(log_path)?
+    defer output.close()
+    let _ = try std.sys.Fs.remove(log_path)
+    let command = typo.process_env.command(program.clone())
+    // Port 0 lets the system choose a free port.
+    command.args = ["up", "--host", "127.0.0.1", "--port", "0", "--bearer-token-file", token_file.clone()]
+    if key is .Some(key) {
+        command.args.push("--private-key-file")
+        command.args.push(key.clone())
+    }
+    // Secrets stay out of the arguments, and the address of the blockchain node can hold one.
+    if !is_set("TIMP_RPC_URL") { command.env.push(("TIMP_RPC_URL", Option.Some(typo.timp.DEFAULT_RPC_URL.clone()))) }
+    if !is_set("TIMP_CONTRACT_ADDRESS") && !is_set("TIMP_MARKET_ADDRESS") {
+        command.env.push(("TIMP_CONTRACT_ADDRESS", Option.Some(typo.timp.BASE_SEPOLIA_DELIVERY_CHANNEL.clone())))
+    }
+    // No web page may use a proxy that Typo starts.
+    for name in ["PYTHONPATH", "PYTHONSTARTUP", "TIMP_PROXY_TOKEN", "TIMP_PROXY_ALLOW_ORIGIN"] {
+        command.env.push((name.clone(), Option.None))
+    }
+    command.stdin = .Null
+    command.stdout = .Fd(log.fd)
+    command.stderr = .Fd(log.fd)
+    // Ctrl+C in the terminal must not end the proxy before the answer that it pays for.
+    command.group = true
+    let child = match move try command.spawn() {
+        .Ok(child) => child
+        .Err(e) => fail typo.Error.new("${typo.timp.FINAL}could not start $program: ${e.message}")
+    }
+    // The process number of the group that the watcher stops.
+    let pid = child.pid
+    let own = Own { child: move child, endpoint: Endpoint { url: "", token: move token }, _users: users }
+    if (try watch(pid, users_path)) is .Err(error) {
+        own.stop()
+        fail error
+    }
+    let text: Vec<u8> = []
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(START_LIMIT))
+    let failed: Option<typo.rt.ExitStatus> = loop {
+        let ended = own.child.try_wait()?
+        text.append_move(output.read_all()?)
+        let line = typo.rt.lossy(text.clone())
+        // Only a complete line has the complete address.
+        if named_url(line) is .Some(url) {
+            own.endpoint.url = url.clone()
+            break Option.None
+        }
+        if ended.is_some() { break ended }
+        if cancel.aborted() || typo.rt.Instant.now().ns >= deadline.ns {
+            own.stop()
+            if cancel.aborted() { fail typo.Error.new("Request aborted") }
+            fail typo.Error.new("${typo.timp.FINAL}`timp up` was not ready after $START_LIMIT seconds.")
+        }
+        typo.rt.sleep(typo.rt.millis(POLL))
+    }
+    if failed is .Some(status) {
+        fail typo.Error.new("${typo.timp.FINAL}${start_error(typo.rt.lossy(text.clone()), status.code())}")
+    }
+    let port = match named_port(own.endpoint.url) {
+        .Some(port) => port
+        .None => {
+            own.stop()
+            fail typo.Error.new("${typo.timp.FINAL}$program did not name its port. Typo needs $NEEDS.")
+        }
+    }
+    own.endpoint.url = "http://127.0.0.1:$port/v1"
+    let record = typo.json.object()
+    record.put("pid", own.child.pid)
+    record.put("port", port)
+    record.put("token", own.endpoint.token.clone())
+    record.put("settings", settings.clone())
+    typo.fsutil.write_private(std.path.join(dir, "timp-proxy.json"), std.bytes.of_str(record.dump()))?
+    own
+}
+
+/// The address in the first complete `export OPENAI_BASE_URL=` line.
+priv fn named_url(output: str) -> Option<str> {
+    let lines = output.split("\n")
+    let _ = try lines.pop()
+    for line in lines {
+        if typo.text.strip_prefix(typo.text.trim(line), "export OPENAI_BASE_URL=") is .Some(url) { return .Some(url.clone()) }
+    }
+    .None
+}
+
+/// The port of `…:<port>/v1`, if it is one and not 0.
+priv fn named_port(url: str) -> Option<u16> {
+    let rest = match typo.text.strip_suffix(url, "/v1") { .Some(rest) => rest, .None => return .None }
+    let last = match typo.text.rsplit_once(rest, ":") { .Some((_, last)) => last.clone(), .None => rest.clone() }
+    let digits: str = typo.text.strip_prefix(last, "+") ?? last.clone()
+    let bytes = std.bytes.of_str(digits)
+    if bytes.is_empty() { return .None }
+    let port: u64 = 0
+    for c in bytes {
+        if !std.text.is_ascii_digit(c) { return .None }
+        port = port * 10 + (c - '0').to_u64()
+        if port > 65535 { return .None }
+    }
+    if port == 0 { .None } else { .Some(port.to_u16()) }
+}
+
+priv fn start_error(stderr: str, code: Option<i32>) -> str needs { typo.Sys } {
+    let lines = typo.text.lines(stderr)
+    let found = "it gave no reason"
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = typo.text.trim(lines[i])
+        if !line.is_empty() {
+            found = move line
+            break
+        }
+    }
+    let last = typo.timp.redact_node(found)
+    // argparse ends with 2 when it does not know a command or an option.
+    if code == .Some(2) {
+        return "the installed `timp` is too old. Typo needs $NEEDS. ($last)"
+    }
+    let reason: str = typo.text.strip_prefix(last, "error: ") ?? last.clone()
+    "`timp up` did not start: $reason"
+}
 
 /// First argument of the process that [`watch`] starts.
 pub const WATCHER: str = "__timp-proxy-watcher"
 
+/// Start the process that stops the proxy `pid` when nobody uses it any more.
+priv fn watch(pid: i32, users: str) needs { typo.Sys } fails { typo.Error } {
+    let exe = match try std.os.self_path() {
+        .Ok(exe) => exe
+        .Err(e) => fail typo.Error.os(e.code)
+    }
+    let command = typo.process_env.command(move exe)
+    command.args = [WATCHER.clone(), "$pid", users.clone()]
+    command.stdin = .Null
+    command.stdout = .Null
+    command.stderr = .Null
+    command.group = true
+    let watcher = command.spawn()?
+    // Collect it when it ends before this Typo, which happens after a crash of the proxy.
+    let _ = typo.rt.spawn(typo.jobs.Job.TimpProxy(Job.Reap(move watcher)))
+}
+
 /// Wait until nobody holds the users file, then stop the proxy. Ends earlier if the proxy ends.
-pub fn run_watcher(args: Vec<str>) -> u8 needs { typo.Sys } { typo.todo() }
+pub fn run_watcher(args: Vec<str>) -> u8 needs { typo.Sys } {
+    if args.len() != 2 { return 1 }
+    let parsed: Option<i64> = try std.num.parse_i64(args[0])
+    let pid = match parsed {
+        .Some(pid) => if pid > 1 && pid <= 2147483647 { pid.to_i32() } else { return 1 }
+        .None => return 1
+    }
+    let users = args[1].clone()
+    // Kept until the proxy is gone, so that a new Typo does not begin to use it.
+    let _lock: Option<typo.rt.File> = loop {
+        if !typo.rt.kill_group(pid, 0) { return 0 }
+        match try typo.fsutil.lock(users, false) {
+            .Ok(.Some(lock)) => break Option.Some(lock)
+            .Ok(.None) => typo.rt.sleep(typo.rt.millis(500))
+            // Without the file nobody can tell who uses the proxy.
+            .Err(_) => break Option.None
+        }
+    }
+    defer close_lock(_lock)
+    let _ = typo.rt.kill_group(pid, std.os.SIGTERM)
+    let deadline = typo.rt.Instant.now().plus(typo.rt.secs(10))
+    while typo.rt.kill_group(pid, 0) && typo.rt.Instant.now().ns < deadline.ns {
+        typo.rt.sleep(typo.rt.millis(POLL))
+    }
+    if typo.rt.kill_group(pid, 0) {
+        let _ = typo.rt.kill_group(pid, std.sys.SIGKILL)
+    }
+    0
+}
+
+priv fn close_lock(lock: Option<typo.rt.File>) needs { typo.Sys } {
+    if lock is .Some(file) { file.close() }
+}
 
 /// Read the balance in the background. The footer shows it when it arrives.
-pub fn refresh_balance(endpoint: typo.timp_proxy.Endpoint) needs { typo.Sys } { typo.todo() }
+pub fn refresh_balance(endpoint: typo.timp_proxy.Endpoint) needs { typo.Sys } {
+    let sequence = LATEST.add(1) + 1
+    let _ = typo.rt.spawn(typo.jobs.Job.TimpProxy(Job.Balance(endpoint.clone(), sequence)))
+}
+
+priv fn read_balance(endpoint: Endpoint, sequence: i64) needs { typo.Sys } {
+    let root: str = typo.text.strip_suffix(endpoint.url, "/v1") ?? endpoint.url.clone()
+    let balance: Option<Balance> = match try typo.timp_command.http_get_json_auth("$root/healthz", .Some(endpoint.token.clone()), 30) {
+        .Ok((_, health, _)) => parse_balance(health)
+        .Err(_) => Option.None
+    }
+    // A slow answer must not replace a newer one.
+    if LATEST.load() == sequence { BALANCE.set(balance) }
+}
+
+priv fn parse_balance(health: typo.json.Value) -> Option<Balance> {
+    match health.at("wallet").at("usdc_balance_micro").as_u64() {
+        .Some(free) => .Some(Balance { free, locked: health.at("wallet").at("total_remaining_micro_usdc").as_u64() ?? 0 })
+        .None => .None
+    }
+}
 
 /// Start the proxy in the background when TIMP is chosen, so that the first answer does not wait
 /// for it and the footer shows the balance.
-pub fn warm(connection: typo.connection.Connection) needs { typo.Sys } { typo.todo() }
-
+pub fn warm(connection: typo.connection.Connection) needs { typo.Sys } {
+    if STARTED.swap(true) { return }
+    let _ = typo.rt.spawn(typo.jobs.Job.TimpProxy(Job.Start(connection.clone())))
+}
