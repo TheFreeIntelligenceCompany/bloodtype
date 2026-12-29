@@ -2,7 +2,8 @@
 ///
 /// Drawn in braille, two dots across and four down in each character, in the space the
 /// transcript leaves above the prompt. It runs from the prompt's idle loop, so it adds
-/// nothing to startup, and rests once someone types.
+/// nothing to startup, and rests once someone types. The first message sends it away: it
+/// fades, then its space closes and the conversation moves to the top.
 namespace bloodtype.startup_flow
 
 /// Marks the welcome card this is drawn instead of. The card is what shows where this does not fit.
@@ -16,6 +17,8 @@ priv const OPENED_MS: i64 = 3000
 /// Left alone it stops here, to spare the battery. A slow terminal takes longer to get to it.
 priv const LIMIT_MS: i64 = 60000
 priv const SLOWING_MS: i64 = 400
+priv const FADE_MS: i64 = 800
+priv const CLOSE_MS: i64 = 350
 
 /// Milliseconds into the animation.
 priv const AT: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_AT
@@ -29,6 +32,9 @@ priv const ROWS: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_ROWS
 /// The terminal size its place was measured in.
 priv const SIZE: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_SIZE
 
+/// Milliseconds into its departure; -1 while it stays.
+priv const LEAVING: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_LEAVING
+
 /// Whether the active theme and terminal can show it.
 pub fn wanted() -> bool needs { bloodtype.Sys } {
     let blood: Option<[u8; 3]> = .None
@@ -37,10 +43,13 @@ pub fn wanted() -> bool needs { bloodtype.Sys } {
     theme.has_canvas() && theme.canvas_rgb == blood && bloodtype.terminal_image.get_capabilities().true_color
 }
 
-pub fn at() -> i64 needs { bloodtype.Sys } { AT.load() }
+/// A number that differs for every frame.
+pub fn stamp() -> i64 needs { bloodtype.Sys } { AT.load() * 4096 + LEAVING.load() + 1 }
+
+pub fn leaving() -> bool needs { bloodtype.Sys } { LEAVING.load() >= 0 && LEAVING.load() < FADE_MS + CLOSE_MS }
 
 /// Whether it is on screen and moving.
-pub fn playing() -> bool needs { bloodtype.Sys } { ROWS.load() != 0 && AT.load() < END.load() }
+pub fn playing() -> bool needs { bloodtype.Sys } { LEAVING.load() < 0 && ROWS.load() != 0 && AT.load() < END.load() }
 
 priv fn now_ms() -> i64 needs { bloodtype.Sys } { (bloodtype.rt.Instant.now().ns / 1_000_000).to_i64() }
 
@@ -54,6 +63,13 @@ pub fn tick() -> bool needs { bloodtype.Sys } {
     let now = now_ms()
     let since = now - LAST.load()
     if since < FRAME_MS { return false }
+    if leaving() {
+        let gone = LEAVING.add(std.num.min(since, FRAME_MS * 2))
+        // It drifts on while it fades.
+        if gone < FADE_MS { let _ = AT.add(FRAME_MS / 2) }
+        LAST.store(now)
+        return true
+    }
     let left = std.num.min(END.load() - AT.load(), SLOWING_MS)
     let _ = AT.add(std.num.max(std.num.min(since, FRAME_MS * 2) * left / SLOWING_MS, 10))
     LAST.store(now)
@@ -65,16 +81,26 @@ pub fn stop() needs { bloodtype.Sys } {
     END.store(std.num.min(END.load(), std.num.max(AT.load() + SLOWING_MS, OPENED_MS)))
 }
 
-/// A conversation is below it: it is a still picture from here on.
-pub fn settle() needs { bloodtype.Sys } {
-    AT.store(std.num.max(AT.load(), OPENED_MS))
-    END.store(std.num.min(END.load(), AT.load()))
+/// A conversation is below it: make way. One that was there from the start never shows it,
+/// and the card of a small window stays.
+pub fn leave() needs { bloodtype.Sys } {
+    if LEAVING.load() >= 0 { return }
+    if SIZE.load() == 0 { LEAVING.store(FADE_MS + CLOSE_MS) } else if ROWS.load() != 0 { LEAVING.store(0) }
+}
+
+/// A new session: play it again.
+pub fn restart() needs { bloodtype.Sys } {
+    AT.store(0)
+    END.store(LIMIT_MS)
+    ROWS.store(0)
+    LEAVING.store(-1)
 }
 
 /// Takes the `room` left for it in a terminal of `size`. True when that changes its height.
 /// Once at rest it keeps its height until the terminal is resized, so a growing prompt or a
 /// notice scrolls it instead of redrawing it.
 pub fn fit(room: u64, size: (u64, u64)) -> bool needs { bloodtype.Sys } {
+    if LEAVING.load() >= 0 { return false }
     let resized = SIZE.swap((size.0 * 65536 + size.1).to_i64()) != (size.0 * 65536 + size.1).to_i64()
     let resting = END.load() < LIMIT_MS || AT.load() >= END.load()
     if ROWS.load() != 0 && resting && !resized { return false }
@@ -85,8 +111,15 @@ pub fn fit(room: u64, size: (u64, u64)) -> bool needs { bloodtype.Sys } {
 /// The marked card `text` as the rows to show: the picture with the card's hints below it,
 /// or the card where the picture does not fit.
 pub fn frame(text: str, width: u64) -> Vec<str> needs { bloodtype.Sys } {
-    let card = text.replace(MARK, "")
     let height = ROWS.load().to_u64()
+    let leaving = LEAVING.load()
+    if leaving >= FADE_MS {
+        let closed = smooth(0.0, CLOSE_MS.to_f64(), (leaving - FADE_MS).to_f64())
+        let blank: Vec<str> = [""]
+        while blank.len() < std.f64.round(height.to_f64() * (1.0 - closed)).to_u64() { blank.push("") }
+        return blank
+    }
+    let card = text.replace(MARK, "")
     if height < MIN_ROWS || width < MIN_COLS {
         return [line.clone() for line in bloodtype.interactive.refit_card(card, width).split("\n")]
     }
@@ -94,13 +127,40 @@ pub fn frame(text: str, width: u64) -> Vec<str> needs { bloodtype.Sys } {
     for line in card.split("\n") {
         if bloodtype.width.visible_width(line) > 0 { hints = line.clone() }
     }
-    let rows = draw(width, height - 2, AT.load().to_f64() / 1000.0)
-    rows.push(bloodtype.footer.truncate(hints, width, "…"))
+    let shown = if leaving < 0 { 1.0 } else { 1.0 - smooth(0.0, FADE_MS.to_f64(), leaving.to_f64()) }
+    let rows = draw(width, height - 2, AT.load().to_f64() / 1000.0, shown)
+    rows.push(faded(bloodtype.footer.truncate(hints, width, "…"), shown))
     rows.push("")
     rows
 }
 
 pub fn laid_out(text: str, width: u64) -> str needs { bloodtype.Sys } { std.text.join(frame(text, width), "\n") }
+
+priv fn level_of(digits: str) -> u8 {
+    let value: u64 = 0
+    for c in digits.chars() { if c >= '0' && c <= '9' { value = std.num.min(value * 10 + (c - '0').to_u64(), 255) } }
+    value.to_u8()
+}
+
+/// `line` with its 24-bit text colours moved towards the background.
+priv fn faded(line: str, shown: f64) -> str needs { bloodtype.Sys } {
+    if shown >= 1.0 { return line.clone() }
+    let base = bloodtype.canvas.image_backdrop_rgb()
+    let out = ""
+    let first = true
+    for piece in line.split("\u{1b}[38;2;") {
+        if !first && bloodtype.text.split_once(piece, "m") is .Some((levels, rest)) {
+            let rgb: Vec<u8> = []
+            for level in levels.split(";") { rgb.push(level_of(level)) }
+            while rgb.len() < 3 { rgb.push(0) }
+            out.push("${bloodtype.canvas.fg_color(mix(base, [rgb[0], rgb[1], rgb[2]], shown))}$rest")
+        } else {
+            out.push(piece)
+        }
+        first = false
+    }
+    out
+}
 
 struct Dots {
     w: u64
@@ -301,7 +361,8 @@ priv fn spread(light: Vec<f64>, cols: u64, rows: u64) -> Vec<f64> {
 /// The braille bit of the dot `i` across and `j` down in its character.
 priv const BITS: [[u32; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]]
 
-pub fn draw(cols: u64, rows: u64, t: f64) -> Vec<str> needs { bloodtype.Sys } {
+/// `shown` runs from 1 down to 0 as it fades into the background.
+pub fn draw(cols: u64, rows: u64, t: f64, shown: f64) -> Vec<str> needs { bloodtype.Sys } {
     let dots = scene(cols, rows, t)
     let shapes: Vec<u32> = []
     let inks: Vec<u64> = []
@@ -326,8 +387,8 @@ pub fn draw(cols: u64, rows: u64, t: f64) -> Vec<str> needs { bloodtype.Sys } {
     }
     let glow = spread(light, cols, rows)
     let base = bloodtype.canvas.image_backdrop_rgb()
-    let fg = [bloodtype.canvas.fg_color(heat(i.to_f64() / (INKS - 1).to_f64() * BRIGHTEST)) for i in 0..INKS]
-    let bg = [bloodtype.canvas.bg_color(mix(base, GLOW, i.to_f64() / (GLOWS - 1).to_f64())) for i in 0..GLOWS]
+    let fg = [bloodtype.canvas.fg_color(mix(base, heat(i.to_f64() / (INKS - 1).to_f64() * BRIGHTEST), shown)) for i in 0..INKS]
+    let bg = [bloodtype.canvas.bg_color(mix(base, GLOW, i.to_f64() / (GLOWS - 1).to_f64() * shown)) for i in 0..GLOWS]
     let out: Vec<str> = []
     for y in 0..rows {
         let line = ""
