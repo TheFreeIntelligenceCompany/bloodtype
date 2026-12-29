@@ -213,7 +213,7 @@ def normal_use():
         assert start["key"] == KEY and len(start["token"]) == 64 and post["key"].startswith("bloodtype-")
         for secret in (KEY, start["token"]):
             assert secret not in " ".join(start["argv"]) and secret not in home.output
-        assert start["origin"] is None and start["rpc"] == "https://sepolia.base.org" and start["chain"] == "84532"
+        assert start["origin"] is None and start["rpc"] == "https://base-rpc.publicnode.com" and start["chain"] == "8453"
         for name in ("timp-proxy.token", "timp-proxy.json"):
             assert stat.S_IMODE((home.timp / name).stat().st_mode) == 0o600
         home.wait_stopped()
@@ -228,7 +228,7 @@ def says_what_is_missing():
     for home, text in (
         (Home(timp=False), "`timp` program is not installed"),
         (Home(wallet=False), "no wallet yet"),
-        (Home(TIMP_PROVIDERS=None), "no provider is set"),
+        (Home(TIMP_PROVIDERS=None, TIMP_EXPECTED_CHAIN_ID="84532"), "no provider is set"),
         (Home(FAKE_TIMP="old"), "too old"),
         (Home(FAKE_TIMP="broken"), "cannot reach https://node.example"),
         (Home(FAKE_TIMP="empty"), "wallet is empty"),
@@ -533,7 +533,7 @@ def withdraw_needs_a_confirmation_on_the_terminal():
             return asked, output
         asked, output = on_terminal(b"no\n")
         assert asked and b"Nothing was sent" in output and not sent.exists() and not reclaimed.exists(), output
-        assert b"on Base Sepolia" in output and b"Open deposits are closed" in output, output
+        assert b"on Base Sepolia" in output and b"Expired deposits are reclaimed" in output, output
         # Everything that BloodType starts has this variable, also the shells of its tools.
         asked, output = on_terminal(b"withdraw\n", PI_CODING_AGENT="true")
         assert not asked and b"outside BloodType" in output and not sent.exists(), output
