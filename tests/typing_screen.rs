@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as temp:
     root = pathlib.Path(temp)
     agent, work = root / "agent", root / "work"
     agent.mkdir(); work.mkdir()
-    (agent / "settings.json").write_text('{"showHardwareCursor":true}')
+    (agent / "settings.json").write_text('{"showHardwareCursor":true,"theme":"obsidian"}')  # the default theme's first screen moves
     (agent / "models.json").write_text(json.dumps({"providers": {"local": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}}}))
     env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", PI_OFFLINE="1", TERM="xterm-256color", COLORTERM="truecolor")
     m, s = pty.openpty()
