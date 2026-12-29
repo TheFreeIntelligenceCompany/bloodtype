@@ -1,8 +1,8 @@
-# BloodType
+<p align="center">
+  <img src="docs/brand/hero-banner.svg" alt="BloodType — Standalone Coding-Agent Harness in Blood with Hardware-Verified Private Models" width="100%">
+</p>
 
-**BloodType** is a fast, standalone coding-agent harness written in [Blood](https://blood-lang.org/) (MIT licensed) with built-in **hardware-verified private models** (Intel TDX + NVIDIA H200 Confidential Computing, paid in Base mainnet USDC) alongside your own provider API keys. No ads, no training-on-chats providers, and ~3 ms startup.
-
-<p>
+<p align="center">
   <a href="https://thefreeintelligencecompany.github.io/bloodtype/"><strong>Documentation Site</strong></a> ·
   <a href="https://thefreeintelligencecompany.github.io/bloodtype/how-it-works.html">How It Works</a> ·
   <a href="https://thefreeintelligencecompany.github.io/bloodtype/tooling.html">Advanced Tooling</a> ·
@@ -42,9 +42,9 @@ On first launch, choose **BloodType Private Models (TIMP)**—or type **`/privat
 
 Every private answer displays elapsed time, throughput, exact **USDC cost**, job ID, and channel ID right below the reply:
 
-```text
-✓ 16.6s · 0.5 tok/s · $0.001643 USDC · job 0xfb4f82df… · ch 0x9189d514… · Base TEE · /proof
-```
+<p align="center">
+  <img src="docs/brand/terminal-preview.svg" alt="BloodType Terminal Preview showing TYPE header, private model reply, and inline USDC cost and job/channel receipt" width="100%">
+</p>
 
 Type **`/proof`** to inspect the verified Intel TDX DCAP quote, pinned TLS SPKI, active Base channel, and enclave-signed receipt.
 
@@ -70,6 +70,10 @@ Run `/provider` or `/login` inside BloodType to connect Anthropic, OpenAI, Googl
 ---
 
 ## How Confidential Inference Works
+
+<p align="center">
+  <img src="docs/brand/architecture.svg" alt="BloodType Confidential Inference Architecture: BloodType CLI/TUI to Local Verifying Proxy to Attested H200 Enclave and Base Mainnet DeliveryChannel" width="100%">
+</p>
 
 When you use BloodType Private Models (`--provider bloodtype` or `/model` -> **BloodType**), BloodType starts and stops a local verifying TIMP proxy automatically:
 
