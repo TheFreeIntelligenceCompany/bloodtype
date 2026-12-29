@@ -10,14 +10,14 @@ as the bundled docs. A standalone binary without release notes displays
 “No changelog entries found.” The archive ships BloodType's own
 release notes as `CHANGELOG.bloodtype.md`.
 
-On interactive startup the compatibility marker in `lastChangelogVersion`
-tracks the pinned Pi release (1.0.0). The Rust binary and archive retain
-their own version. Fresh installs record the marker silently. Upgrades show
-new release notes in regular and fullscreen layouts. Resumed sessions and
-noninteractive commands leave the marker alone. Read-only settings allow the
-editor to open. The install telemetry preference is stored locally.
+Each [release](https://github.com/TheFreeIntelligenceCompany/typo-blood/releases) holds:
 
-## Supported matrix and artifacts
+| File | For |
+| --- | --- |
+| `typo-<version>-aarch64-apple-darwin.tar.gz` | Mac with Apple silicon, macOS 15 or newer |
+| `typo-<version>-x86_64-unknown-linux-gnu.tar.gz` | Linux on x86-64 with AVX2, glibc 2.35 or newer |
+| `SHA256SUMS.txt` | The checksum of each archive |
+| `manifest.json` | What `typo update --self` reads to find a newer version |
 
 | Target | Runner (native) | Archive | Notes |
 | --- | --- | --- | --- |
@@ -58,12 +58,22 @@ bloodtype-<version>-<target>/
   CHANGELOG.md (Pi 1.0.0 release notes)
 ```
 
-Payload is copied only from the pinned tag (version-checked `1.0.0` in
-`scripts/package_distribution.py`), never a floating checkout. Archives are
-reproducible: sorted entries, pinned timestamps/owners, so re-packaging the
-same binary and payload yields the same SHA-256.
+## What an archive contains
 
-## Commands
+- `bin/typo`, the program. It also works on its own, copied out of the archive.
+- `README.typo.md`, this project's README, and `CHANGELOG.typo.md`, its release notes.
+- `README.md`, `docs/`, `examples/` and `CHANGELOG.md` from Pi 1.0.0. Typo's system
+  prompt names these files, so the agent can read them.
+- `LICENSE`, `LICENSE.pi`, `NOTICE`, `THIRD_PARTY_NOTICES.md` and `licenses/`.
+
+`/changelog` reads `CHANGELOG.md` in the same folder. Without it, Typo says that there
+are no entries. Set `PI_PACKAGE_DIR` to use the files of another installation.
+
+## Building an archive
+
+`tools/package.py` takes the documents from a release archive of the Rust version with the
+same version number, puts the Blood program in it, and writes the archives, the checksums
+and `manifest.json` to a folder:
 
 ```sh
 blood build --release

@@ -4,6 +4,24 @@ BloodType is a standalone coding-agent CLI and RPC harness written in Blood, ori
 
 ## 1. Install or Build
 
+### Download
+
+Needs **`curl`** on `PATH`. For a Mac with Apple silicon (macOS 15 or newer):
+
+```sh
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-aarch64-apple-darwin.tar.gz | tar xz
+./typo-0.1.51-aarch64-apple-darwin/bin/typo
+```
+
+For Linux on x86-64 (glibc 2.35 or newer, such as Ubuntu 22.04, and a processor with AVX2):
+
+```sh
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-x86_64-unknown-linux-gnu.tar.gz | tar xz
+./typo-0.1.51-x86_64-unknown-linux-gnu/bin/typo
+```
+
+### Build from Source
+
 Requires [Blood](https://blood-lang.org/) 0.0.24, **`curl`** on `PATH`, and about 34 GB of free memory for the compiler.
 
 ```sh
@@ -209,7 +227,7 @@ bloodtype --export path/to/session.jsonl report.html
 
 ## 6. Selecting Built-In Tools
 
-Default tools: `read,bash,edit,write` (`powershell` on Windows).
+Default tools: `read,bash,edit,write`.
 
 ```sh
 # Add filesystem search tools (grep, find, ls)
@@ -282,8 +300,6 @@ You can combine them in `.pi/agents/*.md` personas (`harness: claude`, `harness:
 Spawn claude and codex subagents in parallel to do an adversarial review of src/bus.rs and coordinate their findings over bloodtype_bus.
 ```
 
-See [docs/architecture/multi-harness-bus-bridge.md](architecture/multi-harness-bus-bridge.md) for full setup, examples, and Terms of Service compliance boundaries (including why Google Antigravity `agy acp` is intentionally omitted).
-
 ## 8. Refresh Models, Track Goals/Loops, Classify Data & Set Permissions
 
 - **Refresh entitled models live:** `/model refresh` (or `/model refresh chatgpt` / `bloodtype update --models`) syncs your account's actual model list.
@@ -295,7 +311,7 @@ See [docs/architecture/multi-harness-bus-bridge.md](architecture/multi-harness-b
 
 ## 9. Try the Offline Examples
 
-You can test every major mode immediately without any API key using the bundled mock provider:
+From the source folder, after building, you can run every major mode without an API key against the bundled mock provider:
 
 ```sh
 python3 examples/run_all.py

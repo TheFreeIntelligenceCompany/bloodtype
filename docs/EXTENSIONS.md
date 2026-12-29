@@ -207,7 +207,7 @@ A tool whose `description` is not a string, or whose `parameters` cannot be turn
 | `tool_execution_end` | a call ends | `toolName`, `toolCallId`, `result`, `isError` | none |
 | `user_bash` | the user runs a `!` command | `command`, `cwd`, `excludeFromContext` | `{result: {output, exitCode, cancelled, truncated}}` or `{operations: {exec}}` to run it yourself |
 
-The first handler that blocks a `tool_call` ends it. If a `tool_call` handler throws, the call fails. A command that runs in a shell can arrive as `bash`, `powershell` or `background_shell`.
+The first handler that blocks a `tool_call` ends it. If a `tool_call` handler throws, the call fails. A command that runs in a shell can arrive as `bash` or `background_shell`.
 
 A `tool_result` change that cannot be turned into JSON is ignored and reported, and the tool's own result stands.
 

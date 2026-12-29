@@ -175,3 +175,82 @@ test "untrusted_peer_framing_distinguishes_workspace_peers" {
         }
     } }
 }
+
+priv fn send_eight(client: typo.bus.unix_uds.LocalUdsTransport, server: typo.bus.unix_uds.LocalUdsBusServer, refused: typo.rt.Counter) needs { typo.Sys } {
+    for _ in 0..8 {
+        if (try client.send_signed(.Coordinator, .Direct, .None, .None, one_text("hi"))) is .Err(_) { let _ = refused.add(1) }
+        if (try send_to_slow(server, "hello")) is .Err(_) { let _ = refused.add(1) }
+    }
+}
+
+test "messages_sent_at_the_same_time_are_all_accepted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try slow_peer_bus()
+        assert made is .Ok(_)
+        let .Ok(pair) = move made else { return }
+        let (server, address) = move pair
+        let connected = try typo.bus.unix_uds.LocalUdsTransport.connect(server.socket_path(), server.token_hex(), address.clone(), "Slow", .None)
+        assert connected is .Ok(_)
+        let .Ok(client) = move connected else { return }
+        let refused = typo.rt.Counter.new(0)
+        scope {
+            let a = fork { send_eight(client, server, refused) }
+            let b = fork { send_eight(client, server, refused) }
+            let c = fork { send_eight(client, server, refused) }
+            let d = fork { send_eight(client, server, refused) }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+            std.tasks.Task.join_ok(move d)
+        }
+        assert refused.load() == 0
+        assert server.poll_coordinator_inbox().len() == 32
+        client.shutdown()
+        server.shutdown()
+    } }
+}
+
+priv fn fill_slow(server: typo.bus.unix_uds.LocalUdsBusServer, stalled: typo.rt.Flag) needs { typo.Sys } {
+    let text = "x".repeat(100_000)
+    for _ in 0..100 {
+        if (try send_to_slow(server, text)) is .Err(_) { break }
+    }
+    stalled.store(true)
+}
+
+test "a_peer_that_stops_reading_does_not_hold_up_messages_to_others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, typo.rt.Posix, typo.rt.Rt.Live(typo.rt.world(), typo.rt.parks(), typo.rt.tickets()) } { typo.rt.run_test() {
+        let made = try slow_peer_bus()
+        assert made is .Ok(_)
+        let .Ok(pair) = move made else { return }
+        let (server, address) = move pair
+        let never_reads = try authenticate(server, address)
+        assert never_reads is .Ok(_)
+        let other = address.clone()
+        other.agent_id = "sa-other"
+        other.handle = "other"
+        let connected = try typo.bus.unix_uds.LocalUdsTransport.connect(server.socket_path(), server.token_hex(), move other, "Other", .None)
+        assert connected is .Ok(_)
+        let .Ok(client) = move connected else { return }
+        let stalled = typo.rt.Flag.new(false)
+        let slowest: u64 = 0
+        scope {
+            let filling = fork { fill_slow(server, stalled) }
+            while !stalled.load() {
+                let started = typo.rt.Instant.now()
+                assert (try server.send_from_coordinator(.Agent("sa-other"), .Abort, .None, .None, one_text("stop"))) is .Ok(_)
+                slowest = std.num.max(slowest, typo.rt.Instant.now().since(started).ns)
+                typo.rt.sleep(typo.rt.millis(200))
+            }
+            std.tasks.Task.join_ok(move filling)
+        }
+        // The stalled write takes 3 seconds to give up.
+        assert slowest < 1_500_000_000
+        if never_reads is .Ok(found) {
+            let (stream, _) = found.clone()
+            stream.close()
+        }
+        client.shutdown()
+        server.shutdown()
+    } }
+}
