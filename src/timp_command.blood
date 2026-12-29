@@ -9,13 +9,12 @@ const ACCOUNT_SCRIPT: str = "import sys\nfrom eth_account import Account\nkey = 
 
 const CHECKSUM_SCRIPT: str = "import os\nfrom eth_utils import is_checksum_address\nprint('ok' if is_checksum_address(os.environ['TIMP_DEST']) else 'bad')\n"
 
-/// Whether the wallet file of TIMP knows a deposit that can still pay.
+/// Whether TIMP ever made a deposit from this computer. Also an expired one counts: TIMP takes back
+/// what is left of it when it starts, and can pay with that.
 const DEPOSITS_SCRIPT: str = r#"
-import os, pathlib, sqlite3, time
+import os, pathlib, sqlite3
 db = sqlite3.connect(pathlib.Path(os.environ["TIMP_DB_PATH"]).as_uri() + "?mode=ro", uri=True, timeout=2)
-opened = db.execute("SELECT count(*) FROM channels WHERE closed = 0 AND deadline > ?", (int(time.time()),)).fetchone()[0]
-opening = db.execute("SELECT count(*) FROM channel_open_intents WHERE status NOT IN ('confirmed', 'failed', 'abandoned')").fetchone()[0]
-print("some" if opened or opening else "none")
+print("some" if db.execute("SELECT EXISTS (SELECT 1 FROM channels) OR EXISTS (SELECT 1 FROM channel_open_intents)").fetchone()[0] else "none")
 "#
 
 const RECLAIM_SCRIPT: str = r#"
@@ -55,7 +54,7 @@ from eth_account import Account
 key = sys.stdin.read().strip()
 rpc = os.environ["TIMP_RPC_URL"]
 usdc_addr = Web3.to_checksum_address(os.environ["TIMP_USDC_ADDR"])
-raw_dest = os.environ["TIMP_DEST"].strip()
+raw_dest = "0x" + os.environ["TIMP_DEST"].strip()[2:]
 # Reject mixed-case addresses with a bad EIP-55 checksum instead of silently fixing them.
 if raw_dest[2:] != raw_dest[2:].lower() and raw_dest[2:] != raw_dest[2:].upper() and not Web3.is_checksum_address(raw_dest):
     raise RuntimeError(f"Refusing to sign: destination address {raw_dest} has an invalid EIP-55 checksum")
@@ -343,9 +342,10 @@ priv fn load_or_create_wallet_key_bytes() -> (str, Vec<u8>, bool) needs { bloodt
     let key = "0x${encode_hex(entropy)}"
     let key_bytes = std.bytes.of_str("$key\n")
     // Without its address nobody can fund it, so find out before a key is left behind.
-    let _ = derive_address_from_key_bytes(key_bytes)?
+    let addr = derive_address_from_key_bytes(key_bytes)?
 
     write_owner_only(path, std.os.O_EXCL, key_bytes)?
+    let _ = try write_cached_wallet_addr(addr, sha256_hex(key_bytes))
 
     (path, key_bytes, true)
 }
@@ -385,8 +385,8 @@ priv fn load_existing_wallet_address() -> Option<(str, str)> needs { bloodtype.S
 /// via `sha256(wallet.key)` (avoiding spawning Python).
 pub fn load_or_create_wallet_address() -> (str, str, bool) needs { bloodtype.Sys } fails { bloodtype.Error } {
     let (key_path, key_bytes, created) = load_or_create_wallet_key_bytes()?
-    if !created && read_cached_wallet_addr(key_bytes)? is .Some(addr) {
-        return (key_path.clone(), addr.clone(), false)
+    if read_cached_wallet_addr(key_bytes)? is .Some(addr) {
+        return (key_path.clone(), addr.clone(), created)
     }
     let key_hash = sha256_hex(key_bytes)
     let addr = derive_address_from_key_bytes(key_bytes)?
@@ -465,14 +465,17 @@ priv fn run_python(script: str, stdin_payload: str, envs: Vec<(str, str)>) -> (O
         }
         let output = match move try child.wait_with_output() {
             .Ok(output) => output
-            .Err(_) => continue
+            .Err(e) => {
+                if first_err.is_empty() { first_err = "$python: ${e.message}" }
+                continue
+            }
         }
         if output.status.success() {
             return (Option.Some(bloodtype.text.trim(bloodtype.rt.lossy(output.stdout.clone()))), first_err)
         }
         let stderr = bloodtype.text.trim(bloodtype.rt.lossy(output.stderr.clone()))
-        if first_err.is_empty() && !stderr.is_empty() {
-            first_err = "$python: $stderr"
+        if first_err.is_empty() {
+            first_err = "$python: ${if stderr.is_empty() { "it failed without a reason" } else { stderr }}"
         }
     }
     (Option.None, first_err)
@@ -724,15 +727,17 @@ pub fn fetch_balances(rpc_url: str, address: str, net: bloodtype.timp.Network) -
 /// What to tell the user if the wallet has nothing to pay with, neither free nor deposited.
 /// `None` also when that is not certain: the proxy then finds out.
 pub fn empty_wallet() -> Option<str> needs { bloodtype.Sys } {
+    // Another contract may take another token, and another file may know other deposits.
+    for name in ["TIMP_CONTRACT_ADDRESS", "TIMP_MARKET_ADDRESS", "TIMP_DB_PATH"] {
+        if bloodtype.timp.setting(name).is_some() { return .None }
+    }
     let .Ok(.Some((_, key_bytes))) = move try load_existing_wallet_key_bytes() else { return .None }
     let .Ok(.Some(address)) = try read_cached_wallet_addr(key_bytes) else { return .None }
     let .Ok(net) = try network() else { return .None }
     let .Ok(balances) = try fetch_balances(bloodtype.timp.rpc_url(), address, net) else { return .None }
     if balances.usdc_units != "0" && balances.eth_wei != "0" { return .None }
-    let db = match bloodtype.timp.setting("TIMP_DB_PATH") {
-        .Some(path) => path
-        .None => std.path.join((try home_dir()).ok() ?? "", ".timp/wallet.db")
-    }
+    let .Ok(home) = try home_dir() else { return .None }
+    let db = std.path.join(home, ".timp/wallet.db")
     if exists(db) && run_python(DEPOSITS_SCRIPT, "", [("TIMP_DB_PATH", db)]).0 != .Some("none") { return .None }
     .Some("the wallet is empty or holds too little. Add ${net.name} USDC and a little ETH: /timp add. ($address has ${format_units(balances.usdc_units, 6, 6)} USDC and ${format_units(balances.eth_wei, 18, 6)} ETH)")
 }

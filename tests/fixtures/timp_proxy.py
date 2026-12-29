@@ -577,13 +577,12 @@ def empty_wallet_starts_no_proxy():
         (home.bin / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
         (home.timp / "wallet.addr").write_text("0x" + "11" * 20 + " " + hashlib.sha256(KEY.encode()).hexdigest() + "\n")
         assert home.ask() != 0 and "wallet is empty" in home.output and not home.starts(), home.output[-2000:]
-        # A deposit still pays for answers.
         (home.path / ".timp").mkdir()
         db = sqlite3.connect(home.path / ".timp/wallet.db")
-        db.executescript("CREATE TABLE channels (closed INTEGER, deadline INTEGER); CREATE TABLE channel_open_intents (status TEXT);"
-                         "INSERT INTO channels VALUES (0, 1), (1, 9999999999); INSERT INTO channel_open_intents VALUES ('confirmed');")
+        db.executescript("CREATE TABLE channels (closed INTEGER, deadline INTEGER); CREATE TABLE channel_open_intents (status TEXT);")
         assert home.ask() != 0 and "wallet is empty" in home.output and not home.starts(), home.output[-2000:]
-        db.executescript("INSERT INTO channels VALUES (0, 9999999999);")
+        # TIMP takes back what is left of an expired deposit, and pays with it.
+        db.executescript("INSERT INTO channels VALUES (0, 1);")
         assert home.ask() == 0 and "forty-two" in home.output, home.output[-2000:]
         home.wait_stopped()
     node.shutdown()
