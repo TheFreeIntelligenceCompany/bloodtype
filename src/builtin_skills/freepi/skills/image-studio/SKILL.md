@@ -14,7 +14,7 @@ Generate, inspect, and vectorize images with Freepi's built-in tools first, esca
 | Generate an illustration, hero photo, banner, or UI asset | **Freepi `generate_image`** | Built in, zero local GPU required, displays inline `ImageCard` right in the terminal. |
 | Create a crisp icon, logo, or vector mark | Write clean SVG directly or call **Freepi `image_to_svg`** (`tool_search`) | Editable vector output without raster blur. |
 | Preview, compare, or visually inspect project images | **`capture_screenshot(mode="file")`** + **`look_at_image`** | Inline `ImageCard` preview + real visual Q&A. |
-| Programmatic OG / social cards with exact __PROTECT_BLOODTYPE_8__ | **`../launch-kit/SKILL.md`** (**Satori**) | HTML/JSX Flexbox -> crisp SVG/PNG; never ask a diffusion model to spell fine UI text. |
+| Programmatic OG / social cards with exact typography | **`../launch-kit/SKILL.md`** (**Satori**) | HTML/JSX Flexbox -> crisp SVG/PNG; never ask a diffusion model to spell fine UI text. |
 | Offline local GPU generation, custom LoRAs, or ControlNet | Pick **ONE** OSS backend: default **InvokeAI** (or **SD WebUI** only if already installed) | Never stack multiple local studios; ask before downloading multi-GB checkpoints. |
 | Human interactive generative brush painting / layer inpainting | **Krita AI Diffusion** (GUI desktop plugin inside Krita) | Human-in-the-loop artist tool, not a headless CLI backend. |
 | 3D models or CAD deliverables (`.stl`, `.obj`, `.glb`, `.step`) | **`../3d-cad/SKILL.md`** | Uses Blender / CadQuery + inline 3D preview. |

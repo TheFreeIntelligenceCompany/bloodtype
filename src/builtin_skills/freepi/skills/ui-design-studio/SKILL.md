@@ -15,7 +15,7 @@ Design, theme, and visually verify React and web interfaces using Freepi's built
 | Publishable landing page, docs, or waitlist form | **`../freepi-sites/SKILL.md`** (`create_website`) | Hosted directly on Freepi Sites with optional `freepi.db` / `private-inbox`. |
 | Customize shadcn/ui & Tailwind v3/v4 color/radius/font tokens | Edit `globals.css` / `DESIGN.md` directly, or apply a **tweakcn** OSS preset | Use `npx shadcn@latest add` or optional `npx shadcn@latest mcp`; no paid accounts. |
 | Embed a drag-and-drop React visual page builder in an app | **`@puckeditor/core`** (MIT OSS React library) | `<Puck />` + `<Render />`, store JSON locally or in app DB (never require Puck Cloud). |
-| Verify visual quality across desktop & mobile | **`../pixel-perfect/SKILL.md`** + **`capture_screenshot`** + **`look_at_image`** + **`../ux-visual/SKILL.md`** | Measure layout/spacing/__PROTECT_BLOODTYPE_8__ in the browser at desktop (`1440×900`) and mobile (`390×844`) before calling UI done. |
+| Verify visual quality across desktop & mobile | **`../pixel-perfect/SKILL.md`** + **`capture_screenshot`** + **`look_at_image`** + **`../ux-visual/SKILL.md`** | Measure layout/spacing/typography in the browser at desktop (`1440×900`) and mobile (`390×844`) before calling UI done. |
 | 3D models or CAD assets (`.stl`, `.obj`, `.glb`, `.step`) | **`../3d-cad/SKILL.md`** | Keeps 3D modeling separate from 2D UI work. |
 
 ## 1. Visual verification loop (always do this)

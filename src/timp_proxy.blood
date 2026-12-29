@@ -22,6 +22,7 @@ pub struct Endpoint {
 pub struct Own {
     child: bloodtype.rt.Child
     endpoint: bloodtype.timp_proxy.Endpoint
+    settings: str
     /// The shared lock on the users file.
     _users: bloodtype.rt.File
 }
@@ -31,7 +32,7 @@ pub enum State {
     /// Started by this process.
     Own(bloodtype.timp_proxy.Own)
     /// Started by another BloodType. `_users` is as in [`Own`].
-    Shared { endpoint: bloodtype.timp_proxy.Endpoint, _users: bloodtype.rt.File }
+    Shared { endpoint: bloodtype.timp_proxy.Endpoint, settings: str, _users: bloodtype.rt.File }
     /// Started by the user, on the default port and with the user's token.
     External
 }
@@ -130,27 +131,32 @@ priv fn pause(cancel: bloodtype.provider.Cancellation) needs { bloodtype.Sys } f
 priv fn set_state(mut state: State, move next: State) needs { bloodtype.Sys } {
     match std.mem.replace(mut state, move next) {
         .Own(own) => own._users.close()
-        .Shared { endpoint: _, _users } => _users.close()
+        .Shared { endpoint: _, settings: _, _users } => _users.close()
         _ => {}
     }
 }
 
 priv fn ensure_locked(mut state: State, token: str, cancel: bloodtype.provider.Cancellation) -> Endpoint needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let dir_now = (try bloodtype.timp_command.wallet_dir()).ok() ?? ""
+    let wanted_settings = if dir_now.is_empty() { "" } else { settings(dir_now) }
     match std.mem.replace(mut state, State.Idle) {
         .Own(own) => {
             let runs = (try own.child.try_wait()) is .Ok(.None)
+            let same = wanted_settings.is_empty() || own.settings == wanted_settings
             let endpoint = own.endpoint.clone()
             state = State.Own(move own)
-            if runs { return endpoint }
+            if runs && same { return endpoint }
         }
         other => state = move other
     }
     // Its process number alone proves nothing: a crashed proxy keeps it until its BloodType looks.
-    let shared: Option<Endpoint> = match state {
-        .Shared { endpoint, .. } => Option.Some(endpoint.clone())
+    let shared: Option<(Endpoint, str)> = match state {
+        .Shared { endpoint, settings, .. } => Option.Some((endpoint.clone(), settings.clone()))
         _ => Option.None
     }
-    if shared is .Some(endpoint) && accepts(endpoint.url, endpoint.token) { return endpoint.clone() }
+    if shared is .Some((endpoint, shared_settings)) && (wanted_settings.is_empty() || shared_settings == wanted_settings) && accepts(endpoint.url, endpoint.token) {
+        return endpoint.clone()
+    }
     if token != bloodtype.timp.DEFAULT_API_KEY {
         if accepts(bloodtype.timp.DEFAULT_PROXY_URL, token) {
             set_state(mut state, State.External)
@@ -162,6 +168,7 @@ priv fn ensure_locked(mut state: State, token: str, cancel: bloodtype.provider.C
         }
     }
     set_state(mut state, State.Idle)
+    bloodtype.timp_command.ensure_migrated_wallet()?
     let dir = bloodtype.timp_command.wallet_dir()?
     let key = std.path.join(dir, "wallet.key")
     let has_key = is_file(key)
@@ -185,7 +192,7 @@ priv fn ensure_locked(mut state: State, token: str, cancel: bloodtype.provider.C
         pause(cancel)?
     }
     if recorded(dir, settings) is .Some(endpoint) && accepts(endpoint.url, endpoint.token) {
-        state = State.Shared { endpoint: endpoint.clone(), _users: users }
+        state = State.Shared { endpoint: endpoint.clone(), settings: settings.clone(), _users: users }
         return endpoint.clone()
     }
     let key_file: Option<str> = if has_key { Option.Some(key.clone()) } else { Option.None }
@@ -265,6 +272,13 @@ priv fn settings(dir: str) -> str needs { bloodtype.Sys } {
         let kept = if !value.is_empty() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) { path.clone() } else { value.clone() }
         all.push((name.clone(), move kept))
     }
+    if bloodtype.timp.saved_budget_usd() is .Some(budget) {
+        if !is_set("TIMP_BUDGET_USD") { all.push(("SAVED_TIMP_BUDGET_USD", budget.clone())) }
+        if !is_set("TIMP_DAILY_USD") { all.push(("SAVED_TIMP_DAILY_USD", budget.clone())) }
+    }
+    if bloodtype.timp.saved_rpc_url() is .Some(rpc) && !is_set("TIMP_RPC_URL") {
+        all.push(("SAVED_TIMP_RPC_URL", rpc.clone()))
+    }
     all.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
     let key: Vec<u8> = (try std.sys.Fs.read(std.path.join(dir, "wallet.key"))).ok() ?? []
     let pairs = std.text.join(["(${debug_str(name)}, ${debug_str(value)})" for (name, value) in all], ", ")
@@ -314,21 +328,117 @@ priv fn random_token() -> str needs { bloodtype.Sys } fails { bloodtype.Error } 
     }
 }
 
-/// `timp` next to `TIMP_PYTHON`, on the `PATH`, or where the TIMP setup script puts it.
-priv fn find_timp() -> Option<str> needs { bloodtype.Sys } {
+/// `timp` next to `TIMP_PYTHON`, in BloodType's own verifier dir, on `PATH`, or in standard TIMP dirs.
+pub fn find_timp() -> Option<str> needs { bloodtype.Sys } {
     let name = "timp"
     let candidates: Vec<str> = []
     if bloodtype.rt.var("TIMP_PYTHON") is .Some(python) { candidates.push(with_file_name(python, name)) }
+    if bloodtype.path_input.home_dir() is .Some(home) {
+        candidates.push(std.path.join(home, ".bloodtype/timp/verifier/bin/$name"))
+    }
     if bloodtype.rt.var("PATH") is .Some(path) {
         for dir in path.split(":") { candidates.push(std.path.join(dir, name)) }
     }
     if bloodtype.path_input.home_dir() is .Some(home) {
-        candidates.push(std.path.join(std.path.join(std.path.join(home, ".timp-demo/protocol"), ".venv/bin"), name))
+        candidates.push(std.path.join(home, ".timp-demo/protocol/.venv/bin/$name"))
     }
     for path in candidates {
         if path.starts_with("/") && is_file(path) { return .Some(path.clone()) }
     }
     .None
+}
+
+const INSTALL_SCRIPT_URL: str = "https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/install.sh"
+
+/// True when `nvattest` is available next to `timp_path`, in BloodType's verifier dir, `~/.local/bin`, or on `PATH`.
+pub fn has_nvattest(timp_path: str) -> bool needs { bloodtype.Sys } {
+    let bin = "nvattest"
+    if is_file(with_file_name(timp_path, bin)) { return true }
+    if bloodtype.path_input.home_dir() is .Some(home) {
+        if is_file(std.path.join(home, ".bloodtype/timp/verifier/bin/$bin")) { return true }
+        if is_file(std.path.join(home, ".local/bin/$bin")) { return true }
+    }
+    if bloodtype.rt.var("PATH") is .Some(path) {
+        for dir in path.split(":") {
+            if is_file(std.path.join(dir, bin)) { return true }
+        }
+    }
+    false
+}
+
+/// Ensure the local `timp` verifier (and `nvattest`) is installed, running the one-line
+/// installer automatically on macOS/Linux when missing.
+pub fn ensure_installed() -> str needs { bloodtype.Sys } fails { bloodtype.Error } {
+    if find_timp() is .Some(found) && has_nvattest(found) {
+        return found
+    }
+    if bloodtype.rt.var("TIMP_NO_AUTO_INSTALL") is .Some(v) && bloodtype.text.trim(v) == "1" {
+        fail bloodtype.Error.new("TIMP verifier is not installed (auto-install disabled via TIMP_NO_AUTO_INSTALL=1).")
+    }
+    let script = "set -euo pipefail; tmp=$$(mktemp); trap 'rm -f \"$$tmp\"' EXIT; curl -fsSL $INSTALL_SCRIPT_URL -o \"$$tmp\" && bash \"$$tmp\""
+    let cmd = bloodtype.process_env.command("bash")
+    cmd.args = ["-c", script]
+    cmd.stdin = .Null
+    cmd.stdout = .Piped
+    cmd.stderr = .Piped
+    let child = match move try cmd.spawn() {
+        .Ok(child) => child
+        .Err(e) => fail bloodtype.Error.new("Failed to launch TIMP installer: ${e.message}")
+    }
+    let output = match move try child.wait_with_output() {
+        .Ok(output) => output
+        .Err(e) => fail bloodtype.Error.new("Failed while running TIMP installer: ${e.message}")
+    }
+    if !output.status.success() {
+        let stderr = bloodtype.text.trim(bloodtype.rt.lossy(output.stderr.clone()))
+        let stdout = bloodtype.text.trim(bloodtype.rt.lossy(output.stdout.clone()))
+        let detail = if stderr.is_empty() { stdout } else { stderr }
+        let lines = bloodtype.text.lines(detail)
+        let start: u64 = if lines.len() > 6 { lines.len() - 6 } else { 0 }
+        let tail: Vec<str> = []
+        for i in start..lines.len() { tail.push(lines[i].clone()) }
+        fail bloodtype.Error.new("TIMP verifier install failed: ${std.text.join(tail, " | ")}")
+    }
+    match find_timp() {
+        .Some(bin) => {
+            if !has_nvattest(bin) {
+                fail bloodtype.Error.new("TIMP installer finished, but `nvattest` was not found beside `timp` or on PATH.")
+            }
+            bin
+        }
+        .None => fail bloodtype.Error.new("TIMP installer finished, but `timp` was not found in ~/.bloodtype/timp/verifier/bin or ~/.timp-demo/protocol/.venv/bin")
+    }
+}
+
+priv fn dir_of(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let parent: view str = path[0..end]
+    parent.clone()
+}
+
+priv fn is_dir(path: str) -> bool needs { bloodtype.Sys } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) && st.kind == std.sys.FileKind.Dir
+}
+
+priv fn child_path_with_program_dir(program: str) -> Option<str> needs { bloodtype.Sys } {
+    let dirs: Vec<str> = []
+    let parent = dir_of(program)
+    if !parent.is_empty() { dirs.push(parent) }
+    if bloodtype.path_input.home_dir() is .Some(home) {
+        for extra in [".bloodtype/timp/verifier/bin", ".local/bin"] {
+            let p = std.path.join(home, extra)
+            if is_dir(p) && !dirs.contains(p) { dirs.push(p) }
+        }
+    }
+    if bloodtype.rt.var("PATH") is .Some(existing) {
+        for d in existing.split(":") {
+            if !d.is_empty() && !dirs.contains(d) { dirs.push(d.clone()) }
+        }
+    }
+    if dirs.is_empty() { Option.None } else { .Some(std.text.join(dirs, ":")) }
 }
 
 priv fn with_file_name(path: str, name: str) -> str {
@@ -342,10 +452,16 @@ priv fn with_file_name(path: str, name: str) -> str {
 priv fn start(dir: str, move key: Option<str>, settings: str, users: bloodtype.rt.File, users_path: str, cancel: bloodtype.provider.Cancellation) -> Own needs { bloodtype.Sys } fails { bloodtype.Error } {
     let program = match find_timp() {
         .Some(program) => program
-        .None => fail bloodtype.Error.new("${bloodtype.timp.FINAL}the `timp` program is not installed. Install $NEEDS from https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol, or set TIMP_PYTHON to the Python that has it.")
+        .None => fail bloodtype.Error.new("${bloodtype.timp.FINAL}the `timp` program is not installed. Run `/timp setup` inside BloodType (or `bloodtype timp setup`), or set TIMP_PYTHON.")
     }
-    if !(is_set("TIMP_PROVIDERS") || is_set("TIMP_REGISTRY_PATH") || is_set("TIMP_REGISTRY_URL") || is_set("TIMP_MARKET_ADDRESS")) {
-        fail bloodtype.Error.new("${bloodtype.timp.FINAL}no provider is set. Set TIMP_MARKET_ADDRESS and TIMP_MARKET_POLICY for the open market, or TIMP_REGISTRY_URL or TIMP_PROVIDERS.")
+    let has_explicit_provider = is_set("TIMP_PROVIDERS") || is_set("TIMP_REGISTRY_PATH") || is_set("TIMP_REGISTRY_URL") || is_set("TIMP_MARKET_ADDRESS")
+    let default_mainnet_policy: Option<str> = if !has_explicit_provider {
+        if bloodtype.timp.setting("TIMP_EXPECTED_CHAIN_ID") == .Some("84532") {
+            fail bloodtype.Error.new("${bloodtype.timp.FINAL}no provider is set. Set TIMP_MARKET_ADDRESS and TIMP_MARKET_POLICY for the open market, or TIMP_REGISTRY_URL or TIMP_PROVIDERS.")
+        }
+        .Some(bloodtype.timp.ensure_default_policy(dir)?)
+    } else {
+        Option.None
     }
     let token = random_token()?
     let token_file = std.path.join(dir, "timp-proxy.token")
@@ -359,6 +475,9 @@ priv fn start(dir: str, move key: Option<str>, settings: str, users: bloodtype.r
     defer output.close()
     let _ = try std.sys.Fs.remove(log_path)
     let command = bloodtype.process_env.command(program.clone())
+    if child_path_with_program_dir(program) is .Some(path) {
+        command.env.push(("PATH", Option.Some(path)))
+    }
     // Port 0 lets the system choose a free port.
     command.args = ["up", "--host", "127.0.0.1", "--port", "0", "--bearer-token-file", token_file.clone()]
     if key is .Some(key) {
@@ -367,10 +486,27 @@ priv fn start(dir: str, move key: Option<str>, settings: str, users: bloodtype.r
     }
     // Secrets stay out of the arguments, and the address of the blockchain node can hold one.
     if !is_set("TIMP_RPC_URL") { command.env.push(("TIMP_RPC_URL", Option.Some(bloodtype.timp.rpc_url()))) }
-    // Only Base Sepolia has a default contract.
+    if default_mainnet_policy is .Some(policy_path) {
+        command.env.push(("TIMP_MARKET_ADDRESS", Option.Some(bloodtype.timp.DEFAULT_MARKET_ADDRESS.clone())))
+        if !is_set("TIMP_MARKET_POLICY") {
+            command.env.push(("TIMP_MARKET_POLICY", Option.Some(policy_path.clone())))
+        }
+        if !is_set("TIMP_EXPECTED_CHAIN_ID") {
+            command.env.push(("TIMP_EXPECTED_CHAIN_ID", Option.Some("${bloodtype.timp.base().chain_id}")))
+        }
+        if !is_set("TIMP_CONTRACT_ADDRESS") {
+            if (try bloodtype.timp.base().default_contract()) is .Ok(c) {
+                command.env.push(("TIMP_CONTRACT_ADDRESS", Option.Some(c)))
+            }
+        }
+    }
+    if bloodtype.timp.saved_budget_usd() is .Some(budget) {
+        if !is_set("TIMP_BUDGET_USD") { command.env.push(("TIMP_BUDGET_USD", Option.Some(budget.clone()))) }
+        if !is_set("TIMP_DAILY_USD") { command.env.push(("TIMP_DAILY_USD", Option.Some(budget.clone()))) }
+    }
     let contract_res = try bloodtype.timp.proxy_contract(
         bloodtype.timp.setting("TIMP_CONTRACT_ADDRESS"),
-        is_set("TIMP_MARKET_ADDRESS"),
+        is_set("TIMP_MARKET_ADDRESS") || default_mainnet_policy.is_some(),
     ) { bloodtype.timp_command.network()? }
     let contract = match contract_res {
         .Ok(envs) => envs
@@ -394,7 +530,7 @@ priv fn start(dir: str, move key: Option<str>, settings: str, users: bloodtype.r
     }
     // The process number of the group that the watcher stops.
     let pid = child.pid
-    let own = Own { child: move child, endpoint: Endpoint { url: "", token: move token }, _users: users }
+    let own = Own { child: move child, endpoint: Endpoint { url: "", token: move token }, settings: settings.clone(), _users: users }
     if (try watch(pid, users_path)) is .Err(error) {
         own.stop()
         fail error

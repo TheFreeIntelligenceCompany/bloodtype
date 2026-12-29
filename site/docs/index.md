@@ -20,13 +20,13 @@ npm i -g free-bloodtype-code
 Windows PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/__PROTECT_BLOODTYPE_2__/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/TheFreeIntelligenceCompany/typo/main/install.ps1 | iex
 ```
 
 Install script for macOS and Linux, which supports `bloodtype update --self`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/__PROTECT_BLOODTYPE_2__/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/typo/main/install.sh | sh
 ```
 
 From source with Rust 1.89 or newer, including on Intel Macs:

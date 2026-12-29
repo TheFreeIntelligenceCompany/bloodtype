@@ -3,7 +3,7 @@ namespace bloodtype.timp_command
 
 const NOT_RUNNING: str = "BloodType starts it when you use the TIMP provider."
 
-const HELP: str = "Usage:\n  bloodtype timp setup                     Create/show wallet, QR code, and balances\n  bloodtype timp fund                      Alias for `bloodtype timp setup`\n  bloodtype timp status                    Show wallet address, balances, and local TIMP proxy health\n  bloodtype timp withdraw <0xDestination>  Reclaim open channels and transfer USDC to <0xDestination>.\n                                      Asks for a confirmation in the terminal\n  bloodtype timp withdraw <0xDestination> --dry-run\n\nEnvironment:\n  TIMP_PROXY_URL   Address of a proxy that you run yourself (default: BloodType starts one)\n  TIMP_API_KEY     Token of your own proxy. Without TIMP_PROXY_URL, BloodType looks for it on port 8787\n  TIMP_RPC_URL     RPC URL (default: https://sepolia.base.org, or https://mainnet.base.org for 8453)\n  TIMP_EXPECTED_CHAIN_ID\n                   8453 (Base) or 84532 (Base Sepolia). Else the chain of TIMP_RPC_URL, else 84532\n  TIMP_CONTRACT_ADDRESS\n                   Payment contract. Needed on Base\n  TIMP_PYTHON      Optional Python interpreter with `eth_account` / `web3` installed"
+const HELP: str = "Usage:\n  bloodtype timp setup [--no-wait]      Install verifier, create/show wallet, QR code, and wait for funds\n  bloodtype timp status                 Show wallet address, balances, verifier, and proxy health\n  bloodtype timp proof                  Show verified TEE attestation and latest enclave receipt\n  bloodtype timp limit <usd>            Set deposit & daily spending limit in USD\n  bloodtype timp reclaim                Reclaim expired TIMP payment channels back to your wallet\n  bloodtype timp withdraw <0xDest>      Reclaim expired channels and transfer free USDC to <0xDest>.\n                                        Asks for a confirmation in the terminal\n  bloodtype timp withdraw <0xDest> --dry-run\n\nEnvironment (all optional — defaults to Base mainnet):\n  TIMP_PROXY_URL   Address of a proxy that you run yourself (default: BloodType starts one)\n  TIMP_API_KEY     Token of your own proxy. Without TIMP_PROXY_URL, BloodType looks on port 8787\n  TIMP_RPC_URL     RPC URL (default: https://base-rpc.publicnode.com)\n  TIMP_EXPECTED_CHAIN_ID\n                   8453 (Base, default) or 84532 (Base Sepolia)\n  TIMP_CONTRACT_ADDRESS\n                   Payment contract (defaults to Base mainnet DeliveryChannel)\n  TIMP_PYTHON      Optional Python interpreter with `eth_account` / `web3` installed"
 
 const ACCOUNT_SCRIPT: str = "import sys\nfrom eth_account import Account\nkey = sys.stdin.read().strip()\nprint(Account.from_key(key).address)\n"
 
@@ -44,7 +44,15 @@ from eth_account import Account
 key = sys.stdin.read().strip()
 rpc = os.environ["TIMP_RPC_URL"]
 usdc_addr = Web3.to_checksum_address(os.environ["TIMP_USDC_ADDR"])
-dest = Web3.to_checksum_address(os.environ["TIMP_DEST"])
+raw_dest = os.environ["TIMP_DEST"].strip()
+# Reject mixed-case addresses with a bad EIP-55 checksum instead of silently fixing them.
+if raw_dest != raw_dest.lower() and raw_dest != raw_dest.upper() and not Web3.is_checksum_address(raw_dest):
+    raise RuntimeError(f"Refusing to sign: destination address {raw_dest} has an invalid EIP-55 checksum")
+dest = Web3.to_checksum_address(raw_dest)
+if dest == "0x0000000000000000000000000000000000000000":
+    raise RuntimeError("Refusing to sign: destination is the zero address")
+if dest.lower() == usdc_addr.lower():
+    raise RuntimeError("Refusing to sign: destination is the USDC token contract")
 amount = int(os.environ["TIMP_AMOUNT"])
 expected_chain_id = int(os.environ["TIMP_EXPECTED_CHAIN_ID"])
 
@@ -60,7 +68,7 @@ abi = [{"name":"transfer","type":"function","stateMutability":"nonpayable","inpu
 contract = w3.eth.contract(address=usdc_addr, abi=abi)
 tx = contract.functions.transfer(dest, amount).build_transaction({
     "from": acct.address,
-    "nonce": w3.eth.get_transaction_count(acct.address),
+    "nonce": w3.eth.get_transaction_count(acct.address, "pending"),
     "chainId": expected_chain_id,
     "gas": 100000,
     "gasPrice": w3.eth.gas_price,
@@ -101,8 +109,15 @@ pub fn run(move args: Vec<str>) -> u8 needs { bloodtype.Sys } fails { bloodtype.
             println(HELP)
             0
         }
-        "setup" | "fund" => run_setup()?
+        "setup" => run_setup(args.slice(1, args.len()), true)?
+        "fund" | "add" => run_setup(args.slice(1, args.len()), false)?
         "status" => run_status()
+        "reclaim" => run_reclaim()?
+        "proof" => {
+            println(render_tui_proof())
+            0
+        }
+        "limit" => run_limit(args.slice(1, args.len()))?
         "withdraw" => run_withdraw(args.slice(1, args.len()))?
         _ => fail bloodtype.Error.new("Unknown timp subcommand \"$sub\". Run `bloodtype timp --help` for usage.")
     }
@@ -229,12 +244,77 @@ priv fn is_valid_eth_address(addr: str) -> bool {
     }
 }
 
+/// If `~/.bloodtype/timp/wallet.key` is missing and `~/.typo/timp/wallet.key` exists,
+/// validate and copy it (0600) so an existing wallet is never orphaned. Fails if the old
+/// key exists but is unreadable or invalid, rather than creating a second empty wallet.
+priv fn maybe_migrate_old_wallet(dir: str, path: str) -> Option<Vec<u8>> needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let .Ok(home) = try home_dir() else { return Option.None }
+    let old_path = std.path.join(home, ".typo/timp/wallet.key")
+    let old_bytes = match move read_file(old_path)? {
+        .Some(b) => b
+        .None => return Option.None
+    }
+    let _ = match try normalize_private_key_bytes(old_bytes) {
+        .Ok(k) => k
+        .Err(e) => fail bloodtype.Error.new("Existing wallet at $old_path is invalid (${e.message}). Refusing to create a second wallet.")
+    }
+    make_wallet_dir(dir)?
+    write_owner_only(path, std.os.O_EXCL, old_bytes)?
+    .Some(old_bytes)
+}
+
+/// Migrate an existing `~/.typo/timp/wallet.key` into `~/.bloodtype/timp/wallet.key` if needed.
+pub fn ensure_migrated_wallet() needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let dir = wallet_dir()?
+    let path = std.path.join(dir, "wallet.key")
+    if (try read_file(path)) is .Ok(.Some(_)) { return }
+    let _ = maybe_migrate_old_wallet(dir, path)?
+}
+
+/// True when `~/.bloodtype/timp/wallet.key` exists and holds a valid private key.
+pub fn has_valid_wallet() -> bool needs { bloodtype.Sys } {
+    match try load_existing_wallet_key_bytes() {
+        .Ok(.Some((_, key_bytes))) => (try normalize_private_key_bytes(key_bytes)) is .Ok(_)
+        _ => false
+    }
+}
+
+/// Lock TIMP's own wallet database lock file around USDC transfers so they cannot collide with a proxy deposit.
+priv fn lock_timp_wallet_db() -> bloodtype.rt.File needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let db_path = match bloodtype.timp.setting("TIMP_DB_PATH") {
+        .Some(p) => p
+        .None => std.path.join(home_dir()?, ".timp/wallet.db")
+    }
+    let lock_path = "$db_path.lock"
+    if (try std.path.parent(lock_path)) is .Ok(parent) { let _ = try std.sys.Fs.make_dir_all(parent) }
+    match bloodtype.fsutil.lock(lock_path, false)? {
+        .Some(l) => l
+        .None => fail bloodtype.Error.new("TIMP wallet is busy (a proxy deposit is in progress). Try again in a moment.")
+    }
+}
+
+priv fn validate_withdraw_destination(dest: str, net: bloodtype.timp.Network) fails { bloodtype.Error } {
+    if !is_valid_eth_address(dest) {
+        fail bloodtype.Error.new("Invalid Ethereum destination address \"$dest\" (expected 0x followed by 40 hex characters)")
+    }
+    if std.text.eq_ignore_ascii_case(dest, "0x0000000000000000000000000000000000000000") {
+        fail bloodtype.Error.new("Refusing to withdraw: destination is the zero address")
+    }
+    if std.text.eq_ignore_ascii_case(dest, net.usdc) {
+        fail bloodtype.Error.new("Refusing to withdraw: destination is the USDC token contract")
+    }
+}
+
 priv fn load_or_create_wallet_key_bytes() -> (str, Vec<u8>, bool) needs { bloodtype.Sys } fails { bloodtype.Error } {
     let dir = wallet_dir()?
     let path = std.path.join(dir, "wallet.key")
     if move read_file(path)? is .Some(key_bytes) {
         let _ = normalize_private_key_bytes(key_bytes)?
         return (path, key_bytes, false)
+    }
+
+    if move maybe_migrate_old_wallet(dir, path)? is .Some(old_bytes) {
+        return (path, old_bytes, false)
     }
 
     make_wallet_dir(dir)?
@@ -252,10 +332,14 @@ priv fn load_or_create_wallet_key_bytes() -> (str, Vec<u8>, bool) needs { bloodt
 }
 
 priv fn load_existing_wallet_key_bytes() -> Option<(str, Vec<u8>)> needs { bloodtype.Sys } fails { bloodtype.Error } {
-    let path = wallet_key_path()?
+    let dir = wallet_dir()?
+    let path = std.path.join(dir, "wallet.key")
     match move read_file(path)? {
         .Some(key_bytes) => .Some((path, key_bytes))
-        .None => .None
+        .None => match move maybe_migrate_old_wallet(dir, path)? {
+            .Some(old_bytes) => .Some((path, old_bytes))
+            .None => .None
+        }
     }
 }
 
@@ -280,7 +364,7 @@ priv fn load_existing_wallet_address() -> Option<(str, str)> needs { bloodtype.S
 /// Return the wallet key path, public address, and whether the wallet was newly created.
 /// Reads `~/.bloodtype/timp/wallet.addr` when present and bound to the current `wallet.key`
 /// via `sha256(wallet.key)` (avoiding spawning Python).
-priv fn load_or_create_wallet_address() -> (str, str, bool) needs { bloodtype.Sys } fails { bloodtype.Error } {
+pub fn load_or_create_wallet_address() -> (str, str, bool) needs { bloodtype.Sys } fails { bloodtype.Error } {
     let (key_path, key_bytes, created) = load_or_create_wallet_key_bytes()?
     if !created && read_cached_wallet_addr(key_bytes)? is .Some(addr) {
         return (key_path.clone(), addr.clone(), false)
@@ -304,9 +388,15 @@ priv fn candidate_pythons() -> Vec<str> needs { bloodtype.Sys } {
         }
     }
     if (try home_dir()) is .Ok(home) {
-        let p = std.path.join(home, "develop/tee-inference-marketplace-protocol/protocol/.venv/bin/python3")
-        if exists(p) {
-            candidates.push(p.clone())
+        for rel in [
+            ".bloodtype/timp/verifier/bin/python",
+            ".timp-demo/protocol/.venv/bin/python",
+            "develop/tee-inference-marketplace-protocol/protocol/.venv/bin/python3",
+        ] {
+            let p = std.path.join(home, rel)
+            if exists(p) {
+                candidates.push(p.clone())
+            }
         }
     }
     for sys_py in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
@@ -509,7 +599,7 @@ priv fn parse_rpc_hex_u128(val: bloodtype.json.Value, method: str) -> str needs 
 }
 
 /// `amount` (decimal digits) with `decimals` places, of which `precision` are shown.
-priv fn format_units(amount: str, decimals: u64, precision: u64) -> str {
+pub fn format_units(amount: str, decimals: u64, precision: u64) -> str {
     let padded = amount.clone()
     while padded.len() <= decimals { padded = "0$padded" }
     let at = padded.len() - decimals
@@ -580,7 +670,7 @@ pub struct Balances {
     usdc_units: str
 }
 
-priv fn fetch_balances(rpc_url: str, address: str, net: bloodtype.timp.Network) -> Balances needs { bloodtype.Sys } fails { bloodtype.Error } {
+pub fn fetch_balances(rpc_url: str, address: str, net: bloodtype.timp.Network) -> Balances needs { bloodtype.Sys } fails { bloodtype.Error } {
     check_node(net, rpc_url)?
     let balance_of: Vec<str> = [address.clone(), "latest"]
     let eth_res = http_json_rpc(rpc_url, "eth_getBalance", bloodtype.json.array(move balance_of))?
@@ -644,7 +734,22 @@ priv fn parse_status(code: str) -> u16 fails { bloodtype.Error } {
     status.to_u16()
 }
 
-priv fn run_setup() -> u8 needs { bloodtype.Sys } fails { bloodtype.Error } {
+priv fn run_setup(args: Vec<str>, install_verifier: bool) -> u8 needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let no_wait = !install_verifier
+    for arg in args {
+        if arg == "--no-wait" { no_wait = true }
+    }
+    // Install the verifier venv first on `setup` so a fresh machine without `eth_account` can derive the wallet address.
+    let verifier: Option<Result<str, bloodtype.Error>> = if install_verifier {
+        .Some(try bloodtype.timp_proxy.ensure_installed())
+    } else {
+        Option.None
+    }
+    let verifier_ok = match verifier {
+        .Some(.Ok(_)) => true
+        .Some(.Err(_)) => false
+        .None => bloodtype.timp_proxy.find_timp() is .Some(bin) && bloodtype.timp_proxy.has_nvattest(bin)
+    }
     let (key_path, address, created) = load_or_create_wallet_address()?
     let rpc_url = bloodtype.timp.rpc_url()
     let rpc_display = bloodtype.timp.redact_rpc_url(rpc_url)
@@ -686,14 +791,62 @@ priv fn run_setup() -> u8 needs { bloodtype.Sys } fails { bloodtype.Error } {
         .Ok(n) => try fetch_balances(rpc_url, address, n)
         .Err(why) => Result.Err(why)
     }
+    let funded = false
     match balances {
-        .Ok(b) => println("Live balances ($rpc_display):\n  ETH:  ${format_units(b.eth_wei, 18, 6)} ETH\n  USDC: ${format_units(b.usdc_units, 6, 6)} USDC")
+        .Ok(b) => {
+            println("Live balances ($rpc_display):\n  ETH:  ${format_units(b.eth_wei, 18, 6)} ETH\n  USDC: ${format_units(b.usdc_units, 6, 6)} USDC")
+            funded = b.eth_wei != "0" && b.usdc_units != "0"
+        }
         .Err(e) => println("Live balances ($rpc_display): unavailable (${e.message})")
     }
 
     println("")
+    match verifier {
+        .Some(.Ok(bin)) => println("Verifier:     installed ($bin)")
+        .Some(.Err(why)) => println("Verifier:     not installed (${why.message})")
+        .None => {
+            if bloodtype.timp_proxy.find_timp() is .Some(bin) {
+                println("Verifier:     installed ($bin)")
+            } else {
+                println("Verifier:     not installed (run `bloodtype timp setup`)")
+            }
+        }
+    }
+
+    let is_tty = bloodtype.rt.Posix.isatty(0) != 0 && bloodtype.rt.Posix.isatty(1) != 0
+    if verifier_ok && !funded && !no_wait && is_tty {
+        if net is .Some(n) {
+            println("")
+            println("Waiting for USDC + ETH$chain (checking every 5s; Ctrl+C to stop)...")
+            loop {
+                bloodtype.rt.sleep(bloodtype.rt.secs(5))
+                if (try fetch_balances(rpc_url, address, n)) is .Ok(b) {
+                    if b.eth_wei != "0" && b.usdc_units != "0" {
+                        println("Received: ${format_units(b.eth_wei, 18, 6)} ETH | ${format_units(b.usdc_units, 6, 6)} USDC")
+                        funded = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if install_verifier && !verifier_ok {
+        return 1
+    }
+
+    if install_verifier && verifier_ok && funded {
+        set_default_timp_model()?
+        println("")
+        println("Ready! Private model (${bloodtype.timp.default_model()}) is now your default.")
+        println("Run `bloodtype` to start a confidential session.")
+        return 0
+    }
+
+    println("")
     println("Next steps:")
-    println("  1. Fund $address with a little ETH (gas) + USDC$chain")
+    println("  1. Fund $address with $$1-$$5 USDC + ~$$0.05 ETH (gas)$chain")
+    println("     (1,000+ short prompts per dollar; unused USDC is reclaimable via `/timp withdraw`)")
     if net is .Some(n) {
         println("     USDC contract: ${n.usdc}")
         if (try contract(n)) is .Err(why) {
@@ -704,6 +857,203 @@ priv fn run_setup() -> u8 needs { bloodtype.Sys } fails { bloodtype.Error } {
     println("     bloodtype --provider timp")
     println("     bloodtype --provider timp --model ${bloodtype.timp.default_model()}")
     0
+}
+
+pub fn set_default_timp_model() needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let model_id = bloodtype.timp.default_model()
+    let _ = bloodtype.resources.update_global_settings() { mut global =>
+        global.put("defaultProvider", bloodtype.timp.ID.clone())
+        global.put("defaultModel", model_id.clone())
+        global.put("freeModeAtStartup", false)
+    }?
+}
+
+priv fn run_reclaim() -> u8 needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let report = reclaim_wallet_text()?
+    println(report)
+    0
+}
+
+priv fn run_limit(args: Vec<str>) -> u8 needs { bloodtype.Sys } fails { bloodtype.Error } {
+    if args.is_empty() {
+        let current = bloodtype.timp.saved_budget_usd() ?? "1.00 (default)"
+        println("TIMP spending limit: $$$current USD")
+        println("Set a new limit with: bloodtype timp limit <usd>  (e.g. bloodtype timp limit 5)")
+        return 0
+    }
+    println(set_limit_text(args[0])?)
+    0
+}
+
+pub fn set_limit_text(raw: str) -> str needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let cleaned = bloodtype.text.trim(bloodtype.text.strip_prefix(bloodtype.text.trim(raw), "$$") ?? raw)
+    let parsed = match try std.num.parse_f64(cleaned) {
+        .Ok(v) if v == v && v >= 0.000001 && v < 1_000_000_000.0 => v
+        _ => fail bloodtype.Error.new("Invalid limit \"$raw\". Enter a finite USD amount of at least 0.000001 (e.g. 5 or 2.50).")
+    }
+    let _ = bloodtype.resources.update_global_settings() { mut global =>
+        global.edit("timp") { mut t => t.put("budgetUsd", parsed) }
+    }?
+    "TIMP spending limit saved: $$$cleaned USD (deposit & daily limit). Takes effect on the next request."
+}
+
+priv const TUI_RECLAIM_SCRIPT: str = r#"
+import os, subprocess, sys
+try:
+    import timp  # noqa: F401
+except Exception:
+    print("ERR:timp package not installed (run /timp setup)")
+    sys.exit(0)
+key = sys.stdin.read().strip()
+env = os.environ.copy()
+env["TIMP_BUYER_PRIVATE_KEY"] = key
+cmd = [
+    sys.executable, "-I", "-m", "timp", "reclaim",
+    "--rpc-url", os.environ["TIMP_RPC_URL"],
+    "--contract", os.environ["TIMP_CONTRACT"],
+]
+proc = subprocess.run(cmd, capture_output=True, text=True, cwd="/", env=env)
+out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+if proc.returncode == 0:
+    print("OK:" + (out if out else "no expired channels to reclaim"))
+else:
+    print("ERR:" + (out if out else f"exit code {proc.returncode}"))
+"#
+
+pub fn reclaim_wallet_text() -> str needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let (_, key_bytes) = match move load_existing_wallet_key_bytes()? {
+        .Some(found) => found
+        .None => fail bloodtype.Error.new("No TIMP wallet found at ~/.bloodtype/timp/wallet.key. Run `/timp setup` first.")
+    }
+    let key = normalize_private_key_bytes(key_bytes)?
+    let rpc_url = bloodtype.timp.rpc_url()
+    let rpc_display = bloodtype.timp.redact_rpc_url(rpc_url)
+    let net = match try network() {
+        .Ok(n) => n
+        .Err(why) => fail bloodtype.Error.new("Refusing to reclaim: ${why.message}.")
+    }
+    let chain_id = rpc_chain_id(rpc_url)?
+    if (try net.check_chain(chain_id, rpc_display)) is .Err(why) {
+        fail bloodtype.Error.new("Refusing to reclaim: ${why.message}.")
+    }
+    let c = contract(net)?
+    let expected_chain_str = "${net.chain_id}"
+    let out = run_python_helper_with_env(TUI_RECLAIM_SCRIPT, key, [
+        ("TIMP_RPC_URL", rpc_url.clone()),
+        ("TIMP_CONTRACT", c),
+        ("TIMP_EXPECTED_CHAIN_ID", expected_chain_str),
+    ])?
+    if bloodtype.text.strip_prefix(out, "OK:") is .Some(msg) {
+        return "TIMP Reclaim (${net.name})\n  ${redact_in_text(msg, rpc_url)}"
+    }
+    if bloodtype.text.strip_prefix(out, "ERR:") is .Some(msg) {
+        fail bloodtype.Error.new(redact_in_text(msg, rpc_url))
+    }
+    redact_in_text(out, rpc_url)
+}
+
+priv fn tui_withdraw_text(rest: str) -> str needs { bloodtype.Sys } fails { bloodtype.Error } {
+    let destination: Option<str> = Option.None
+    let confirmed = false
+    for tok in bloodtype.text.words(rest) {
+        if tok == "--confirm" {
+            confirmed = true
+        } else if tok == "--dry-run" {
+            confirmed = false
+        } else if !tok.starts_with("-") && destination.is_none() {
+            destination = .Some(tok.clone())
+        } else {
+            fail bloodtype.Error.new("Unexpected argument \"$tok\". Usage: /timp withdraw <0xDestination> [--confirm]")
+        }
+    }
+    let .Some(dest) = destination else {
+        fail bloodtype.Error.new("Usage: /timp withdraw <0xDestination> [--confirm]")
+    }
+    if !is_valid_eth_address(dest) {
+        fail bloodtype.Error.new("Invalid destination address \"$dest\" (expected 0x followed by 40 hex characters)")
+    }
+    let (key_path, key_bytes) = match move load_existing_wallet_key_bytes()? {
+        .Some(found) => found
+        .None => fail bloodtype.Error.new("No TIMP wallet found. Run `/timp setup` first.")
+    }
+    let key = normalize_private_key_bytes(key_bytes)?
+    let source = derive_address_from_key_bytes(key_bytes)?
+    let rpc_url = bloodtype.timp.rpc_url()
+    let rpc_display = bloodtype.timp.redact_rpc_url(rpc_url)
+    let net = match try network() {
+        .Ok(n) => n
+        .Err(why) => fail bloodtype.Error.new("Refusing to withdraw: ${why.message}.")
+    }
+    let chain_id = rpc_chain_id(rpc_url)?
+    if (try net.check_chain(chain_id, rpc_display)) is .Err(why) {
+        fail bloodtype.Error.new("Refusing to withdraw: ${why.message}.")
+    }
+    validate_withdraw_destination(dest, net)?
+    let balances = fetch_balances(rpc_url, source, net)?
+    let out = ""
+    writeln(mut out, bloodtype.canvas.bold_accent("TIMP Withdraw (${net.name})"))
+    writeln(mut out, "  From:        $source ($key_path)")
+    writeln(mut out, "  Destination: $dest")
+    writeln(mut out, "  Balances:    ${format_units(balances.eth_wei, 18, 6)} ETH  |  ${format_units(balances.usdc_units, 6, 6)} USDC")
+    if !confirmed {
+        writeln(mut out, "  Mode:        preview (no transaction sent)")
+        writeln(mut out, "  Note:        Sends free USDC only (ETH stays for gas). Expired deposits are reclaimed; active deposits unlock after ~2 hours.")
+        writeln(mut out, "  To reclaim expired channels and send ${format_units(balances.usdc_units, 6, 6)} USDC, run:")
+        writeln(mut out, "    /timp withdraw $dest --confirm")
+        return bloodtype.text.trim_end(out)
+    }
+    if balances.eth_wei == "0" {
+        fail bloodtype.Error.new("Cannot withdraw: wallet $source has 0 ${net.name} ETH for gas.")
+    }
+    match try reclaim_wallet_text() {
+        .Ok(msg) => writeln(mut out, "  Reclaim:     ${msg.replace("\n", " ")}")
+        .Err(why) => writeln(mut out, "  Reclaim:     ${bloodtype.canvas.warning(why.message)}")
+    }
+    let db_lock = lock_timp_wallet_db()?
+    defer db_lock.close()
+    let balances = fetch_balances(rpc_url, source, net)?
+    if balances.usdc_units == "0" {
+        writeln(mut out, "  No free USDC to send.")
+        return bloodtype.text.trim_end(out)
+    }
+    let expected_chain_str = "${net.chain_id}"
+    let amount_str = balances.usdc_units.clone()
+    let res = match try run_python_helper_with_env(TRANSFER_SCRIPT, key, [
+        ("TIMP_RPC_URL", rpc_url.clone()),
+        ("TIMP_USDC_ADDR", net.usdc.clone()),
+        ("TIMP_DEST", dest.clone()),
+        ("TIMP_AMOUNT", amount_str),
+        ("TIMP_EXPECTED_CHAIN_ID", expected_chain_str),
+    ]) {
+        .Ok(line) => line
+        .Err(e) => fail bloodtype.Error.new(redact_in_text(e.message, rpc_url))
+    }
+    let parts: Vec<str> = match bloodtype.text.split_once(res, "|") {
+        .Some((kind, rest)) => match bloodtype.text.split_once(rest, "|") {
+            .Some((hex, tail)) => [kind.clone(), hex.clone(), tail.clone()]
+            .None => [kind.clone(), rest.clone()]
+        }
+        .None => [res.clone()]
+    }
+    let kind: str = if parts.len() == 3 { parts[0].clone() } else { "" }
+    match kind {
+        "CONFIRMED" => {
+            let tx_display = normalize_tx_hash(parts[1])
+            writeln(mut out, "  Sent:        ${format_units(balances.usdc_units, 6, 6)} USDC -> $dest (block ${parts[2]})")
+            writeln(mut out, "  Tx:          ${net.explorer}/tx/$tx_display")
+        }
+        "REVERTED" => {
+            let tx_display = normalize_tx_hash(parts[1])
+            fail bloodtype.Error.new("USDC transfer reverted in block ${parts[2]} ($tx_display)")
+        }
+        "PENDING" => {
+            let tx_display = normalize_tx_hash(parts[1])
+            writeln(mut out, "  Pending:     ${format_units(balances.usdc_units, 6, 6)} USDC -> $dest (${redact_in_text(parts[2], rpc_url)})")
+            writeln(mut out, "  Tx:          ${net.explorer}/tx/$tx_display")
+        }
+        _ => writeln(mut out, "  Result:      ${redact_in_text(res, rpc_url)}")
+    }
+    bloodtype.text.trim_end(out)
 }
 
 priv fn proxy_root_of(proxy_v1: str) -> str { bloodtype.text.strip_suffix(proxy_v1, "/v1") ?? proxy_v1.clone() }
@@ -886,12 +1236,14 @@ priv fn run_withdraw(args: Vec<str>) -> u8 needs { bloodtype.Sys } fails { blood
     if (try net.check_chain(chain_id, rpc_display)) is .Err(why) {
         fail bloodtype.Error.new("Refusing to withdraw: ${why.message}.")
     }
+    validate_withdraw_destination(destination, net)?
 
     println("TIMP Withdraw")
     println("=============")
     println("From wallet:  $source ($key_path)")
     println("Destination:  $destination")
     println("RPC:          $rpc_display (chain_id $chain_id, ${net.name})")
+    println("Note:         Sends free USDC only (ETH stays in wallet for gas).")
     if dry_run {
         println("Mode:         dry-run (no on-chain transaction will be sent)")
     }
@@ -905,8 +1257,8 @@ priv fn run_withdraw(args: Vec<str>) -> u8 needs { bloodtype.Sys } fails { blood
             fail bloodtype.Error.new("Cannot withdraw: wallet $source has 0 ${net.name} ETH for gas.")
         }
         let deposits = match contract_res {
-            .Ok(_) => "Open deposits are closed and their money is sent too."
-            .Err(why) => "Open deposits are not closed: ${why.message}."
+            .Ok(_) => "Expired deposits are reclaimed; active deposits unlock after ~2 hours."
+            .Err(why) => "Open deposits are not reclaimed: ${why.message}."
         }
         confirm_withdraw(input, output, net.name, format_units(balances.usdc_units, 6, 6), destination, deposits)?
     }
@@ -972,6 +1324,8 @@ priv fn run_withdraw(args: Vec<str>) -> u8 needs { bloodtype.Sys } fails { blood
     }
 
     let amount_str = balances.usdc_units.clone()
+    let db_lock = lock_timp_wallet_db()?
+    defer db_lock.close()
     let result_line = match try run_python_helper_with_env(TRANSFER_SCRIPT, key, [
         ("TIMP_RPC_URL", rpc_url.clone()),
         ("TIMP_USDC_ADDR", net.usdc.clone()),
@@ -1492,13 +1846,38 @@ priv fn writeln(mut out: str, line: str) {
     out.push("\n")
 }
 
-/// Interactive TUI handler for `/timp [status|fund|qr]`.
+/// Interactive TUI handler for `/timp [setup|status|add|limit|proof|reclaim|withdraw]`.
 pub fn render_tui_timp(arg: str) -> str needs { bloodtype.Sys } {
-    let sub = std.text.ascii_lower_str(bloodtype.text.trim(arg))
-    match sub {
+    let trimmed = bloodtype.text.trim(arg)
+    let (cmd, rest) = match bloodtype.text.split_once(trimmed, " ") {
+        .Some((head, tail)) => (std.text.ascii_lower_str(head), bloodtype.text.trim(tail))
+        .None => (std.text.ascii_lower_str(trimmed), "")
+    }
+    match cmd {
         "" | "status" => render_timp_status()
-        "fund" | "qr" => render_timp_fund()
-        _ => "${bloodtype.canvas.warning("Unknown /timp subcommand \"$sub\".")}\n  Usage: ${bloodtype.canvas.accent("/timp")} (or ${bloodtype.canvas.accent("/timp status")}, ${bloodtype.canvas.accent("/timp fund")}, ${bloodtype.canvas.accent("/timp qr")})"
+        "setup" => render_timp_fund(true)
+        "add" | "fund" | "qr" => render_timp_fund(false)
+        "proof" => render_tui_proof()
+        "limit" => {
+            if rest.is_empty() {
+                let current = bloodtype.timp.saved_budget_usd() ?? "1.00 (default)"
+                "${bloodtype.canvas.bold_accent("TIMP Spending Limit")}\n  Current limit: $$$current USD\n  Change with:   ${bloodtype.canvas.accent("/timp limit 5")}"
+            } else {
+                match try set_limit_text(rest) {
+                    .Ok(msg) => "${bloodtype.canvas.bold_accent("TIMP Spending Limit")}\n  ${bloodtype.canvas.success(msg)}"
+                    .Err(why) => "${bloodtype.canvas.bold_accent("TIMP Spending Limit")}\n  ${bloodtype.canvas.error(why.message)}"
+                }
+            }
+        }
+        "reclaim" => match try reclaim_wallet_text() {
+            .Ok(text) => text
+            .Err(why) => "${bloodtype.canvas.bold_accent("TIMP Reclaim")}\n  ${bloodtype.canvas.error(why.message)}"
+        }
+        "withdraw" => match try tui_withdraw_text(rest) {
+            .Ok(text) => text
+            .Err(why) => "${bloodtype.canvas.bold_accent("TIMP Withdraw")}\n  ${bloodtype.canvas.error(why.message)}"
+        }
+        _ => "${bloodtype.canvas.warning("Unknown /timp subcommand \"$cmd\".")}\n  Usage: ${bloodtype.canvas.accent("/timp")} (or ${bloodtype.canvas.accent("/timp setup")}, ${bloodtype.canvas.accent("/timp add")}, ${bloodtype.canvas.accent("/timp limit 5")}, ${bloodtype.canvas.accent("/timp proof")}, ${bloodtype.canvas.accent("/timp reclaim")}, ${bloodtype.canvas.accent("/timp withdraw <0xDest>")})"
     }
 }
 
@@ -1557,6 +1936,10 @@ priv fn render_timp_status() -> str needs { bloodtype.Sys } {
     if net is .Some(n) {
         writeln(mut out, "  Contract:     ${contract_line(n)}")
     }
+    match bloodtype.timp_proxy.find_timp() {
+        .Some(bin) => writeln(mut out, "  Verifier:     installed ($bin)")
+        .None => writeln(mut out, "  Verifier:     ${bloodtype.canvas.warning("not installed (run `/timp setup` to install automatically)")}")
+    }
     match try load_existing_wallet_address() {
         .Ok(.Some((path, address))) => {
             writeln(mut out, "  Wallet key:   $path")
@@ -1607,13 +1990,21 @@ priv fn render_timp_status() -> str needs { bloodtype.Sys } {
     bloodtype.text.trim_end(out)
 }
 
-priv fn render_timp_fund() -> str needs { bloodtype.Sys } {
+priv fn render_timp_fund(install_verifier: bool) -> str needs { bloodtype.Sys } {
     let out = ""
+    let verifier: Option<Result<str, bloodtype.Error>> = if install_verifier {
+        .Some(try bloodtype.timp_proxy.ensure_installed())
+    } else {
+        Option.None
+    }
     let net_res = try network()
     let (key_path, address, created) = match move try load_or_create_wallet_address() {
         .Ok(v) => v
         .Err(e) => {
-            writeln(mut out, bloodtype.canvas.bold_accent("TIMP Wallet Funding"))
+            writeln(mut out, bloodtype.canvas.bold_accent("TIMP Wallet Setup"))
+            if verifier is .Some(.Err(why)) {
+                writeln(mut out, "  Verifier:     ${bloodtype.canvas.warning("install failed (${why.message})")}")
+            }
             writeln(mut out, "  ${bloodtype.canvas.error("Failed to load wallet: ${e.message}")}")
             return bloodtype.text.trim_end(out)
         }
@@ -1633,6 +2024,13 @@ priv fn render_timp_fund() -> str needs { bloodtype.Sys } {
         }
         .Ok(b) => writeln(mut out, "  Balances:     ${format_units(b.eth_wei, 18, 6)} ETH  |  ${format_units(b.usdc_units, 6, 6)} USDC")
     }
+    if verifier is .Some(res) {
+        match res {
+            .Ok(bin) => writeln(mut out, "  Verifier:     installed ($bin)")
+            .Err(why) => writeln(mut out, "  Verifier:     ${bloodtype.canvas.warning("not installed (${why.message})")}")
+        }
+    }
+    writeln(mut out, "  Suggested:    $$1-$$5 USDC + ~$$0.05 ${net.name} ETH for gas, then switch models with ${bloodtype.canvas.accent("/model")}")
     bloodtype.text.trim_end(out)
 }
 
@@ -1679,6 +2077,28 @@ pub fn render_tui_proof() -> str needs { bloodtype.Sys } {
 
     let out = ""
     writeln(mut out, bloodtype.canvas.bold_accent("TIMP Cryptographic Proof"))
+
+    let providers_check = listed(parsed, "providers", "pinned_providers", "provider")
+    let verified_provider = false
+    for p in providers_check {
+        let trust = json_str_or(p.at("trust_level").value(), "")
+        let policy_ok = match p.at("policy_current").as_bool() {
+            .Some(v) => v
+            .None => false
+        }
+        if trust == "verified_dcap_v4" && policy_ok { verified_provider = true }
+    }
+    let receipt_obj = parsed.at("last_receipt").value()
+    let has_receipt = receipt_obj.is_object()
+        && !(receipt_obj.at("witness_sig").as_str() ?? "").is_empty()
+        && !(receipt_obj.at("job_id").as_str() ?? "").is_empty()
+    if verified_provider && has_receipt {
+        writeln(mut out, "  ${bloodtype.canvas.success("✓ Last answer came from a hardware-verified confidential machine.")}")
+    } else if verified_provider {
+        writeln(mut out, "  ${bloodtype.canvas.success("✓ Confidential machine hardware-verified (no answer sent yet).")}")
+    } else {
+        writeln(mut out, "  ${bloodtype.canvas.warning("⚠ Hardware attestation not yet verified.")}")
+    }
 
     let buyer = json_str_or(first_present(parsed, ["buyer_address", "buyer"]), "n/a")
     let parsed_chain = parsed.at("chain_id").as_u64()

@@ -1,6 +1,6 @@
 # Common design failures: check every part against each
 
-## __PROTECT_BLOODTYPE_9__
+## Typography
 - **Too many sizes.** A component should use two or three sizes from the type scale, no more. Every size used must be a token.
 - **Text too small for a phone.** Body text under 13 px and secondary text under 12 px get hard to read on a phone. Tap targets need text that is readable at arm's length.
 - **Weight doing the work that size or colour should.** Bold everywhere flattens the hierarchy. Use one heavy element per group, usually the title or the primary button.
