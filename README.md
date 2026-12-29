@@ -12,7 +12,7 @@
 
 # BloodType
 
-**BloodType** is a fast, lightweight, standalone coding-agent harness written in [Blood](https://blood-lang.org/) (MIT licensed). It is a port of [bloodtype](https://github.com/TheFreeIntelligenceCompany/typo) 0.1.51, the Rust version, with the same commands, settings, session files and protocols, and a new default theme: `blood`.
+**BloodType** is a fast, lightweight, standalone coding-agent harness written in [Blood](https://blood-lang.org/) (MIT licensed) with built-in **confidential, hardware-verified private models (TIMP on Base mainnet)** alongside your own provider API keys. It is a Blood port of [typo](https://github.com/TheFreeIntelligenceCompany/typo) with a `blood` default theme and zero ad-supported or training-on-chats providers.
 
 > **Origin & Attribution:** BloodType started as an independent Rust port of [Pi 1.0.0](https://github.com/earendil-works/pi/tree/v1.0.0) by Mario Zechner and the Pi contributors — in our view, the best harness design in the TypeScript ecosystem. We used Pi's battle-tested session format, provider adapters, RPC protocol, and compatibility surface as the v1 foundation for a new Rust harness built for speed, portability, and massive concurrency. See [LICENSE](LICENSE) and upstream notices under `vendor/`, `assets/`, and `tests/reference/LICENSE`.
 
@@ -29,7 +29,7 @@ Today's agent harnesses are not built for that world:
 People often argue that harness speed doesn't matter because LLM latency dominates. **We believe that assumption is temporary.** As inference speeds approach ordinary API latency and models emit dense, rapid decision streams, harness overhead becomes the bottleneck — especially when spinning up ephemeral agents across embedded devices, cloud sandboxes, and high-density servers.
 
 **BloodType is built for that future:**
-- **v1 (Now):** A complete, fast, low-memory coding agent in Blood, compatible with Pi 1.0.0 — for macOS and Linux, with ~3 ms startup, full-screen themed TUI (`blood` default + `obsidian`, `ember`, `nord`, `paper`, `freepi`, `freepi-day`, `dark`, `light`, `system`), interactive `/provider` setup for API keys, custom endpoints and models, several keys per provider, plus guided key repair, and an **embeddable in-process Blood SDK** (`bloodtype.sdk.AgentBuilder`, `bloodtype.sdk.AgentSession`, `bloodtype.sdk.CustomTool`).
+- **v1 (Now):** A complete, fast, low-memory coding agent in Blood, compatible with Pi 1.0.0 — for macOS and Linux, with ~3 ms startup, full-screen themed TUI (`blood` default + `obsidian`, `ember`, `nord`, `paper`, `dark`, `light`, `system`), built-in **BloodType Private Models** (`/private-setup` + `/proof` on Base mainnet Intel TDX + NVIDIA H200 Confidential Computing enclaves), interactive `/provider` setup for API keys, custom endpoints and models, several keys per provider, plus guided key repair, and an **embeddable in-process Blood SDK** (`bloodtype.sdk.AgentBuilder`, `bloodtype.sdk.AgentSession`, `bloodtype.sdk.CustomTool`).
 - **Next on the Roadmap:**
   - **Native peer-to-peer harness messaging:** Transparent harness-to-harness communication across sandbox infrastructure and separate machines so swarms of BloodType instances can coordinate large bodies of work directly.
   - **Cross-language native bindings:** Thin `napi-rs` (Node/Bun/TS), `PyO3` (Python), and C FFI bindings alongside today's `--mode rpc` process embedding.
@@ -41,10 +41,9 @@ People often argue that harness speed doesn't matter because LLM latency dominat
 
 - **Single native binary:** Written in Blood. 31 MB on disk, 2.9 ms from start to exit for `bloodtype --version`, 4.7 MiB of memory.
 - **Five execution modes + MCP server:** Fullscreen & regular interactive TUI, single-shot `-p` print mode, `--mode json` event stream, `--mode rpc` duplex JSONL server, **`bloodtype acp` / `--mode acp`** (inbound Agent Client Protocol JSON-RPC 2.0 server for Zed/JetBrains/Neovim), and **`bloodtype mcp serve`** (general-purpose inbound stdio MCP server).
-- **Multi-provider out of the box:** **FreePi (`free-pi`, `free-pi-defense`, `free-pi-private`)**, OpenAI Responses & Codex WebSocket, OpenAI-compatible Chat Completions, Anthropic Messages, Google Gemini & Vertex AI, Amazon Bedrock ConverseStream, Azure OpenAI Responses, Mistral, OpenRouter, Cloudflare Workers AI, OpenCode, GitHub Copilot, Kimi, xAI, Meta, and Radius. See [docs/FREEPI.md](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md) for FreePi API auth, credits, ads, server-backed tools, and slash commands.
-- **[Terminal media](docs/GETTING_STARTED.md#in-terminal-media-preview)** lets you compare images, inspect video frames, play audio with a waveform and rotate OBJ or STL models. Run `bloodtype preview` on a project file or use `/preview` in chat. See the [FreePi feature list and parity checks](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI_PARITY.md).
-- [FreePi guides](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#skill-guides) load on demand with `/skill:<id>` or through the model’s `find_skill` tool. Local skills take priority.
-- [FreePi session review](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#reviewing-past-sessions) runs in the background with `/dream`. You can keep working and review suggested instruction and skill updates before saving them.
+- **Confidential Private Models + Multi-provider out of the box:** Built-in **BloodType Private Models (TIMP on Base mainnet)** with local Intel TDX + NVIDIA Confidential Computing verification, per-response USDC cost & job/channel receipt details, and `/proof` inspection — plus OpenAI Responses & Codex WebSocket, OpenAI-compatible Chat Completions, Anthropic Messages, Google Gemini & Vertex AI, Amazon Bedrock ConverseStream, Azure OpenAI Responses, Mistral, OpenRouter, Cloudflare Workers AI, OpenCode, GitHub Copilot, Kimi, xAI, Meta, and Radius.
+- **[Terminal media](docs/GETTING_STARTED.md#in-terminal-media-preview)** lets you compare images, inspect video frames, play audio with a waveform and rotate OBJ or STL models. Run `bloodtype preview` on a project file or use `/preview` in chat.
+- **Skills & session review:** Load local skills with `/skill:<id>` and review past sessions with `/dream`.
 - **Built-in coding tools + MCP + Code Mode:** `read`, `write`, `edit` (jsdiff-aligned), `bash`/`powershell`, `grep`/`find`/`ls`, stdio & Streamable HTTP MCP with OAuth and `tool_search`, plus sandboxed QuickJS WASM Code Mode, whose scripts the agent can save and reuse as tools (`/codemode`).
 - **Response stats & live account model discovery:** Displays tokens/sec (`tok/s`), elapsed duration, and local finish timestamp under completed responses (`showResponseStats`), and queries authenticated provider endpoints via `/model refresh [provider]` or `bloodtype update --models` so your picker reflects exact account entitlements.
 - **Task tracking, verified goals & in-session loops:** Native `todo` tool & `/todo` checklist persisted in Pi v3 sessions, `/goal [--max N] <objective>` autonomous completion + verification loops, and `/loop` + `cron_create`/`cron_list`/`cron_update`/`cron_delete` interval and 5-field cron scheduling.
@@ -59,34 +58,59 @@ People often argue that harness speed doesn't matter because LLM latency dominat
 
 ## Quick Start
 
-BloodType supports FreePi and personal accounts in one binary. On first launch, choose **Free models with FreePi** (conversations may be used for training) or **My own account or API key**. Use `/login free-pi` for FreePi or `/provider` for a personal account. Selecting a personal model keeps FreePi hosted tools and background refreshes out of that session, except web search: once you have signed in to Freepi with `/login`, [every model can search the web and look up docs](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/FREEPI.md#web-search-with-any-model). Only the query is sent to Freepi. You can leave **Free Mode at startup** on. Change the default in `/settings` or switch the current session with `/free`. See [provider selection](https://github.com/TheFreeIntelligenceCompany/typo/blob/main/docs/CONFIGURATION.md#free-mode-at-startup).
-
-### Build from Source
+### 1. Build & Install from Source
 
 Prerequisites: [Blood](https://blood-lang.org/) 0.0.24, **`curl`** on `PATH`, about 34 GB of free memory for the compiler, and *(optional)* **Node.js 24+** only if running JS/TS extensions or Code Mode scripts.
 
 ```sh
+git clone https://github.com/TheFreeIntelligenceCompany/typo-blood.git
+cd typo-blood
 blood pkg fetch
 blood build --release
-./bloodtype --version
+cp ./bloodtype ~/.local/bin/bloodtype
+bloodtype --version
 ```
 
-Run an interactive terminal session or a single-shot prompt:
+### 2. Test Private Confidential Models (Zero Env Vars Needed)
+
+BloodType ships with Base mainnet TIMP defaults built in—no environment variables required.
+
+**Option A — Inside BloodType (guided setup):**
+```sh
+bloodtype
+```
+On first launch choose **BloodType Private Models (TIMP)**—or run `/private-setup` anytime inside BloodType. It installs the hardware verifier, shows your Base wallet address + QR code (`Tab` copies), polls every 5 seconds until USDC + ETH arrive, and activates the private model automatically.
+
+Once funded, ask any question:
+- Every reply shows elapsed time, `tok/s`, exact **USDC cost**, `job` ID, and `channel` ID.
+- Run **`/proof`** to inspect the verified Intel TDX DCAP quote, pinned TLS SPKI, active channel, and enclave-signed receipt.
+- Run **`/timp status`**, **`/timp limit 5`**, or **`/timp withdraw <0xDest>`** to manage your wallet inside BloodType.
+
+**Option B — From the command line:**
+```sh
+bloodtype timp setup                  # installs verifier, shows QR, waits for funds
+bloodtype --provider bloodtype -p "Explain hardware attestation in one sentence."
+bloodtype timp proof                  # inspect latest verified receipt
+bloodtype timp status                 # check Base ETH/USDC balances
+bloodtype timp withdraw 0xYourAddress # reclaim expired channels & withdraw free USDC
+```
+
+### 3. Or Use Your Own Provider API Key
 
 ```sh
 export OPENROUTER_API_KEY="your-key"
 
 # Interactive fullscreen TUI
-./target/release/bloodtype
+bloodtype
 
 # Single-shot print mode
-./target/release/bloodtype -p --provider openrouter --model openai/gpt-4o-mini "Summarize this repository"
+bloodtype -p --provider openrouter --model openai/gpt-4o-mini "Summarize this repository"
 
 # Streaming JSONL events
-./target/release/bloodtype --mode json --no-session @README.md "List the main CLI modes"
+bloodtype --mode json --no-session @README.md "List the main CLI modes"
 
 # Duplex RPC mode (for orchestrators / sandboxes)
-./target/release/bloodtype --mode rpc --subagents --peer-bus
+bloodtype --mode rpc --subagents --peer-bus
 ```
 
 You can also use `OPENAI_API_KEY` (`--model openai/gpt-5.5`), `ANTHROPIC_API_KEY` (`--model anthropic/claude-opus-4-8`), `GEMINI_API_KEY` (`--model google/gemini-3.1-pro-preview`), `MISTRAL_API_KEY`, or configure any custom OpenAI-compatible endpoint in `~/.bloodtype/agent/models.json`.

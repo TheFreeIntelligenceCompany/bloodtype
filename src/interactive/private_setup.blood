@@ -1,0 +1,255 @@
+/// Guided in-app setup for BloodType Private Models (TIMP on Base mainnet).
+///
+/// Step 1 of 2: install the hardware verifier (`timp` + `nvattest`) in the background (skipped if already present).
+/// Step 2 of 2: load/migrate/create the Base wallet, show address + QR (`Tab` copies), and poll every 5s until
+/// both USDC and ETH arrive (skipped if already funded).
+/// On completion, sets BloodType Private Models as the default and returns `Outcome.Ready`.
+namespace bloodtype.interactive.private_setup
+
+pub enum Job {
+    Install(bloodtype.world.ChanResultStrBloodtypeError)
+    Balance(str, str, bloodtype.timp.Network, bloodtype.world.ChanResultStrBloodtypeError)
+}
+
+pub enum Outcome {
+    Ready(str, str)
+    Cancelled(str)
+    Failed(str)
+}
+
+pub fn run_job(move job: bloodtype.interactive.private_setup.Job) needs { bloodtype.Sys } {
+    match move job {
+        .Install(tx) => {
+            let res = try bloodtype.timp_proxy.ensure_installed()
+            let _ = tx.send(move res)
+            tx.close()
+        }
+        .Balance(rpc_url, address, net, tx) => {
+            let res: Result<str, bloodtype.Error> = match try bloodtype.timp_command.fetch_balances(rpc_url, address, net) {
+                .Ok(b) => .Ok("${b.eth_wei}|${b.usdc_units}")
+                .Err(e) => .Err(e)
+            }
+            let _ = tx.send(move res)
+            tx.close()
+        }
+    }
+}
+
+priv const SPINNER: [str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+
+priv fn spinner_frame(step: u64) -> str {
+    SPINNER[step % 8].clone()
+}
+
+priv fn elapsed_text(started: bloodtype.rt.Instant) -> str needs { bloodtype.Sys } {
+    let secs = started.elapsed().as_secs()
+    let tens = if secs % 60 < 10 { "0" } else { "" }
+    "${secs / 60}:$tens${secs % 60}"
+}
+
+/// Run Step 1 (background verifier install) if `timp` or `nvattest` is missing.
+/// Returns `Ok(true)` if ready, `Ok(false)` if cancelled by user, `Err(msg)` on failure.
+priv fn step_install(mut term: bloodtype.terminal.Terminal) -> Result<bool, str> needs { bloodtype.Sys } {
+    if bloodtype.timp_proxy.find_timp() is .Some(bin) && bloodtype.timp_proxy.has_nvattest(bin) {
+        return .Ok(true)
+    }
+    let tx = bloodtype.world.ChanResultStrBloodtypeError.new()
+    bloodtype.rt.spawn(bloodtype.jobs.Job.PrivateSetup(Job.Install(tx)))
+    let started = bloodtype.rt.Instant.now()
+    let tick: u64 = 0
+    loop {
+        let layout = bloodtype.modal.Layout.of(term)
+        let w = layout.width
+        let rows = bloodtype.modal.text(
+            "BloodType installs the TIMP hardware verifier and NVIDIA attestor so every remote GPU enclave is verified before your prompt is sent.",
+            w,
+        ) { s => bloodtype.canvas.muted(s) }
+        rows.push("")
+        rows.push("  ${bloodtype.canvas.accent(spinner_frame(tick))} Installing verifier…  ${bloodtype.canvas.muted(elapsed_text(started))}")
+        rows.push("  ${bloodtype.canvas.muted("· Wallet & Base funding (next)")}")
+        let modal = bloodtype.modal.Modal.new("Private Models Setup · 1 of 2")
+        modal.rows = rows
+        modal.hint = "Esc cancel"
+        let _ = try modal.draw(mut term)
+
+        match tx.try_recv() {
+            .Ok(.Ok(_)) => return .Ok(true)
+            .Ok(.Err(e)) => return .Err("Verifier install failed: ${e.message}")
+            .Err(.Disconnected) => return .Err("Verifier installer stopped unexpectedly.")
+            .Err(.Empty) => {}
+        }
+
+        match try term.poll_key() {
+            .Ok(.Some(key)) => match key {
+                .Cancel | .Interrupt | .Eof => return .Ok(false)
+                _ => {}
+            }
+            .Err(_) => return .Ok(false)
+            .Ok(.None) => {}
+        }
+
+        bloodtype.rt.sleep(bloodtype.rt.millis(100))
+        tick += 1
+    }
+}
+
+priv fn parse_balance_pair(raw: str) -> Option<(str, str)> {
+    match bloodtype.text.split_once(raw, "|") {
+        .Some((eth, usdc)) => .Some((eth.clone(), usdc.clone()))
+        .None => Option.None
+    }
+}
+
+/// Interactive `/private-setup` wizard.
+pub fn run() -> Outcome needs { bloodtype.Sys } {
+    let term = match move try bloodtype.terminal.Terminal.open(.Selector) {
+        .Ok(t) => t
+        .Err(e) => return Outcome.Failed("Could not open setup screen: ${e.message}")
+    }
+    defer term.dispose()
+
+    // Step 1: Hardware verifier
+    match step_install(mut term) {
+        .Ok(true) => {}
+        .Ok(false) => return Outcome.Cancelled("Private setup cancelled. Run `/private-setup` anytime to resume.")
+        .Err(msg) => return Outcome.Failed(msg.clone())
+    }
+
+    // Step 2: Network & wallet
+    let net = match try bloodtype.timp_command.network() {
+        .Ok(n) => n
+        .Err(e) => return Outcome.Failed("Unknown network: ${e.message}")
+    }
+    let (_, address, _) = match move try bloodtype.timp_command.load_or_create_wallet_address() {
+        .Ok(v) => v
+        .Err(e) => return Outcome.Failed("Could not load wallet: ${e.message}")
+    }
+    let rpc_url = bloodtype.timp.rpc_url()
+    let qr_lines: Vec<str> = match try bloodtype.timp_command.qr_encode_terminal(address) {
+        .Ok(qr) => bloodtype.text.lines(qr)
+        .Err(_) => []
+    }
+
+    let eth_wei: Option<str> = Option.None
+    let usdc_units: Option<str> = Option.None
+    let rpc_failures: u64 = 0
+    let copied_msg = ""
+    let tick: u64 = 0
+
+    let pending: Option<bloodtype.world.ChanResultStrBloodtypeError> = Option.None
+    let last_poll = bloodtype.rt.Instant.now()
+    let first_poll = true
+
+    loop {
+        // Kick off a background balance check immediately on entry, then every 5 seconds.
+        if pending.is_none() && (first_poll || last_poll.elapsed().as_secs() >= 5) {
+            first_poll = false
+            let tx = bloodtype.world.ChanResultStrBloodtypeError.new()
+            bloodtype.rt.spawn(bloodtype.jobs.Job.PrivateSetup(Job.Balance(rpc_url.clone(), address.clone(), net.clone(), tx)))
+            pending = .Some(tx)
+            last_poll = bloodtype.rt.Instant.now()
+        }
+
+        if pending is .Some(rx) {
+            match rx.try_recv() {
+                .Ok(.Ok(pair)) => {
+                    pending = Option.None
+                    rpc_failures = 0
+                    if parse_balance_pair(pair) is .Some((eth, usdc)) {
+                        eth_wei = .Some(eth.clone())
+                        usdc_units = .Some(usdc.clone())
+                        if eth != "0" && usdc != "0" {
+                            let eth_fmt = bloodtype.timp_command.format_units(eth, 18, 6)
+                            let usdc_fmt = bloodtype.timp_command.format_units(usdc, 6, 6)
+                            match try bloodtype.timp_command.set_default_timp_model() {
+                                .Ok(_) => return Outcome.Ready(address.clone(), "$eth_fmt ETH | $usdc_fmt USDC")
+                                .Err(e) => return Outcome.Failed("Wallet funded, but could not save default model: ${e.message}")
+                            }
+                        }
+                    }
+                }
+                .Ok(.Err(_)) => {
+                    pending = Option.None
+                    rpc_failures += 1
+                }
+                .Err(.Disconnected) => {
+                    pending = Option.None
+                    rpc_failures += 1
+                }
+                .Err(.Empty) => {}
+            }
+        }
+
+        // Render modal
+        let layout = bloodtype.modal.Layout.of(term)
+        let w = layout.width
+        let spin = spinner_frame(tick)
+        let rows: Vec<str> = []
+        rows.push("  ${bloodtype.canvas.muted("Network:")}  ${bloodtype.canvas.bold_accent(net.name)}  ${bloodtype.canvas.muted("(send only on ${net.name})")}")
+        rows.push("  ${bloodtype.canvas.muted("Address:")}  ${bloodtype.canvas.accent(address)}")
+        if !copied_msg.is_empty() {
+            rows.push("  ${bloodtype.canvas.success(copied_msg)}")
+        }
+        rows.push("")
+
+        let usdc_row = match usdc_units {
+            .Some(u) if u != "0" => "  ${bloodtype.canvas.success("✓")} USDC    ${bloodtype.timp_command.format_units(u, 6, 6)} USDC received"
+            .Some(_) => "  ${bloodtype.canvas.accent(spin)} USDC    waiting ($$1-$$5 suggested on ${net.name})"
+            .None => "  ${bloodtype.canvas.accent(spin)} USDC    checking balance…"
+        }
+        let eth_row = match eth_wei {
+            .Some(e) if e != "0" => "  ${bloodtype.canvas.success("✓")} ETH     ${bloodtype.timp_command.format_units(e, 18, 6)} ETH received"
+            .Some(_) => "  ${bloodtype.canvas.accent(spin)} ETH     waiting (~$$0.05 for gas on ${net.name})"
+            .None => "  ${bloodtype.canvas.accent(spin)} ETH     checking balance…"
+        }
+        rows.push(usdc_row)
+        rows.push(eth_row)
+
+        if rpc_failures >= 3 {
+            rows.push("  ${bloodtype.canvas.warning("Cannot reach ${net.name} RPC, retrying…")}")
+        }
+
+        // Include QR code only when it fits inside the modal viewport.
+        if !qr_lines.is_empty() && rows.len() + qr_lines.len() + 3 <= layout.rows {
+            rows.push("")
+            for line in qr_lines {
+                rows.push("  $line")
+            }
+        } else if !qr_lines.is_empty() {
+            rows.push("")
+            rows.push("  ${bloodtype.canvas.muted("(Press Tab to copy address; resize terminal taller to show QR)")}")
+        }
+
+        rows.push("")
+        let note_lines = bloodtype.modal.text("Unused USDC can be withdrawn anytime with /timp withdraw. Advances automatically when both arrive.", w) { s => bloodtype.canvas.muted(s) }
+        for line in note_lines {
+            rows.push("  $line")
+        }
+
+        let modal = bloodtype.modal.Modal.new("Private Models Setup · 2 of 2 (${net.name})")
+        modal.rows = rows
+        modal.hint = "Tab copy address   Esc cancel"
+        let _ = try modal.draw(mut term)
+
+        match try term.poll_key() {
+            .Ok(.Some(key)) => match key {
+                .Cancel | .Interrupt | .Eof => {
+                    return Outcome.Cancelled("Setup paused. Send Base USDC + ETH to $address, then run `/private-setup` to finish.")
+                }
+                .Scope => {
+                    copied_msg = if (try bloodtype.clipboard.r#copy(address)).is_ok() {
+                        "Address copied to clipboard."
+                    } else {
+                        "Could not copy. Select the address above."
+                    }
+                }
+                _ => {}
+            }
+            .Err(_) => return Outcome.Cancelled("Setup paused. Run `/private-setup` anytime to resume.")
+            .Ok(.None) => {}
+        }
+
+        bloodtype.rt.sleep(bloodtype.rt.millis(120))
+        tick += 1
+    }
+}
