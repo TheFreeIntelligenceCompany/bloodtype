@@ -101,3 +101,4 @@ esac
 
 echo ""
 echo "Next step: run 'bloodtype' and type '/private-setup' (or 'bloodtype timp setup')."
+echo "★ Like BloodType? Star the repo: https://github.com/TheFreeIntelligenceCompany/bloodtype"

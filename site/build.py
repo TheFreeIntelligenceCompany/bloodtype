@@ -171,6 +171,20 @@ h3 { font-size: 1.08rem; margin: 1.4rem 0 0.45rem; }
   border-color: var(--accent);
   color: #fff;
 }
+.star-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem 0.7rem;
+  border-radius: 7px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text) !important;
+}
+.star-btn:hover { border-color: var(--accent); text-decoration: none; }
+.star-icon { color: #fbbf24; }
 .pill:hover { text-decoration: none; opacity: 0.92; }
 .grid {
   display: grid;
@@ -290,8 +304,8 @@ def render_page(filename: str, title: str, sidebar_links: list[tuple[str, str]],
       <a class="brand" href="index.html"><span class="brand-mark">TYPE</span><span>BloodType</span></a>
       <nav class="nav" aria-label="Primary">
         {nav_html}
-        <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype">GitHub</a>
         <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype/releases">Releases</a>
+        <a class="star-btn" href="https://github.com/TheFreeIntelligenceCompany/bloodtype"><span class="star-icon">★</span> Star this repo</a>
       </nav>
     </div>
   </header>
@@ -321,6 +335,7 @@ INDEX_BODY = """\
   <a class="pill primary" href="#quick-start">60-Second Quick Start</a>
   <a class="pill" href="how-it-works.html">How the System Works</a>
   <a class="pill" href="tooling.html">Advanced Tooling</a>
+  <a class="pill" href="https://github.com/TheFreeIntelligenceCompany/bloodtype">★ Star this repo</a>
 </div>
 
 <div class="grid">
