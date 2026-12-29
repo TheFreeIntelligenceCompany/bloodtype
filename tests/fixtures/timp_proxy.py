@@ -3,7 +3,7 @@
 The fake `timp` has the command line, the ready message, the HTTP answers and the memory of paid
 requests of the real one, without a blockchain or money.
 """
-import fcntl, json, os, pty, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, termios, threading, time
+import fcntl, hashlib, json, os, pty, shutil, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -213,7 +213,7 @@ def normal_use():
         assert start["key"] == KEY and len(start["token"]) == 64 and post["key"].startswith("bloodtype-")
         for secret in (KEY, start["token"]):
             assert secret not in " ".join(start["argv"]) and secret not in home.output
-        assert start["origin"] is None and start["rpc"] == "https://sepolia.base.org" and start["chain"] == "84532"
+        assert start["origin"] is None and start["rpc"] == "https://base-rpc.publicnode.com" and start["chain"] == "8453"
         for name in ("timp-proxy.token", "timp-proxy.json"):
             assert stat.S_IMODE((home.timp / name).stat().st_mode) == 0o600
         home.wait_stopped()
@@ -228,7 +228,7 @@ def says_what_is_missing():
     for home, text in (
         (Home(timp=False), "`timp` program is not installed"),
         (Home(wallet=False), "no wallet yet"),
-        (Home(TIMP_PROVIDERS=None), "no provider is set"),
+        (Home(TIMP_PROVIDERS=None, TIMP_EXPECTED_CHAIN_ID="84532"), "no provider is set"),
         (Home(FAKE_TIMP="old"), "too old"),
         (Home(FAKE_TIMP="broken"), "cannot reach https://node.example"),
         (Home(FAKE_TIMP="empty"), "wallet is empty"),
@@ -460,6 +460,7 @@ if "import timp" in script:
 elif "transfer(dest, amount)" in script:
     Path(__file__).with_name("sent").write_text(os.environ["TIMP_DEST"] + " " + os.environ["TIMP_AMOUNT"])
     print("CONFIRMED|0x" + "12" * 32 + "|7")
+elif "is_checksum_address" in script: print("bad")
 else: print("0x" + "11" * 20)
 '''
 
@@ -532,7 +533,7 @@ def withdraw_needs_a_confirmation_on_the_terminal():
             return asked, output
         asked, output = on_terminal(b"no\n")
         assert asked and b"Nothing was sent" in output and not sent.exists() and not reclaimed.exists(), output
-        assert b"on Base Sepolia" in output and b"Open deposits are closed" in output, output
+        assert b"on Base Sepolia" in output and b"Expired deposits are reclaimed" in output, output
         # Everything that BloodType starts has this variable, also the shells of its tools.
         asked, output = on_terminal(b"withdraw\n", PI_CODING_AGENT="true")
         assert not asked and b"outside BloodType" in output and not sent.exists(), output
@@ -542,6 +543,48 @@ def withdraw_needs_a_confirmation_on_the_terminal():
         asked, output = on_terminal(b"withdraw\n")
         assert asked and b"Confirmed" in output and sent.read_text() == f"{to} 1500000", output
         assert output.count(b"to send it: ") == 1 and reclaimed.exists(), output
+    node.shutdown()
+
+
+def withdraw_checks_the_address_before_it_reclaims():
+    node, url, _ = chain_node()
+    with Home(TIMP_RPC_URL=url, no_proxy="127.0.0.1") as home:
+        for to in "0x" + "Cd" * 20, "0x" + "CD" * 20:
+            done = subprocess.run([BLOODTYPE, "timp", "withdraw", to, "--dry-run"], cwd=home.path, env=fake_python(home), stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, start_new_session=True, timeout=PATIENCE)
+            bad = "Cd" in to
+            assert (done.returncode != 0) == bad and ("EIP-55" in done.stderr) == bad and ("Channel reclaim" in done.stdout) != bad, done
+    node.shutdown()
+
+
+def names_the_python_that_should_have_worked():
+    with Home(wallet=False) as home:
+        python = home.bin / "python"
+        python.write_text("#!/bin/sh\necho 'ImportError: incompatible architecture' >&2\nexit 1\n")
+        python.chmod(0o755)
+        # No other Python of this computer may do it instead.
+        done = subprocess.run([BLOODTYPE, "timp", "fund"], cwd=home.path, env={**home.env, "TIMP_PYTHON": str(python)}, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=PATIENCE)
+        if done.returncode == 0: return
+        assert f"{python}: ImportError: incompatible architecture" in done.stderr, done
+        assert not (home.timp / "wallet.key").exists()
+
+
+def empty_wallet_starts_no_proxy():
+    node, url, _ = chain_node(0)
+    with Home(TIMP_RPC_URL=url, no_proxy="127.0.0.1") as home:
+        home.env = fake_python(home)
+        (home.bin / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (home.timp / "wallet.addr").write_text("0x" + "11" * 20 + " " + hashlib.sha256(KEY.encode()).hexdigest() + "\n")
+        assert home.ask() != 0 and "wallet is empty" in home.output and not home.starts(), home.output[-2000:]
+        (home.path / ".timp").mkdir()
+        db = sqlite3.connect(home.path / ".timp/wallet.db")
+        db.executescript("CREATE TABLE channels (closed INTEGER, deadline INTEGER); CREATE TABLE channel_open_intents (status TEXT);")
+        assert home.ask() != 0 and "wallet is empty" in home.output and not home.starts(), home.output[-2000:]
+        # TIMP takes back what is left of an expired deposit, and pays with it.
+        db.executescript("INSERT INTO channels VALUES (0, 1);")
+        assert home.ask() == 0 and "forty-two" in home.output, home.output[-2000:]
+        home.wait_stopped()
     node.shutdown()
 
 
@@ -668,6 +711,7 @@ for test in (normal_use, says_what_is_missing,
              request_that_may_be_paid_is_not_repeated, lost_answer_is_not_paid_twice, failed_answers_show_only_what_was_paid,
              proxy_runs_until_its_last_user_ends, watcher_waits_for_no_pipe, cancelled_answer_has_an_unknown_cost,
              freehand_does_not_send_a_changed_request_after_a_final_error, withdraw_needs_a_confirmation_on_the_terminal,
+             withdraw_checks_the_address_before_it_reclaims, names_the_python_that_should_have_worked, empty_wallet_starts_no_proxy,
              withdraw_says_when_deposits_stay_locked, wallet_commands_ask_the_node_for_its_chain_once,
              keeper_checks_the_chain_and_leaves_the_node_alone_when_it_answers,
              crashed_proxy_is_replaced_while_its_typo_is_idle, other_settings_get_their_own_proxy, killed_typo_leaves_no_proxy,
