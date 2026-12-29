@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Builds the BloodType documentation site into site/dist/ (zero external dependencies)."""
+"""Builds the BloodType homepage and documentation site into site/dist/ (zero external dependencies)."""
 import pathlib, shutil
 
 ROOT = pathlib.Path(__file__).resolve().parent
 DIST = ROOT / "dist"
+REPO_URL = "https://github.com/TheFreeIntelligenceCompany/bloodtype"
 
 STYLE_CSS = """\
 :root {
-  --bg: #090909;
-  --surface: #111114;
-  --surface-2: #17171c;
-  --border: #26262e;
-  --text: #f3f1ed;
-  --muted: #a1a1aa;
+  --bg: #09090b;
+  --surface: #111115;
+  --surface-2: #18181f;
+  --border: #272730;
+  --border-hi: #3a3a48;
+  --text: #f5f3ef;
+  --muted: #a6a6b2;
   --accent: #e53945;
+  --accent-hi: #ff5b67;
   --accent-soft: rgba(229, 57, 69, 0.14);
   --ok: #34d399;
   --warn: #fbbf24;
@@ -21,16 +24,32 @@ STYLE_CSS = """\
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
 }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
+html { scroll-behavior: smooth; overflow-x: clip; }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
   font: 16px/1.65 var(--sans);
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
 }
-a { color: #ff6b75; text-decoration: none; }
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  background: var(--accent);
+  color: #fff;
+  padding: 0.6rem 1rem;
+  font-weight: 600;
+  z-index: 100;
+}
+.skip-link:focus { left: 0.75rem; top: 0.75rem; border-radius: 6px; }
+a { color: #ff7a84; text-decoration: none; }
 a:hover { text-decoration: underline; }
+a:focus-visible, button:focus-visible {
+  outline: 2px solid var(--accent-hi);
+  outline-offset: 2px;
+}
 code {
   font-family: var(--mono);
   font-size: 0.88em;
@@ -44,7 +63,7 @@ pre {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 1rem 1.15rem;
+  padding: 1rem 4.2rem 1rem 1.15rem;
   overflow-x: auto;
   font: 13.5px/1.55 var(--mono);
   margin: 1rem 0 1.4rem;
@@ -57,27 +76,29 @@ pre code {
 }
 .copy-btn {
   position: absolute;
-  top: 0.6rem;
-  right: 0.6rem;
+  top: 0.65rem;
+  right: 0.65rem;
   background: var(--surface-2);
-  color: var(--muted);
-  border: 1px solid var(--border);
+  color: var(--text);
+  border: 1px solid var(--border-hi);
   border-radius: 6px;
-  padding: 0.25rem 0.55rem;
-  font: 12px var(--sans);
+  padding: 0.28rem 0.6rem;
+  font: 600 12px var(--sans);
   cursor: pointer;
 }
-.copy-btn:hover { color: var(--text); border-color: var(--accent); }
+.copy-btn:hover { border-color: var(--accent); }
+
+/* Topbar */
 .topbar {
   position: sticky;
   top: 0;
-  z-index: 20;
-  background: rgba(9, 9, 9, 0.92);
-  backdrop-filter: blur(10px);
+  z-index: 30;
+  background: rgba(9, 9, 11, 0.9);
+  backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
 }
 .topbar-inner {
-  max-width: 1120px;
+  max-width: 1140px;
   margin: 0 auto;
   padding: 0.85rem 1.25rem;
   display: flex;
@@ -93,30 +114,351 @@ pre code {
   font-weight: 700;
   font-size: 1.05rem;
   color: var(--text);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
+.brand:hover { text-decoration: none; }
 .brand-mark {
   display: inline-block;
-  padding: 0.18rem 0.5rem;
+  padding: 0.2rem 0.52rem;
   border-radius: 6px;
   background: var(--accent-soft);
   border: 1px solid var(--accent);
-  color: #ff6b75;
+  color: #ff7a84;
   font: 700 0.78rem/1 var(--mono);
+  letter-spacing: 0.04em;
 }
 .nav {
   display: flex;
+  align-items: center;
   gap: 1.15rem;
   flex-wrap: wrap;
   font-size: 0.93rem;
 }
 .nav a { color: var(--muted); }
 .nav a.active, .nav a:hover { color: var(--text); text-decoration: none; }
-.nav a.active { border-bottom: 2px solid var(--accent); padding-bottom: 0.2rem; }
-.shell {
-  max-width: 1120px;
+.nav a.active { border-bottom: 2px solid var(--accent); padding-bottom: 0.18rem; }
+.star-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.32rem 0.75rem;
+  border-radius: 7px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  background: var(--surface-2);
+  border: 1px solid var(--border-hi);
+  color: var(--text) !important;
+}
+.star-btn:hover { border-color: var(--accent); text-decoration: none; }
+.star-icon { color: #fbbf24; }
+
+/* Buttons / Pills */
+.pill-row { display: flex; gap: 0.7rem; flex-wrap: wrap; margin: 1.25rem 0 0; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.58rem 1.05rem;
+  border-radius: 8px;
+  font-size: 0.93rem;
+  font-weight: 600;
+  border: 1px solid var(--border-hi);
+  background: var(--surface);
+  color: var(--text);
+}
+.pill.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.pill:hover { text-decoration: none; border-color: var(--accent-hi); opacity: 0.95; }
+
+/* Homepage Hero & Sections */
+.hero-wrap {
+  background:
+    radial-gradient(60% 55% at 50% 0%, rgba(229, 57, 69, 0.16), transparent 72%),
+    linear-gradient(180deg, rgba(255,255,255,0.015), transparent);
+  border-bottom: 1px solid var(--border);
+}
+.container {
+  max-width: 1140px;
   margin: 0 auto;
-  padding: 2rem 1.25rem 4rem;
+  padding: 0 1.25rem;
+}
+.hero {
+  padding: 4.25rem 0 3.5rem;
+  text-align: center;
+}
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  max-width: 100%;
+  padding: 0.28rem 0.8rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(229, 57, 69, 0.45);
+  color: #ff949c;
+  font: 600 0.8rem/1.3 var(--mono);
+  margin-bottom: 1.25rem;
+}
+.eyebrow-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  display: inline-block;
+}
+.hero h1 {
+  font-size: clamp(2.35rem, 5.2vw, 3.85rem);
+  line-height: 1.08;
+  letter-spacing: -0.035em;
+  margin: 0 auto 1rem;
+  max-width: 18ch;
+}
+.hero h1 .accent { color: var(--accent-hi); }
+.hero .lede {
+  font-size: clamp(1.04rem, 1.8vw, 1.22rem);
+  color: var(--muted);
+  margin: 0 auto 1.85rem;
+  max-width: 62ch;
+}
+.hero .pill-row { justify-content: center; margin-top: 1.4rem; }
+
+/* Install switcher */
+.install-box {
+  width: 100%;
+  max-width: 700px;
+  margin: 0 auto;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border-hi);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+}
+.install-tabs {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.5rem 0.6rem;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.install-tabs button {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0.35rem 0.72rem;
+  font: 600 0.84rem var(--sans);
+  cursor: pointer;
+}
+.install-tabs button[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border-hi);
+}
+.install-panel pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 1rem 4.5rem 1rem 1.15rem;
+}
+.install-note {
+  padding: 0.55rem 1.15rem 0.75rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+/* Terminal Showcase */
+.showcase {
+  margin-top: 2.6rem;
+}
+.shot {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 12px;
+  border: 1px solid var(--border-hi);
+  margin: 1rem 0 1.4rem;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.45);
+}
+.shot-caption {
+  color: var(--muted);
+  font-size: 0.9rem;
+  text-align: center;
+  margin: -0.6rem 0 0;
+}
+
+/* Home sections */
+.section {
+  padding: 4rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.section.alt { background: #0d0d11; }
+.section-head {
+  max-width: 68ch;
+  margin-bottom: 2rem;
+}
+.section-kicker {
+  font: 700 0.78rem/1 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--accent-hi);
+  margin-bottom: 0.5rem;
+}
+.section h2 {
+  font-size: clamp(1.6rem, 3vw, 2.2rem);
+  line-height: 1.18;
+  letter-spacing: -0.025em;
+  margin: 0 0 0.65rem;
+  border: none;
+  padding: 0;
+}
+.section-head p { color: var(--muted); margin: 0; font-size: 1.03rem; }
+
+/* Metrics strip */
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 2.2rem 0 0;
+}
+.metric {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.1rem 1.15rem;
+  text-align: left;
+}
+.metric strong {
+  display: block;
+  font: 700 1.65rem/1.15 var(--mono);
+  color: var(--text);
+  margin-bottom: 0.25rem;
+}
+.metric span { font-size: 0.88rem; color: var(--muted); }
+
+/* 3-Step How It Works */
+.steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.1rem;
+  margin-bottom: 2rem;
+}
+.step {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.25rem;
+}
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(229, 57, 69, 0.5);
+  color: #ff8a93;
+  font: 700 0.84rem var(--mono);
+  margin-bottom: 0.7rem;
+}
+.step h3 { margin: 0 0 0.4rem; font-size: 1.05rem; }
+.step p { margin: 0; color: var(--muted); font-size: 0.93rem; }
+
+/* Two-up screenshot grid */
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+  align-items: start;
+}
+.shot-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.1rem;
+}
+.shot-card h3 { margin: 0 0 0.35rem; font-size: 1.02rem; }
+.shot-card p { margin: 0 0 0.8rem; color: var(--muted); font-size: 0.9rem; }
+.shot-card .shot { margin: 0; box-shadow: none; }
+
+/* Benchmark bars */
+.bench-list {
+  display: grid;
+  gap: 1rem;
+  margin: 1.4rem 0 1rem;
+}
+.bench-row {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.95rem 1.15rem;
+}
+.bench-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  font-size: 0.92rem;
+  margin-bottom: 0.55rem;
+}
+.bench-bars { display: grid; gap: 0.4rem; }
+.bar-line {
+  display: grid;
+  grid-template-columns: 74px 1fr 74px;
+  align-items: center;
+  gap: 0.65rem;
+  font: 12.5px var(--mono);
+  color: var(--muted);
+}
+.bar-track {
+  height: 10px;
+  background: var(--surface-2);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.bar-fill { height: 100%; border-radius: 999px; }
+.bar-fill.blood { background: linear-gradient(90deg, var(--accent), var(--accent-hi)); }
+.bar-fill.rust { background: #525262; }
+
+/* Feature Grid */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 1rem;
+  margin: 1.25rem 0 1.6rem;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.15rem 1.25rem;
+}
+.card h3 { margin: 0 0 0.38rem; font-size: 1.03rem; }
+.card p { margin: 0; color: var(--muted); font-size: 0.93rem; }
+
+/* CTA band */
+.cta-band {
+  text-align: center;
+  padding: 4rem 1.25rem;
+  background: radial-gradient(55% 80% at 50% 100%, rgba(229, 57, 69, 0.14), transparent 72%);
+}
+.cta-band h2 { font-size: clamp(1.65rem, 3.2vw, 2.35rem); margin: 0 0 0.65rem; border: none; padding: 0; }
+.cta-band p { color: var(--muted); margin: 0 auto 1.4rem; max-width: 56ch; }
+.cta-band .pill-row { justify-content: center; }
+
+/* Docs Shell */
+.shell {
+  max-width: 1140px;
+  margin: 0 auto;
+  padding: 2.2rem 1.25rem 4rem;
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
   gap: 2.5rem;
@@ -136,70 +478,26 @@ pre code {
 }
 .sidebar h4:first-child { margin-top: 0; }
 .sidebar ul { list-style: none; padding: 0; margin: 0; }
-.sidebar li { margin: 0.28rem 0; }
+.sidebar li { margin: 0.3rem 0; }
 .sidebar a { color: var(--muted); }
 .sidebar a:hover, .sidebar a.active { color: var(--text); text-decoration: none; }
 .content { min-width: 0; }
-h1 {
-  font-size: 2.2rem;
+.content h1 {
+  font-size: 2.15rem;
   line-height: 1.18;
   letter-spacing: -0.025em;
   margin: 0 0 0.75rem;
 }
-h2 {
-  font-size: 1.45rem;
+.content h2 {
+  font-size: 1.42rem;
   margin: 2.2rem 0 0.7rem;
-  padding-top: 0.5rem;
+  padding-top: 0.65rem;
   border-top: 1px solid var(--border);
   letter-spacing: -0.015em;
 }
-h3 { font-size: 1.08rem; margin: 1.4rem 0 0.45rem; }
-.lede { font-size: 1.12rem; color: var(--muted); margin: 0 0 1.4rem; max-width: 66ch; }
-.pill-row { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1.6rem; }
-.pill {
-  display: inline-block;
-  padding: 0.42rem 0.85rem;
-  border-radius: 8px;
-  font-size: 0.9rem;
-  font-weight: 600;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-}
-.pill.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-.star-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  padding: 0.28rem 0.7rem;
-  border-radius: 7px;
-  font-size: 0.85rem;
-  font-weight: 600;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  color: var(--text) !important;
-}
-.star-btn:hover { border-color: var(--accent); text-decoration: none; }
-.star-icon { color: #fbbf24; }
-.pill:hover { text-decoration: none; opacity: 0.92; }
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 1rem;
-  margin: 1.25rem 0 1.6rem;
-}
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 1.05rem 1.15rem;
-}
-.card h3 { margin: 0 0 0.35rem; font-size: 1rem; }
-.card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+.content h3 { font-size: 1.08rem; margin: 1.4rem 0 0.45rem; }
+.content .lede { font-size: 1.1rem; color: var(--muted); margin: 0 0 1.4rem; max-width: 66ch; }
+
 .callout {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -227,23 +525,17 @@ th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: 
 .diagram {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 1.25rem;
   overflow-x: auto;
   margin: 1.2rem 0 1.5rem;
+  max-width: 100%;
 }
-.shot {
-  width: 100%;
-  height: auto;
-  display: block;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  margin: 1rem 0 1.4rem;
-}
+.diagram svg { max-width: 100%; height: auto; display: block; }
 .footer {
-  max-width: 1120px;
+  max-width: 1140px;
   margin: 0 auto;
-  padding: 1.5rem 1.25rem 3rem;
+  padding: 1.6rem 1.25rem 3rem;
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 0.86rem;
@@ -252,19 +544,31 @@ th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: 
   flex-wrap: wrap;
   gap: 0.75rem;
 }
+
+@media (max-width: 900px) {
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .steps { grid-template-columns: 1fr; }
+  .two-col { grid-template-columns: 1fr; }
+}
 @media (max-width: 820px) {
   .shell { grid-template-columns: 1fr; gap: 1.25rem; }
   .sidebar { position: static; border-bottom: 1px solid var(--border); padding-bottom: 1rem; }
+  .hero { padding: 3rem 0 2.5rem; }
+}
+@media (max-width: 520px) {
+  .metrics { grid-template-columns: 1fr; }
+  .bar-line { grid-template-columns: 58px 1fr 64px; }
 }
 """
 
-COPY_JS = """\
+SITE_JS = """\
 document.addEventListener('DOMContentLoaded', () => {
   for (const pre of document.querySelectorAll('pre')) {
     const btn = document.createElement('button');
     btn.className = 'copy-btn';
     btn.type = 'button';
     btn.textContent = 'Copy';
+    btn.setAttribute('aria-label', 'Copy command to clipboard');
     btn.addEventListener('click', async () => {
       const code = pre.querySelector('code')?.innerText || pre.innerText;
       try {
@@ -275,145 +579,58 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     pre.appendChild(btn);
   }
+
+  for (const tablist of document.querySelectorAll('[role="tablist"]')) {
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    const activate = (tab) => {
+      for (const t of tabs) {
+        const selected = t === tab;
+        t.setAttribute('aria-selected', selected ? 'true' : 'false');
+        t.tabIndex = selected ? 0 : -1;
+        const panelId = t.getAttribute('aria-controls');
+        if (panelId) {
+          const panel = document.getElementById(panelId);
+          if (panel) panel.hidden = !selected;
+        }
+      }
+    };
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => activate(tab));
+      tab.addEventListener('keydown', (e) => {
+        const i = tabs.indexOf(tab);
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          const next = tabs[(i + 1) % tabs.length];
+          activate(next);
+          next.focus();
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const prev = tabs[(i - 1 + tabs.length) % tabs.length];
+          activate(prev);
+          prev.focus();
+        }
+      });
+    }
+  }
 });
 """
 
-NAV = [
-    ("index.html", "Quick Start"),
+TOP_NAV = [
+    ("index.html", "Home"),
+    ("docs.html", "Docs"),
+    ("how-it-works.html", "How It Works"),
+    ("wallet.html", "Wallet & Proof"),
+    ("tooling.html", "Tooling"),
+]
+
+DOCS_NAV = [
+    ("docs.html", "Quick Start"),
     ("how-it-works.html", "How It Works"),
     ("wallet.html", "Wallet & Proof"),
     ("tooling.html", "Advanced Tooling"),
 ]
 
-def render_page(filename: str, title: str, sidebar_links: list[tuple[str, str]], body_html: str) -> str:
-    active = ' class="active"'
-    nav_html = "\n".join(
-        f'<a href="{href}"{active if href == filename else ""}>{label}</a>'
-        for href, label in NAV
-    )
-    side_pages = "\n".join(
-        f'<li><a href="{href}"{active if href == filename else ""}>{label}</a></li>'
-        for href, label in NAV
-    )
-    side_toc = "\n".join(f'<li><a href="#{anchor}">{label}</a></li>' for anchor, label in sidebar_links)
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>{title} · BloodType Docs</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="copy.js" defer></script>
-</head>
-<body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="index.html"><span class="brand-mark">TYPE</span><span>BloodType</span></a>
-      <nav class="nav" aria-label="Primary">
-        {nav_html}
-        <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype/releases">Releases</a>
-        <a class="star-btn" href="https://github.com/TheFreeIntelligenceCompany/bloodtype"><span class="star-icon">★</span> Star this repo</a>
-      </nav>
-    </div>
-  </header>
-  <div class="shell">
-    <aside class="sidebar">
-      <h4>Documentation</h4>
-      <ul>{side_pages}</ul>
-      <h4>On This Page</h4>
-      <ul>{side_toc}</ul>
-    </aside>
-    <main class="content">
-      {body_html}
-    </main>
-  </div>
-  <footer class="footer">
-    <span>BloodType v0.1.55 · Written in Blood · MIT License</span>
-    <span><a href="https://github.com/TheFreeIntelligenceCompany/bloodtype">TheFreeIntelligenceCompany/bloodtype</a></span>
-  </footer>
-</body>
-</html>
-"""
-
-INDEX_BODY = """\
-<h1>BloodType</h1>
-<p class="lede">A fast, standalone coding-agent harness written in Blood with built-in <strong>hardware-verified private models</strong> (Intel TDX + NVIDIA H200 Confidential Computing on Base mainnet) and zero ad-supported providers.</p>
-<div class="pill-row">
-  <a class="pill primary" href="#quick-start">60-Second Quick Start</a>
-  <a class="pill" href="how-it-works.html">How the System Works</a>
-  <a class="pill" href="tooling.html">Advanced Tooling</a>
-  <a class="pill" href="https://github.com/TheFreeIntelligenceCompany/bloodtype">★ Star this repo</a>
-</div>
-
-<div class="grid">
-  <div class="card">
-    <h3>3 ms Native Binary</h3>
-    <p>Compiled to native machine code in Blood. ~31 MB on disk, ~4.7 MiB idle memory, instant startup for ephemeral agents.</p>
-  </div>
-  <div class="card">
-    <h3>Private by Default</h3>
-    <p>Built-in Base mainnet TIMP defaults. Run <code>/private-setup</code> inside BloodType—zero environment variables needed.</p>
-  </div>
-  <div class="card">
-    <h3>Receipt on Every Reply</h3>
-    <p>See exact USDC cost, job ID, and channel ID under every answer, plus full TDX/SPKI attestation via <code>/proof</code>.</p>
-  </div>
-  <div class="card">
-    <h3>Full Agent Platform</h3>
-    <p>TUI, <code>-p</code> print, JSON, RPC, ACP, MCP server, subagents, peer bus, Code Mode, permissions, and TypeScript extensions.</p>
-  </div>
-</div>
-
-<h2 id="quick-start">60-Second Quick Start</h2>
-<h3>1. Install (No Building Required)</h3>
-<p><strong>Homebrew (macOS Apple Silicon — easiest upgrades):</strong></p>
-<pre><code>brew install TheFreeIntelligenceCompany/tap/bloodtype</code></pre>
-<p><strong>One-line installer (SHA-256 verified, installs to <code>~/.local/bin/bloodtype</code>):</strong></p>
-<pre><code>curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/bloodtype/main/install.sh | sh</code></pre>
-<div class="callout ok">
-  <strong>Easy upgrades:</strong> Run <code>brew update &amp;&amp; brew upgrade bloodtype</code> (Homebrew) or re-run the same <code>curl … | sh</code> command anytime to upgrade cleanly to the latest release.
-</div>
-<p>Or build from source with <a href="https://blood-lang.org/">Blood 0.0.24</a>:</p>
-<pre><code>git clone https://github.com/TheFreeIntelligenceCompany/bloodtype.git
-cd bloodtype
-blood pkg fetch
-blood build --release
-cp ./bloodtype ~/.local/bin/bloodtype</code></pre>
-
-<h3 id="in-app">2. Set Up Private Models Inside BloodType</h3>
-<p>Launch BloodType with no flags and no environment variables:</p>
-<pre><code>bloodtype</code></pre>
-<p>Pick <strong>BloodType Private Models (TIMP)</strong> on first launch—or run <code>/private-setup</code> anytime inside the TUI:</p>
-<img class="shot" src="screenshots/private-setup.svg" alt="Live tmux screenshot of /private-setup inside BloodType showing Base wallet address and live USDC/ETH polling">
-<p>Press <code>Tab</code> to copy your Base address, send $1–$5 of Base USDC + ~$0.05 of Base ETH for gas, and BloodType automatically detects the funds, saves <code>BloodType/Jaython/Qwen4-35B-A3B-FP8-Uncensored</code> as your default, and activates it.</p>
-
-<h3 id="verify">3. Ask &amp; Inspect Every Receipt</h3>
-<p>Every confidential answer shows timing, throughput, exact USDC cost, job ID, and channel ID:</p>
-<img class="shot" src="screenshots/session.svg" alt="Live tmux screenshot of BloodType answering a confidential prompt on Base mainnet with inline USDC cost, job ID, and channel ID">
-<p>Type <code>/proof</code> to verify the Intel TDX v4 DCAP quote, pinned TLS SPKI, active Base channel, and enclave-signed receipt:</p>
-<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation, pinned MRTD/RTMR3/TLS SPKI, active Base channel, and signed receipt">
-
-<h2 id="cli">Command-Line Quick Start</h2>
-<pre><code>bloodtype timp setup                                  # install verifier, show QR, wait for funds
-bloodtype --provider bloodtype -p "Explain TDX."      # one-shot confidential prompt
-bloodtype timp proof                                  # inspect latest verified receipt
-bloodtype timp status                                 # check Base ETH/USDC balances
-bloodtype timp withdraw 0xYourAddress                 # reclaim expired channels &amp; withdraw USDC</code></pre>
-
-<h2 id="byok">Using Your Own Provider API Key</h2>
-<p>BloodType also connects directly to Anthropic, OpenAI, Google, OpenRouter, Ollama, vLLM, and any OpenAI/Anthropic-compatible server:</p>
-<pre><code>export OPENROUTER_API_KEY="your-key"
-bloodtype</code></pre>
-<p>Use <code>/provider</code> or <code>/login</code> inside BloodType to add keys, custom endpoints, or multiple keys per provider.</p>
-"""
-
-HOW_IT_WORKS_BODY = """\
-<h1>How the Confidential System Works</h1>
-<p class="lede">BloodType combines a local verifying proxy, hardware-attested Intel TDX + NVIDIA H200 Confidential Computing enclaves, and Base mainnet USDC micropayment channels so you can buy private AI inference without trusting the cloud operator.</p>
-
-<h2 id="architecture">End-to-End Request Architecture</h2>
-<div class="diagram">
+ARCH_SVG = """\
 <svg viewBox="0 0 880 210" width="100%" role="img" aria-label="Architecture diagram: BloodType to Local Verifying Proxy to Attested H200 Enclave and Base Mainnet DeliveryChannel">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -446,6 +663,346 @@ HOW_IT_WORKS_BODY = """\
   <rect x="200" y="170" width="460" height="32" rx="8" fill="#111114" stroke="#26262e"/>
   <text x="430" y="190" text-anchor="middle" fill="#f3f1ed" font-size="12" font-family="monospace">Base Mainnet (8453) · ProviderMarket · DeliveryChannel · SoftwareBlocklist</text>
 </svg>
+"""
+
+
+def render_header(active_file: str) -> str:
+    active = ' class="active"'
+    nav_html = "\n        ".join(
+        f'<a href="{href}"{active if href == active_file else ""}>{label}</a>'
+        for href, label in TOP_NAV
+    )
+    return f"""  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><span class="brand-mark">TYPE</span><span>BloodType</span></a>
+      <nav class="nav" aria-label="Primary">
+        {nav_html}
+        <a href="{REPO_URL}/releases">Releases</a>
+        <a class="star-btn" href="{REPO_URL}"><span class="star-icon" aria-hidden="true">★</span> Star this repo</a>
+      </nav>
+    </div>
+  </header>"""
+
+
+def render_footer() -> str:
+    return f"""  <footer class="footer">
+    <span>BloodType v0.1.55 · Written in <a href="https://blood-lang.org/">Blood</a> · MIT License</span>
+    <span><a href="{REPO_URL}">TheFreeIntelligenceCompany/bloodtype</a></span>
+  </footer>"""
+
+
+def render_home() -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>BloodType — The Private Terminal Coding Agent, Written in Blood</title>
+  <meta name="description" content="A fast, standalone coding-agent harness written in Blood with built-in hardware-verified confidential AI on Intel TDX + NVIDIA H200 GPUs.">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+{render_header("index.html")}
+  <main id="main">
+    <div class="hero-wrap">
+      <div class="container hero">
+        <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> v0.1.55 · Native Blood Binary · Base Mainnet TEE</div>
+        <h1>The <span class="accent">private</span> coding agent, written in Blood.</h1>
+        <p class="lede">Hardware-verified confidential AI on Intel TDX + NVIDIA H200 GPUs. One 31 MB native binary that starts in 2.9 ms—with zero accounts, zero env vars, and a cryptographic receipt on every reply.</p>
+
+        <div class="install-box">
+          <div class="install-tabs" role="tablist" aria-label="Install method">
+            <button role="tab" id="tab-brew" aria-selected="true" aria-controls="panel-brew" tabindex="0">Homebrew (macOS)</button>
+            <button role="tab" id="tab-curl" aria-selected="false" aria-controls="panel-curl" tabindex="-1">Install Script</button>
+            <button role="tab" id="tab-src" aria-selected="false" aria-controls="panel-src" tabindex="-1">From Source</button>
+          </div>
+          <div class="install-panel" id="panel-brew" role="tabpanel" aria-labelledby="tab-brew">
+            <pre><code>brew install TheFreeIntelligenceCompany/tap/bloodtype</code></pre>
+            <div class="install-note">macOS Apple Silicon · Upgrade anytime with <code>brew update &amp;&amp; brew upgrade bloodtype</code></div>
+          </div>
+          <div class="install-panel" id="panel-curl" role="tabpanel" aria-labelledby="tab-curl" hidden>
+            <pre><code>curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/bloodtype/main/install.sh | sh</code></pre>
+            <div class="install-note">SHA-256 checksum verified · Installs to <code>~/.local/bin/bloodtype</code> · Re-run anytime to upgrade</div>
+          </div>
+          <div class="install-panel" id="panel-src" role="tabpanel" aria-labelledby="tab-src" hidden>
+            <pre><code>git clone https://github.com/TheFreeIntelligenceCompany/bloodtype.git &amp;&amp; cd bloodtype &amp;&amp; blood pkg fetch &amp;&amp; blood build --release</code></pre>
+            <div class="install-note">Requires <a href="https://blood-lang.org/">Blood 0.0.24</a></div>
+          </div>
+        </div>
+
+        <div class="pill-row">
+          <a class="pill primary" href="docs.html">Read the Docs</a>
+          <a class="pill" href="how-it-works.html">How It Works</a>
+          <a class="pill" href="{REPO_URL}">★ Star on GitHub</a>
+        </div>
+
+        <div class="showcase">
+          <img class="shot" src="screenshots/session.svg" alt="Live tmux capture of BloodType answering a confidential prompt on Base mainnet with inline USDC cost, job ID, and channel ID">
+          <p class="shot-caption">Real live <code>tmux</code> capture on Base mainnet — zero <code>TIMP_*</code> env vars. Every answer prints exact USDC cost, job ID, and channel ID.</p>
+        </div>
+
+        <div class="metrics">
+          <div class="metric"><strong>2.86 ms</strong><span>Native startup time (vs 5.21 ms in Rust)</span></div>
+          <div class="metric"><strong>31 MB</strong><span>Single self-contained native binary</span></div>
+          <div class="metric"><strong>TDX + H200</strong><span>Hardware-attested TLS-pinned enclaves</span></div>
+          <div class="metric"><strong>0 env vars</strong><span>Guided <code>/private-setup</code> inside the TUI</span></div>
+        </div>
+      </div>
+    </div>
+
+    <section class="section" id="how-it-works">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">How It Works</div>
+          <h2>Confidential AI without trusting the cloud operator.</h2>
+          <p>BloodType bundles a local hardware verifier and Base mainnet defaults so you go from install to attested private inference in under a minute.</p>
+        </div>
+
+        <div class="steps">
+          <div class="step">
+            <div class="step-num">1</div>
+            <h3>Run <code>/private-setup</code></h3>
+            <p>BloodType installs the local verifier (<code>timp</code> + NVIDIA <code>nvattest</code>), generates a local <code>0600</code> Base wallet, shows a QR code, and auto-activates as soon as $1–$5 of Base USDC arrives.</p>
+          </div>
+          <div class="step">
+            <div class="step-num">2</div>
+            <h3>Hardware Attestation &amp; TLS Pin</h3>
+            <p>Before your prompt leaves your laptop, the local proxy verifies the enclave's Intel TDX v4 DCAP quote, checks <code>MRTD</code>/<code>RTMR3</code> against bundled policy, runs <code>nvattest</code> on H200 CC evidence, and pins the enclave's TLS SPKI key.</p>
+          </div>
+          <div class="step">
+            <div class="step-num">3</div>
+            <h3>Pay Per Answer &amp; Verify</h3>
+            <p>Off-chain EIP-712 vouchers settle micro-USDC over Base's <code>DeliveryChannel</code>. Every reply returns an enclave-signed receipt you can inspect with <code>/proof</code>.</p>
+          </div>
+        </div>
+
+        <div class="diagram">
+          {ARCH_SVG}
+        </div>
+
+        <div class="two-col">
+          <div class="shot-card">
+            <h3>Guided setup right inside the terminal</h3>
+            <p>Press <code>Tab</code> to copy your Base address; BloodType polls Base RPC every 5 seconds and switches models automatically.</p>
+            <img class="shot" src="screenshots/private-setup.svg" alt="Live tmux capture of /private-setup inside BloodType">
+          </div>
+          <div class="shot-card">
+            <h3>Cryptographic proof on demand</h3>
+            <p>Run <code>/proof</code> anytime to inspect the hardware verdict (<code>verified_dcap_v4</code>), pinned measurements, channel balance, and signed receipt.</p>
+            <img class="shot" src="screenshots/proof.svg" alt="Live tmux capture of /proof inside BloodType">
+          </div>
+        </div>
+
+        <div class="pill-row">
+          <a class="pill" href="how-it-works.html">Deep dive: Architecture &amp; Trust Boundary →</a>
+          <a class="pill" href="wallet.html">Wallet, Limits &amp; Withdrawals →</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="performance">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Performance</div>
+          <h2>Faster to start than the Rust original.</h2>
+          <p>Compiled to native machine code in <a href="https://blood-lang.org/">Blood</a>. Medians of 20–40 alternating runs of release builds on an Apple M4 Max (shorter is better).</p>
+        </div>
+
+        <div class="bench-list">
+          <div class="bench-row">
+            <div class="bench-label"><strong>CLI startup (<code>--version</code>)</strong><span>40 runs</span></div>
+            <div class="bench-bars">
+              <div class="bar-line"><span>Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:55%"></div></div><span>2.86 ms</span></div>
+              <div class="bar-line"><span>Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100%"></div></div><span>5.21 ms</span></div>
+            </div>
+          </div>
+          <div class="bench-row">
+            <div class="bench-label"><strong>List models (cold)</strong><span>40 runs</span></div>
+            <div class="bench-bars">
+              <div class="bar-line"><span>Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:58%"></div></div><span>3.24 ms</span></div>
+              <div class="bar-line"><span>Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100%"></div></div><span>5.55 ms</span></div>
+            </div>
+          </div>
+          <div class="bench-row">
+            <div class="bench-label"><strong>Export 12 MB session to HTML</strong><span>20 runs</span></div>
+            <div class="bench-bars">
+              <div class="bar-line"><span>Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:69%"></div></div><span>64.7 ms</span></div>
+              <div class="bar-line"><span>Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100%"></div></div><span>94.2 ms</span></div>
+            </div>
+          </div>
+          <div class="bench-row">
+            <div class="bench-label"><strong>Release binary size</strong><span>macOS arm64</span></div>
+            <div class="bench-bars">
+              <div class="bar-line"><span>Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:74%"></div></div><span>31 MB</span></div>
+              <div class="bar-line"><span>Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100%"></div></div><span>42 MB</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Full Agent Harness</div>
+          <h2>Built for interactive engineering and headless automation.</h2>
+          <p>Use BloodType Private Models or bring your own API key (Anthropic, OpenAI, Google, OpenRouter, Ollama, vLLM).</p>
+        </div>
+
+        <div class="grid">
+          <div class="card">
+            <h3>Subagents &amp; Peer Bus</h3>
+            <p>Spawn parallel child agents (<code>--subagents</code>) or connect independent sessions in the same folder via <code>/peers</code>.</p>
+          </div>
+          <div class="card">
+            <h3>MCP Client &amp; Server</h3>
+            <p>Connect stdio/HTTP MCP servers with OAuth + <code>tool_search</code>, or expose BloodType's coding tools via <code>bloodtype mcp serve</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Sandboxed Code Mode</h3>
+            <p>Run QuickJS WASM scripts that compose tool calls locally and save reusable scripts as first-class tools (<code>/codemode</code>).</p>
+          </div>
+          <div class="card">
+            <h3>3-Layer Permissions</h3>
+            <p>Deterministic <code>permissions.json</code> rules, hard credential safety floors, and fail-closed System-1 classifiers.</p>
+          </div>
+          <div class="card">
+            <h3>Branching Sessions &amp; Undo</h3>
+            <p>Tree-structured JSONL history with <code>/fork</code>, <code>/tree</code>, HTML export, and workspace file checkpoints via <code>/undo</code>.</p>
+          </div>
+          <div class="card">
+            <h3>ACP, RPC &amp; Blood SDK</h3>
+            <p>Run headless with <code>-p</code>, <code>--mode json</code>, <code>--mode rpc</code>, <code>bloodtype acp</code> for Zed/JetBrains, or embed via <code>bloodtype.sdk</code>.</p>
+          </div>
+        </div>
+
+        <div class="pill-row">
+          <a class="pill" href="tooling.html">Explore Advanced Tooling →</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="cta-band">
+      <h2>Start coding privately in 60 seconds.</h2>
+      <p>Install BloodType with Homebrew or the one-line installer, launch <code>bloodtype</code>, and run <code>/private-setup</code>.</p>
+      <div class="pill-row">
+        <a class="pill primary" href="docs.html">Get Started</a>
+        <a class="pill" href="how-it-works.html">How It Works</a>
+        <a class="pill" href="{REPO_URL}">★ Star this repo</a>
+      </div>
+    </section>
+  </main>
+{render_footer()}
+</body>
+</html>
+"""
+
+
+def render_doc_page(filename: str, title: str, sidebar_links: list[tuple[str, str]], body_html: str) -> str:
+    active = ' class="active"'
+    side_pages = "\n        ".join(
+        f'<li><a href="{href}"{active if href == filename else ""}>{label}</a></li>'
+        for href, label in DOCS_NAV
+    )
+    side_toc = "\n        ".join(
+        f'<li><a href="#{anchor}">{label}</a></li>' for anchor, label in sidebar_links
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>{title} · BloodType Docs</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+{render_header(filename)}
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation">
+      <h4>Documentation</h4>
+      <ul>
+        {side_pages}
+      </ul>
+      <h4>On This Page</h4>
+      <ul>
+        {side_toc}
+      </ul>
+    </aside>
+    <main class="content" id="main">
+      {body_html}
+    </main>
+  </div>
+{render_footer()}
+</body>
+</html>
+"""
+
+DOCS_QUICKSTART_BODY = """\
+<h1>Quick Start</h1>
+<p class="lede">Install BloodType in seconds with zero build tools, then set up hardware-verified private models right inside the terminal—or connect your own provider API key.</p>
+<div class="pill-row" style="margin-bottom:1.5rem">
+  <a class="pill primary" href="#install">Install</a>
+  <a class="pill" href="how-it-works.html">How It Works</a>
+  <a class="pill" href="wallet.html">Wallet &amp; Proof</a>
+  <a class="pill" href="https://github.com/TheFreeIntelligenceCompany/bloodtype">★ Star this repo</a>
+</div>
+
+<h2 id="install">1. Install (No Building Required)</h2>
+<p><strong>Homebrew (macOS Apple Silicon — easiest upgrades):</strong></p>
+<pre><code>brew install TheFreeIntelligenceCompany/tap/bloodtype</code></pre>
+<p><strong>One-line installer (SHA-256 verified, installs to <code>~/.local/bin/bloodtype</code>):</strong></p>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/bloodtype/main/install.sh | sh</code></pre>
+<div class="callout ok">
+  <strong>Easy upgrades:</strong> Run <code>brew update &amp;&amp; brew upgrade bloodtype</code> (Homebrew) or re-run the same <code>curl … | sh</code> command anytime to upgrade cleanly to the latest release.
+</div>
+<p>Or build from source with <a href="https://blood-lang.org/">Blood 0.0.24</a>:</p>
+<pre><code>git clone https://github.com/TheFreeIntelligenceCompany/bloodtype.git
+cd bloodtype
+blood pkg fetch
+blood build --release
+cp ./bloodtype ~/.local/bin/bloodtype</code></pre>
+
+<h2 id="in-app">2. Set Up Private Models Inside BloodType</h2>
+<p>Launch BloodType with no flags and no environment variables:</p>
+<pre><code>bloodtype</code></pre>
+<p>Pick <strong>BloodType Private Models (TIMP)</strong> on first launch—or run <code>/private-setup</code> anytime inside the TUI:</p>
+<img class="shot" src="screenshots/private-setup.svg" alt="Live tmux screenshot of /private-setup inside BloodType showing Base wallet address and live USDC/ETH polling">
+<p>Press <code>Tab</code> to copy your Base address, send $1–$5 of Base USDC + ~$0.05 of Base ETH for gas, and BloodType automatically detects the funds, saves <code>BloodType/Jaython/Qwen4-35B-A3B-FP8-Uncensored</code> as your default, and activates it.</p>
+
+<h2 id="verify">3. Ask &amp; Inspect Every Receipt</h2>
+<p>Every confidential answer shows timing, throughput, exact USDC cost, job ID, and channel ID:</p>
+<img class="shot" src="screenshots/session.svg" alt="Live tmux screenshot of BloodType answering a confidential prompt on Base mainnet with inline USDC cost, job ID, and channel ID">
+<p>Type <code>/proof</code> to verify the Intel TDX v4 DCAP quote, pinned TLS SPKI, active Base channel, and enclave-signed receipt:</p>
+<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation, pinned MRTD/RTMR3/TLS SPKI, active Base channel, and signed receipt">
+
+<h2 id="cli">Command-Line Quick Start</h2>
+<pre><code>bloodtype timp setup                                  # install verifier, show QR, wait for funds
+bloodtype --provider bloodtype -p "Explain TDX."      # one-shot confidential prompt
+bloodtype timp proof                                  # inspect latest verified receipt
+bloodtype timp status                                 # check Base ETH/USDC balances
+bloodtype timp withdraw 0xYourAddress                 # reclaim expired channels &amp; withdraw USDC</code></pre>
+
+<h2 id="byok">Using Your Own Provider API Key</h2>
+<p>BloodType also connects directly to Anthropic, OpenAI, Google, OpenRouter, Ollama, vLLM, and any OpenAI/Anthropic-compatible server:</p>
+<pre><code>export OPENROUTER_API_KEY="your-key"
+bloodtype</code></pre>
+<p>Use <code>/provider</code> or <code>/login</code> inside BloodType to add keys, custom endpoints, or multiple keys per provider.</p>
+"""
+
+HOW_IT_WORKS_BODY = f"""\
+<h1>How the Confidential System Works</h1>
+<p class="lede">BloodType combines a local verifying proxy, hardware-attested Intel TDX + NVIDIA H200 Confidential Computing enclaves, and Base mainnet USDC micropayment channels so you can buy private AI inference without trusting the cloud operator.</p>
+
+<h2 id="architecture">End-to-End Request Architecture</h2>
+<div class="diagram">
+{ARCH_SVG}
 </div>
 
 <h2 id="lifecycle">Step-by-Step Request Lifecycle</h2>
@@ -470,7 +1027,6 @@ HOW_IT_WORKS_BODY = """\
     <tr><td>Approved Model</td><td><code>Jaython/Qwen4-35B-A3B-FP8-Uncensored</code></td></tr>
   </tbody>
 </table>
-<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation and signed receipt">
 
 <h2 id="trust">Honest Trust Boundary</h2>
 <div class="callout warn">
@@ -544,7 +1100,6 @@ TOOLING_BODY = """\
     <tr><td><code>bloodtype --describe</code></td><td>Prints a complete machine-readable JSON schema of all CLI flags, tools, and RPC commands</td></tr>
   </tbody>
 </table>
-<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation and signed receipt">
 
 <h2 id="subagents">Subagents, Peer Bus &amp; Workflows</h2>
 <ul>
@@ -575,14 +1130,14 @@ bloodtype --mode rpc --no-session --provider bloodtype
 {"type":"prompt","message":"List the public functions in src/timp.blood","id":"req-1"}</code></pre>
 """
 
-PAGES = [
-    ("index.html", "Quick Start", [
-        ("quick-start", "60-Second Quick Start"),
+DOC_PAGES = [
+    ("docs.html", "Quick Start", [
+        ("install", "Install"),
         ("in-app", "Inside BloodType"),
         ("verify", "Ask & Verify"),
         ("cli", "CLI Quick Start"),
         ("byok", "Own API Key"),
-    ], INDEX_BODY),
+    ], DOCS_QUICKSTART_BODY),
     ("how-it-works.html", "How It Works", [
         ("architecture", "Architecture Diagram"),
         ("lifecycle", "Request Lifecycle"),
@@ -604,22 +1159,28 @@ PAGES = [
     ], TOOLING_BODY),
 ]
 
+
 def main() -> None:
     if DIST.exists():
         shutil.rmtree(DIST)
     DIST.mkdir(parents=True, exist_ok=True)
     (DIST / "style.css").write_text(STYLE_CSS, encoding="utf-8")
-    (DIST / "copy.js").write_text(COPY_JS, encoding="utf-8")
+    (DIST / "site.js").write_text(SITE_JS, encoding="utf-8")
     (DIST / ".nojekyll").write_text("", encoding="utf-8")
+    icon_src = ROOT / "assets" / "icon.svg"
+    if icon_src.exists():
+        shutil.copy2(icon_src, DIST / "icon.svg")
     shots_src = ROOT.parent / "docs" / "screenshots"
     shots_dst = DIST / "screenshots"
     if shots_src.exists():
         shots_dst.mkdir(parents=True, exist_ok=True)
         for svg in sorted(shots_src.glob("*.svg")):
             shutil.copy2(svg, shots_dst / svg.name)
-    for filename, title, toc, body in PAGES:
-        (DIST / filename).write_text(render_page(filename, title, toc, body), encoding="utf-8")
-    print(f"Built {len(PAGES)} pages into {DIST}")
+    (DIST / "index.html").write_text(render_home(), encoding="utf-8")
+    for filename, title, toc, body in DOC_PAGES:
+        (DIST / filename).write_text(render_doc_page(filename, title, toc, body), encoding="utf-8")
+    print(f"Built homepage + {len(DOC_PAGES)} doc pages into {DIST}")
+
 
 if __name__ == "__main__":
     main()

@@ -3,7 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://thefreeintelligencecompany.github.io/bloodtype/"><strong>Documentation Site</strong></a> ·
+  <a href="https://thefreeintelligencecompany.github.io/bloodtype/"><strong>Homepage</strong></a> ·
+  <a href="https://thefreeintelligencecompany.github.io/bloodtype/docs.html">Docs</a> ·
   <a href="https://thefreeintelligencecompany.github.io/bloodtype/how-it-works.html">How It Works</a> ·
   <a href="https://thefreeintelligencecompany.github.io/bloodtype/tooling.html">Advanced Tooling</a> ·
   <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype/releases">Releases</a>
