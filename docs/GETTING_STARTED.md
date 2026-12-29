@@ -9,14 +9,14 @@ BloodType is a standalone coding-agent CLI and RPC harness written in Blood, ori
 Needs **`curl`** on `PATH`. For a Mac with Apple silicon (macOS 15 or newer):
 
 ```sh
-curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-aarch64-apple-darwin.tar.gz | tar xz
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/bloodtype/releases/download/v0.1.51/typo-0.1.51-aarch64-apple-darwin.tar.gz | tar xz
 ./typo-0.1.51-aarch64-apple-darwin/bin/typo
 ```
 
 For Linux on x86-64 (glibc 2.35 or newer, such as Ubuntu 22.04, and a processor with AVX2):
 
 ```sh
-curl -fsSL https://github.com/TheFreeIntelligenceCompany/typo-blood/releases/download/v0.1.51/typo-0.1.51-x86_64-unknown-linux-gnu.tar.gz | tar xz
+curl -fsSL https://github.com/TheFreeIntelligenceCompany/bloodtype/releases/download/v0.1.51/typo-0.1.51-x86_64-unknown-linux-gnu.tar.gz | tar xz
 ./typo-0.1.51-x86_64-unknown-linux-gnu/bin/typo
 ```
 

@@ -174,7 +174,7 @@ The provider modules are `src/freepi.blood` and the files under `src/freepi/`. T
 - Typo sends `x-client-name: typo` and `x-typo-version: <typo version>` alongside `x-client-version` (`0.6.43`) on FreePi API requests so `api.freepi.ai` can manage Typo releases separately from npm `free-pi-cli`.
 - `GET /client-version` may return an optional `typo: { min, latest, notice }` object; the `Update Available` banner only appears when `typo.latest` / `typo.min` is newer than the running Typo binary.
 - `GET /client-version` models may carry an optional `prompt_cache: { supported, short, long, supports_long_retention }` (seconds), mapped to `promptCache.short` / `promptCache.long` and `compat.supportsLongCacheRetention` for both `free-pi` and `free-pi-defense`. A completion may carry `freepi_cache: { ttl_seconds, expires_at }`, which wins for that turn. Missing or malformed values mean the lifetime is unknown. See [Idle compaction](CONFIGURATION.md#idle-compaction).
-- Running `/update` inside Typo invokes `typo update --self` (SHA-256–verified download from the typo-blood releases) and prompts `/reload` to hot-reload in place.
+- Running `/update` inside Typo invokes `typo update --self` (SHA-256–verified download from the bloodtype releases) and prompts `/reload` to hot-reload in place.
 
 ## Environment Variables
 

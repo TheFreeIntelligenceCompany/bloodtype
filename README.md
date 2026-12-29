@@ -3,10 +3,10 @@
 **BloodType** is a fast, standalone coding-agent harness written in [Blood](https://blood-lang.org/) (MIT licensed) with built-in **hardware-verified private models** (Intel TDX + NVIDIA H200 Confidential Computing, paid in Base mainnet USDC) alongside your own provider API keys. No ads, no training-on-chats providers, and ~3 ms startup.
 
 <p>
-  <a href="https://thefreeintelligencecompany.github.io/typo-blood/"><strong>Documentation Site</strong></a> ·
-  <a href="https://thefreeintelligencecompany.github.io/typo-blood/how-it-works.html">How It Works</a> ·
-  <a href="https://thefreeintelligencecompany.github.io/typo-blood/tooling.html">Advanced Tooling</a> ·
-  <a href="https://github.com/TheFreeIntelligenceCompany/typo-blood/releases">Releases</a>
+  <a href="https://thefreeintelligencecompany.github.io/bloodtype/"><strong>Documentation Site</strong></a> ·
+  <a href="https://thefreeintelligencecompany.github.io/bloodtype/how-it-works.html">How It Works</a> ·
+  <a href="https://thefreeintelligencecompany.github.io/bloodtype/tooling.html">Advanced Tooling</a> ·
+  <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype/releases">Releases</a>
 </p>
 
 ---
@@ -15,11 +15,11 @@
 
 ### 1. Install or Build
 
-Download the latest release binary from [Releases](https://github.com/TheFreeIntelligenceCompany/typo-blood/releases), or build from source with [Blood](https://blood-lang.org/) 0.0.24:
+Download the latest release binary from [Releases](https://github.com/TheFreeIntelligenceCompany/bloodtype/releases), or build from source with [Blood](https://blood-lang.org/) 0.0.24:
 
 ```sh
-git clone https://github.com/TheFreeIntelligenceCompany/typo-blood.git
-cd typo-blood
+git clone https://github.com/TheFreeIntelligenceCompany/bloodtype.git
+cd bloodtype
 blood pkg fetch
 blood build --release
 cp ./bloodtype ~/.local/bin/bloodtype
@@ -78,7 +78,7 @@ When you use BloodType Private Models (`--provider bloodtype` or `/model` -> **B
 3. **Per-Answer USDC Micropayments on Base (`8453`):** Usage is settled via off-chain EIP-712 vouchers over Base mainnet's `DeliveryChannel` contract (`0xb93dd3c9570d60fa8cf316b9cdf8a73430aba7d2`) with enclave-signed delivery receipts.
 4. **Honest Trust Boundary:** Confidential hardware removes trust in the host/cloud operator, not in Intel/NVIDIA silicon or measured open-source enclave code. Timing, token counts, ciphertext sizes, and on-chain channel funding remain outside TEE guarantees.
 
-For full architecture diagrams, contract addresses, and security details, see **[How It Works](https://thefreeintelligencecompany.github.io/typo-blood/how-it-works.html)**.
+For full architecture diagrams, contract addresses, and security details, see **[How It Works](https://thefreeintelligencecompany.github.io/bloodtype/how-it-works.html)**.
 
 ### Wallet & Spending Commands
 
@@ -106,7 +106,7 @@ BloodType is a full coding-agent platform built for speed, automation, and concu
 - **TypeScript extensions & Blood SDK:** Add custom tools, slash commands, and guards via `bloodtype extension new <name>` (Pi 1.0.0 API, Node.js 24+), or embed BloodType in-process with `bloodtype.sdk.AgentBuilder`, `bloodtype.sdk.AgentSession`, and `bloodtype.sdk.CustomTool`.
 - **Terminal media preview:** Inspect images, video frames, audio waveforms, and 3D OBJ/STL models directly in your terminal (`bloodtype preview` / `/preview`).
 
-Read the full **[Advanced Tooling Guide](https://thefreeintelligencecompany.github.io/typo-blood/tooling.html)** for examples, RPC schemas, and configuration details.
+Read the full **[Advanced Tooling Guide](https://thefreeintelligencecompany.github.io/bloodtype/tooling.html)** for examples, RPC schemas, and configuration details.
 
 ---
 

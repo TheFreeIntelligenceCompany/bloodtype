@@ -290,8 +290,8 @@ def render_page(filename: str, title: str, sidebar_links: list[tuple[str, str]],
       <a class="brand" href="index.html"><span class="brand-mark">TYPE</span><span>BloodType</span></a>
       <nav class="nav" aria-label="Primary">
         {nav_html}
-        <a href="https://github.com/TheFreeIntelligenceCompany/typo-blood">GitHub</a>
-        <a href="https://github.com/TheFreeIntelligenceCompany/typo-blood/releases">Releases</a>
+        <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype">GitHub</a>
+        <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype/releases">Releases</a>
       </nav>
     </div>
   </header>
@@ -308,7 +308,7 @@ def render_page(filename: str, title: str, sidebar_links: list[tuple[str, str]],
   </div>
   <footer class="footer">
     <span>BloodType v0.1.55 · Written in Blood · MIT License</span>
-    <span><a href="https://github.com/TheFreeIntelligenceCompany/typo-blood">TheFreeIntelligenceCompany/typo-blood</a></span>
+    <span><a href="https://github.com/TheFreeIntelligenceCompany/bloodtype">TheFreeIntelligenceCompany/bloodtype</a></span>
   </footer>
 </body>
 </html>
@@ -344,9 +344,9 @@ INDEX_BODY = """\
 
 <h2 id="quick-start">60-Second Quick Start</h2>
 <h3>1. Install or Build</h3>
-<p>Grab a prebuilt binary from <a href="https://github.com/TheFreeIntelligenceCompany/typo-blood/releases">GitHub Releases</a>, or compile from source with <a href="https://blood-lang.org/">Blood 0.0.24</a>:</p>
-<pre><code>git clone https://github.com/TheFreeIntelligenceCompany/typo-blood.git
-cd typo-blood
+<p>Grab a prebuilt binary from <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype/releases">GitHub Releases</a>, or compile from source with <a href="https://blood-lang.org/">Blood 0.0.24</a>:</p>
+<pre><code>git clone https://github.com/TheFreeIntelligenceCompany/bloodtype.git
+cd bloodtype
 blood pkg fetch
 blood build --release
 cp ./bloodtype ~/.local/bin/bloodtype

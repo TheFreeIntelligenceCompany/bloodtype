@@ -10,7 +10,7 @@ as the bundled docs. A standalone binary without release notes displays
 “No changelog entries found.” The archive ships BloodType's own
 release notes as `CHANGELOG.bloodtype.md`.
 
-Each [release](https://github.com/TheFreeIntelligenceCompany/typo-blood/releases) holds:
+Each [release](https://github.com/TheFreeIntelligenceCompany/bloodtype/releases) holds:
 
 | File | For |
 | --- | --- |

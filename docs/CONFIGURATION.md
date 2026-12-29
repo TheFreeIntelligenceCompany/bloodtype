@@ -363,7 +363,7 @@ Shell commands that run at fixed points of a session, in Claude Code's format. A
 
 ## Auto-update (`autoUpdate`)
 
-An interactive Typo checks the [typo-blood releases](https://github.com/TheFreeIntelligenceCompany/typo-blood/releases) for a newer version at most every 12 hours, on a background thread a few seconds after start (never in `-p`, `--mode json` or `--mode rpc`, and never with `--offline`).
+An interactive Typo checks the [bloodtype releases](https://github.com/TheFreeIntelligenceCompany/bloodtype/releases) for a newer version at most every 12 hours, on a background thread a few seconds after start (never in `-p`, `--mode json` or `--mode rpc`, and never with `--offline`).
 
 A downloaded copy of the program, for example the `bin/typo` from a release archive or a copy in `~/.local/bin`, is replaced atomically by the verified new release. A build in the source folder (beside `package.blood`) is never replaced.
 
