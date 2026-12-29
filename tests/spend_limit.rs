@@ -11,7 +11,7 @@ use std::{
 struct Project(PathBuf);
 impl Project {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("typo-spend-{label}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodtype-spend-{label}-{}", std::process::id()));
         fs::create_dir_all(dir.join("agent")).unwrap();
         let cwd = dir.canonicalize().unwrap();
         let lines = [
@@ -30,7 +30,7 @@ impl Project {
         Self(dir)
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_typo"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")

@@ -17,7 +17,7 @@ import threading
 
 
 # GitHub allows 60 anonymous API calls an hour per address, and hosted runners share addresses.
-# The token goes only to the API. A failed call is logged, since Typo's tools do not say why.
+# The token goes only to the API. A failed call is logged, since BloodType's tools do not say why.
 CURL = """#!/bin/sh
 api=
 for arg; do case "$arg" in https://api.github.com/*) api=1; url=$arg;; http*) url=$arg;; esac; done

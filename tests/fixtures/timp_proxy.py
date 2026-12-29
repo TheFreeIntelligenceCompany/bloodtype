@@ -1,4 +1,4 @@
-"""Typo starts, shares, repairs and stops `timp up`, pays for no answer twice, and asks before a withdrawal.
+"""BloodType starts, shares, repairs and stops `timp up`, pays for no answer twice, and asks before a withdrawal.
 
 The fake `timp` has the command line, the ready message, the HTTP answers and the memory of paid
 requests of the real one, without a blockchain or money.
@@ -27,7 +27,8 @@ if MODE == "broken":
 key = Path(option("--private-key-file")).read_text().strip()
 token = Path(option("--bearer-token-file")).read_text().strip()
 log(start=os.getpid(), argv=sys.argv, token=token, key=key,
-    origin=os.environ.get("TIMP_PROXY_ALLOW_ORIGIN"), rpc=os.environ.get("TIMP_RPC_URL"))
+    origin=os.environ.get("TIMP_PROXY_ALLOW_ORIGIN"), rpc=os.environ.get("TIMP_RPC_URL"),
+    chain=os.environ.get("TIMP_EXPECTED_CHAIN_ID"))
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def allowed(self):
@@ -105,7 +106,7 @@ server = Server((option("--host"), int(option("--port"))), Handler)
 print(f"TIMP Auto-Pilot Proxy ready\nexport OPENAI_BASE_URL=http://127.0.0.1:{server.server_address[1]}/v1\nexport OPENAI_API_KEY=x", flush=True)
 server.serve_forever()
 '''
-TYPO = sys.argv[1]
+BLOODTYPE = sys.argv[1]
 KEY = "0x" + "ab" * 32
 
 
@@ -113,7 +114,7 @@ class Home:
     def __init__(self, wallet=True, timp=True, **env):
         self.folder = tempfile.TemporaryDirectory()
         self.path = Path(self.folder.name)
-        self.bin, self.timp = self.path / "bin", self.path / ".typo/timp"
+        self.bin, self.timp = self.path / "bin", self.path / ".bloodtype/timp"
         self.bin.mkdir()
         self.timp.mkdir(parents=True)
         if wallet:
@@ -121,7 +122,7 @@ class Home:
         if timp:
             (self.bin / "timp").write_text(f"#!{sys.executable}\n{FAKE}")
             (self.bin / "timp").chmod(0o755)
-        self.agent = self.path / ".typo/agent"
+        self.agent = self.path / ".bloodtype/agent"
         self.agent.mkdir()
         (self.agent / "settings.json").write_text(json.dumps({"retry": {"baseDelayMs": 10}}))
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin:{os.path.dirname(sys.executable)}", "HOME": str(self.path), "TERM": "xterm-256color",
@@ -138,12 +139,12 @@ class Home:
         shutil.rmtree(self.path, ignore_errors=True)
 
     def start(self, *args, **env):
-        return subprocess.Popen([TYPO, "--provider", "timp", "-p", "--mode", "json", *args, "question"], cwd=self.path,
+        return subprocess.Popen([BLOODTYPE, "--provider", "timp", "-p", "--mode", "json", *args, "question"], cwd=self.path,
                                 env={**self.env, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def ask(self, *args, **env):
         child = self.start(*args, **env)
-        out, err = child.communicate(timeout=60)
+        out, err = child.communicate(timeout=PATIENCE)
         self.output = out + err
         return child.returncode
 
@@ -187,8 +188,17 @@ def running(pid):
         return not Path("/proc/self").exists()
 
 
+# How long a wait for something to succeed may take. A cold start of the debug binary plus the
+# proxy's own startup has overrun 60s on a loaded macOS runner, failing `lost_answer_is_not_paid_twice`
+# in `Home.ask`. Every wait here expects success, so a longer allowance only delays a real hang.
+PATIENCE = 180
+
 def eventually(check):
-    end = time.monotonic() + 30
+    # A cold start of the debug binary, plus the proxy's own startup, plus the four seconds the
+    # "slow" server sleeps, has overrun 30s on a loaded macOS runner: it failed twice in a row
+    # there on a branch whose change it cannot reach, and passed on the third attempt. The wait
+    # still ends, so a real hang still fails the test, only later.
+    end = time.monotonic() + 120
     while not check():
         assert time.monotonic() < end, "timed out"
         time.sleep(0.05)
@@ -200,10 +210,10 @@ def normal_use():
         assert "forty-two" in home.output
         assert '"timpCharge":412' in home.output and '"total":0.000412' in home.output, home.output[-2000:]
         [start], [post] = home.starts(), home.posts()
-        assert start["key"] == KEY and len(start["token"]) == 64 and post["key"].startswith("typo-")
+        assert start["key"] == KEY and len(start["token"]) == 64 and post["key"].startswith("bloodtype-")
         for secret in (KEY, start["token"]):
             assert secret not in " ".join(start["argv"]) and secret not in home.output
-        assert start["origin"] is None and start["rpc"] == "https://sepolia.base.org"
+        assert start["origin"] is None and start["rpc"] == "https://sepolia.base.org" and start["chain"] == "84532"
         for name in ("timp-proxy.token", "timp-proxy.json"):
             assert stat.S_IMODE((home.timp / name).stat().st_mode) == 0o600
         home.wait_stopped()
@@ -286,8 +296,8 @@ def second_typo_uses_the_running_proxy():
         second = home.start()
         eventually(lambda: len(home.posts()) == 2)
         assert len(home.starts()) == 1
-        assert "forty-two" in first.communicate(timeout=30)[0]
-        second.communicate(timeout=60)
+        assert "forty-two" in first.communicate(timeout=PATIENCE)[0]
+        second.communicate(timeout=PATIENCE)
         assert second.returncode == 0
         home.wait_stopped()
 
@@ -295,12 +305,12 @@ def second_typo_uses_the_running_proxy():
 def tui(home, *args, **env):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
-    child = subprocess.Popen([TYPO, *(args or ("--provider", "timp")), "--no-session", "--tui-mode", "regular"], cwd=home.path,
+    child = subprocess.Popen([BLOODTYPE, *(args or ("--provider", "timp")), "--no-session", "--tui-mode", "regular"], cwd=home.path,
                              env={**home.env, **env}, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     seen = bytearray()
     def drain():
-        # A terminal reads all the time. macOS keeps so little unread output that Typo would soon wait.
+        # A terminal reads all the time. macOS keeps so little unread output that BloodType would soon wait.
         try:
             while data := os.read(master, 32768):
                 seen.extend(data)
@@ -309,7 +319,14 @@ def tui(home, *args, **env):
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
     def expect(text):
-        end = time.monotonic() + 30
+        # Doubled from the 30s that kept failing on a loaded runner, not raised to `PATIENCE`.
+        # `PATIENCE` (180s) was wrong and I set it: this deadline applies to every wait here, so a
+        # balance that never arrives spent 18 minutes not arriving. On 2026-12-28 run 52250861367
+        # the macOS job was cancelled at the workflow's 30 minute ceiling with this test still
+        # running and no result printed, where before the raise it failed in ten with the screen
+        # contents attached. A wait long enough to outlast the job cap destroys the diagnosis
+        # instead of delaying it - that is what the job timeout makes different from a hang.
+        end = time.monotonic() + 60
         while (at := seen.find(text.encode())) < 0:
             assert time.monotonic() < end, (text, bytes(seen[-3000:]))
             time.sleep(0.02)
@@ -345,7 +362,7 @@ def crashed_proxy_is_replaced_while_its_typo_is_idle():
 
 
 def proxy_runs_until_its_last_user_ends():
-    # The starter is killed while an idle Typo shares its proxy.
+    # The starter is killed while an idle BloodType shares its proxy.
     with Home() as home:
         _, expect_first, close_first = tui(home)
         expect_first("Balance $4.98")
@@ -360,7 +377,7 @@ def proxy_runs_until_its_last_user_ends():
             expect("Answer $0.000412")
             assert len(home.starts()) == 1 and len(home.posts()) == 1, home.starts()
             close()
-            # A Typo that never used TIMP does not keep the proxy.
+            # A BloodType that never used TIMP does not keep the proxy.
             home.wait_stopped()
         finally:
             close_other()
@@ -371,14 +388,14 @@ def proxy_runs_until_its_last_user_ends():
         time.sleep(2)
         second = home.start()
         eventually(lambda: len(home.posts()) == 2)
-        assert "forty-two" in first.communicate(timeout=30)[0] and second.poll() is None
-        assert "forty-two" in second.communicate(timeout=30)[0]
+        assert "forty-two" in first.communicate(timeout=PATIENCE)[0] and second.poll() is None
+        assert "forty-two" in second.communicate(timeout=PATIENCE)[0]
         assert len(home.starts()) == 1 and len(home.posts()) == 2, home.posts()
         home.wait_stopped()
 
 
 def watcher_waits_for_no_pipe():
-    # Another child of Typo could keep a pipe open after Typo is gone.
+    # Another child of BloodType could keep a pipe open after BloodType is gone.
     with Home(FAKE_TIMP="slow") as home:
         child = home.start()
         try:
@@ -437,7 +454,9 @@ import os, sys
 from pathlib import Path
 script = sys.argv[sys.argv.index("-c") + 1]
 sys.stdin.read()
-if "import timp" in script: print("OK:reclaim checked")
+if "import timp" in script:
+    if os.environ["TIMP_DRY_RUN"] != "1": Path(__file__).with_name("reclaimed").touch()
+    print(os.environ.get("FAKE_RECLAIM", "OK:reclaim checked"))
 elif "transfer(dest, amount)" in script:
     Path(__file__).with_name("sent").write_text(os.environ["TIMP_DEST"] + " " + os.environ["TIMP_AMOUNT"])
     print("CONFIRMED|0x" + "12" * 32 + "|7")
@@ -445,30 +464,46 @@ else: print("0x" + "11" * 20)
 '''
 
 
-def withdraw_needs_a_confirmation_on_the_terminal():
+def chain_node(usdc=1_500_000):
+    """A node on Base Sepolia that records what it is asked. It also answers as a keeper."""
+    asked = []
     class Node(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
-        def do_POST(self):
-            method = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["method"]
-            answer = {"eth_chainId": 84532, "eth_getBalance": 10**18, "eth_call": 1_500_000}[method]
-            raw = json.dumps({"jsonrpc": "2.0", "id": 1, "result": hex(answer)}).encode()
+        def reply(self, body):
+            raw = json.dumps(body).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
-    node = ThreadingHTTPServer(("127.0.0.1", 0), Node)
-    threading.Thread(target=node.serve_forever, daemon=True).start()
+        def do_GET(self):
+            self.reply({"status": "ok", "keeper_address": "keeper-answered"})
+        def do_POST(self):
+            method = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["method"]
+            asked.append(method)
+            answer = {"eth_chainId": 84532, "eth_getBalance": 10**18, "eth_call": usdc}[method]
+            self.reply({"jsonrpc": "2.0", "id": 1, "result": hex(answer)})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Node)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}", asked
+
+
+def fake_python(home):
+    python = home.bin / "python"
+    python.write_text(f"#!{sys.executable}\n{FAKE_PYTHON}")
+    python.chmod(0o755)
+    return {**home.env, "TIMP_PYTHON": str(python)}
+
+
+def withdraw_needs_a_confirmation_on_the_terminal():
+    node, url, _ = chain_node()
     to = "0x" + "cd" * 20
-    with Home(TIMP_RPC_URL=f"http://127.0.0.1:{node.server_address[1]}", no_proxy="127.0.0.1") as home:
-        python, sent = home.bin / "python", home.bin / "sent"
-        python.write_text(f"#!{sys.executable}\n{FAKE_PYTHON}")
-        python.chmod(0o755)
-        env = {**home.env, "TIMP_PYTHON": str(python)}
-        command = [TYPO, "timp", "withdraw", to]
+    with Home(TIMP_RPC_URL=url, no_proxy="127.0.0.1") as home:
+        env, sent, reclaimed = fake_python(home), home.bin / "sent", home.bin / "reclaimed"
+        command = [BLOODTYPE, "timp", "withdraw", to]
         # Without a terminal, whatever stdin says.
-        done = subprocess.run(command, cwd=home.path, env=env, input="withdraw\n", capture_output=True, text=True, start_new_session=True, timeout=60)
+        done = subprocess.run(command, cwd=home.path, env=env, input="withdraw\n", capture_output=True, text=True, start_new_session=True, timeout=PATIENCE)
         assert done.returncode != 0 and "confirmation" in done.stderr and not sent.exists(), done
-        done = subprocess.run([*command, "--dry-run"], cwd=home.path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True, timeout=60)
+        done = subprocess.run([*command, "--dry-run"], cwd=home.path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True, timeout=PATIENCE)
         assert done.returncode == 0 and "1.5" in done.stdout and not sent.exists(), done
         def on_terminal(answer, prefix=(), **more):
             pid, master = pty.fork()
@@ -496,15 +531,62 @@ def withdraw_needs_a_confirmation_on_the_terminal():
             os.waitpid(pid, 0)
             return asked, output
         asked, output = on_terminal(b"no\n")
-        assert asked and b"Nothing was sent" in output and not sent.exists(), output
-        # Everything that Typo starts has this variable, also the shells of its tools.
+        assert asked and b"Nothing was sent" in output and not sent.exists() and not reclaimed.exists(), output
+        assert b"on Base Sepolia" in output and b"Open deposits are closed" in output, output
+        # Everything that BloodType starts has this variable, also the shells of its tools.
         asked, output = on_terminal(b"withdraw\n", PI_CODING_AGENT="true")
-        assert not asked and b"outside Typo" in output and not sent.exists(), output
+        assert not asked and b"outside BloodType" in output and not sent.exists(), output
         # A background process on the same terminal.
         asked, output = on_terminal(b"withdraw\n", prefix=(sys.executable, "-c", "import os, subprocess, sys; subprocess.run(sys.argv[1:], preexec_fn=os.setpgrp)"))
-        assert not asked and b"outside Typo" in output and not sent.exists(), output
+        assert not asked and b"outside BloodType" in output and not sent.exists(), output
         asked, output = on_terminal(b"withdraw\n")
         assert asked and b"Confirmed" in output and sent.read_text() == f"{to} 1500000", output
+        assert output.count(b"to send it: ") == 1 and reclaimed.exists(), output
+    node.shutdown()
+
+
+def withdraw_says_when_deposits_stay_locked():
+    for usdc in 1_500_000, 0:
+        node, url, _ = chain_node(usdc)
+        with Home(TIMP_RPC_URL=url, no_proxy="127.0.0.1") as home:
+            env = fake_python(home)
+            for reclaim in "SKIP:timp package not installed", "ERR:no gas":
+                done = subprocess.run([BLOODTYPE, "timp", "withdraw", "0x" + "cd" * 20, "--dry-run"], cwd=home.path,
+                                      env={**env, "FAKE_RECLAIM": reclaim}, stdin=subprocess.DEVNULL, capture_output=True,
+                                      text=True, start_new_session=True, timeout=PATIENCE)
+                assert done.returncode != 0 and "may still be locked" in done.stderr, done
+        node.shutdown()
+
+
+def wallet_commands_ask_the_node_for_its_chain_once():
+    node, url, asked = chain_node()
+    with Home(TIMP_RPC_URL=url, no_proxy="127.0.0.1") as home:
+        env = fake_python(home)
+        done = subprocess.run([BLOODTYPE, "timp", "status"], cwd=home.path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PATIENCE)
+        assert done.returncode == 0 and "1.500000 USDC" in done.stdout, done
+        assert asked.count("eth_chainId") == 1, asked
+        done = subprocess.run([BLOODTYPE, "timp", "setup"], cwd=home.path, env={**env, "TIMP_EXPECTED_CHAIN_ID": "1"}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PATIENCE)
+        assert done.returncode != 0 and "network is unknown" in done.stdout and "0x" + "11" * 20 in done.stdout, done
+        assert "Scan to fund" not in done.stdout and "Next steps" not in done.stdout, done
+    node.shutdown()
+
+
+def keeper_checks_the_chain_and_leaves_the_node_alone_when_it_answers():
+    node, url, asked = chain_node()
+    # A contract is set, so that the start of the proxy asks the node nothing.
+    settings = dict(TIMP_RPC_URL=url, TIMP_CONTRACT_ADDRESS="0x" + "ee" * 20, no_proxy="127.0.0.1")
+    for extra, text in (({"TIMP_EXPECTED_CHAIN_ID": "8453"}, "expected 8453"), ({"TIMP_KEEPER_STATUS_URL": url}, "keeper-answered")):
+        asked.clear()
+        with Home(**settings, **extra) as home:
+            master, expect, close = tui(home)
+            try:
+                expect("Balance $4.98")
+                os.write(master, b"/keeper\r")
+                expect(text)
+                assert asked == (["eth_chainId"] if "TIMP_EXPECTED_CHAIN_ID" in extra else []), asked
+            finally:
+                close()
+            home.wait_stopped()
     node.shutdown()
 
 
@@ -516,7 +598,7 @@ def other_settings_get_their_own_proxy():
         eventually(lambda: len(home.posts()) == 2)
         assert len(home.starts()) == 2
         for child in (first, second):
-            assert "forty-two" in child.communicate(timeout=30)[0]
+            assert "forty-two" in child.communicate(timeout=PATIENCE)[0]
         home.wait_stopped()
 
 
@@ -561,7 +643,7 @@ def own_proxy_is_used_only_with_its_token():
             user.stdout.readline()
             assert home.ask(TIMP_API_KEY="mine") == 0, home.output[-2000:]
             assert len(home.starts()) == 1
-            assert user.poll() is None, "Typo must not stop a proxy that it did not start"
+            assert user.poll() is None, "BloodType must not stop a proxy that it did not start"
             assert home.ask(TIMP_API_KEY="other") == 0, home.output[-2000:]
             assert len(home.starts()) == 2
         finally:
@@ -586,6 +668,8 @@ for test in (normal_use, says_what_is_missing,
              request_that_may_be_paid_is_not_repeated, lost_answer_is_not_paid_twice, failed_answers_show_only_what_was_paid,
              proxy_runs_until_its_last_user_ends, watcher_waits_for_no_pipe, cancelled_answer_has_an_unknown_cost,
              freehand_does_not_send_a_changed_request_after_a_final_error, withdraw_needs_a_confirmation_on_the_terminal,
+             withdraw_says_when_deposits_stay_locked, wallet_commands_ask_the_node_for_its_chain_once,
+             keeper_checks_the_chain_and_leaves_the_node_alone_when_it_answers,
              crashed_proxy_is_replaced_while_its_typo_is_idle, other_settings_get_their_own_proxy, killed_typo_leaves_no_proxy,
              second_typo_uses_the_running_proxy, program_that_accepts_every_token_gets_no_prompt,
              own_proxy_is_used_only_with_its_token, footer_shows_cost_and_balance):

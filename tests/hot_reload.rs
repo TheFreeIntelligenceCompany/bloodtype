@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Typo's hot-reload, self-extending harness,
+//! End-to-end integration tests for BloodType's hot-reload, self-extending harness,
 //! Agent/Mode personas, permission policy / circuit breaker, and live subagent
 //! survival across `detach_for_reload()` + `reattach_session()`.
 
@@ -8,8 +8,8 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use typo::sdk::AgentBuilder;
-use typo::subagent::{SubagentConfig, SubagentManager, SubagentTransportKind};
+use bloodtype::sdk::AgentBuilder;
+use bloodtype::subagent::{SubagentConfig, SubagentManager, SubagentTransportKind};
 
 struct LoopbackServer {
     base_url: String,
@@ -143,7 +143,7 @@ fn sse_tool_calls(calls: Vec<(&str, &str, json::JsonValue)>) -> String {
 
 fn make_temp_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "typo-hot-reload-{label}-{}-{}",
+        "bloodtype-hot-reload-{label}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -327,7 +327,7 @@ fn hot_reload_policies_enforce_deny_ask_exec_gate_and_broken_binary_verification
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let broken = workdir.join("broken-typo");
+        let broken = workdir.join("broken-bloodtype");
         std::fs::write(&broken, "#!/bin/sh\necho 'panic: corrupt build' >&2\nexit 42\n").unwrap();
         std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -389,16 +389,16 @@ fn detached_background_subagent_survives_detach_and_reattach_across_reload() {
         }
     });
 
-    // Ensure the built `typo` binary is invoked by checking `current_exe()` or
+    // Ensure the built `bloodtype` binary is invoked by checking `current_exe()` or
     // spawning directly via SubagentManager pointed at the compiled binary.
-    // Note: in `cargo test`, `current_exe()` is the test harness binary, NOT `typo`!
-    // So to test the real `typo --mode rpc` child process surviving parent replacement,
-    // we spawn a real `typo --mode rpc` child with `TYPO_SUBAGENT_DETACHED=1` and
-    // `TYPO_SUBAGENT_RESULT_FILE`, verify it survives parent pipe closure, AND verify
+    // Note: in `cargo test`, `current_exe()` is the test harness binary, NOT `bloodtype`!
+    // So to test the real `bloodtype --mode rpc` child process surviving parent replacement,
+    // we spawn a real `bloodtype --mode rpc` child with `BLOODTYPE_SUBAGENT_DETACHED=1` and
+    // `BLOODTYPE_SUBAGENT_RESULT_FILE`, verify it survives parent pipe closure, AND verify
     // `SubagentManager::reattach_session` reconciles its output seamlessly!
-    let typo_bin = env!("CARGO_BIN_EXE_typo");
+    let bloodtype_bin = env!("CARGO_BIN_EXE_bloodtype");
     let result_file = workdir.join("sa-result.json");
-    let mut child = std::process::Command::new(typo_bin)
+    let mut child = std::process::Command::new(bloodtype_bin)
         .current_dir(&workdir)
         .arg("--mode")
         .arg("rpc")
@@ -413,18 +413,18 @@ fn detached_background_subagent_survives_detach_and_reattach_across_reload() {
         .arg("mock")
         .arg("--append-system-prompt")
         .arg("You are subagent 'survivor' (role: Survivor, id: sa-1, depth 1/3).")
-        .env("TYPO_SUBAGENT_DETACHED", "1")
-        .env("TYPO_SUBAGENT_RESULT_FILE", &result_file)
-        .env("TYPO_SUBAGENT_API_KEY", "test-key")
-        .env("TYPO_SUBAGENT_CUSTOM_BASE_URL", &server.base_url)
-        .env("TYPO_SUBAGENT_CUSTOM_PROVIDER", "mock")
-        .env("TYPO_SUBAGENT_CUSTOM_MODEL", "mock")
-        .env("TYPO_SUBAGENT_CUSTOM_API", "openai-completions")
+        .env("BLOODTYPE_SUBAGENT_DETACHED", "1")
+        .env("BLOODTYPE_SUBAGENT_RESULT_FILE", &result_file)
+        .env("BLOODTYPE_SUBAGENT_API_KEY", "test-key")
+        .env("BLOODTYPE_SUBAGENT_CUSTOM_BASE_URL", &server.base_url)
+        .env("BLOODTYPE_SUBAGENT_CUSTOM_PROVIDER", "mock")
+        .env("BLOODTYPE_SUBAGENT_CUSTOM_MODEL", "mock")
+        .env("BLOODTYPE_SUBAGENT_CUSTOM_API", "openai-completions")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn detached typo rpc child");
+        .expect("spawn detached bloodtype rpc child");
 
     let child_pid = child.id();
     let mut stdout_reader = std::io::BufReader::new(child.stdout.take().unwrap());
@@ -452,7 +452,7 @@ fn detached_background_subagent_survives_detach_and_reattach_across_reload() {
     drop(stdout_reader);
 
     assert!(
-        typo::bus::pid_alive(child_pid),
+        bloodtype::bus::pid_alive(child_pid),
         "detached subagent must still be alive right after parent closes pipes"
     );
 
@@ -511,7 +511,7 @@ fn detached_background_subagent_survives_detach_and_reattach_across_reload() {
     assert_eq!(surviving, 1, "expected 1 surviving subagent");
 
     // `wait_subagent` on the fresh manager must seamlessly receive the child's final output!
-    let cancel = typo::subagent::Cancellation::default();
+    let cancel = bloodtype::subagent::Cancellation::default();
     let waited = fresh_mgr
         .execute_wait_subagent(
             &object! { subagent_id: "survivor", action: "wait", timeout_secs: 15 },

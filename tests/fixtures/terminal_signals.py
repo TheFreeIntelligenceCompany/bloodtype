@@ -79,7 +79,7 @@ def wait_idle(master, pending, proc, timeout=30):
 
 def finish(master, pending, proc, timeout=5):
     """Wait for exit while reading. A pseudoterminal holds very little (macOS
-    least of all), so the last frame and the restore sequences block typo
+    least of all), so the last frame and the restore sequences block bloodtype
     until somebody takes them."""
     deadline = time.monotonic() + timeout
     while proc.poll() is None and time.monotonic() < deadline:

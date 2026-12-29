@@ -108,7 +108,7 @@ This template is used in the report step to generate `docs/ux-walker/latest-repo
 | Story | Status | Findings | Fixed | Issues | Notes |
 |-------|--------|----------|-------|--------|-------|
 | STORY-{001} | Pass | 0 | — | — | Clean walk |
-| STORY-{002} | Pass | 2 | 2 | 0 | Fixed: spacing, typo |
+| STORY-{002} | Pass | 2 | 2 | 0 | Fixed: spacing, bloodtype |
 | STORY-{003} | Fail | 3 | 1 | 2 | Blocked on nav redesign |
 
 ## Run History

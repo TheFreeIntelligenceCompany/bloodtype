@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as temp:
     agent.mkdir(); work.mkdir()
     (agent / "settings.json").write_text('{"showHardwareCursor":true}')
     (agent / "models.json").write_text(json.dumps({"providers": {"local": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}}}))
-    env = dict(os.environ, HOME=str(root), TYPO_AGENT_DIR=str(agent), TYPO_SKIP_ONBOARDING="1", PI_OFFLINE="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", PI_OFFLINE="1", TERM="xterm-256color", COLORTERM="truecolor")
     m, s = pty.openpty()
     fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
     p = subprocess.Popen([exe, "--approve", "--provider", "local", "--model", "m"], stdin=s, stdout=s, stderr=s, env=env, cwd=work, preexec_fn=os.setsid, close_fds=True)
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as temp:
 #[test]
 fn a_bang_redraws_the_box_border_with_the_hardware_cursor_on() {
     let output = Command::new("python3")
-        .args(["-I", "-c", SCRIPT, env!("CARGO_BIN_EXE_typo")])
+        .args(["-I", "-c", SCRIPT, env!("CARGO_BIN_EXE_bloodtype")])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

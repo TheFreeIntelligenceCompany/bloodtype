@@ -1,8 +1,8 @@
-"""Ctrl+C on each first-start question leaves Typo and saves no answer. No keys, no network."""
+"""Ctrl+C on each first-start question leaves BloodType and saves no answer. No keys, no network."""
 import fcntl, json, os, pty, select, struct, subprocess, sys, tempfile, termios, time
 from pathlib import Path
 
-QUESTIONS = [b"How should Typo start?", b"Trust this folder?", b"Theme", b"What may Typo do without asking?"]
+QUESTIONS = [b"How should BloodType start?", b"Trust this folder?", b"Theme", b"What may BloodType do without asking?"]
 
 # Press Esc on the questions before `stop`, then Ctrl+C: the legacy byte, or the Kitty form.
 for stop, ctrl_c in [(0, b"\x03"), (1, b"\x1b[99;5u"), (2, b"\x03"), (3, b"\x03")]:
@@ -13,7 +13,7 @@ for stop, ctrl_c in [(0, b"\x03"), (1, b"\x1b[99;5u"), (2, b"\x03"), (3, b"\x03"
         (root / ".pi" / "settings.json").write_text("{}")
         (root / "AGENTS.md").write_text("Be brief.\n")
         env = dict(HOME=tmp, PATH=os.environ["PATH"], TERM="xterm-256color", LANG="en_US.UTF-8",
-                   TYPO_AGENT_DIR=str(agent), CI="1")
+                   BLOODTYPE_AGENT_DIR=str(agent), CI="1")
         m, s = pty.openpty()
         fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
         process = subprocess.Popen([sys.argv[1], "--no-extensions"], cwd=root, env=env,

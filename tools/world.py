@@ -6,8 +6,8 @@ tools/cells.txt    <Cell name> | <Blood type>            a shared value (Rust Ar
 tools/statics.txt  <module>.<NAME> | <handle> | <first value>
                    where <handle> is Flag, Counter, Signal or a Cell name
 
-A static is `typo.world.<MODULE>_<NAME>`; its module says
-    pub const NAME: typo.world.CellX = typo.world.<MODULE>_<NAME>
+A static is `bloodtype.world.<MODULE>_<NAME>`; its module says
+    pub const NAME: bloodtype.world.CellX = bloodtype.world.<MODULE>_<NAME>
 """
 import re, pathlib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -33,24 +33,24 @@ def main():
     o = ['/// Shared values behind Copy handles: one table for each Rust `Mutex<T>` or channel type.',
          '/// A handle is an index, so cloning a struct that holds one shares the value, like `Arc`.',
          '/// Written by tools/world.py from tools/cells.txt and tools/statics.txt. Do not edit.',
-         'namespace typo.world', '', 'pub struct Tables {']
+         'namespace bloodtype.world', '', 'pub struct Tables {']
     for n, t in cells:
         box = 'Queue' if n.startswith('Chan') else 'Slot'
-        o.append(f'    {table(n)}: Vec<typo.rt.{box}<{t}>> = []')
+        o.append(f'    {table(n)}: Vec<bloodtype.rt.{box}<{t}>> = []')
     o.append('}\n')
     for n, t in cells:
         o.append((chan_t if n.startswith('Chan') else cell_t).replace('@NAME@', n).replace('@TABLE@', table(n)).replace('@TYPE@', t))
     ids, push, known = {}, [], {n for n, _ in cells}
     for full, handle, first in statics:
         i = ids.get(handle, 0); ids[handle] = i + 1
-        ty = f'typo.rt.{handle}' if handle in ('Flag', 'Counter', 'Signal') else f'typo.world.{handle}'
-        if ty.startswith('typo.world') and handle not in known: raise SystemExit(f'statics.txt: {full}: {handle} is not in cells.txt')
+        ty = f'bloodtype.rt.{handle}' if handle in ('Flag', 'Counter', 'Signal') else f'bloodtype.world.{handle}'
+        if ty.startswith('bloodtype.world') and handle not in known: raise SystemExit(f'statics.txt: {full}: {handle} is not in cells.txt')
         o.append(f'pub const {full.replace(".", "_").upper()}: {ty} = {ty} {{ id: {i} }}')
         if handle == 'Flag': push.append(f'    w.flags.push({first})')
-        elif handle == 'Signal': push.append('    w.signals.push(typo.rt.SignalState {})')
+        elif handle == 'Signal': push.append('    w.signals.push(bloodtype.rt.SignalState {})')
         elif handle == 'Counter': push.append(f'    w.counters.push({first})')
-        else: push.append(f'    w.tables.{table(handle)}.push(typo.rt.Slot {{ value: Option.Some({first}) }})')
-    o += ['', '/// The first values of the statics above, in the order of their ids.', 'pub fn statics(mut w: typo.rt.World) {', *push, '}', '']
+        else: push.append(f'    w.tables.{table(handle)}.push(bloodtype.rt.Slot {{ value: Option.Some({first}) }})')
+    o += ['', '/// The first values of the statics above, in the order of their ids.', 'pub fn statics(mut w: bloodtype.rt.World) {', *push, '}', '']
     new = '\n'.join(o)
     if new != text: OUT.write_text(new)
 

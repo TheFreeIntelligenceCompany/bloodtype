@@ -12,9 +12,9 @@ const EXTENSION: &str = r#"export default pi => pi.registerCommand("noop", {hand
 struct Home(PathBuf);
 impl Home {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("typo-scripting-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodtype-scripting-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".typo/agent")).unwrap();
+        std::fs::create_dir_all(dir.join(".bloodtype/agent")).unwrap();
         std::fs::create_dir_all(dir.join("work")).unwrap();
         std::fs::write(dir.join("noop.mjs"), EXTENSION).unwrap();
         Self(dir)
@@ -22,16 +22,16 @@ impl Home {
     fn work(&self) -> PathBuf {
         self.0.join("work")
     }
-    fn typo(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_typo"));
+    fn bloodtype(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         command
             .args(args)
             .env_clear()
             .env("HOME", &self.0)
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("TYPO_OFFLINE", "1")
-            .env("TYPO_SKIP_ONBOARDING", "1")
-            // Typo wants a key before it starts; no request is ever made with it.
+            .env("BLOODTYPE_OFFLINE", "1")
+            .env("BLOODTYPE_SKIP_ONBOARDING", "1")
+            // BloodType wants a key before it starts; no request is ever made with it.
             .env("OPENAI_API_KEY", "unused")
             .current_dir(self.work())
             .stdin(Stdio::null())
@@ -40,7 +40,7 @@ impl Home {
         command
     }
     fn run(&self, args: &[&str]) -> Output {
-        self.typo(args).output().unwrap()
+        self.bloodtype(args).output().unwrap()
     }
 }
 impl Drop for Home {
@@ -82,7 +82,7 @@ fn signal(child: &Child, name: &str) {
 }
 
 fn code_after(mut child: Child) -> Option<i32> {
-    wait_until("typo to exit", || child.try_wait().unwrap().is_some());
+    wait_until("bloodtype to exit", || child.try_wait().unwrap().is_some());
     child.wait().unwrap().code()
 }
 
@@ -95,7 +95,7 @@ fn mcp_bash(child: &mut Child, command: &str) {
 #[test]
 fn mcp_serve_stops_the_running_command_when_stdin_closes() {
     let home = Home::new("mcp-eof");
-    let mut child = home.typo(&["mcp", "serve"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = home.bloodtype(&["mcp", "serve"]).stdin(Stdio::piped()).spawn().unwrap();
     mcp_bash(&mut child, "echo $$ > fg.pid; exec sleep 60");
     let foreground = pid(&home.work().join("fg.pid"));
     drop(child.stdin.take());
@@ -107,7 +107,7 @@ fn mcp_serve_stops_the_running_command_when_stdin_closes() {
 fn a_signalled_mcp_serve_stops_the_running_command() {
     for (name, expected) in [("-TERM", 143), ("-INT", 130), ("-HUP", 129)] {
         let home = Home::new(&format!("mcp{name}"));
-        let mut child = home.typo(&["mcp", "serve"]).stdin(Stdio::piped()).spawn().unwrap();
+        let mut child = home.bloodtype(&["mcp", "serve"]).stdin(Stdio::piped()).spawn().unwrap();
         mcp_bash(&mut child, "echo $$ > fg.pid; exec sleep 60");
         let foreground = pid(&home.work().join("fg.pid"));
         signal(&child, name);
@@ -119,7 +119,7 @@ fn a_signalled_mcp_serve_stops_the_running_command() {
 #[test]
 fn an_interrupted_rpc_server_stops_the_running_command() {
     let home = Home::new("rpc-int");
-    let mut child = home.typo(&["--mode", "rpc"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = home.bloodtype(&["--mode", "rpc"]).stdin(Stdio::piped()).spawn().unwrap();
     let request = json::object! {type:"bash",command:"echo $$ > fg.pid; exec sleep 60"};
     writeln!(child.stdin.as_mut().unwrap(), "{}", request.dump()).unwrap();
     let foreground = pid(&home.work().join("fg.pid"));
@@ -131,7 +131,7 @@ fn an_interrupted_rpc_server_stops_the_running_command() {
 #[test]
 fn a_quit_signal_to_rpc_stops_the_running_command() {
     let home = Home::new("rpc-quit");
-    let mut child = home.typo(&["--mode", "rpc"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = home.bloodtype(&["--mode", "rpc"]).stdin(Stdio::piped()).spawn().unwrap();
     let request = json::object! {type:"bash",command:"echo $$ > fg.pid; exec sleep 60"};
     writeln!(child.stdin.as_mut().unwrap(), "{}", request.dump()).unwrap();
     let foreground = pid(&home.work().join("fg.pid"));
@@ -174,7 +174,7 @@ fn a_reader_that_has_gone_ends_a_command_quietly() {
     for args in [&["guide"][..], &["cron", "list"], &["secret", "list"], &["--help"], &["cron", "--help"]] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let output = home.typo(args).stdout(writer).output().unwrap();
+        let output = home.bloodtype(args).stdout(writer).output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{args:?}: {}", text(&output.stderr));
         assert!(!text(&output.stderr).contains("panicked"), "{args:?}: {}", text(&output.stderr));
     }
@@ -190,11 +190,11 @@ fn a_piped_prompt_is_not_read_as_the_answer_to_the_fork_question() {
         timestamp:"2026-01-01T00:00:00.000Z"};
     std::fs::write(elsewhere.join("abc123.jsonl"), format!("{}\n", header.dump())).unwrap();
     // The default layout, one folder per project, under this agent folder.
-    let default = home.0.join(".typo/agent/sessions/--somewhere-else--");
+    let default = home.0.join(".bloodtype/agent/sessions/--somewhere-else--");
     std::fs::create_dir_all(&default).unwrap();
     std::fs::copy(elsewhere.join("abc123.jsonl"), default.join("abc123.jsonl")).unwrap();
     for mode in ["text", "json"] {
-        let mut child = home.typo(&["--mode", mode, "-p", "--session", "abc123"]).stdin(Stdio::piped()).spawn().unwrap();
+        let mut child = home.bloodtype(&["--mode", mode, "-p", "--session", "abc123"]).stdin(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
         let output = child.wait_with_output().unwrap();
         let stderr = text(&output.stderr);
@@ -213,7 +213,7 @@ fn script_mistakes_get_a_message_that_says_what_to_do() {
     assert!(stderr.contains("write --provider followed by a space"), "{stderr}");
     assert!(!stderr.contains("Unknown option"), "{stderr}");
 
-    std::fs::write(home.0.join(".typo/agent/auth.json"), r#"{"openai":{"type":"api_key","key":"   "}}"#).unwrap();
+    std::fs::write(home.0.join(".bloodtype/agent/auth.json"), r#"{"openai":{"type":"api_key","key":"   "}}"#).unwrap();
     let check = home.run(&["auth", "check", "--provider", "openai", "--json"]);
     assert!(text(&check.stdout).contains("not_ready"), "{}", text(&check.stdout));
 
@@ -221,7 +221,7 @@ fn script_mistakes_get_a_message_that_says_what_to_do() {
     std::fs::create_dir(&gone).unwrap();
     let mut command = Command::new("/bin/sh");
     command
-        .args(["-c", "rmdir \"$PWD\" && exec \"$0\" -p hello", env!("CARGO_BIN_EXE_typo")])
+        .args(["-c", "rmdir \"$PWD\" && exec \"$0\" -p hello", env!("CARGO_BIN_EXE_bloodtype")])
         .env_clear()
         .env("HOME", &home.0)
         .current_dir(&gone);
@@ -248,8 +248,8 @@ fn a_signal_while_stdin_is_still_open_stops_the_mcp_servers() {
         let home = Home::new(&format!("open-stdin{name}"));
         // A server that never answers and ignores its closed stdin.
         let server = json::object! {mcpServers:{stuck:{command:"/bin/sh",args:["-c","echo $$ > mcp.pid; exec sleep 60"]}}};
-        std::fs::write(home.0.join(".typo/agent/mcp.json"), server.dump()).unwrap();
-        let child = home.typo(&["-p"]).stdin(Stdio::piped()).spawn().unwrap();
+        std::fs::write(home.0.join(".bloodtype/agent/mcp.json"), server.dump()).unwrap();
+        let child = home.bloodtype(&["-p"]).stdin(Stdio::piped()).spawn().unwrap();
         let server = pid(&home.work().join("mcp.pid"));
         std::thread::sleep(Duration::from_secs(1));
         signal(&child, name);
@@ -262,8 +262,8 @@ fn a_signal_while_stdin_is_still_open_stops_the_mcp_servers() {
 fn a_signal_while_an_attached_pipe_is_silent_ends_the_run() {
     let home = Home::new("silent-attachment");
     assert!(Command::new("mkfifo").arg(home.work().join("pipe")).status().unwrap().success());
-    let child = home.typo(&["-p", "@pipe", "hi"]).spawn().unwrap();
-    // Opening the pipe waits until Typo reads it; nothing is ever written.
+    let child = home.bloodtype(&["-p", "@pipe", "hi"]).spawn().unwrap();
+    // Opening the pipe waits until BloodType reads it; nothing is ever written.
     let _pipe = std::fs::OpenOptions::new().write(true).open(home.work().join("pipe")).unwrap();
     signal(&child, "-TERM");
     assert_eq!(code_after(child), Some(143));
@@ -272,7 +272,7 @@ fn a_signal_while_an_attached_pipe_is_silent_ends_the_run() {
 #[test]
 fn broken_rules_and_mcp_config_are_said_at_start() {
     let home = Home::new("start-problems");
-    let agent = home.0.join(".typo/agent");
+    let agent = home.0.join(".bloodtype/agent");
     std::fs::write(agent.join("permissions.json"), r#"{"deny":["#).unwrap();
     std::fs::write(agent.join("mcp.json"), r#"{"mcpServers":{},}"#).unwrap();
     let noop = home.0.join("noop.mjs");
@@ -290,7 +290,7 @@ fn a_bad_session_folder_or_trust_list_is_named() {
     let output = home.run(&["-p", "hi", "--session-dir", "/dev/null"]);
     let stderr = text(&output.stderr);
     assert!(!output.status.success() && stderr.contains("--session-dir: /dev/null is not a folder"), "{stderr}");
-    let trust = home.0.join(".typo/agent/trust.json");
+    let trust = home.0.join(".bloodtype/agent/trust.json");
     std::fs::create_dir_all(home.work().join(".pi")).unwrap();
     std::fs::write(home.work().join(".pi/settings.json"), "{}").unwrap();
     for bytes in [&b"[]"[..], &b"{\"a\":\"\xff\"}"[..]] {
@@ -305,19 +305,19 @@ fn a_bad_session_folder_or_trust_list_is_named() {
 fn files_that_are_not_sessions_or_workflows_never_hang() {
     let home = Home::new("odd-files");
     let pipe = home.work().join("pipe.jsonl");
-    let workflows = home.0.join(".typo/agent/workflows");
+    let workflows = home.0.join(".bloodtype/agent/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
     for path in [&pipe, &workflows.join("stuck.json")] {
         assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
     }
     std::os::unix::fs::symlink("/dev/zero", workflows.join("endless.json")).unwrap();
     for flag in ["--session", "--fork"] {
-        let mut child = home.typo(&["-p", "hello", flag, "./pipe.jsonl"]).spawn().unwrap();
-        wait_until("typo to refuse a pipe", || child.try_wait().unwrap().is_some());
+        let mut child = home.bloodtype(&["-p", "hello", flag, "./pipe.jsonl"]).spawn().unwrap();
+        wait_until("bloodtype to refuse a pipe", || child.try_wait().unwrap().is_some());
         let output = child.wait_with_output().unwrap();
         assert!(!output.status.success() && text(&output.stderr).contains("Not a session file"), "{}", text(&output.stderr));
     }
-    let child = home.typo(&["workflow", "list"]).spawn().unwrap();
+    let child = home.bloodtype(&["workflow", "list"]).spawn().unwrap();
     assert_eq!(code_after(child), Some(0));
 }
 
@@ -340,7 +340,7 @@ fn a_session_with_a_byte_order_mark_opens_and_a_looping_one_is_named() {
 /// A workflow file's control codes are not sent to the terminal.
 #[test]
 fn workflow_listing_prints_no_control_codes() {
-    let home = std::env::temp_dir().join(format!("typo-wf-esc-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("bloodtype-wf-esc-{}", std::process::id()));
     let folder = home.join(".pi/workflows");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -349,7 +349,7 @@ fn workflow_listing_prints_no_control_codes() {
     )
     .unwrap();
     for args in [vec!["workflow", "list"], vec!["workflow", "show", "x"]] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(&args)
             .current_dir(&home)
             .env_clear()

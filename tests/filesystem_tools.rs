@@ -26,7 +26,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new(label: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "typo-fs-{label}-{}-{}",
+            "bloodtype-fs-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -73,7 +73,7 @@ fi
     }
 
     fn run(&self, calls: Vec<JsonValue>, tools: &str) -> Vec<JsonValue> {
-        self.run_command(Command::new(env!("CARGO_BIN_EXE_typo")), calls, tools)
+        self.run_command(Command::new(env!("CARGO_BIN_EXE_bloodtype")), calls, tools)
     }
 
     /// Like `run`, under a small file-size limit so that large writes really fail part way.
@@ -81,7 +81,7 @@ fi
         let mut shell = Command::new("sh");
         shell
             .args(["-c", r#"trap '' XFSZ; ulimit -f 8; exec "$0" "$@""#])
-            .arg(env!("CARGO_BIN_EXE_typo"));
+            .arg(env!("CARGO_BIN_EXE_bloodtype"));
         self.run_command(shell, calls, tools)
     }
 

@@ -4,7 +4,7 @@
 use std::process::{Command, Output, Stdio};
 
 fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("typo-hooks-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-hooks-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("agent")).unwrap();
     std::fs::create_dir_all(dir.join("work")).unwrap();
@@ -21,12 +21,12 @@ fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
 
 fn run(dir: &std::path::Path, settings: &str, prompt: &str) -> Output {
     std::fs::write(dir.join("agent/settings.json"), settings).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_typo"))
+    Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["-p", prompt, "--no-session"])
         .current_dir(dir.join("work"))
-        .env("TYPO_AGENT_DIR", dir.join("agent"))
+        .env("BLOODTYPE_AGENT_DIR", dir.join("agent"))
         .env("HOME", dir)
-        .env("TYPO_OFFLINE", "1")
+        .env("BLOODTYPE_OFFLINE", "1")
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -94,7 +94,7 @@ fn project_hooks_run_only_in_a_trusted_project() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Start `typo -p` with a prompt hook (and a session-end hook) that records its PID and hangs.
+/// Start `bloodtype -p` with a prompt hook (and a session-end hook) that records its PID and hangs.
 fn hang(dir: &std::path::Path, event: &str) -> (std::process::Child, u32) {
     let pid = dir.join("hook.pid");
     // The command itself, so that `$$` is the leader of the hook's process group.
@@ -111,12 +111,12 @@ fn hang(dir: &std::path::Path, event: &str) -> (std::process::Child, u32) {
         hooks["UserPromptSubmit"] = json::array![{hooks: [{command: block.as_str()}]}];
     }
     std::fs::write(dir.join("agent/settings.json"), json::object! {hooks: hooks}.dump()).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["-p", "hello", "--no-session"])
         .current_dir(dir.join("work"))
-        .env("TYPO_AGENT_DIR", dir.join("agent"))
+        .env("BLOODTYPE_AGENT_DIR", dir.join("agent"))
         .env("HOME", dir)
-        .env("TYPO_OFFLINE", "1")
+        .env("BLOODTYPE_OFFLINE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -188,7 +188,7 @@ fn a_second_interrupt_leaves_no_hook_behind() {
     assert!(child.try_wait().unwrap().is_none(), "one interrupt lets the session-end hook finish");
     interrupt(&child);
     let code = exit_within(&mut child, 15);
-    assert!(!survived(hook), "the hook outlived typo");
+    assert!(!survived(hook), "the hook outlived bloodtype");
     assert_eq!(code, Some(130));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -210,7 +210,7 @@ import os, pathlib, pty, re, select, subprocess, sys, tempfile, time
 with tempfile.TemporaryDirectory() as temp:
     root = pathlib.Path(temp)
     (root / "settings.json").write_text("{}")
-    env = {"PATH": os.environ["PATH"], "HOME": temp, "TYPO_AGENT_DIR": temp, "TYPO_SKIP_ONBOARDING": "1", "PI_OFFLINE": "1", "TERM": "xterm-256color"}
+    env = {"PATH": os.environ["PATH"], "HOME": temp, "BLOODTYPE_AGENT_DIR": temp, "BLOODTYPE_SKIP_ONBOARDING": "1", "PI_OFFLINE": "1", "TERM": "xterm-256color"}
     m, s = pty.openpty()
     p = subprocess.Popen([sys.argv[1], "--no-session"], stdin=s, stdout=s, stderr=s, env=env, cwd=temp, preexec_fn=os.setsid)
     os.close(s)
@@ -228,6 +228,6 @@ with tempfile.TemporaryDirectory() as temp:
     finally:
         p.kill(); p.wait(); os.close(m)
 "##;
-    let output = Command::new("python3").args(["-I", "-c", SCRIPT, env!("CARGO_BIN_EXE_typo")]).output().unwrap();
+    let output = Command::new("python3").args(["-I", "-c", SCRIPT, env!("CARGO_BIN_EXE_bloodtype")]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }

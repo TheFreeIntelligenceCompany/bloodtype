@@ -1,7 +1,7 @@
 use std::process::Command;
 
 fn preview(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_typo"))
+    Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .arg("preview")
         .args(args)
@@ -30,7 +30,7 @@ fn preview_reports_real_png_dimensions_and_grid_without_terminal_escapes() {
 
 #[test]
 fn keyboard_rotation_works_with_wavefront_and_ascii_stl_files() {
-    let root = std::env::temp_dir().join(format!("typo-mesh-{}", typo::freepi::new_uuid()));
+    let root = std::env::temp_dir().join(format!("bloodtype-mesh-{}", bloodtype::freepi::new_uuid()));
     std::fs::create_dir(&root).unwrap();
     for (name, contents, axis) in [
         (
@@ -45,7 +45,7 @@ fn keyboard_rotation_works_with_wavefront_and_ascii_stl_files() {
         ),
     ] {
         std::fs::write(root.join(name), contents).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_typo"))
+        let output = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .current_dir(&root)
             .args(["preview", axis, name])
             .output()
@@ -89,7 +89,7 @@ fn session_startup_flags_are_recognized_before_extension_flags() {
         vec!["--import", "codex"],
         vec!["--import", "opencode"],
     ] {
-        let parsed = typo::parse_args(flags.iter().map(|s| s.to_string()));
+        let parsed = bloodtype::parse_args(flags.iter().map(|s| s.to_string()));
         assert!(parsed.errors.is_empty(), "{flags:?}");
         assert!(parsed.messages.is_empty(), "{flags:?}");
         assert!(parsed.unknown_flags.is_empty(), "{flags:?}");
@@ -99,21 +99,21 @@ fn session_startup_flags_are_recognized_before_extension_flags() {
         vec!["--new", "--continue"],
         vec!["--import", "--resume"],
     ] {
-        let parsed = typo::parse_args(flags.iter().map(|s| s.to_string()));
+        let parsed = bloodtype::parse_args(flags.iter().map(|s| s.to_string()));
         assert!(!parsed.errors.is_empty(), "{flags:?}");
     }
 }
 
 #[test]
 fn offline_help_lists_preview_and_opt_in_freepi_controls() {
-    let output = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let output = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--offline", "--help"])
         .output()
         .unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     for item in [
-        "typo preview",
+        "bloodtype preview",
         "/preview",
         "/hive",
         "/remote",
@@ -129,7 +129,7 @@ fn offline_help_lists_preview_and_opt_in_freepi_controls() {
 
 #[test]
 fn cli_describes_the_real_media_tools() {
-    let output = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let output = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .arg("--describe")
         .output()
         .unwrap();
@@ -166,7 +166,7 @@ fn cli_describes_the_real_media_tools() {
             "missing image generation guidance about {guidance}"
         );
     }
-    let definitions = typo::freepi::tools::definitions();
+    let definitions = bloodtype::freepi::tools::definitions();
     for name in [
         "preview_media",
         "preview_3d_model",

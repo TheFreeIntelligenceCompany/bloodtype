@@ -7,7 +7,7 @@ use std::time::Duration;
 
 #[test]
 fn a_background_subagent_stops_when_the_process_that_started_it_exits() {
-    let dir = std::env::temp_dir().join(format!("typo-orphan-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-orphan-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("agent")).unwrap();
     // An address nothing answers keeps the child retrying for about fourteen seconds.
@@ -18,20 +18,20 @@ fn a_background_subagent_stops_when_the_process_that_started_it_exits() {
     .unwrap();
     // A shell plays the parent's part: it starts the real child with a background child's
     // environment, gives it work and exits, as /quit does.
-    let script = r#"{ printf '%s\n' '{"id":"1","type":"prompt","message":"hi"}'; sleep 1; } | "$TYPO" --mode rpc --no-session --model hang/m >"$OUT" 2>&1 &
+    let script = r#"{ printf '%s\n' '{"id":"1","type":"prompt","message":"hi"}'; sleep 1; } | "$BLOODTYPE" --mode rpc --no-session --model hang/m >"$OUT" 2>&1 &
 echo $!
 sleep 2"#;
     let mut parent = Command::new("sh")
         .args(["-c", script])
         .current_dir(&dir)
-        .env("TYPO", env!("CARGO_BIN_EXE_typo"))
+        .env("BLOODTYPE", env!("CARGO_BIN_EXE_bloodtype"))
         .env("OUT", dir.join("child.out"))
         .env("HOME", &dir)
-        .env("TYPO_AGENT_DIR", dir.join("agent"))
-        .env("TYPO_OFFLINE", "1")
-        .env("TYPO_SUBAGENT_DEPTH", "1")
-        .env("TYPO_SUBAGENT_DETACHED", "1")
-        .env("TYPO_SUBAGENT_RESULT_FILE", dir.join("result.json"))
+        .env("BLOODTYPE_AGENT_DIR", dir.join("agent"))
+        .env("BLOODTYPE_OFFLINE", "1")
+        .env("BLOODTYPE_SUBAGENT_DEPTH", "1")
+        .env("BLOODTYPE_SUBAGENT_DETACHED", "1")
+        .env("BLOODTYPE_SUBAGENT_RESULT_FILE", dir.join("result.json"))
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")

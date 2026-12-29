@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as folder:
     env = {
         "HOME": folder,
         "PI_CODING_AGENT_DIR": folder,
-        "TYPO_AGENT_DIR": folder,
+        "BLOODTYPE_AGENT_DIR": folder,
         "TMPDIR": folder,
         "PATH": str(path),
         "TERM": "xterm",

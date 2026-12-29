@@ -46,14 +46,14 @@ with tempfile.TemporaryDirectory() as temp:
     (agent / "settings.json").write_text('{"theme":"obsidian","retry":{"enabled":false}}')
     # Nothing listens on port 9: the send fails for real, after the checkpoint.
     (agent / "models.json").write_text(json.dumps({"providers": {"local": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}}}))
-    env = dict(os.environ, HOME=str(root), TYPO_AGENT_DIR=str(agent), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
     git = lambda *a: subprocess.run(["git", *a], cwd=work, env=env, check=True, capture_output=True, text=True).stdout
     git("init", "-q", "-b", "main"); git("config", "user.name", "A"); git("config", "user.email", "a@example.com")
     (work / "one.txt").write_text("one\n"); git("add", "."); git("commit", "-qm", "first")
     start()
     try:
         wait("/help commands")
-        run("/undo", "Nothing to undo yet. Typo saves a checkpoint before each message you send.")
+        run("/undo", "Nothing to undo yet. BloodType saves a checkpoint before each message you send.")
         run("change one", "change one")
         end = time.monotonic() + 30
         while not git("for-each-ref", "refs/freepi/checkpoints"):
@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory() as temp:
     agent.mkdir(); work.mkdir()
     (agent / "settings.json").write_text('{"theme":"obsidian","retry":{"enabled":false}}')
     (agent / "models.json").write_text(json.dumps({"providers": {"local": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}}}))
-    env = dict(os.environ, HOME=str(root), TYPO_AGENT_DIR=str(agent), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
     (work / "one.txt").write_text("one\n")
     (work / ".env").write_text("KEY=before\n")
     (work / "sub").mkdir(); (work / "sub" / "in.txt").write_text("nested\n")
@@ -157,7 +157,7 @@ with tempfile.TemporaryDirectory() as temp:
     (agent / "settings.json").write_text('{"theme":"obsidian","retry":{"enabled":false}}')
     # Nothing listens on port 9: every send fails for real, after its checkpoint.
     (agent / "models.json").write_text(json.dumps({"providers": {"local": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}}}))
-    env = dict(os.environ, HOME=str(root), TYPO_AGENT_DIR=str(agent), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
     (work / "one.txt").write_text("one\n")
     (work / ".pi").mkdir(); (work / ".pi" / "settings.json").write_text("{}")
     start(approve=())
@@ -195,7 +195,7 @@ with tempfile.TemporaryDirectory() as temp:
     agent.mkdir(); work.mkdir()
     (agent / "settings.json").write_text('{"theme":"obsidian","retry":{"enabled":false}}')
     (agent / "models.json").write_text(json.dumps({"providers": {"local": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}}}))
-    env = dict(os.environ, HOME=str(root), TYPO_AGENT_DIR=str(agent), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
     def git(cwd, *a):
         subprocess.run(["git", "-c", "protocol.file.allow=always", "-c", "user.name=A", "-c", "user.email=a@example.com", *a], cwd=cwd, env=env, check=True, capture_output=True)
     def repo(path):
@@ -236,7 +236,7 @@ with tempfile.TemporaryDirectory() as temp:
     agent.mkdir(); work.mkdir()
     (agent / "settings.json").write_text('{"theme":"obsidian","retry":{"enabled":false}}')
     (agent / "models.json").write_text(json.dumps({"providers": {"local": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}}}))
-    env = dict(os.environ, HOME=str(root), TYPO_AGENT_DIR=str(agent), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
     plan = pathlib.Path(sys.argv[2]).read_text().split("---", 2)[2].strip().replace("$ARGUMENTS", "two files")
     stamp = "2026-01-01T00:00:00.000Z"
     entry = lambda id, parent, message: {"type": "message", "id": id, "parentId": parent, "timestamp": stamp, "message": message}
@@ -249,7 +249,7 @@ with tempfile.TemporaryDirectory() as temp:
     session.write_text("".join(json.dumps(line) + "\n" for line in lines))
     start("--session", str(session), "--provider", "local", "--model", "m")
     try:
-        wait("Write a.txt · no result", "No result: Typo closed before this call finished. It may have run.", "planning")
+        wait("Write a.txt · no result", "No result: BloodType closed before this call finished. It may have run.", "planning")
     finally:
         stop()
 "##;
@@ -261,6 +261,6 @@ fn a_call_without_a_result_is_shown_as_such_and_planning_goes_on() {
 
 fn drive(script: &str) {
     let script = format!("{TERMINAL}{script}");
-    let out = Command::new("python3").args(["-c", &script, env!("CARGO_BIN_EXE_typo"), concat!(env!("CARGO_MANIFEST_DIR"), "/src/builtin_prompts/plan.md")]).output().unwrap();
+    let out = Command::new("python3").args(["-c", &script, env!("CARGO_BIN_EXE_bloodtype"), concat!(env!("CARGO_MANIFEST_DIR"), "/src/builtin_prompts/plan.md")]).output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }

@@ -1,6 +1,6 @@
 # Hooks
 
-Hooks are shell commands Typo runs at fixed points of a session, to check, block, log or add to what the agent does. Add them under `hooks` in `~/.typo/agent/settings.json`, or in a project's `.pi/settings.json` (only in trusted projects; both lists run). The shape matches Claude Code's, so its hooks carry over.
+Hooks are shell commands BloodType runs at fixed points of a session, to check, block, log or add to what the agent does. Add them under `hooks` in `~/.bloodtype/agent/settings.json`, or in a project's `.pi/settings.json` (only in trusted projects; both lists run). The shape matches Claude Code's, so its hooks carry over.
 
 ```json
 {
@@ -27,14 +27,14 @@ Hooks are shell commands Typo runs at fixed points of a session, to check, block
 | `PreToolUse` | before a tool runs (matcher: tool name) | the tool does not run; the reason goes to the model |
 | `PostToolUse` | after a tool ran | the reason is added to the tool result for the model |
 | `Stop` | the agent is about to finish | the agent keeps going, with the reason as its next instruction (3 rounds at most) |
-| `Notification` | Typo is waiting for approval (matcher: `permission_prompt`) | n/a |
+| `Notification` | BloodType is waiting for approval (matcher: `permission_prompt`) | n/a |
 | `SessionEnd` | the session ends | n/a |
 
 A `matcher` is a regular expression matched against the whole name, ignoring case: `bash`, `edit|write`, `mcp__.*`. Leave it out or use `*` for everything. A `bash` or `powershell` matcher also checks `background_shell` when it starts a command; `tool_name` is then `background_shell`.
 
 ## What a command receives and returns
 
-Standard input is one JSON object: `session_id`, `transcript_path`, `cwd`, `hook_event_name`, plus `prompt` (UserPromptSubmit), `tool_name`, `tool_input` and `tool_use_id` (tool events), `tool_response` (PostToolUse: `content`, `is_error`), `source` (SessionStart), `reason` (SessionEnd), `stop_hook_active` (Stop). `tool_input.path` is also given as `file_path`. The environment has `TYPO_PROJECT_DIR` (also `CLAUDE_PROJECT_DIR`) and `TYPO_HOOK_EVENT`.
+Standard input is one JSON object: `session_id`, `transcript_path`, `cwd`, `hook_event_name`, plus `prompt` (UserPromptSubmit), `tool_name`, `tool_input` and `tool_use_id` (tool events), `tool_response` (PostToolUse: `content`, `is_error`), `source` (SessionStart), `reason` (SessionEnd), `stop_hook_active` (Stop). `tool_input.path` is also given as `file_path`. The environment has `BLOODTYPE_PROJECT_DIR` (also `CLAUDE_PROJECT_DIR`) and `BLOODTYPE_HOOK_EVENT`.
 
 - Exit 0: continue. For `SessionStart` and `UserPromptSubmit`, plain standard output is added to the model's context.
 - Exit 2: block. Standard error is the reason.
@@ -52,4 +52,4 @@ A hook that fails to start, times out, or exits with anything but 0 or 2 does no
 
 - Keep hooks fast: `PreToolUse` and `PostToolUse` run on every matching tool call.
 - A `Stop` hook should check `stop_hook_active` and let the agent stop when it is true.
-- Never put a secret in a hook command. Use `typo secret run NAME -- cmd` (see `typo guide secrets`).
+- Never put a secret in a hook command. Use `bloodtype secret run NAME -- cmd` (see `bloodtype guide secrets`).

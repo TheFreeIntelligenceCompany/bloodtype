@@ -1,4 +1,4 @@
-//! How Typo answers programs that drive it (RPC, ACP, MCP): the real binary, real files.
+//! How BloodType answers programs that drive it (RPC, ACP, MCP): the real binary, real files.
 //! Nothing here reaches a provider: every case ends before a request would be made.
 #![cfg(unix)]
 
@@ -22,7 +22,7 @@ struct Client {
 
 /// A home with one saved conversation, `saved`, that holds a tool call and its result.
 fn home(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("typo-outside-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-outside-{label}-{}", std::process::id()));
     fs::create_dir_all(dir.join("sessions")).unwrap();
     fs::create_dir_all(dir.join("work")).unwrap();
     let dir = fs::canonicalize(dir).unwrap();
@@ -43,12 +43,12 @@ fn home(label: &str) -> PathBuf {
 
 impl Client {
     fn new(dir: PathBuf, args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(args)
             .env_clear()
             .env("HOME", &dir)
             .env("PI_CODING_AGENT_DIR", &dir)
-            .env("TYPO_SESSION_DIR", dir.join("sessions"))
+            .env("BLOODTYPE_SESSION_DIR", dir.join("sessions"))
             .env("OPENROUTER_API_KEY", "not-a-key")
             .env("PATH", std::env::var_os("PATH").unwrap())
             .current_dir(dir.join("work"))
@@ -199,7 +199,7 @@ fn mcp_typo_prompt_refuses_commands_and_unknown_or_unsafe_session_ids() {
     let mut c = Client::new(home("mcp"), &["mcp", "serve"]);
     c.call("initialize", object! {protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"t",version:"1"}});
     let mut ask = |arguments: Value| {
-        let (answer, _) = c.call("tools/call", object! {name:"typo_prompt",arguments:arguments});
+        let (answer, _) = c.call("tools/call", object! {name:"bloodtype_prompt",arguments:arguments});
         assert_eq!(answer["result"]["isError"], true, "{}", answer.dump());
         answer["result"]["content"][0]["text"].as_str().unwrap().to_owned()
     };

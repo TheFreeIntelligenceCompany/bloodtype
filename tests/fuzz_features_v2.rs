@@ -9,7 +9,7 @@
 
 use json::{JsonValue as Value, array, object};
 use std::time::Instant;
-use typo::{
+use bloodtype::{
     decision::{normalize_questions, parse_model_ref},
     permissions::{
         ClassifierVerdict, PermissionPolicy, PermissionRule, PolicyVerdict, describe_tool_call,
@@ -322,7 +322,7 @@ fn fuzz_todo_crud_unique_ids_and_goal_convergence() {
         if i % 25 == 0 {
             let entry = object! {
                 "type": "custom",
-                customType: "typo.todos",
+                customType: "bloodtype.todos",
                 data: list.to_json()
             };
             let mut restored = TodoList::default();
@@ -390,9 +390,9 @@ fn fuzz_permissions_monotonicity_glob_dos_and_safety_floor() {
     let paths = [
         "src/lib.rs",
         ".env",
-        "/Users/test/.typo/agent/auth.json",
-        "~/.typo/agent/auth.json",
-        ".typo/agent/auth.json",
+        "/Users/test/.bloodtype/agent/auth.json",
+        "~/.bloodtype/agent/auth.json",
+        ".bloodtype/agent/auth.json",
         "/home/u/.ssh/id_ed25519",
         "C:\\Users\\u\\.ssh\\id_rsa",
         "README.md",
@@ -469,11 +469,11 @@ fn fuzz_permissions_monotonicity_glob_dos_and_safety_floor() {
     }
 
     for secret_path in [
-        "/Users/alice/.typo/agent/auth.json",
-        "/Users/alice/.typo/agent/../agent/auth.json",
-        "~/.typo/agent/./auth.json",
-        "~/.typo/agent/auth.json",
-        ".typo/agent/auth.json",
+        "/Users/alice/.bloodtype/agent/auth.json",
+        "/Users/alice/.bloodtype/agent/../agent/auth.json",
+        "~/.bloodtype/agent/./auth.json",
+        "~/.bloodtype/agent/auth.json",
+        ".bloodtype/agent/auth.json",
         "/home/bob/.pi/agent/auth.json",
         "~/.ssh/id_rsa",
         "~/.ssh/id_ed25519",
@@ -486,7 +486,7 @@ fn fuzz_permissions_monotonicity_glob_dos_and_safety_floor() {
     }
 
     // B. Strict monotonicity property test across 300 random user + project policies!
-    let tmp = std::env::temp_dir().join(format!("typo-fuzz-perm-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("bloodtype-fuzz-perm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let agent_dir = tmp.join("agent");
     let proj_dir = tmp.join("proj");
@@ -673,7 +673,7 @@ fn fuzz_multithreaded_concurrent_todos_crons_and_permissions() {
     let todos = Arc::new(Mutex::new(TodoList::default()));
     let crons = Arc::new(Mutex::new(CronScheduler::default()));
     let policy = Arc::new(PermissionPolicy {
-        mode: typo::permissions::PermissionMode::Auto,
+        mode: bloodtype::permissions::PermissionMode::Auto,
         deny: vec![PermissionRule {
             tool: "bash".into(),
             path: None,

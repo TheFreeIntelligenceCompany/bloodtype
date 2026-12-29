@@ -1,23 +1,23 @@
-//! `typo dream` through the real binary, with a private config directory.
+//! `bloodtype dream` through the real binary, with a private config directory.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("typo-dream-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-dream-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn typo(folder: &Path, args: &[&str], input: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+fn bloodtype(folder: &Path, args: &[&str], input: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(args)
         .current_dir(folder)
-        .env("TYPO_AGENT_DIR", folder.join("agent"))
+        .env("BLOODTYPE_AGENT_DIR", folder.join("agent"))
         .env("HOME", folder)
-        .env("TYPO_OFFLINE", "1")
-        .env_remove("TYPO_SESSION_DIR")
+        .env("BLOODTYPE_OFFLINE", "1")
+        .env_remove("BLOODTYPE_SESSION_DIR")
         .env_remove("PI_CODING_AGENT_SESSION_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -50,10 +50,10 @@ const NOW: &str = "2099-01-01T00:00:00.000Z";
 fn vault_values_are_hidden_even_where_the_digest_masks_or_clips_them() {
     let dir = scratch("secrets");
     let secret = "sk-abcd1234efgh5678ijkl";
-    typo(&dir, &["secret", "set", "DEMO_KEY", "--stdin"], secret);
+    bloodtype(&dir, &["secret", "set", "DEMO_KEY", "--stdin"], secret);
     let long = format!("no, {} {secret}", "x".repeat(125));
     record(&dir.join("s"), NOW, NOW, &format!("bad key {secret}"), &long);
-    let digest = typo(&dir, &["dream", "--since", "all", "--dir", "s"], "");
+    let digest = bloodtype(&dir, &["dream", "--since", "all", "--dir", "s"], "");
     assert!(digest.contains("bad key [secret DEMO_KEY]"), "{digest}");
     assert!(!digest.contains("sk-abcd"), "{digest}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -63,7 +63,7 @@ fn vault_values_are_hidden_even_where_the_digest_masks_or_clips_them() {
 fn terminal_escapes_recorded_in_a_session_are_not_replayed() {
     let dir = scratch("escapes");
     record(&dir.join("s"), NOW, NOW, "bad \u{1b}]0;title\u{7}thing", "no, \u{1b}[2Jstop");
-    let digest = typo(&dir, &["dream", "--since", "all", "--dir", "s"], "");
+    let digest = bloodtype(&dir, &["dream", "--since", "all", "--dir", "s"], "");
     assert!(digest.chars().all(|c| c == '\n' || !c.is_control()), "{digest:?}");
     assert!(digest.contains("thing"), "{digest}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -73,10 +73,10 @@ fn terminal_escapes_recorded_in_a_session_are_not_replayed() {
 fn a_session_started_long_ago_still_counts_for_what_happened_in_the_window() {
     let dir = scratch("resumed");
     record(&dir.join("s"), "2020-01-01T00:00:00.000Z", NOW, "recent failure", "no, not that");
-    let digest = typo(&dir, &["dream", "--dir", "s"], "");
+    let digest = bloodtype(&dir, &["dream", "--dir", "s"], "");
     assert!(digest.contains("1 sessions") && digest.contains("recent failure"), "{digest}");
     record(&dir.join("s"), "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:01.000Z", "old failure", "no");
-    let digest = typo(&dir, &["dream", "--dir", "s"], "");
+    let digest = bloodtype(&dir, &["dream", "--dir", "s"], "");
     assert!(digest.starts_with("No sessions found"), "{digest}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -89,10 +89,10 @@ fn the_session_folder_from_settings_is_the_one_read() {
     let settings = json::object! { sessionDir: dir.join("elsewhere").to_string_lossy().as_ref() };
     std::fs::write(dir.join("agent/settings.json"), settings.dump()).unwrap();
     for command in ["dream", "journal"] {
-        let out = typo(&dir, &[command, "--since", "all"], "");
+        let out = bloodtype(&dir, &[command, "--since", "all"], "");
         assert!(!out.contains("No sessions found") && !out.contains("No session activity"), "{command}: {out}");
     }
-    assert!(typo(&dir, &["dream", "--since", "all"], "").contains("from the configured folder"));
+    assert!(bloodtype(&dir, &["dream", "--since", "all"], "").contains("from the configured folder"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -100,12 +100,12 @@ fn the_session_folder_from_settings_is_the_one_read() {
 fn a_named_journal_model_that_cannot_be_used_is_an_error_not_a_local_summary() {
     let dir = scratch("model");
     record(&dir.join("s"), NOW, NOW, "failure", "no");
-    let output = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let output = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["journal", "--since", "all", "--dir", "s", "--model", "nope/nothing"])
         .current_dir(&dir)
-        .env("TYPO_AGENT_DIR", dir.join("agent"))
+        .env("BLOODTYPE_AGENT_DIR", dir.join("agent"))
         .env("HOME", &dir)
-        .env("TYPO_OFFLINE", "1")
+        .env("BLOODTYPE_OFFLINE", "1")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);

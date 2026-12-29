@@ -110,7 +110,7 @@ struct Fixture {
 impl Fixture {
     fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "typo-tools-{label}-{}-{}",
+            "bloodtype-tools-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -213,7 +213,7 @@ impl Fixture {
                 .map(|directory| directory.to_string_lossy().into_owned()),
         );
         let path = directories.join(":");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_typo"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         if offline {
             command.arg("--offline");
         }
@@ -464,7 +464,7 @@ fn interactive_startup_fetches_both_tools_before_input() {
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/tool_bootstrap.py"
             ),
-            env!("CARGO_BIN_EXE_typo"),
+            env!("CARGO_BIN_EXE_bloodtype"),
         ])
         .status()
         .unwrap();

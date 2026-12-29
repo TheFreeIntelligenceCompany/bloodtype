@@ -1,13 +1,13 @@
-//! `typo secret` end to end through the real binary, with a private config directory.
+//! `bloodtype secret` end to end through the real binary, with a private config directory.
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-fn typo(folder: &std::path::Path, args: &[&str], input: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+fn bloodtype(folder: &std::path::Path, args: &[&str], input: Option<&str>) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(args)
-        .env("TYPO_AGENT_DIR", folder.join("agent"))
+        .env("BLOODTYPE_AGENT_DIR", folder.join("agent"))
         .env("HOME", folder)
-        .env("TYPO_OFFLINE", "1")
+        .env("BLOODTYPE_OFFLINE", "1")
         .env_remove("DEMO_SECRET_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -30,7 +30,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("typo-secret-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-secret-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -39,17 +39,17 @@ fn scratch(name: &str) -> std::path::PathBuf {
 #[test]
 fn values_go_in_by_stdin_and_never_come_back_out_in_listings() {
     let dir = scratch("list");
-    let stored = typo(&dir, &["secret", "set", "DOCS_TOKEN", "--stdin"], Some("tok-abc-123\n"));
+    let stored = bloodtype(&dir, &["secret", "set", "DOCS_TOKEN", "--stdin"], Some("tok-abc-123\n"));
     assert!(stored.status.success(), "{}", text(&stored.stderr));
     let message = text(&stored.stdout);
     assert!(message.contains("Stored DOCS_TOKEN (11 characters)"), "{message}");
     assert!(!message.contains("tok-abc-123"));
 
-    let listing = typo(&dir, &["secret", "list"], None);
+    let listing = bloodtype(&dir, &["secret", "list"], None);
     let listing = text(&listing.stdout);
     assert!(listing.contains("DOCS_TOKEN  11 characters"), "{listing}");
     assert!(!listing.contains("tok-abc-123"));
-    let json = text(&typo(&dir, &["secret", "list", "--json"], None).stdout);
+    let json = text(&bloodtype(&dir, &["secret", "list", "--json"], None).stdout);
     assert!(json.contains("\"name\":\"DOCS_TOKEN\"") && !json.contains("tok-abc-123"), "{json}");
 
     #[cfg(unix)]
@@ -64,18 +64,18 @@ fn values_go_in_by_stdin_and_never_come_back_out_in_listings() {
 #[test]
 fn get_prints_to_a_pipe_and_missing_or_invalid_names_fail() {
     let dir = scratch("get");
-    typo(&dir, &["secret", "set", "API_KEY", "--stdin"], Some("value with spaces\n\nsecond line"));
-    let got = typo(&dir, &["secret", "get", "API_KEY"], None);
+    bloodtype(&dir, &["secret", "set", "API_KEY", "--stdin"], Some("value with spaces\n\nsecond line"));
+    let got = bloodtype(&dir, &["secret", "get", "API_KEY"], None);
     assert_eq!(text(&got.stdout), "value with spaces\n\nsecond line");
-    assert!(!typo(&dir, &["secret", "get", "NOPE"], None).status.success());
-    let bad = typo(&dir, &["secret", "set", "1bad", "--stdin"], Some("x"));
+    assert!(!bloodtype(&dir, &["secret", "get", "NOPE"], None).status.success());
+    let bad = bloodtype(&dir, &["secret", "set", "1bad", "--stdin"], Some("x"));
     assert!(!bad.status.success());
     assert!(text(&bad.stderr).contains("letters, digits and underscores"));
-    let empty = typo(&dir, &["secret", "set", "EMPTY", "--stdin"], Some("\n"));
+    let empty = bloodtype(&dir, &["secret", "set", "EMPTY", "--stdin"], Some("\n"));
     assert!(!empty.status.success());
-    let removed = typo(&dir, &["secret", "rm", "API_KEY"], None);
+    let removed = bloodtype(&dir, &["secret", "rm", "API_KEY"], None);
     assert!(removed.status.success());
-    assert!(!typo(&dir, &["secret", "rm", "API_KEY"], None).status.success());
+    assert!(!bloodtype(&dir, &["secret", "rm", "API_KEY"], None).status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -83,14 +83,14 @@ fn get_prints_to_a_pipe_and_missing_or_invalid_names_fail() {
 #[test]
 fn run_puts_secrets_in_the_environment_and_passes_the_exit_code_through() {
     let dir = scratch("run");
-    typo(&dir, &["secret", "set", "GITHUB_TOKEN", "--stdin"], Some("ghp_secret\n"));
-    let ran = typo(&dir, &["secret", "run", "GITHUB_TOKEN", "--", "sh", "-c", "printf %s \"$GITHUB_TOKEN\""], None);
+    bloodtype(&dir, &["secret", "set", "GITHUB_TOKEN", "--stdin"], Some("ghp_secret\n"));
+    let ran = bloodtype(&dir, &["secret", "run", "GITHUB_TOKEN", "--", "sh", "-c", "printf %s \"$GITHUB_TOKEN\""], None);
     assert_eq!(text(&ran.stdout), "ghp_secret");
-    let renamed = typo(&dir, &["secret", "run", "GH_TOKEN=GITHUB_TOKEN", "--", "sh", "-c", "printf %s \"$GH_TOKEN\""], None);
+    let renamed = bloodtype(&dir, &["secret", "run", "GH_TOKEN=GITHUB_TOKEN", "--", "sh", "-c", "printf %s \"$GH_TOKEN\""], None);
     assert_eq!(text(&renamed.stdout), "ghp_secret");
-    let failed = typo(&dir, &["secret", "run", "GITHUB_TOKEN", "--", "sh", "-c", "exit 7"], None);
+    let failed = bloodtype(&dir, &["secret", "run", "GITHUB_TOKEN", "--", "sh", "-c", "exit 7"], None);
     assert_eq!(failed.status.code(), Some(7));
-    let missing = typo(&dir, &["secret", "run", "ABSENT", "--", "true"], None);
+    let missing = bloodtype(&dir, &["secret", "run", "ABSENT", "--", "true"], None);
     assert!(!missing.status.success());
     assert!(text(&missing.stderr).contains("No secret named ABSENT"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -105,10 +105,10 @@ fn config_values_fall_back_to_the_vault_when_the_environment_lacks_them() {
         r#"{"providers":{"demo":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"$DEMO_SECRET_KEY","models":[{"id":"m","contextWindow":8000,"maxTokens":1000}]}}}"#,
     )
     .unwrap();
-    let before = typo(&dir, &["auth", "print-api-key", "--provider", "demo"], None);
+    let before = bloodtype(&dir, &["auth", "print-api-key", "--provider", "demo"], None);
     assert!(!before.status.success());
-    typo(&dir, &["secret", "set", "DEMO_SECRET_KEY", "--stdin"], Some("from-the-vault\n"));
-    let after = typo(&dir, &["auth", "print-api-key", "--provider", "demo"], None);
+    bloodtype(&dir, &["secret", "set", "DEMO_SECRET_KEY", "--stdin"], Some("from-the-vault\n"));
+    let after = bloodtype(&dir, &["auth", "print-api-key", "--provider", "demo"], None);
     assert_eq!(text(&after.stdout).trim(), "from-the-vault", "{}", text(&after.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -116,17 +116,17 @@ fn config_values_fall_back_to_the_vault_when_the_environment_lacks_them() {
 #[test]
 fn the_guide_lists_topics_and_rejects_unknown_ones() {
     let dir = scratch("guide");
-    let index = typo(&dir, &["guide"], None);
-    assert!(text(&index.stdout).contains("typo guide <topic>"));
-    let secrets = text(&typo(&dir, &["guide", "secrets"], None).stdout);
-    assert!(secrets.contains("typo secret set") && secrets.contains("never ask the user"), "{secrets}");
-    let unknown = typo(&dir, &["guide", "nope"], None);
+    let index = bloodtype(&dir, &["guide"], None);
+    assert!(text(&index.stdout).contains("bloodtype guide <topic>"));
+    let secrets = text(&bloodtype(&dir, &["guide", "secrets"], None).stdout);
+    assert!(secrets.contains("bloodtype secret set") && secrets.contains("never ask the user"), "{secrets}");
+    let unknown = bloodtype(&dir, &["guide", "nope"], None);
     assert!(!unknown.status.success());
     assert!(text(&unknown.stderr).contains("Topics:"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Types at the hidden prompt of `typo secret set NAME` on a real terminal. The same shell then
+/// Types at the hidden prompt of `bloodtype secret set NAME` on a real terminal. The same shell then
 /// reads whatever is left in the terminal, as the user's shell would, and reports its modes.
 #[cfg(unix)]
 fn at_the_prompt(folder: &std::path::Path, name: &str, typed: &[u8]) -> String {
@@ -161,10 +161,10 @@ os.waitpid(pid, 0)
 sys.stdout.buffer.write(out)
 "#;
     let mut child = Command::new("python3")
-        .args(["-I", "-c", DRIVER, env!("CARGO_BIN_EXE_typo"), name])
-        .env("TYPO_AGENT_DIR", folder.join("agent"))
+        .args(["-I", "-c", DRIVER, env!("CARGO_BIN_EXE_bloodtype"), name])
+        .env("BLOODTYPE_AGENT_DIR", folder.join("agent"))
         .env("HOME", folder)
-        .env("TYPO_OFFLINE", "1")
+        .env("BLOODTYPE_OFFLINE", "1")
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -187,7 +187,7 @@ fn the_hidden_prompt_keeps_a_value_longer_than_a_terminal_line() {
     let screen = at_the_prompt(&dir, "LONG", format!("{value}\r").as_bytes());
     assert!(screen.contains("Stored LONG (6000 characters)"), "{screen}");
     assert!(!screen.contains("kkkk"), "echoed: {screen}");
-    assert_eq!(text(&typo(&dir, &["secret", "get", "LONG"], None).stdout), value);
+    assert_eq!(text(&bloodtype(&dir, &["secret", "get", "LONG"], None).stdout), value);
     assert!(terminal_is_restored(&screen), "{screen}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -199,7 +199,7 @@ fn ctrl_c_cancels_the_hidden_prompt_without_waiting_for_enter() {
     let screen = at_the_prompt(&dir, "NOPE", b"half-typed\x03");
     assert!(screen.contains("Cancelled.") && !screen.contains("TIMEOUT"), "{screen}");
     assert!(!screen.contains("half-typed"), "{screen}");
-    assert!(!typo(&dir, &["secret", "get", "NOPE"], None).status.success());
+    assert!(!bloodtype(&dir, &["secret", "get", "NOPE"], None).status.success());
     assert!(terminal_is_restored(&screen), "{screen}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -212,7 +212,7 @@ fn the_hidden_prompt_still_edits_the_line() {
     for (name, typed) in [("ENTER", "wrong\x15s3cretX\x7fé\x08-ok\r"), ("EOF", "s3cret-ok\x04")] {
         let screen = at_the_prompt(&dir, name, typed.as_bytes());
         assert!(screen.contains(&format!("Stored {name} (9 characters)")), "{screen}");
-        assert_eq!(text(&typo(&dir, &["secret", "get", name], None).stdout), "s3cret-ok");
+        assert_eq!(text(&bloodtype(&dir, &["secret", "get", name], None).stdout), "s3cret-ok");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -226,7 +226,7 @@ fn a_pasted_value_with_several_lines_is_refused_and_none_of_it_reaches_the_shell
     let screen = at_the_prompt(&dir, "KEY", paste.as_bytes());
     assert!(screen.contains("more than one line") && screen.contains("--stdin"), "{screen}");
     assert!(screen.contains("LEFT::") && !screen.contains("LEAKED"), "{screen}");
-    assert!(!typo(&dir, &["secret", "get", "KEY"], None).status.success());
+    assert!(!bloodtype(&dir, &["secret", "get", "KEY"], None).status.success());
     assert!(terminal_is_restored(&screen), "{screen}");
 
     // A single pasted line that ends in CR LF is still one line.
@@ -239,11 +239,11 @@ fn a_pasted_value_with_several_lines_is_refused_and_none_of_it_reaches_the_shell
 #[cfg(unix)]
 fn recorded_bash(folder: &std::path::Path, command: &str) -> String {
     use std::io::BufRead;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--mode", "rpc", "--no-session", "--no-approve"])
-        .env("TYPO_AGENT_DIR", folder.join("agent"))
+        .env("BLOODTYPE_AGENT_DIR", folder.join("agent"))
         .env("HOME", folder)
-        .env("TYPO_OFFLINE", "1")
+        .env("BLOODTYPE_OFFLINE", "1")
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -272,8 +272,8 @@ fn recorded_bash(folder: &std::path::Path, command: &str) -> String {
 #[test]
 fn output_of_a_user_bash_command_is_redacted_before_it_is_kept() {
     let dir = scratch("userbash");
-    typo(&dir, &["secret", "set", "DEPLOY_TOKEN", "--stdin"], Some("tok-user-bash-7731\n"));
-    let command = format!("'{}' secret run DEPLOY_TOKEN -- printenv DEPLOY_TOKEN", env!("CARGO_BIN_EXE_typo"));
+    bloodtype(&dir, &["secret", "set", "DEPLOY_TOKEN", "--stdin"], Some("tok-user-bash-7731\n"));
+    let command = format!("'{}' secret run DEPLOY_TOKEN -- printenv DEPLOY_TOKEN", env!("CARGO_BIN_EXE_bloodtype"));
     let kept = recorded_bash(&dir, &command);
     assert!(kept.contains("[secret DEPLOY_TOKEN]"), "{kept}");
     assert!(!kept.contains("tok-user-bash-7731"), "{kept}");
@@ -290,7 +290,7 @@ fn overlapping_secrets_leave_no_part_of_either_behind() {
         ("HEAD", "qrstuvwx5678"),
         ("TAIL", "5678ghijklmn"),
     ] {
-        typo(&dir, &["secret", "set", name, "--stdin"], Some(value));
+        bloodtype(&dir, &["secret", "set", name, "--stdin"], Some(value));
     }
     std::fs::write(
         dir.join("leak.txt"),
@@ -314,13 +314,13 @@ fn a_linked_vault_stays_a_link_and_a_dangling_one_is_left_alone() {
     std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
     std::fs::write(&target, "{}").unwrap();
     std::os::unix::fs::symlink("../dotfiles/secrets.json", &vault).unwrap();
-    let stored = typo(&dir, &["secret", "set", "LINKED", "--stdin"], Some("linked-value"));
+    let stored = bloodtype(&dir, &["secret", "set", "LINKED", "--stdin"], Some("linked-value"));
     assert!(stored.status.success(), "{}", text(&stored.stderr));
     assert!(vault.is_symlink(), "the link was replaced by a file");
     assert!(std::fs::read_to_string(&target).unwrap().contains("linked-value"));
 
     std::fs::remove_file(&target).unwrap();
-    let refused = typo(&dir, &["secret", "set", "LOST", "--stdin"], Some("lost-value"));
+    let refused = bloodtype(&dir, &["secret", "set", "LOST", "--stdin"], Some("lost-value"));
     assert!(!refused.status.success());
     assert!(text(&refused.stderr).contains("link to a missing file"), "{}", text(&refused.stderr));
     assert!(vault.is_symlink() && !target.exists());
@@ -330,21 +330,21 @@ fn a_linked_vault_stays_a_link_and_a_dangling_one_is_left_alone() {
 #[cfg(unix)]
 #[test]
 fn a_shell_timeout_error_does_not_carry_a_vault_value() {
-    let folder = std::env::temp_dir().join(format!("typo-secret-timeout-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("bloodtype-secret-timeout-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     let agent = folder.join("agent");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(agent.join("secrets.json"), r#"{"TOK":{"value":"sk-timeout-VALUE-12345"}}"#).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["mcp", "serve", "--offline", "--no-approve"])
-        .env("TYPO_AGENT_DIR", &agent)
+        .env("BLOODTYPE_AGENT_DIR", &agent)
         .env("HOME", &folder)
         .current_dir(&folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let command = format!("'{}' secret run TOK -- sh -c 'echo \"$TOK\"; sleep 30'", env!("CARGO_BIN_EXE_typo"));
+    let command = format!("'{}' secret run TOK -- sh -c 'echo \"$TOK\"; sleep 30'", env!("CARGO_BIN_EXE_bloodtype"));
     let requests = [
         json::object! {jsonrpc:"2.0", id:1, method:"initialize", params:{protocolVersion:"2025-06-18", capabilities:{}, clientInfo:{name:"t", version:"1"}}},
         json::object! {jsonrpc:"2.0", method:"notifications/initialized"},

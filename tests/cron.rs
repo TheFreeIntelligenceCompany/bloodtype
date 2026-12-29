@@ -1,4 +1,4 @@
-//! `typo cron` through the real binary. Runs need no model: a prompt that a `UserPromptSubmit` hook
+//! `bloodtype cron` through the real binary. Runs need no model: a prompt that a `UserPromptSubmit` hook
 //! blocks still goes through the whole machinery (tick, headless process, log, result).
 #![cfg(unix)]
 use std::process::{Command, Output, Stdio};
@@ -9,28 +9,28 @@ struct Env {
 
 impl Env {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("typo-cron-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodtype-cron-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("agent")).unwrap();
         std::fs::create_dir_all(dir.join("work")).unwrap();
         Self { dir }
     }
 
-    fn typo(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_typo"))
+    fn bloodtype(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(["cron"])
             .args(args)
             .current_dir(self.dir.join("work"))
-            .env("TYPO_AGENT_DIR", self.dir.join("agent"))
+            .env("BLOODTYPE_AGENT_DIR", self.dir.join("agent"))
             .env("HOME", &self.dir)
-            .env("TYPO_OFFLINE", "1")
+            .env("BLOODTYPE_OFFLINE", "1")
             .stdin(Stdio::null())
             .output()
             .unwrap()
     }
 
     fn out(&self, args: &[&str]) -> String {
-        let output = self.typo(args);
+        let output = self.bloodtype(args);
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
@@ -100,9 +100,9 @@ fn jobs_are_added_listed_paused_resumed_and_removed_by_name_or_id() {
     assert!(env.out(&["next", "2"]).lines().count() == 2);
     assert!(env.out(&["rm", "build"]).contains("Removed 1 job: build."));
     assert!(env.out(&["list"]).contains("No scheduled jobs"));
-    assert!(!env.typo(&["show", "build"]).status.success());
+    assert!(!env.bloodtype(&["show", "build"]).status.success());
     for bad in [&["add", "not a schedule", "x"][..], &["add", "5m", "x", "--permission-mode", "bogus"], &["add", "5m"], &["add", "5m", "x", "--timeout", "soon"]] {
-        assert!(!env.typo(bad).status.success(), "{bad:?}");
+        assert!(!env.bloodtype(bad).status.success(), "{bad:?}");
     }
 }
 
@@ -146,11 +146,11 @@ fn a_run_that_overstays_its_timeout_is_stopped_and_an_overlapping_one_is_skipped
         let dir = env.dir.clone();
         let id = id.clone();
         move || {
-            Command::new(env!("CARGO_BIN_EXE_typo"))
+            Command::new(env!("CARGO_BIN_EXE_bloodtype"))
                 .args(["cron", "run", &id])
-                .env("TYPO_AGENT_DIR", dir.join("agent"))
+                .env("BLOODTYPE_AGENT_DIR", dir.join("agent"))
                 .env("HOME", &dir)
-                .env("TYPO_OFFLINE", "1")
+                .env("BLOODTYPE_OFFLINE", "1")
                 .current_dir(dir.join("work"))
                 .output()
                 .unwrap()
@@ -172,15 +172,15 @@ fn a_duplicate_or_empty_name_is_refused() {
     let env = Env::new("dupname");
     let first = env.out(&["add", "1h", "first job", "--name", "j1"]);
     let id = first.split_whitespace().nth(1).unwrap();
-    let second = env.typo(&["add", "2h", "second job", "--name", "j1"]);
+    let second = env.bloodtype(&["add", "2h", "second job", "--name", "j1"]);
     assert!(!second.status.success());
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert!(stderr.contains("j1") && stderr.contains(id), "{stderr}");
     assert!(env.out(&["show", "j1"]).contains("first job"), "the name still picks out one job");
     // The default name is the prompt's first words, so the same prompt twice collides too.
     env.out(&["add", "1h", "check the build"]);
-    assert!(!env.typo(&["add", "5m", "check the build"]).status.success());
-    let empty = env.typo(&["add", "1h", "x", "--name", ""]);
+    assert!(!env.bloodtype(&["add", "5m", "check the build"]).status.success());
+    let empty = env.bloodtype(&["add", "1h", "x", "--name", ""]);
     assert!(!empty.status.success() && String::from_utf8_lossy(&empty.stderr).contains("--name is empty"));
 }
 
@@ -213,7 +213,7 @@ fn a_manual_run_that_is_skipped_is_neither_counted_nor_recorded() {
     env.out(&["add", "1h", "say hi", "--name", "hi", "--max-runs", "1"]);
     let id = env.jobs()["jobs"][0]["id"].as_str().unwrap().to_owned();
     let _held = hold_run_lock(&env, &id);
-    let output = env.typo(&["run", "hi"]);
+    let output = env.bloodtype(&["run", "hi"]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("skipped"));
     let job = &env.jobs()["jobs"][0];
     assert_eq!((job["runs"].as_u64(), job["enabled"].as_bool()), (Some(0), Some(true)));
@@ -246,7 +246,7 @@ fn a_run_that_cannot_start_is_recorded_as_failed() {
     env.out(&["tick"]);
     let jobs = env.wait_for("the failure", |j| j["jobs"][0]["last"]["status"].is_string());
     let status = jobs["jobs"][0]["last"]["status"].as_str().unwrap();
-    assert!(status.starts_with("failed: Could not start typo"), "{status}");
+    assert!(status.starts_with("failed: Could not start bloodtype"), "{status}");
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn runs_in_the_same_second_keep_separate_logs() {
 #[test]
 fn a_timeout_under_a_second_is_refused() {
     let env = Env::new("short");
-    assert!(!env.typo(&["add", "1h", "x", "--timeout", "500ms"]).status.success());
+    assert!(!env.bloodtype(&["add", "1h", "x", "--timeout", "500ms"]).status.success());
 }
 
 #[test]
@@ -271,19 +271,19 @@ fn interrupting_a_run_stops_the_headless_typo_it_started() {
     use rustix::process::{Pid, Signal, kill_process, test_kill_process};
     use std::os::unix::fs::PermissionsExt;
     let env = Env::new("interrupt");
-    // The hook runs under a shell of the headless typo, whose id it writes down before waiting.
+    // The hook runs under a shell of the headless bloodtype, whose id it writes down before waiting.
     let pid_file = env.dir.join("headless.pid");
     let script = env.dir.join("block.sh");
     std::fs::write(&script, format!("#!/bin/sh\nps -o ppid= -p $PPID > {}\ncat >/dev/null\nsleep 60\nexit 2\n", pid_file.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(env.dir.join("agent/settings.json"), format!(r#"{{"hooks":{{"UserPromptSubmit":[{{"hooks":[{{"command":"{}"}}]}}]}}}}"#, script.display())).unwrap();
     env.out(&["add", "1h", "slow", "--name", "slow"]);
-    let mut run = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut run = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["cron", "run", "slow"])
         .current_dir(env.dir.join("work"))
-        .env("TYPO_AGENT_DIR", env.dir.join("agent"))
+        .env("BLOODTYPE_AGENT_DIR", env.dir.join("agent"))
         .env("HOME", &env.dir)
-        .env("TYPO_OFFLINE", "1")
+        .env("BLOODTYPE_OFFLINE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()

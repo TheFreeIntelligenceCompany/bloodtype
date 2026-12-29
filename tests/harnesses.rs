@@ -1,9 +1,9 @@
-//! Deterministic end-to-end integration tests for Typo's Multi-Subscription
+//! Deterministic end-to-end integration tests for BloodType's Multi-Subscription
 //! Official Harness Driver (`claude`, `codex`, `opencode`, `acp`) and
-//! `typo mcp bus-bridge` cross-harness Tree Bus communication.
+//! `bloodtype mcp bus-bridge` cross-harness Tree Bus communication.
 //!
 //! All tests run 100% offline with zero real vendor accounts using lightweight
-//! mock harness executables that launch the REAL compiled `typo mcp bus-bridge`.
+//! mock harness executables that launch the REAL compiled `bloodtype mcp bus-bridge`.
 
 #![cfg(unix)]
 
@@ -13,14 +13,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use typo::harness::{HarnessAuthState, HarnessRegistry, probe_one};
-use typo::subagent::{
+use bloodtype::harness::{HarnessAuthState, HarnessRegistry, probe_one};
+use bloodtype::subagent::{
     Cancellation, InheritedProvider, SubagentConfig, SubagentManager, SubagentTransportKind,
 };
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "typo-harnesses-{label}-{}-{}",
+        "bloodtype-harnesses-{label}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -42,7 +42,7 @@ fn dummy_inherited() -> InheritedProvider {
         model: "mock-model".into(),
         thinking: None,
         service_tier: None,
-        api_key: Some("secret-typo-key-must-never-leak".into()),
+        api_key: Some("secret-bloodtype-key-must-never-leak".into()),
         custom_base_url: None,
         custom_api: None,
         known_providers: vec!["mock".into()],
@@ -67,7 +67,7 @@ fn make_manager(workdir: &Path) -> Arc<SubagentManager> {
     )
     .expect("SubagentManager::new");
     mgr.set_project_files_trusted(true);
-    mgr.set_typo_exe_override(PathBuf::from(env!("CARGO_BIN_EXE_typo")));
+    mgr.set_typo_exe_override(PathBuf::from(env!("CARGO_BIN_EXE_bloodtype")));
     mgr
 }
 
@@ -156,8 +156,8 @@ audit = {{
     "argv": argv,
     "mcp_path": mcp_path,
     "mcp_mode": oct(mode),
-    "has_typo_bus": "typo_bus" in cfg.get("mcpServers", {{}}),
-    "leaked_typo_key": "TYPO_SUBAGENT_API_KEY" in os.environ,
+    "has_typo_bus": "bloodtype_bus" in cfg.get("mcpServers", {{}}),
+    "leaked_typo_key": "BLOODTYPE_SUBAGENT_API_KEY" in os.environ,
     "task": task,
 }}
 open({audit:?}, "w").write(json.dumps(audit))
@@ -181,12 +181,12 @@ print(json.dumps({{"type":"result","is_error":False,"result":"Claude checked aut
 import json, os, sys
 argv = sys.argv[1:]
 task = sys.stdin.read()
-tok = os.environ.get("TYPO_BUS_TOKEN", "")
+tok = os.environ.get("BLOODTYPE_BUS_TOKEN", "")
 audit = {{
     "argv": argv,
     "token_in_argv": bool(tok) and any(tok in a for a in argv),
     "token_in_env": len(tok) == 64,
-    "leaked_typo_key": "TYPO_SUBAGENT_API_KEY" in os.environ,
+    "leaked_typo_key": "BLOODTYPE_SUBAGENT_API_KEY" in os.environ,
     "has_read_only_sandbox": "--sandbox" in argv and argv[argv.index("--sandbox")+1] == "read-only",
 }}
 open({audit:?}, "w").write(json.dumps(audit))
@@ -211,8 +211,8 @@ print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":200,"output_
 import json, os, sys
 cfg = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{{}}"))
 open({audit:?}, "w").write(json.dumps({{
-    "has_typo_bus": "typo_bus" in cfg.get("mcp", {{}}),
-    "leaked_typo_key": "TYPO_SUBAGENT_API_KEY" in os.environ,
+    "has_typo_bus": "bloodtype_bus" in cfg.get("mcp", {{}}),
+    "leaked_typo_key": "BLOODTYPE_SUBAGENT_API_KEY" in os.environ,
 }}))
 print(json.dumps({{"type":"step_start"}}), flush=True)
 print(json.dumps({{"type":"tool_use","part":{{"callID":"oc1","tool":"read","state":{{"status":"running"}}}}}}), flush=True)
@@ -232,7 +232,7 @@ print(json.dumps({{"type":"step_finish","part":{{"tokens":{{"input":80,"output":
         &format!(
             r#"#!/usr/bin/env python3
 import json, os, sys
-audit = {{"perm_decisions": {{}}, "mcp_servers": [], "leaked_typo_key": "TYPO_SUBAGENT_API_KEY" in os.environ}}
+audit = {{"perm_decisions": {{}}, "mcp_servers": [], "leaked_typo_key": "BLOODTYPE_SUBAGENT_API_KEY" in os.environ}}
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -249,8 +249,8 @@ for line in sys.stdin:
     elif m == "session/set_model":
         send({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
     elif m == "session/prompt":
-        # Ask permission for read (should allow), typo_bus (should allow), and edit (should reject in read_only!)
-        for req_id, kind, title in [(101, "read", "read_file"), (102, "other", "typo_bus/send_message"), (103, "edit", "write_file")]:
+        # Ask permission for read (should allow), bloodtype_bus (should allow), and edit (should reject in read_only!)
+        for req_id, kind, title in [(101, "read", "read_file"), (102, "other", "bloodtype_bus/send_message"), (103, "edit", "write_file")]:
             send({{
                 "jsonrpc":"2.0","id":req_id,"method":"session/request_permission",
                 "params":{{
@@ -328,7 +328,7 @@ for line in sys.stdin:
     assert_eq!(x_res["isError"], false);
     assert!(x_res["content"][0]["text"].as_str().unwrap().contains("Codex review complete."));
     let xa = json::parse(&fs::read_to_string(&codex_audit).unwrap()).unwrap();
-    assert_eq!(xa["token_in_argv"], false, "TYPO_BUS_TOKEN must NEVER appear in argv");
+    assert_eq!(xa["token_in_argv"], false, "BLOODTYPE_BUS_TOKEN must NEVER appear in argv");
     assert_eq!(xa["token_in_env"], true);
     assert_eq!(xa["leaked_typo_key"], false);
     assert_eq!(xa["has_read_only_sandbox"], true);
@@ -374,9 +374,9 @@ for line in sys.stdin:
     assert!(a_res["content"][0]["text"].as_str().unwrap().contains("ACP permission-enforced ok."));
     let aa = json::parse(&fs::read_to_string(&acp_audit).unwrap()).unwrap();
     assert_eq!(aa["leaked_typo_key"], false);
-    assert_eq!(aa["mcp_servers"][0], "typo_bus");
+    assert_eq!(aa["mcp_servers"][0], "bloodtype_bus");
     assert_eq!(aa["perm_decisions"]["read_file"], "allow_once");
-    assert_eq!(aa["perm_decisions"]["typo_bus/send_message"], "allow_once");
+    assert_eq!(aa["perm_decisions"]["bloodtype_bus/send_message"], "allow_once");
     assert_eq!(
         aa["perm_decisions"]["write_file"], "reject_once",
         "read_only ACP harness MUST reject mutating edit tool calls"
@@ -396,7 +396,7 @@ fn live_three_harness_cross_subscription_adversarial_review_over_real_bus_bridge
     let pi = dir.join(".pi");
     fs::create_dir_all(&pi).unwrap();
 
-    // Shared Python helper that speaks real stdio JSON-RPC 2.0 MCP to the REAL compiled `typo mcp bus-bridge`!
+    // Shared Python helper that speaks real stdio JSON-RPC 2.0 MCP to the REAL compiled `bloodtype mcp bus-bridge`!
     let mcp_helper = dir.join("mcp_client.py");
     fs::write(
         &mcp_helper,
@@ -442,7 +442,7 @@ class BusBridgeClient:
     )
     .unwrap();
 
-    // 1) Claude Auditor: launches real `typo mcp bus-bridge` from `--mcp-config`, calls `list_peers` + `send_message` to `agy-synthesizer`
+    // 1) Claude Auditor: launches real `bloodtype mcp bus-bridge` from `--mcp-config`, calls `list_peers` + `send_message` to `agy-synthesizer`
     let claude_bin = dir.join("claude_adv.py");
     write_executable(
         &claude_bin,
@@ -453,7 +453,7 @@ sys.path.insert(0, {dir:?})
 from mcp_client import BusBridgeClient
 
 argv = sys.argv[1:]
-cfg = json.loads(open(argv[argv.index("--mcp-config") + 1]).read())["mcpServers"]["typo_bus"]
+cfg = json.loads(open(argv[argv.index("--mcp-config") + 1]).read())["mcpServers"]["bloodtype_bus"]
 bridge = BusBridgeClient(cfg["command"], cfg["args"], cfg["env"])
 peers = bridge.call_tool("list_peers", {{}})["structuredContent"]["peers"]
 peer_handles = sorted(p["handle"] for p in peers)
@@ -470,7 +470,7 @@ print(json.dumps({{"type":"result","is_error":False,"result":f"Claude saw peers=
         ),
     );
 
-    // 2) Codex Reviewer: launches real `typo mcp bus-bridge` from private env vars, sends critique to `agy-synthesizer`
+    // 2) Codex Reviewer: launches real `bloodtype mcp bus-bridge` from private env vars, sends critique to `agy-synthesizer`
     let codex_bin = dir.join("codex_adv.py");
     write_executable(
         &codex_bin,
@@ -481,11 +481,11 @@ sys.path.insert(0, {dir:?})
 from mcp_client import BusBridgeClient
 
 argv = sys.argv[1:]
-typo_exe = None
+bloodtype_exe = None
 for a in argv:
-    if a.startswith("mcp_servers.typo_bus.command="):
-        typo_exe = json.loads(a.split("=", 1)[1])
-bridge = BusBridgeClient(typo_exe, ["mcp", "bus-bridge"], {{}})
+    if a.startswith("mcp_servers.bloodtype_bus.command="):
+        bloodtype_exe = json.loads(a.split("=", 1)[1])
+bridge = BusBridgeClient(bloodtype_exe, ["mcp", "bus-bridge"], {{}})
 bridge.call_tool("send_message", {{
     "to": "acp-synthesizer",
     "topic": "critique",
@@ -500,7 +500,7 @@ print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":50,"output_t
         ),
     );
 
-    // 3) OpenCode ACP Synthesizer: receives `typo_bus` via ACP `session/new`, waits for BOTH critiques, broadcasts converged verdict!
+    // 3) OpenCode ACP Synthesizer: receives `bloodtype_bus` via ACP `session/new`, waits for BOTH critiques, broadcasts converged verdict!
     let acp_adv_bin = dir.join("acp_adv.py");
     write_executable(
         &acp_adv_bin,
@@ -572,7 +572,7 @@ for line in sys.stdin:
                     role: role,
                     mode: "read_only",
                     background: true,
-                    task: "Run adversarial review and coordinate over typo_bus"
+                    task: "Run adversarial review and coordinate over bloodtype_bus"
                 },
                 &parent_tools,
                 &inh,
@@ -592,7 +592,7 @@ for line in sys.stdin:
         combined.contains("CONVERGED_VERDICT")
             && combined.contains("CLAUDE_FINDING")
             && combined.contains("CODEX_FINDING"),
-        "expected converged 3-harness verdict across real typo mcp bus-bridge, got:\n{combined}"
+        "expected converged 3-harness verdict across real bloodtype mcp bus-bridge, got:\n{combined}"
     );
 
     let snap = mgr.snapshot();
@@ -603,7 +603,7 @@ for line in sys.stdin:
         snap.messages.len()
     );
     assert!(
-        snap.records.iter().all(|r| r.status == typo::subagent::SubagentStatus::Completed),
+        snap.records.iter().all(|r| r.status == bloodtype::subagent::SubagentStatus::Completed),
         "all 3 harnesses must complete cleanly, got {:?}",
         snap.records.iter().map(|r| (r.handle.clone(), r.status)).collect::<Vec<_>>()
     );
@@ -626,7 +626,7 @@ fn aborting_external_harness_reaps_process_group_bus_bridge_and_grandchildren_wi
 import json, os, subprocess, sys, time
 argv = sys.argv[1:]
 mcp_path = argv[argv.index("--mcp-config") + 1]
-cfg = json.loads(open(mcp_path).read())["mcpServers"]["typo_bus"]
+cfg = json.loads(open(mcp_path).read())["mcpServers"]["bloodtype_bus"]
 env = dict(os.environ)
 env.update(cfg["env"])
 bridge = subprocess.Popen([cfg["command"]] + cfg["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -670,7 +670,7 @@ time.sleep(60)
         .unwrap();
     assert_eq!(launched["isError"], false);
 
-    // Wait until mock harness has spawned both `typo mcp bus-bridge` and `sleep 60`.
+    // Wait until mock harness has spawned both `bloodtype mcp bus-bridge` and `sleep 60`.
     let deadline = Instant::now() + Duration::from_secs(5);
     // The file exists before its content is written, so wait for valid JSON.
     let info = loop {
@@ -685,25 +685,25 @@ time.sleep(60)
     let sleeper_pid = info["sleeper"].as_u32().unwrap();
     let mcp_path = PathBuf::from(info["mcp_path"].as_str().unwrap());
 
-    assert!(typo::bus::pid_alive(harness_pid));
-    assert!(typo::bus::pid_alive(bridge_pid));
-    assert!(typo::bus::pid_alive(sleeper_pid));
+    assert!(bloodtype::bus::pid_alive(harness_pid));
+    assert!(bloodtype::bus::pid_alive(bridge_pid));
+    assert!(bloodtype::bus::pid_alive(sleeper_pid));
 
     // Abort and verify EVERY process in the group (harness + bus-bridge + sleep 60) dies cleanly!
     assert!(mgr.abort_one("hung-claude"));
     let reap_deadline = Instant::now() + Duration::from_secs(4);
-    while (typo::bus::pid_alive(harness_pid)
-        || typo::bus::pid_alive(bridge_pid)
-        || typo::bus::pid_alive(sleeper_pid)
+    while (bloodtype::bus::pid_alive(harness_pid)
+        || bloodtype::bus::pid_alive(bridge_pid)
+        || bloodtype::bus::pid_alive(sleeper_pid)
         || mcp_path.exists())
         && Instant::now() < reap_deadline
     {
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    assert!(!typo::bus::pid_alive(harness_pid), "harness PID {harness_pid} leaked");
-    assert!(!typo::bus::pid_alive(bridge_pid), "bus-bridge PID {bridge_pid} leaked");
-    assert!(!typo::bus::pid_alive(sleeper_pid), "grandchild sleep PID {sleeper_pid} leaked");
+    assert!(!bloodtype::bus::pid_alive(harness_pid), "harness PID {harness_pid} leaked");
+    assert!(!bloodtype::bus::pid_alive(bridge_pid), "bus-bridge PID {bridge_pid} leaked");
+    assert!(!bloodtype::bus::pid_alive(sleeper_pid), "grandchild sleep PID {sleeper_pid} leaked");
     assert!(!mcp_path.exists(), "0600 temp mcp config was not deleted on abort");
 
     let _ = fs::remove_dir_all(&dir);

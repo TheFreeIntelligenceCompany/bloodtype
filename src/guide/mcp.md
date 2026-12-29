@@ -1,23 +1,23 @@
 # MCP servers
 
-An MCP server gives Typo extra tools. Add and check them without starting a session.
+An MCP server gives BloodType extra tools. Add and check them without starting a session.
 
 ```sh
 # A local server that runs as a command
-typo mcp add notes --exposure direct -- npx -y some-notes-mcp
+bloodtype mcp add notes --exposure direct -- npx -y some-notes-mcp
 
 # A remote Streamable HTTP server
-typo mcp add docs https://mcp.example.com/mcp
+bloodtype mcp add docs https://mcp.example.com/mcp
 
 # Sign in through the browser for servers that use OAuth
-typo mcp login docs
+bloodtype mcp login docs
 
 # Check state, tools and errors (exits 1 if something is broken)
-typo mcp list
-typo mcp remove notes
+bloodtype mcp list
+bloodtype mcp remove notes
 ```
 
-Server names that differ only by `-` and `_` count as the same name, so the second one is refused. Config is `~/.typo/agent/mcp.json`. Add `-l` to use the project's `.pi/mcp.json` instead (trusted projects only). A config file that cannot be used is named at start as `config error:`.
+Server names that differ only by `-` and `_` count as the same name, so the second one is refused. Config is `~/.bloodtype/agent/mcp.json`. Add `-l` to use the project's `.pi/mcp.json` instead (trusted projects only). A config file that cannot be used is named at start as `config error:`.
 
 Options for `add`: `--env KEY=VALUE`, `--cwd DIR`, `--header KEY=VALUE`, `--bearer-token-env-var NAME`, `--description TEXT`, and `--exposure`:
 - `direct`: tools are in the model's tool list from the start
@@ -25,11 +25,11 @@ Options for `add`: `--env KEY=VALUE`, `--cwd DIR`, `--header KEY=VALUE`, `--bear
 - `codemode`: used from Code Mode scripts (the default; needs Node.js)
 - `hidden`: not shown to the model
 
-Tokens: never write a token into `mcp.json`. Store it with `typo secret set NAME` (see `typo guide secrets`) and reference it as `${NAME}`:
+Tokens: never write a token into `mcp.json`. Store it with `bloodtype secret set NAME` (see `bloodtype guide secrets`) and reference it as `${NAME}`:
 
 ```sh
-typo secret set DOCS_TOKEN --clipboard
-typo mcp add docs --url https://mcp.example.com/mcp --bearer-token-env-var DOCS_TOKEN
+bloodtype secret set DOCS_TOKEN --clipboard
+bloodtype mcp add docs --url https://mcp.example.com/mcp --bearer-token-env-var DOCS_TOKEN
 ```
 
 `${NAME}` is read from the environment first, then from the vault.

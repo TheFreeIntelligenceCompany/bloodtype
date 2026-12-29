@@ -9,7 +9,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("typo-ext-sdk-{label}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodtype-ext-sdk-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
@@ -67,7 +67,7 @@ export default function (pi) {{
             .arg("-c")
             .arg(format!("{shell}\nexec \"$@\""))
             .arg("sh")
-            .arg(env!("CARGO_BIN_EXE_typo"))
+            .arg(env!("CARGO_BIN_EXE_bloodtype"))
             .args(["--offline", "--no-session", "-ne", "-e"])
             .arg(&script)
             .args(["-p", "/probe"])
@@ -75,7 +75,7 @@ export default function (pi) {{
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.dir)
-            .env("TYPO_AGENT_DIR", self.path("agent"))
+            .env("BLOODTYPE_AGENT_DIR", self.path("agent"))
             .env("OPENROUTER_API_KEY", "dummy")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.path("gitconfig"))
@@ -165,7 +165,7 @@ fn a_fuzzy_edit_leaves_untouched_lines_alone() {
 fn settings_and_credentials_come_from_the_typo_agent_directory() {
     let f = Fixture::new("agent-dir");
     f.write("agent/auth.json", r#"{"x":{"type":"api_key","key":"k"}}"#);
-    f.write("agent/settings.json", r#"{"theme":"typo-theme"}"#);
+    f.write("agent/settings.json", r#"{"theme":"bloodtype-theme"}"#);
     let value = f.value(
         r#"const settings = sdk.SettingsManager.create(process.cwd());
         const theme = settings.getTheme();
@@ -173,7 +173,7 @@ fn settings_and_credentials_come_from_the_typo_agent_directory() {
         await settings.flush();
         return {theme, key: sdk.readStoredCredential("x")?.key};"#,
     );
-    assert_eq!(value["theme"], "typo-theme");
+    assert_eq!(value["theme"], "bloodtype-theme");
     assert_eq!(value["key"], "k");
     let saved = fs::read_to_string(f.path("agent/settings.json")).unwrap();
     assert_eq!(json::parse(&saved).unwrap()["theme"], "light");

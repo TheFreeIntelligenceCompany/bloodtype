@@ -1,5 +1,5 @@
 use std::process::Command;
-use typo::{
+use bloodtype::{
     sdk::AgentBuilder,
     subagent::{Cancellation, InheritedProvider, SubagentTransportKind},
 };
@@ -9,9 +9,9 @@ const LOCAL_MODEL_ID: &str = "local-planner";
 
 fn local_subagent_session(
     transport: SubagentTransportKind,
-) -> (typo::sdk::AgentSession, InheritedProvider) {
-    let api_key = std::env::var("TYPO_WORKFLOW_TEST_KEY")
-        .expect("set TYPO_WORKFLOW_TEST_KEY for the Studio llama-server smoke");
+) -> (bloodtype::sdk::AgentSession, InheritedProvider) {
+    let api_key = std::env::var("BLOODTYPE_WORKFLOW_TEST_KEY")
+        .expect("set BLOODTYPE_WORKFLOW_TEST_KEY for the Studio llama-server smoke");
     let cwd = std::env::current_dir().expect("read test working directory");
     let session = AgentBuilder::new()
         .working_dir(cwd)
@@ -150,7 +150,7 @@ fn real_local_rpc_crash_stops_chain() {
 
     let (session, inherited) = local_subagent_session(SubagentTransportKind::LocalRpcProcess);
     let manager = session.subagents();
-    manager.set_typo_exe_override(env!("CARGO_BIN_EXE_typo").into());
+    manager.set_typo_exe_override(env!("CARGO_BIN_EXE_bloodtype").into());
     let cancel = Cancellation::default();
     let attempted = Arc::new(AtomicBool::new(false));
     let signaled_pid = Arc::new(AtomicU32::new(0));
@@ -199,7 +199,7 @@ fn real_local_rpc_crash_stops_chain() {
                     .into_iter()
                     .find(|record| {
                         record.id == id
-                            && record.status == typo::subagent::SubagentStatus::Running
+                            && record.status == bloodtype::subagent::SubagentStatus::Running
                     })
                     .and_then(|record| record.pid)
                 else {
@@ -251,7 +251,7 @@ fn verify_planned_workflow(transport: SubagentTransportKind) {
     let (session, inherited) = local_subagent_session(transport);
     session
         .subagents()
-        .set_typo_exe_override(env!("CARGO_BIN_EXE_typo").into());
+        .set_typo_exe_override(env!("CARGO_BIN_EXE_bloodtype").into());
     let cancel = Cancellation::default();
     let stop = cancel.clone();
     let result = session
@@ -503,10 +503,10 @@ fn real_local_abort_all_stops_queued_work() {
 
 #[test]
 fn describe_lists_subagent_modes_without_breaking_single_tasks() {
-    let output = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let output = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .arg("--describe")
         .output()
-        .expect("run the real Typo CLI description");
+        .expect("run the real BloodType CLI description");
     assert!(
         output.status.success(),
         "{}",

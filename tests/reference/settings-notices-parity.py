@@ -19,7 +19,7 @@ Cases compare Pi 1.0.0 and the Rust port through the same PTY driver:
 * Thinking-drop diagnostics from Anthropic responses.
 
 Pi's Anthropic subscription warning and its `/settings` Warnings submenu are
-not compared: Typo has no Claude subscription sign-in.
+not compared: BloodType has no Claude subscription sign-in.
 
 A deterministic local OpenAI-compatible mock supplies the cache-write then
 cache-miss usage. No provider, network, credentials, or model text

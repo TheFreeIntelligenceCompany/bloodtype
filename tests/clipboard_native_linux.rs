@@ -31,10 +31,10 @@ const FIXTURE_SOURCE: &str = "tests/fixtures/upstream-tui/test/fixtures/clipboar
 
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
-/// The Blood program that makes one clipboard read with typo's ported code:
-/// `blood build typo.clipboard_test_child.main -o clip-child`.
+/// The Blood program that makes one clipboard read with bloodtype's ported code:
+/// `blood build bloodtype.clipboard_test_child.main -o clip-child`.
 fn child_program() -> Option<std::ffi::OsString> {
-    std::env::var_os("TYPO_CLIPBOARD_CHILD_BIN")
+    std::env::var_os("BLOODTYPE_CLIPBOARD_CHILD_BIN")
 }
 
 fn required() -> bool {
@@ -74,7 +74,7 @@ fn supported_architecture() -> bool {
 
 fn x11_dependencies(reason: &str) -> bool {
     if child_program().is_none() {
-        return skip(&format!("{reason}: TYPO_CLIPBOARD_CHILD_BIN is not set"));
+        return skip(&format!("{reason}: BLOODTYPE_CLIPBOARD_CHILD_BIN is not set"));
     }
     if !supported_architecture() {
         return skip(&format!("{reason}: unsupported Linux architecture"));
@@ -92,7 +92,7 @@ fn x11_dependencies(reason: &str) -> bool {
 
 fn wayland_dependencies(reason: &str) -> bool {
     if child_program().is_none() {
-        return skip(&format!("{reason}: TYPO_CLIPBOARD_CHILD_BIN is not set"));
+        return skip(&format!("{reason}: BLOODTYPE_CLIPBOARD_CHILD_BIN is not set"));
     }
     if !supported_architecture() {
         return skip(&format!("{reason}: unsupported Linux architecture"));

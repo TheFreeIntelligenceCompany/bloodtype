@@ -1,6 +1,6 @@
 """Copy a curl `--config -` stream from stdin to stdout with the body inlined.
 
-Typo passes request bodies over 32 KiB as `data-binary = "@<temp file>"` and
+BloodType passes request bodies over 32 KiB as `data-binary = "@<temp file>"` and
 removes the file once curl exits, so a fake curl has to read it while running.
 """
 import json

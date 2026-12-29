@@ -59,7 +59,7 @@ function sessionResolvePath(input) {
 }
 
 function sessionAgentDir() {
-    const hostDir = globalThis[Symbol.for("typo.agent-dir")];
+    const hostDir = globalThis[Symbol.for("bloodtype.agent-dir")];
     if (hostDir) return sessionNormalizePath(hostDir);
     const envDir = process.env.PI_CODING_AGENT_DIR;
     if (envDir) return sessionNormalizePath(envDir);

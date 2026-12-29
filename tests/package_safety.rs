@@ -17,7 +17,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("typo-pkg-safety-{label}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodtype-pkg-safety-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
@@ -49,8 +49,8 @@ impl Fixture {
             .env("GIT_CONFIG_GLOBAL", self.path("gitconfig"));
         command
     }
-    fn typo(&self) -> Command {
-        self.isolate(Command::new(env!("CARGO_BIN_EXE_typo")))
+    fn bloodtype(&self) -> Command {
+        self.isolate(Command::new(env!("CARGO_BIN_EXE_bloodtype")))
     }
     fn git(&self, dir: &str, args: &[&str]) -> String {
         let out = self
@@ -106,12 +106,12 @@ impl Fixture {
             .map(|command| command["name"].as_str().unwrap().to_owned())
             .collect()
     }
-    /// A `typo` started through the shell, for resource limits.
+    /// A `bloodtype` started through the shell, for resource limits.
     fn limited(&self, limit: &str) -> Command {
         let mut command = self.isolate(Command::new("/bin/sh"));
         command
             .args(["-c", &format!("{limit}\nexec \"$@\""), "sh"])
-            .arg(env!("CARGO_BIN_EXE_typo"));
+            .arg(env!("CARGO_BIN_EXE_bloodtype"));
         command
     }
 }
@@ -126,7 +126,7 @@ impl Drop for Fixture {
 fn package_update_ignores_an_inherited_git_dir() {
     let f = Fixture::new("git-dir");
     f.remote(&[("prompts/a.md", "one\n")]);
-    let out = f.typo().args(["install", "git:example.test/o/r"]).output().unwrap();
+    let out = f.bloodtype().args(["install", "git:example.test/o/r"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     f.git(".", &["clone", "-q", "source", "victim"]);
     f.write("victim/mine.txt", "unpushed\n");
@@ -136,7 +136,7 @@ fn package_update_ignores_an_inherited_git_dir() {
     f.write("source/prompts/a.md", "two\n");
     f.git("source", &["commit", "-qam", "newer"]);
     let out = f
-        .typo()
+        .bloodtype()
         .args(["update", "--extensions"])
         .env("GIT_DIR", f.path("victim/.git"))
         .env("GIT_WORK_TREE", f.path("victim"))
@@ -162,7 +162,7 @@ fn a_byte_order_mark_does_not_discard_the_package_manifest() {
         "export default (pi) => pi.registerCommand('from-manifest', {handler() {}});\n",
     );
     f.write("agent/settings.json", "{\"packages\":[\"../pkg\"]}");
-    let mut command = f.typo();
+    let mut command = f.bloodtype();
     command.arg("-e").arg(f.path("ext"));
     let names = f.command_names(command);
     assert!(names.iter().any(|n| n == "kept"), "{names:?}");
@@ -176,7 +176,7 @@ fn an_unfetchable_package_can_still_be_removed() {
     f.write("agent/settings.json", "{\"packages\":[\"git:localhost/o/gone\"]}");
     f.write("gitconfig", "[url \"file:///nowhere\"]\n\tinsteadOf = https://localhost/o/gone\n");
     f.write("work/.pi/skills/s/SKILL.md", "---\nname: s\ndescription: s\n---\n");
-    let out = f.typo().args(["remove", "git:localhost/o/gone"]).output().unwrap();
+    let out = f.bloodtype().args(["remove", "git:localhost/o/gone"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let settings = fs::read_to_string(f.path("agent/settings.json")).unwrap();
     assert!(!settings.contains("gone"), "{settings}");
@@ -186,7 +186,7 @@ fn an_unfetchable_package_can_still_be_removed() {
 fn url_passwords_are_not_printed() {
     let f = Fixture::new("redact");
     let out = f
-        .typo()
+        .bloodtype()
         .args(["install", "https://user:hunter2secret@localhost:1/o/r"])
         .output()
         .unwrap();
@@ -217,7 +217,7 @@ fn an_interrupted_git_install_is_installed_again() {
     ]);
     f.write("agent/settings.json", "{\"packages\":[\"git:example.test/o/r\"]}");
     let mut first = f
-        .typo()
+        .bloodtype()
         .args(["--mode", "rpc", "--no-session"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -236,7 +236,7 @@ fn an_interrupted_git_install_is_installed_again() {
         .unwrap();
     assert!(killed.success());
     first.wait().unwrap();
-    let names = f.command_names(f.typo());
+    let names = f.command_names(f.bloodtype());
     assert!(names.iter().any(|n| n == "from-package"), "{names:?}");
     assert!(f.path("agent/git/example.test/o/r/installed").exists());
 }
@@ -255,7 +255,7 @@ fn a_settings_file_that_is_a_device_is_rejected() {
 }
 
 #[test]
-fn a_yaml_alias_bomb_in_a_skill_does_not_abort_typo() {
+fn a_yaml_alias_bomb_in_a_skill_does_not_abort_bloodtype() {
     let f = Fixture::new("alias-bomb");
     let mut bomb = "---\nname: bomb\ndescription: d\na0: &a0 [x,x,x,x,x,x,x,x,x,x]\n".to_owned();
     for level in 1..10 {
@@ -275,7 +275,7 @@ fn a_symlinked_project_directory_is_not_migrated_before_trust() {
     let f = Fixture::new("linked-pi");
     f.write("victim/commands/mine.md", "mine\n");
     std::os::unix::fs::symlink(f.path("victim"), f.path("work/.pi")).unwrap();
-    let mut command = f.typo();
+    let mut command = f.bloodtype();
     command.arg("--no-approve");
     f.commands(command);
     assert!(f.path("victim/commands/mine.md").exists());

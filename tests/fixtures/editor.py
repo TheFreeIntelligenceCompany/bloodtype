@@ -316,7 +316,7 @@ sys.exit(int(text == "retain"))
                 # Undo restores the abbreviated paste and the cursor that preceded it.
                 os.write(master, b"prefix" + b"\x1b[200~" + pasted.encode() + b"\x1b[201~\x02\x07")
                 # "edited prompt!" from the last turn is already on screen; wait for
-                # typo to take the terminal back from the editor before typing.
+                # bloodtype to take the terminal back from the editor before typing.
                 # Both can arrive at once, and `until` drops what follows its marker.
                 deadline = time.monotonic() + 5
                 while b"edited prompt" not in bytes(incoming).partition(b"\x1b[?2004h")[2]:

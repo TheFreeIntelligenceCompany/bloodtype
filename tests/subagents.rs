@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Typo's native streaming subagents:
+//! End-to-end integration tests for BloodType's native streaming subagents:
 //! - Parallel fan-out concurrency (`InProcess` & `LocalRpcProcess`)
 //! - Subagent-to-subagent AND subagent-to-coordinator authenticated bus messaging
 //! - Zero secrets leaked in child CLI argv (`ps`)
@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use typo::sdk::{AgentBuilder, StreamEvent};
-use typo::subagent::{Cancellation, InheritedProvider, SubagentTransportKind};
+use bloodtype::sdk::{AgentBuilder, StreamEvent};
+use bloodtype::subagent::{Cancellation, InheritedProvider, SubagentTransportKind};
 
 /// Minimal threaded loopback OpenAI-compatible SSE server for deterministic
 /// orchestration tests.
@@ -366,8 +366,8 @@ fn local_rpc_subagents_message_siblings_and_hide_secrets_from_argv() {
     });
 
     let tmp = std::path::PathBuf::from(format!(
-        "/tmp/typo-sa-rpc-{}",
-        typo::bus::random_hex(4).unwrap()
+        "/tmp/bloodtype-sa-rpc-{}",
+        bloodtype::bus::random_hex(4).unwrap()
     ));
     let agent_dir = tmp.join("agent");
     let work_dir = tmp.join("work");
@@ -389,9 +389,9 @@ fn local_rpc_subagents_message_siblings_and_hide_secrets_from_argv() {
     )
     .unwrap();
 
-    let mut proc = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .current_dir(&work_dir)
-        .env("TYPO_AGENT_DIR", &agent_dir)
+        .env("BLOODTYPE_AGENT_DIR", &agent_dir)
         .args([
             "--mode",
             "rpc",
@@ -454,7 +454,7 @@ fn local_rpc_subagents_message_siblings_and_hide_secrets_from_argv() {
                         "API key leaked into child CLI argv: {cmdline}"
                     );
                     assert!(
-                        !cmdline.contains("TYPO_BUS_TOKEN"),
+                        !cmdline.contains("BLOODTYPE_BUS_TOKEN"),
                         "Bus token leaked into child CLI argv: {cmdline}"
                     );
                 }
@@ -509,8 +509,8 @@ fn mid_run_rpc_abort_reaps_child_subagent_with_zero_orphans() {
     });
 
     let tmp = std::path::PathBuf::from(format!(
-        "/tmp/typo-sa-abort-{}",
-        typo::bus::random_hex(4).unwrap()
+        "/tmp/bloodtype-sa-abort-{}",
+        bloodtype::bus::random_hex(4).unwrap()
     ));
     let agent_dir = tmp.join("agent");
     let work_dir = tmp.join("work");
@@ -532,9 +532,9 @@ fn mid_run_rpc_abort_reaps_child_subagent_with_zero_orphans() {
     )
     .unwrap();
 
-    let mut proc = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .current_dir(&work_dir)
-        .env("TYPO_AGENT_DIR", &agent_dir)
+        .env("BLOODTYPE_AGENT_DIR", &agent_dir)
         .args([
             "--mode",
             "rpc",
@@ -624,12 +624,12 @@ import fcntl, os, pty, select, struct, subprocess, sys, tempfile, termios, time
 from pathlib import Path
 
 exe = sys.argv[1]
-with tempfile.TemporaryDirectory(prefix="typo-tasks-pty-") as tmp:
+with tempfile.TemporaryDirectory(prefix="bloodtype-tasks-pty-") as tmp:
     agent_dir = Path(tmp) / "agent"
     work_dir = Path(tmp) / "work"
     agent_dir.mkdir(); work_dir.mkdir()
     (agent_dir / "settings.json").write_text('{"theme":"obsidian"}')
-    env = dict(os.environ, TYPO_AGENT_DIR=str(agent_dir), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, BLOODTYPE_AGENT_DIR=str(agent_dir), BLOODTYPE_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
     m, s = pty.openpty()
     fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
     p = subprocess.Popen([exe, "--no-extensions", "--offline", "--no-session"], stdin=s, stdout=s, stderr=s, env=env, cwd=work_dir, preexec_fn=os.setsid, close_fds=True)
@@ -652,7 +652,7 @@ with tempfile.TemporaryDirectory(prefix="typo-tasks-pty-") as tmp:
                     replied["11"] = True; os.write(m, b"\x1b]11;rgb:0000/0000/0000\x1b\\")
         raise AssertionError(f"Timed out waiting for {needle!r}; tail={bytes(buf[-1200:])!r}")
     try:
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
         # 1. Enable workspace peer bus via /peers on
         buf.clear(); os.write(m, b"/peers on\r")
         wait_for(b"Workspace peer bus enabled")
@@ -668,7 +668,7 @@ with tempfile.TemporaryDirectory(prefix="typo-tasks-pty-") as tmp:
         wait_for(b"Peers 0]")
         # 5. Close with q and verify /exit cleanly restores terminal
         buf.clear(); os.write(m, b"q")
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
         os.write(m, b"/exit \r")
         end = time.monotonic() + 5.0
         while p.poll() is None and time.monotonic() < end:
@@ -684,7 +684,7 @@ with tempfile.TemporaryDirectory(prefix="typo-tasks-pty-") as tmp:
         os.close(m)
 "#;
     let out = Command::new("python3")
-        .args(["-c", script, env!("CARGO_BIN_EXE_typo")])
+        .args(["-c", script, env!("CARGO_BIN_EXE_bloodtype")])
         .output()
         .unwrap();
     assert!(
@@ -754,7 +754,7 @@ fn read_only_delegation_intersects_parent_tools_monotonically() {
 
 #[test]
 fn central_tree_spawn_budget_prevents_sibling_overshoot() {
-    use typo::bus::InProcessBus;
+    use bloodtype::bus::InProcessBus;
 
     let bus = InProcessBus::with_spawn_budget(2).expect("in-process bus");
     assert!(bus.try_reserve_spawn());
@@ -818,7 +818,7 @@ fn direct_grandchild_abort_cancels_leaf_and_stops_further_requests() {
     });
 
     let base = std::env::temp_dir().join(format!(
-        "typo-gc-abort-{}-{}",
+        "bloodtype-gc-abort-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -845,9 +845,9 @@ fn direct_grandchild_abort_cancels_leaf_and_stops_further_requests() {
     )
     .unwrap();
 
-    let mut proc = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .current_dir(&work_dir)
-        .env("TYPO_AGENT_DIR", &agent_dir)
+        .env("BLOODTYPE_AGENT_DIR", &agent_dir)
         .env("PI_CODING_AGENT_DIR", &agent_dir)
         .args([
             "--mode",
@@ -980,7 +980,7 @@ fn cancel_subagent_running_bash_leaves_zero_orphans_repeatedly() {
     use std::process::{Command, Stdio};
 
     let base = std::env::temp_dir().join(format!(
-        "typo-bash-orphan-test-{}-{}",
+        "bloodtype-bash-orphan-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -993,7 +993,7 @@ fn cancel_subagent_running_bash_leaves_zero_orphans_repeatedly() {
     std::fs::create_dir_all(&work_dir).unwrap();
 
     for iter in 0..8usize {
-        let tag = format!("TYPO_ORPHAN_TAG_{}_{}", std::process::id(), iter);
+        let tag = format!("BLOODTYPE_ORPHAN_TAG_{}_{}", std::process::id(), iter);
         let marker = work_dir.join(format!("leaked_{iter}.txt"));
         let cmd_str = format!(
             ": {tag}; sh -c 'sleep 12' {tag}; echo LEAKED > '{}'",
@@ -1047,9 +1047,9 @@ fn cancel_subagent_running_bash_leaves_zero_orphans_repeatedly() {
         )
         .unwrap();
 
-        let mut proc = Command::new(env!("CARGO_BIN_EXE_typo"))
+        let mut proc = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .current_dir(&work_dir)
-            .env("TYPO_AGENT_DIR", &agent_dir)
+            .env("BLOODTYPE_AGENT_DIR", &agent_dir)
             .env("PI_CODING_AGENT_DIR", &agent_dir)
             .args([
                 "--mode",
@@ -1185,7 +1185,7 @@ fn child_server(
 fn parent(
     server: &LoopbackServer,
     transport: SubagentTransportKind,
-) -> (typo::sdk::AgentSession, InheritedProvider) {
+) -> (bloodtype::sdk::AgentSession, InheritedProvider) {
     let session = AgentBuilder::new()
         .no_context_files()
         .custom_provider("localmock", &server.base_url, "openai-completions", "k", "mock")
@@ -1196,7 +1196,7 @@ fn parent(
         .unwrap();
     session
         .subagents()
-        .set_typo_exe_override(env!("CARGO_BIN_EXE_typo").into());
+        .set_typo_exe_override(env!("CARGO_BIN_EXE_bloodtype").into());
     let inherited = InheritedProvider {
         provider: "localmock".into(),
         model: "mock".into(),

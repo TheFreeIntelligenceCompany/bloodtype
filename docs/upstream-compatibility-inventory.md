@@ -697,14 +697,14 @@ At `6571f60`, all eight single-follow-up scenarios and both post-disposal tool c
 | `anthropic-force-adaptive-thinking.test.ts` | 5 | RUST | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `anthropic-long-cache-retention-e2e.test.ts` | 1 | RUST | [tests/events.rs::anthropic_usage_deltas_preserve_unreported_cache_and_reasoning_counts](../tests/events.rs) |
 | `anthropic-mid-conversation-effort.test.ts` | 6 | RUST | [tests/events.rs::chat_completions_serializes_tools_added_mid_conversation](../tests/events.rs) |
-| `anthropic-oauth.test.ts` | 6 | TS-ONLY / N-A | Deliberate difference: Typo has no Claude subscription sign-in. |
+| `anthropic-oauth.test.ts` | 6 | TS-ONLY / N-A | Deliberate difference: BloodType has no Claude subscription sign-in. |
 | `anthropic-opus-4-8-smoke.test.ts` | 1 | PARTIAL | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `anthropic-sse-parsing.test.ts` | 14 | PARTIAL | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `anthropic-strict-tool-schema.test.ts` | 2 | RUST | [tests/events.rs::google_tool_modes_respect_explicit_choice_and_strict_schema](../tests/events.rs) + DIFF: [provider-tool-sampling.py](../tests/reference/provider-tool-sampling.py) |
 | `anthropic-temperature-compat.test.ts` | 6 | RUST | [tests/events.rs::anthropic_direct_temperature_respects_thinking_and_model_compatibility](../tests/events.rs) |
 | `anthropic-thinking-binding-e2e.test.ts` | 1 | RUST | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
 | `anthropic-thinking-disable.test.ts` | 8 | RUST | [tests/events.rs::anthropic_messages_streams_signed_thinking_then_replays_tool_results](../tests/events.rs) |
-| `anthropic-tool-name-normalization.test.ts` | 4 | TS-ONLY / N-A | Deliberate difference: the renaming applies only to subscription tokens, which Typo refuses. |
+| `anthropic-tool-name-normalization.test.ts` | 4 | TS-ONLY / N-A | Deliberate difference: the renaming applies only to subscription tokens, which BloodType refuses. |
 | `assistant-message-frame.test.ts` | 20 | PARTIAL | [tests/terminal.rs::saved_assistant_markdown_renders_with_the_tui_theme_and_terminal_link_capabilities](../tests/terminal.rs) + Provider behavior exercised via Rust loopback integration: [tests/events.rs](../tests/events.rs), [src/responses.rs](../src/responses.rs), [src/anthropic.rs](../src/anthropic.rs); no 1:1 case mapping asserted |
 | `azure-openai-base-url.test.ts` | 17 | PARTIAL | [Azure base URL, API version, deployment and cache-key wire checks](../tests/reference/direct-provider-loopback.py). |
 | `azure-openai-responses-reasoning-replay.test.ts` | 2 | RUST | [src/responses.rs::azure_final_response_backfills_encrypted_reasoning_for_replay](../src/responses.rs) |

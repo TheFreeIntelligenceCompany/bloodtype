@@ -2,7 +2,7 @@
 //! 1. Response timing metadata (`durationMs`, `finishedAt`)
 //! 2. Authenticated account model refresh & entitlement filtering (`chatgpt`)
 //! 3. `todo` & `cron_*` tools with Pi v3 session persistence
-//! 4. First-class decision models (`typo classify` JSONL CLI + native `classify` tool)
+//! 4. First-class decision models (`bloodtype classify` JSONL CLI + native `classify` tool)
 //! 5. 3-layer permissions engine (`read-only`, hard safety floor, and `auto` System-1 classifier)
 // The fake `curl` fixtures here are executable scripts, which Windows cannot run.
 #![cfg(unix)]
@@ -25,7 +25,7 @@ impl TempEnv {
     fn new(tag: &str) -> Self {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "typo-features-v2-{tag}-{}-{seq}",
+            "bloodtype-features-v2-{tag}-{}-{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -43,11 +43,11 @@ impl TempEnv {
         p
     }
 
-    fn typo_cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_typo"));
+    fn bloodtype_cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         cmd.env_clear()
             .env("HOME", &self.dir)
-            .env("TYPO_AGENT_DIR", &self.dir)
+            .env("BLOODTYPE_AGENT_DIR", &self.dir)
             .env("PI_CODING_AGENT_DIR", &self.dir)
             .env("TYPESAFE_API_KEY", "cls-key")
             .env(
@@ -101,7 +101,7 @@ print("data: [DONE]\n")
     );
 
     let out = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--model",
             "local/mock",
@@ -169,7 +169,7 @@ else:
     );
 
     let out = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["update", "--models"])
         .output()
         .unwrap();
@@ -188,7 +188,7 @@ else:
     assert_eq!(acct, vec!["gpt-5.4", "gpt-6.1-sol"]);
 
     let list = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["--list-models", "openai"])
         .output()
         .unwrap();
@@ -239,7 +239,7 @@ print("data: [DONE]\n")
 
     fs::create_dir_all(env.dir.join("work")).unwrap();
     let out = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--model",
             "local/mock",
@@ -257,8 +257,8 @@ print("data: [DONE]\n")
 
     let session_text = fs::read_to_string(env.dir.join("work/todos.jsonl")).unwrap();
     assert!(
-        session_text.contains("typo.todos") && session_text.contains("all green"),
-        "expected persisted typo.todos custom entry in session:\n{session_text}"
+        session_text.contains("bloodtype.todos") && session_text.contains("all green"),
+        "expected persisted bloodtype.todos custom entry in session:\n{session_text}"
     );
 
     // Reopen the exact same session and verify the LATEST (not oldest!) todo snapshot is restored.
@@ -282,7 +282,7 @@ print("data: [DONE]\n")
 "#,
     );
     let out2 = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--model",
             "local/mock",
@@ -300,7 +300,7 @@ print("data: [DONE]\n")
 }
 
 #[test]
-fn typo_classify_cli_streams_parallel_jsonl_decisions_and_native_tool_works() {
+fn bloodtype_classify_cli_streams_parallel_jsonl_decisions_and_native_tool_works() {
     let env = TempEnv::new("classify-cli");
     write_local_model(&env.dir);
     env.write_executable(
@@ -339,7 +339,7 @@ else:
 
     // 1. CLI stdin -> stdout JSONL pipeline (mixing JSON objects and plain text lines)
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "classify",
             "--model",
@@ -378,7 +378,7 @@ else:
 
     // 2. Native `classify` tool inside an agent turn
     let agent_out = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["--model", "local/mock", "--tools", "classify", "--no-session", "-p", "triage"])
         .output()
         .unwrap();
@@ -421,7 +421,7 @@ print("data: [DONE]\n")
 "#,
     );
     let ro = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["--model", "local/mock", "--tools", "read,write", "--no-session", "-p", "test ro"])
         .output()
         .unwrap();
@@ -483,7 +483,7 @@ else:
 "#,
     );
     let auto_out = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["--model", "local/mock", "--tools", "bash", "--no-session", "-p", "run checks"])
         .output()
         .unwrap();
@@ -526,7 +526,7 @@ print("data: [DONE]\n")
 
     // 1. --mode json verifies timing metadata (`durationMs`, `finishedAt`) and headless fail-closed `ask` mode.
     let json_out = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "json",
@@ -554,7 +554,7 @@ print("data: [DONE]\n")
 
     // 2. --mode rpc verifies duplex prompt -> fail-closed tool denial + timing metadata without hanging on stdin!
     let mut rpc = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "rpc",

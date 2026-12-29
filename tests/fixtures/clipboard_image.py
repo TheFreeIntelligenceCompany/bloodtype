@@ -15,7 +15,7 @@ from pty_cells import Pty, base_env
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
-name = "typo-test-" + uuid.uuid4().hex
+name = "bloodtype-test-" + uuid.uuid4().hex
 board = "$.NSPasteboard.pasteboardWithName(" + json.dumps(name) + ")"
 
 
@@ -28,7 +28,7 @@ def appkit(script):
 
 
 # A process outside the desktop login session (SSH, launchd background) has no
-# pasteboard server at all. This probe does not involve typo.
+# pasteboard server at all. This probe does not involve bloodtype.
 try:
     appkit("pb.clearContents; pb.setStringForType('probe', $.NSPasteboardTypeString)")
 except subprocess.CalledProcessError as error:

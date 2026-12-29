@@ -1,8 +1,8 @@
 # Extensions
 
-An extension is a JavaScript or TypeScript file that adds to Typo: tools for the model, slash commands, checks on tool calls and more. It exports one function that receives the `pi` object. The API is the one from Pi 1.0.0, so Pi extensions run in Typo.
+An extension is a JavaScript or TypeScript file that adds to BloodType: tools for the model, slash commands, checks on tool calls and more. It exports one function that receives the `pi` object. The API is the one from Pi 1.0.0, so Pi extensions run in BloodType.
 
-Extensions need [Node.js](https://nodejs.org) 24 or newer on `PATH`. Typo starts Node only when there is an extension to load.
+Extensions need [Node.js](https://nodejs.org) 24 or newer on `PATH`. BloodType starts Node only when there is an extension to load.
 
 ## What an extension can do
 
@@ -33,9 +33,9 @@ An extension is code you have to maintain. Use the smallest thing that does the 
 | You need | Use | Why |
 |---|---|---|
 | Instructions the agent follows for a kind of task | a skill: `SKILL.md` | Plain Markdown, no code. |
-| A prompt you type often, such as `/standup` | a prompt template: a Markdown file in `~/.typo/agent/prompts/` or `.pi/prompts/` | Plain Markdown, no code. |
+| A prompt you type often, such as `/standup` | a prompt template: a Markdown file in `~/.bloodtype/agent/prompts/` or `.pi/prompts/` | Plain Markdown, no code. |
 | A shell command that checks, logs or blocks at tool calls, prompts or the end of a run | a [hook](CONFIGURATION.md#hooks-hooks) | Any language, a few lines of settings. |
-| Tools from a service that already has an MCP server | [`typo mcp add`](CONFIGURATION.md#mcp-servers-mcpjson) | Nothing to write. |
+| Tools from a service that already has an MCP server | [`bloodtype mcp add`](CONFIGURATION.md#mcp-servers-mcpjson) | Nothing to write. |
 | A function that combines tools you already have | a [saved code-mode tool](CONFIGURATION.md#saved-code-mode-tools) | The agent can write it during a session, and it follows your permissions. |
 | A tool with its own code, a command, a dialog, a change to the conversation, or a provider | an extension | Nothing else reaches these. |
 
@@ -44,30 +44,30 @@ An extension is code you have to maintain. Use the smallest thing that does the 
 1. Create it:
 
    ```sh
-   typo extension new hello
+   bloodtype extension new hello
    ```
 
-   This writes `~/.typo/agent/extensions/hello/index.ts` with a tool named `hello_hello`, a command `/hello-hello` and a `tool_call` handler that blocks `git push --force`.
+   This writes `~/.bloodtype/agent/extensions/hello/index.ts` with a tool named `hello_hello`, a command `/hello-hello` and a `tool_call` handler that blocks `git push --force`.
 
 2. Check that it loads:
 
    ```sh
-   typo extension check hello
+   bloodtype extension check hello
    ```
 
    ```
    hello (user)
-     /home/you/.typo/agent/extensions/hello/index.ts
+     /home/you/.bloodtype/agent/extensions/hello/index.ts
      tools: hello_hello
      commands: /hello-hello
      events: tool_call
    ```
 
-3. Start `typo` and type `/hello-hello`. It shows `Hello from hello`. Then ask `Use the hello_hello tool to greet Ada`.
+3. Start `bloodtype` and type `/hello-hello`. It shows `Hello from hello`. Then ask `Use the hello_hello tool to greet Ada`.
 
 4. Edit the file: change the text the command shows. Run `/reload`, then `/hello-hello` again.
 
-`--project` puts the extension in `<project>/.pi/extensions/` so that it can be committed. An untrusted folder does not load it: check it with `typo extension check hello --approve`, and see [Project extensions and trust](#project-extensions-and-trust). The name takes ASCII letters, digits, `-` and `_`, up to 64 characters. `new` never overwrites.
+`--project` puts the extension in `<project>/.pi/extensions/` so that it can be committed. An untrusted folder does not load it: check it with `bloodtype extension check hello --approve`, and see [Project extensions and trust](#project-extensions-and-trust). The name takes ASCII letters, digits, `-` and `_`, up to 64 characters. `new` never overwrites.
 
 ## Where files live and what loads
 
@@ -76,13 +76,13 @@ An extension is code you have to maintain. Use the smallest thing that does the 
 | `-e PATH` (repeatable) | this run | always |
 | `<project>/.pi/extensions/` | project | in trusted projects |
 | `extensions` in `<project>/.pi/settings.json` | project | in trusted projects |
-| `~/.typo/agent/extensions/` | user | always |
-| `extensions` in `~/.typo/agent/settings.json` | user | always |
+| `~/.bloodtype/agent/extensions/` | user | always |
+| `extensions` in `~/.bloodtype/agent/settings.json` | user | always |
 | installed [packages](#sharing-an-extension) | package | user packages always, project packages in trusted projects |
 
-`TYPO_AGENT_DIR` replaces `~/.typo/agent`.
+`BLOODTYPE_AGENT_DIR` replaces `~/.bloodtype/agent`.
 
-In an `extensions/` folder Typo loads:
+In an `extensions/` folder BloodType loads:
 
 - each `.ts` or `.js` file,
 - each folder with an `index.ts` or `index.js`,
@@ -90,7 +90,7 @@ In an `extensions/` folder Typo loads:
 
 Other endings, such as `.mjs`, are not found in the folder. Load those with `-e` or name the file in settings.
 
-The `extensions` setting is a list of files and folders. A relative path starts at the folder that holds that `settings.json`. Entries that start with `!`, `+` or `-` filter what was found; `typo config` turns resources on and off for you.
+The `extensions` setting is a list of files and folders. A relative path starts at the folder that holds that `settings.json`. Entries that start with `!`, `+` or `-` filter what was found; `bloodtype config` turns resources on and off for you.
 
 ```json
 { "extensions": ["~/code/my-extension", "tools/check.mjs"] }
@@ -102,7 +102,7 @@ The `extensions` setting is a list of files and folders. A relative path starts 
 
 ### Project extensions and trust
 
-A project's extensions run code from that repository, so Typo asks before it trusts the folder. `/trust` saves a decision; restart Typo for it to take effect. `-a` (`--approve`) trusts the folder for one run and `-na` skips its files. With no one to ask, as in `-p`, an undecided folder is not trusted unless `defaultProjectTrust` says so. `typo extension list` says when it leaves project extensions out.
+A project's extensions run code from that repository, so BloodType asks before it trusts the folder. `/trust` saves a decision; restart BloodType for it to take effect. `-a` (`--approve`) trusts the folder for one run and `-na` skips its files. With no one to ask, as in `-p`, an undecided folder is not trusted unless `defaultProjectTrust` says so. `bloodtype extension list` says when it leaves project extensions out.
 
 ### Load order and name conflicts
 
@@ -120,7 +120,7 @@ A tool with the name of a built-in tool, such as `read`, replaces the built-in o
 
 ## The API
 
-The file's default export is a function. It may be `async`; Typo waits for it.
+The file's default export is a function. It may be `async`; BloodType waits for it.
 
 ```ts
 export default function (pi) { /* register things here */ }
@@ -174,7 +174,7 @@ A tool whose `description` is not a string, or whose `parameters` cannot be turn
 | `pi.appendEntry(customType, data)` | save data in the session; the model does not see it. Throws if the data cannot be turned into JSON. |
 | `pi.setSessionName(name)`, `pi.getSessionName()` | the session's title |
 | `pi.setLabel(entryId, label)` | label an entry, as shown in `/tree` |
-| `pi.exec(command, args, {cwd, signal, timeout})` | run a program without a shell; returns `{stdout, stderr, code, killed}`. `timeout` is in milliseconds; there is none by default. A program still running when Typo quits is ended. |
+| `pi.exec(command, args, {cwd, signal, timeout})` | run a program without a shell; returns `{stdout, stderr, code, killed}`. `timeout` is in milliseconds; there is none by default. A program still running when BloodType quits is ended. |
 | `pi.getActiveTools()`, `pi.setActiveTools(names)`, `pi.getAllTools()` | tool selection |
 | `pi.getCommands()` | extension commands, prompt templates and skills |
 | `pi.setModel(model)` | returns `false` when the model cannot be used |
@@ -225,7 +225,7 @@ A `tool_result` change that cannot be turned into JSON is ignored and reported, 
 | `before_provider_headers` | the headers are ready | `headers` | change `event.headers` in place |
 | `after_provider_response` | the provider answered | `status`, `headers` | none |
 | `provider_stream_event` | each raw stream event | `provider`, `api`, `model`, `data` | none |
-| `cache_warming_decision` | Typo decides whether to keep a prompt cache warm | `warmCost`, `missCost`, `continuationProbability`, `action` | `{action: "warm"}` or `{action: "stop"}` |
+| `cache_warming_decision` | BloodType decides whether to keep a prompt cache warm | `warmCost`, `missCost`, `continuationProbability`, `action` | `{action: "warm"}` or `{action: "stop"}` |
 
 `context` and `context_with_system` messages must be an array of objects with a string `role`. Anything else is reported and the previous messages are kept. An empty array is allowed.
 
@@ -239,7 +239,7 @@ A `tool_result` change that cannot be turned into JSON is ignored and reported, 
 | `message_end` | a message is complete; same exception | `message` | `{message}` with the same role |
 | `turn_end` | a turn and its tools finished | `turnIndex`, `message`, `toolResults`, `messageEntryId`, `toolResultEntryIds`, `outcome`, `context`, `entries`, `continue` | `{entries, continue}` |
 | `agent_end` | the run's turns are over | `messages` | none |
-| `agent_before_settle` | just before Typo stops | `outcome`, `context`, `entries`, `continue` | `{entries, continue}`; `continue: true` runs another turn |
+| `agent_before_settle` | just before BloodType stops | `outcome`, `context`, `entries`, `continue` | `{entries, continue}`; `continue: true` runs another turn |
 | `agent_settled` | nothing more will run | none | none |
 
 `entries` is a list of drafts to add to the session, each with a `type`:
@@ -268,7 +268,7 @@ A `tool_result` change that cannot be turned into JSON is ignored and reported, 
 
 | Event | When | Fields | Return |
 |---|---|---|---|
-| `project_trust` | Typo decides whether to trust a folder | `cwd` | `{trusted: "yes" \| "no" \| "undecided", remember}` |
+| `project_trust` | BloodType decides whether to trust a folder | `cwd` | `{trusted: "yes" \| "no" \| "undecided", remember}` |
 | `resources_discover` | after `session_start` | `cwd`, `reason` | `{skillPaths, promptPaths, themePaths}` |
 | `model_select` | the model changed | `model`, `previousModel`, `source` | none |
 | `thinking_level_select` | the thinking level changed | `level`, `previousLevel` | none |
@@ -287,7 +287,7 @@ Every handler receives `ctx`.
 | `model`, `thinkingLevel`, `scopedModels`, `modelRegistry` | the model in use and the model list. The registry can also read provider keys. |
 | `signal` | aborted when the user stops the turn; undefined when idle |
 | `isIdle()`, `hasPendingMessages()`, `isProjectTrusted()` | state |
-| `abort()`, `shutdown()` | stop the turn; quit Typo |
+| `abort()`, `shutdown()` | stop the turn; quit BloodType |
 | `getSystemPrompt()`, `getContextUsage()` | the current prompt and context size |
 | `compact({customInstructions, onComplete, onError})` | start compaction |
 | `sessionManager` | read the session: `getBranch`, `getEntries`, `getEntry`, `getLeafId`, `getLeafEntry`, `getTree`, `getLabel`, `getHeader`, `getSessionId`, `getSessionFile`, `getSessionDir`, `getSessionName`, `getCwd`, `buildContextEntries`, `buildSessionContext`, `buildSessionProjection` |
@@ -316,7 +316,7 @@ A tool's `ctx` also has `tools` and `executeTool(name, args, {signal, onUpdate})
 
 ## Recipes
 
-Each file is in [`examples/extensions/`](../examples/extensions/). Try one with `typo -e`, or copy it into `~/.typo/agent/extensions/`.
+Each file is in [`examples/extensions/`](../examples/extensions/). Try one with `bloodtype -e`, or copy it into `~/.bloodtype/agent/extensions/`.
 
 ### A tool
 
@@ -324,7 +324,7 @@ Each file is in [`examples/extensions/`](../examples/extensions/). Try one with 
 
 ```ts
 // A tool the model can call.
-//   typo -e examples/extensions/tool.ts
+//   bloodtype -e examples/extensions/tool.ts
 // Then ask: "How many lines does README.md have?"
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -358,7 +358,7 @@ export default function (pi) {
 
 ```ts
 // A slash command that asks you something through ctx.ui.
-//   typo -e examples/extensions/command.ts
+//   bloodtype -e examples/extensions/command.ts
 // Then type: /greet
 export default function (pi) {
   pi.registerCommand("greet", {
@@ -384,7 +384,7 @@ export default function (pi) {
 
 ```ts
 // Stop a tool call before it runs.
-//   typo -e examples/extensions/guard.ts
+//   bloodtype -e examples/extensions/guard.ts
 // Then ask the model to run: git push --force
 export default function (pi) {
   // The tools that run a shell command.
@@ -409,7 +409,7 @@ This is a check against accidents, not a sandbox: a shell has many ways to write
 
 ```ts
 // Add a message for the model before each turn that your prompt starts.
-//   typo -e examples/extensions/context.ts
+//   bloodtype -e examples/extensions/context.ts
 export default function (pi) {
   pi.on("before_agent_start", async (_event, ctx) => {
     const branch = await pi.exec("git", ["branch", "--show-current"], {
@@ -435,7 +435,7 @@ export default function (pi) {
 
 ```ts
 // Lines above the message box and a word in the status line, kept up to date.
-//   typo -e examples/extensions/widget.ts
+//   bloodtype -e examples/extensions/widget.ts
 export default function (pi) {
   async function show(ctx) {
     const git = await pi.exec("git", ["status", "--porcelain"], { cwd: ctx.cwd });
@@ -461,7 +461,7 @@ export default function (pi) {
 
 ```ts
 // Keep data in the session file, so it survives /reload and resume.
-//   typo -e examples/extensions/state.ts
+//   bloodtype -e examples/extensions/state.ts
 // Then type: /note buy milk   and   /notes
 export default function (pi) {
   // Read the notes from the session each time. A variable would be lost on reload,
@@ -491,39 +491,39 @@ export default function (pi) {
 }
 ```
 
-Typo writes the session file once the model has replied. Notes saved in a session that never got a reply are gone after you quit.
+BloodType writes the session file once the model has replied. Notes saved in a session that never got a reply are gone after you quit.
 
 [`word_count.mjs`](../examples/extensions/word_count.mjs) has a tool and a guard in one file.
 
 ## Security
 
-- **An extension runs with your rights.** It can read and write any file you can, including Typo's `auth.json` and `secrets.json`, start programs and use the network. It sees Typo's environment variables, and through `ctx.modelRegistry` your provider keys. Permission modes and the credential file guard apply to the agent's tool calls, not to your extension's own code, including `pi.exec`. Read an extension before you load it, and install packages only from sources you trust.
+- **An extension runs with your rights.** It can read and write any file you can, including BloodType's `auth.json` and `secrets.json`, start programs and use the network. It sees BloodType's environment variables, and through `ctx.modelRegistry` your provider keys. Permission modes and the credential file guard apply to the agent's tool calls, not to your extension's own code, including `pi.exec`. Read an extension before you load it, and install packages only from sources you trust.
 - **Project extensions load only in trusted folders.** Do not use `-a` on a repository you have not read.
-- **Secrets:** do not write a token into the file. Read it from `process.env` and start Typo with `typo secret run NAME -- typo`, or run the one program that needs it with `pi.exec("typo", ["secret", "run", "NAME", "--", "program"])`.
+- **Secrets:** do not write a token into the file. Read it from `process.env` and start BloodType with `bloodtype secret run NAME -- bloodtype`, or run the one program that needs it with `pi.exec("bloodtype", ["secret", "run", "NAME", "--", "program"])`.
 - **Which sessions load extensions:** interactive, `-p`, `--mode json` and `--mode rpc` sessions do, unless `-ne` is given. The Rust SDK leaves them off unless you call `.extensions(true)`.
-- **Subagents do not.** Typo starts them with extensions off, so they have no extension tools and your `tool_call` handlers do not see their calls. To restrict subagents, use [permissions](CONFIGURATION.md#tool-permissions--system-1-auto-approve-permissionsjson) or hooks.
+- **Subagents do not.** BloodType starts them with extensions off, so they have no extension tools and your `tool_call` handlers do not see their calls. To restrict subagents, use [permissions](CONFIGURATION.md#tool-permissions--system-1-auto-approve-permissionsjson) or hooks.
 
 ## Finding faults
 
 | Command | Shows |
 |---|---|
-| `typo extension check NAME` or `check PATH` | one extension: what it registers, or why it fails |
-| `typo extension list` | every extension Typo would load in this folder |
+| `bloodtype extension check NAME` or `check PATH` | one extension: what it registers, or why it fails |
+| `bloodtype extension list` | every extension BloodType would load in this folder |
 | `/extensions` | what this session loaded, with errors |
 
 `check PATH` runs the file you name, as `-e PATH` does; write `./name` for a folder in the current one, since a plain word is always an extension's name. Each entry has a scope: `user`, `project`, `package` or `temporary` (a path you gave). Name conflicts show as warnings. A load error carries the line when Node gives one, as in `error: line 3: ...`; a syntax error in a `.js` or `.mjs` file has none.
 
-Add `--json` to `check` or `list` for scripts, and `-a` or `-na` to include or leave out project extensions. Both commands exit with 1 when an extension fails to load. One that ends or stalls the whole process stops the others from being listed too. `typo extensions` is the same command and lists when given nothing.
+Add `--json` to `check` or `list` for scripts, and `-a` or `-na` to include or leave out project extensions. Both commands exit with 1 when an extension fails to load. One that ends or stalls the whole process stops the others from being listed too. `bloodtype extensions` is the same command and lists when given nothing.
 
-- **A file fails to load** (syntax error, missing import, no default function): Typo does not start, and prints the file and the reason. Fix it or start with `typo -ne`.
-- **A file takes longer than 30 seconds to load:** Typo stops it and names it.
-- **A handler throws:** Typo reports the file and the message and carries on; in the terminal it is a notice starting with `Error:`. A `tool_call` handler that throws fails that call. In RPC mode the report is an `extension_error` line.
-- **A handler does nothing:** `typo extension check` warns about an event name that does not exist, a tool without `execute` and a command name that cannot be typed. A `tool_call` handler that returns something without `block` is reported the first time.
+- **A file fails to load** (syntax error, missing import, no default function): BloodType does not start, and prints the file and the reason. Fix it or start with `bloodtype -ne`.
+- **A file takes longer than 30 seconds to load:** BloodType stops it and names it.
+- **A handler throws:** BloodType reports the file and the message and carries on; in the terminal it is a notice starting with `Error:`. A `tool_call` handler that throws fails that call. In RPC mode the report is an `extension_error` line.
+- **A handler does nothing:** `bloodtype extension check` warns about an event name that does not exist, a tool without `execute` and a command name that cannot be typed. A `tool_call` handler that returns something without `block` is reported the first time.
 - **Work after the handler returned** (a timer, a promise you did not wait for): `notify`, `setStatus`, `setWidget`, `pi.appendEntry`, `pi.setSessionName` and `pi.setLabel` still work in the terminal. Dialogs do not open and return as if cancelled, and `setEditorText` does nothing. Keep the handler running for those.
 - **Two dialogs at once:** the second cancels the first. `await` one before opening the next.
-- **A handler or tool never returns:** a `session_start` handler has 30 seconds and a `session_shutdown` handler 10, not counting time a dialog waits for you; after that Typo reports the extension and goes on. Elsewhere there is no time limit. Esc stops the turn, command or shortcut; a handler that ignores the abort signal is left behind after 1 second. A handler stuck in a loop blocks Node, so Typo ends the extension process; in RPC mode `abort` does this too. Run `/reload` in the terminal to start it again. `/reload` is for the terminal only: an RPC or ACP client restarts Typo. If a file no longer loads, `/reload` says so and the extensions from before keep running.
-- **Node.js is missing or older than 24:** `typo extension list` and `check` say that 24 or newer is needed, as does a session that finds no `node` at all. Install it, or use `typo -ne`. If a session fails to load extensions in some other way, check `node --version`.
-- **`console.log`** and `console.error` write to standard error. So does `process.stdout`: ending or destroying it leaves Typo's connection open. Use `ctx.ui.notify` for messages to the user.
+- **A handler or tool never returns:** a `session_start` handler has 30 seconds and a `session_shutdown` handler 10, not counting time a dialog waits for you; after that BloodType reports the extension and goes on. Elsewhere there is no time limit. Esc stops the turn, command or shortcut; a handler that ignores the abort signal is left behind after 1 second. A handler stuck in a loop blocks Node, so BloodType ends the extension process; in RPC mode `abort` does this too. Run `/reload` in the terminal to start it again. `/reload` is for the terminal only: an RPC or ACP client restarts BloodType. If a file no longer loads, `/reload` says so and the extensions from before keep running.
+- **Node.js is missing or older than 24:** `bloodtype extension list` and `check` say that 24 or newer is needed, as does a session that finds no `node` at all. Install it, or use `bloodtype -ne`. If a session fails to load extensions in some other way, check `node --version`.
+- **`console.log`** and `console.error` write to standard error. So does `process.stdout`: ending or destroying it leaves BloodType's connection open. Use `ctx.ui.notify` for messages to the user.
 
 ## Sharing an extension
 
@@ -534,19 +534,19 @@ A package is a folder, npm package or git repository. List the files in `package
 ```
 
 ```sh
-typo install ./my-extensions
-typo install npm:@you/my-extensions
-typo install git:github.com/you/my-extensions
-typo list
-typo remove ./my-extensions
+bloodtype install ./my-extensions
+bloodtype install npm:@you/my-extensions
+bloodtype install git:github.com/you/my-extensions
+bloodtype list
+bloodtype remove ./my-extensions
 ```
 
-`typo install` adds it for your user; `-l` adds it to the project's `.pi/settings.json`. A package can carry skills, prompt templates and themes too. Do not list `typebox` or the `pi` packages under `dependencies`; Typo provides them, and `typo extension list` warns about the copy.
+`bloodtype install` adds it for your user; `-l` adds it to the project's `.pi/settings.json`. A package can carry skills, prompt templates and themes too. Do not list `typebox` or the `pi` packages under `dependencies`; BloodType provides them, and `bloodtype extension list` warns about the copy.
 
 ## Differences from Pi
 
 - The `pi` API, event names and payloads are kept compatible with Pi 1.0.0. The tested areas and the known gaps are in [the API comparison](extension-api-surface.md). The main gap: the `setup` callback of `newSession` gets a read-only session manager.
-- Extensions run in a separate Node.js process that Typo starts, so you need Node.js installed.
+- Extensions run in a separate Node.js process that BloodType starts, so you need Node.js installed.
 - Built-in tools in `ctx.tools` have no `execute`; call them with `ctx.executeTool`.
-- Typo's own folder is `~/.typo/agent`. Project files stay in `.pi/`.
-- `typo extension new`, `list`, `check` and `/extensions` are Typo commands.
+- BloodType's own folder is `~/.bloodtype/agent`. Project files stay in `.pi/`.
+- `bloodtype extension new`, `list`, `check` and `/extensions` are BloodType commands.

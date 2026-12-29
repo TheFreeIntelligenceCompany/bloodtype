@@ -5,12 +5,12 @@ Decide for each finding after a story is walked.
 ## Quick fix: ALL must be true
 
 1. Touches 2 or fewer source files.
-2. The fix is obvious (typo, CSS tweak, missing label, wrong color, spacing).
+2. The fix is obvious (bloodtype, CSS tweak, missing label, wrong color, spacing).
 3. Low regression risk.
 4. Can be done in under 15 minutes.
 5. Severity is medium or lower.
 
-Examples: typo in a button; padding off by a few pixels; missing label or aria-label;
+Examples: bloodtype in a button; padding off by a few pixels; missing label or aria-label;
 text overflow in one component; missing hover style; sibling cards with uneven
 heights (`align-items: stretch`); wrapped button label (`white-space: nowrap`);
 uneven gaps (use `gap`); inconsistent border radius.

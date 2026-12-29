@@ -15,7 +15,7 @@ def run(size, steps):
             {"theme": "obsidian", "sound": "off", "freeModeAtStartup": False, "permissionMode": "ask"}))
         (agent / "trust.json").write_text(json.dumps({str(outer): True}))
         env = dict(HOME=tmp, PATH=os.environ["PATH"], TERM="xterm-256color", LANG="en_US.UTF-8",
-                   TYPO_AGENT_DIR=str(agent), TYPO_OFFLINE="1", CI="1", OPENROUTER_API_KEY="sk-or-v1-made-up")
+                   BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_OFFLINE="1", CI="1", OPENROUTER_API_KEY="sk-or-v1-made-up")
         m, s = pty.openpty()
         fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
         process = subprocess.Popen([sys.argv[1], "--no-extensions", "--offline"], cwd=root, env=env,

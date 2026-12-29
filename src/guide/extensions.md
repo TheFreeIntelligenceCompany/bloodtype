@@ -2,20 +2,20 @@
 
 An extension is a JavaScript or TypeScript file that adds tools, slash commands, checks on tool calls, dialogs or providers. Its API is Pi 1.0.0's. It needs Node.js 24 or newer.
 
-Use something smaller when it does the job: a skill for instructions, a hook for a shell command around tools and prompts, `typo mcp add` for a service with an MCP server, a saved code-mode tool for a function over tools you already have.
+Use something smaller when it does the job: a skill for instructions, a hook for a shell command around tools and prompts, `bloodtype mcp add` for a service with an MCP server, a saved code-mode tool for a function over tools you already have.
 
 ## Make one
 
 ```sh
-typo extension new NAME            # ~/.typo/agent/extensions/NAME/index.ts
-typo extension new NAME --project  # .pi/extensions/NAME/index.ts (trusted projects)
+bloodtype extension new NAME            # ~/.bloodtype/agent/extensions/NAME/index.ts
+bloodtype extension new NAME --project  # .pi/extensions/NAME/index.ts (trusted projects)
 # edit the file
-typo extension check NAME          # exit 1 and the error if it does not load
+bloodtype extension check NAME          # exit 1 and the error if it does not load
 ```
 
-Try a command without a model with `typo --offline -p "/my-command"` (add `--approve` for a project extension; print what it finds with `console.log` when `ctx.hasUI` is false). Try a tool by asking for it: `typo -p "Use my_tool on README.md"`.
+Try a command without a model with `bloodtype --offline -p "/my-command"` (add `--approve` for a project extension; print what it finds with `console.log` when `ctx.hasUI` is false). Try a tool by asking for it: `bloodtype -p "Use my_tool on README.md"`.
 
-Then the user runs `/reload`, or starts Typo. `typo extension list` shows every extension and `/extensions` what the session loaded.
+Then the user runs `/reload`, or starts BloodType. `bloodtype extension list` shows every extension and `/extensions` what the session loaded.
 
 ## The shape
 
@@ -57,8 +57,8 @@ export default function (pi) {
 
 - A shell command can arrive as `bash`, `powershell` or `background_shell`.
 - Return `content` from `execute`; throw to report a failure.
-- Never write a secret into the file. Read `process.env` and start with `typo secret run`.
+- Never write a secret into the file. Read `process.env` and start with `bloodtype secret run`.
 - An extension runs with the user's rights. Permissions do not limit what its own code does.
 - Subagents run without extensions.
 
-Every method, event and `ctx` member, with recipes: `typo guide extensions-reference`.
+Every method, event and `ctx` member, with recipes: `bloodtype guide extensions-reference`.

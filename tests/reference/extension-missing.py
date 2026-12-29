@@ -55,7 +55,7 @@ SCENARIOS = {
     "absolute": (["-e", "/nonexistent/gone.js"], {}, None, None),
     "tilde": (["-e", "~/gone.js"], {}, None, None),
     "file_url": (["-e", "file:///nonexistent/gone.js"], {}, None, None),
-    "beside_real": (["-e", "gate.js", "-e", "typo.js"], {"gate.js": GATE}, None, None),
+    "beside_real": (["-e", "gate.js", "-e", "bloodtype.js"], {"gate.js": GATE}, None, None),
     "two_missing": (["-e", "one.js", "-e", "two.js"], {}, None, None),
     "discovery_off": (["-ne", "-e", "gone.js"], {}, None, None),
     "empty_directory": (["-e", "empty"], {"empty/readme.txt": "x"}, None, None),

@@ -19,7 +19,7 @@ Use the built-in `mobile_device` tool whenever developing, debugging, or visuall
    - Use `type`, `swipe` (`up`/`down`/`left`/`right`), `button` (`home`/`back`/`enter`), and `open_url` to drive real flows.
 4. **Visual verification (`pixel-perfect`):**
    - Call `mobile_device({ action: "screenshot" })` to render the live device screen inline in the terminal.
-   - On natively multimodal models, the screenshot is attached directly; on text-only models, call `look_at_image` on the returned path when verifying layout, typography, spacing, or alignment.
+   - On natively multimodal models, the screenshot is attached directly; on text-only models, call `look_at_image` on the returned path when verifying layout, __PROTECT_BLOODTYPE_8__, spacing, or alignment.
 5. **Debug crashes & runtime errors:**
    - Call `mobile_device({ action: "logs", app_id: "<AppNameOrTag>", lines: 80 })` for a bounded snapshot of recent logs (never stream unbounded `logcat` or `log stream`).
 

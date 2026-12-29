@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 fn write_runs(user: &str, global_rules: &str, project: &str, name: &str) -> bool {
-    let root = std::env::temp_dir().join(format!("typo-project-mode-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("bloodtype-project-mode-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (agent, work) = (root.join("agent"), root.join("work"));
     std::fs::create_dir_all(&agent).unwrap();
@@ -13,10 +13,10 @@ fn write_runs(user: &str, global_rules: &str, project: &str, name: &str) -> bool
     std::fs::write(agent.join("settings.json"), user).unwrap();
     std::fs::write(agent.join("permissions.json"), global_rules).unwrap();
     std::fs::write(work.join(".pi/settings.json"), project).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["mcp", "serve", "--approve", "--offline"])
         .current_dir(&work)
-        .env("TYPO_AGENT_DIR", &agent)
+        .env("BLOODTYPE_AGENT_DIR", &agent)
         .env("HOME", &root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

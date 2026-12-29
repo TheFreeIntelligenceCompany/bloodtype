@@ -266,9 +266,9 @@ function normalizeConfigPath(input) {
     return input.startsWith("file://") ? fileURLToPath(input) : input;
 }
 
-// The host has already resolved TYPO_AGENT_DIR and PI_CODING_AGENT_DIR.
+// The host has already resolved BLOODTYPE_AGENT_DIR and PI_CODING_AGENT_DIR.
 function getAgentDir() {
-    const hostDir = globalThis[Symbol.for("typo.agent-dir")];
+    const hostDir = globalThis[Symbol.for("bloodtype.agent-dir")];
     if (hostDir) return normalizeConfigPath(hostDir);
     const envDir = process.env.PI_CODING_AGENT_DIR;
     return envDir ? normalizeConfigPath(envDir) : path.join(homedir(), ".pi", "agent");
@@ -294,7 +294,7 @@ async function commandExists(command) {
 async function resolveManagedTool(name, systemNames) {
     // The host owns the only updater: provisioning must land in the same
     // agent `bin/` cache the native tools use.
-    const bridge = globalThis[Symbol.for("typo.managed-tools")];
+    const bridge = globalThis[Symbol.for("bloodtype.managed-tools")];
     if (bridge) {
         const resolved = await bridge.ensure(name);
         if (resolved !== undefined) return resolved;
@@ -399,7 +399,7 @@ async function detectMime(filePath) {
 }
 function textComponent(component) {
     if (!component) return null;
-    const tui = globalThis[Symbol.for("typo.editor-components")];
+    const tui = globalThis[Symbol.for("bloodtype.editor-components")];
     const Text = tui?.Text;
     return Text ? new Text(component, 0, 0) : {text: component, render() { return component.split("\n"); }, setText(value) { this.text = value; }, invalidate() {}};
 }
@@ -701,7 +701,7 @@ function waitForChildProcess(child) {
 
 // Extension reloads can create several instances of this module in one host.
 function trackedShellChildren() {
-    const key = Symbol.for("typo.extension-shell-children");
+    const key = Symbol.for("bloodtype.extension-shell-children");
     if (!globalThis[key]) {
         const children = new Set();
         process.once("exit", () => {
@@ -1966,7 +1966,7 @@ export function createAllTools(cwd, options) {
 
 export class BorderedLoader {
     constructor(tui, theme, message = "Loading...", options = {}) {
-        const tuiApi = globalThis[Symbol.for("typo.editor-components")] ?? {};
+        const tuiApi = globalThis[Symbol.for("bloodtype.editor-components")] ?? {};
         const Container = tuiApi.Container ?? class {
             constructor() { this.children = []; }
             addChild(child) { this.children.push(child); }
@@ -1998,7 +1998,7 @@ export class BorderedLoader {
                 constructor(text) { this.text = text; }
                 render() { return [this.text]; }
             };
-            const bindings = globalThis[Symbol.for("typo.select-keybindings")];
+            const bindings = globalThis[Symbol.for("bloodtype.select-keybindings")];
             const keys = bindings?.getKeys?.("tui.select.cancel") ?? ["escape"];
             const keyText = theme?.fg?.("dim", keys.join("/")) ?? keys.join("/");
             const keyDescription = theme?.fg?.("muted", " cancel") ?? " cancel";

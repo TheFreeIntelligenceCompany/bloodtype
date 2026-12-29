@@ -34,7 +34,7 @@ for line in sys.stdin:
     req = json.loads(line)
     method = req.get("method")
     if method == "initialize":
-        assert req["params"]["clientInfo"]["name"] == "typo"
+        assert req["params"]["clientInfo"]["name"] == "bloodtype"
         assert req["params"]["capabilities"]["roots"] == {}
         send({"method": "roots/list", "id": "workspace"})
         roots = json.loads(sys.stdin.readline())

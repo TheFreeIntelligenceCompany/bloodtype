@@ -48,7 +48,7 @@ impl Client {
         args: &[&str],
         authenticated: bool,
     ) -> Self {
-        let dir = std::env::temp_dir().join(format!("typo-rpc-{label}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodtype-rpc-{label}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         fs::create_dir(dir.join("fixture-sessions")).unwrap();
         setup(&dir);
@@ -62,7 +62,7 @@ impl Client {
         };
         fs::write(&curl, script).unwrap();
         fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_typo"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         command.env_clear();
         if authenticated {
             command.env("OPENROUTER_API_KEY", "dummy");
@@ -155,9 +155,9 @@ const ANSWER: &str = "printf 'data: %s\\n\\n' '{\"choices\":[{\"delta\":{\"conte
 
 #[test]
 fn a_compact_still_waiting_when_input_ends_is_answered() {
-    let dir = std::env::temp_dir().join(format!("typo-rpc-compact-eof-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-rpc-compact-eof-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--mode", "rpc", "--offline", "--no-session", "--no-extensions"])
         .env("HOME", &dir)
         .env("PI_CODING_AGENT_DIR", &dir)
@@ -182,9 +182,9 @@ fn a_compact_still_waiting_when_input_ends_is_answered() {
 fn after_new_session_the_peer_bus_speaks_for_the_new_one() {
     use std::io::BufRead as _;
     use std::io::Write as _;
-    let dir = std::path::PathBuf::from(format!("/tmp/typo-rpc-peer-{}", std::process::id()));
+    let dir = std::path::PathBuf::from(format!("/tmp/bloodtype-rpc-peer-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--mode", "rpc", "--offline", "--no-extensions", "--peer-bus"])
         .env("HOME", &dir)
         .env("PI_CODING_AGENT_DIR", &dir)
@@ -1289,12 +1289,12 @@ fn collect_until_id(c: &mut Client, id: &str) -> Vec<Value> {
 
 #[test]
 fn rpc_jsonl_handles_crlf_unicode_separators_and_final_eof_line() {
-    let dir = std::env::temp_dir().join(format!("typo-rpc-eof-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-rpc-eof-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let script = format!("#!/bin/sh\nset -eu\ncat > request\n{ANSWER}\n");
     fs::write(dir.join("curl"), script).unwrap();
     fs::set_permissions(dir.join("curl"), fs::Permissions::from_mode(0o700)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args([
             "--offline",
             "--mode",
@@ -2247,7 +2247,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert os.get_blocking(server.fileno())
             finally:
                 p.kill()
-"#, env!("CARGO_BIN_EXE_typo")]).status().unwrap();
+"#, env!("CARGO_BIN_EXE_bloodtype")]).status().unwrap();
     assert!(status.success());
 }
 
@@ -3367,7 +3367,7 @@ printf 'data: {"error":{"message":"503 unavailable"}}\n\n'
     assert_eq!(persisted["retry"]["maxRetries"], 1);
     assert_eq!(persisted["other"], "keep");
 
-    let fresh = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let fresh = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["-p", "--no-session", "after restart"])
         .env("PI_CODING_AGENT_DIR", &client.dir)
         .env("OPENROUTER_API_KEY", "fixture")
@@ -9391,7 +9391,7 @@ export default pi => pi.registerCommand("break-reload", {handler: async (_, ctx)
 
 /// The real binary and curl against a closed local port: no model is needed.
 fn closed_port_rpc(label: &str) -> (Child, BufReader<std::process::ChildStdout>, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("typo-rpc-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-rpc-{label}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     fs::write(
         dir.join("models.json"),
@@ -9399,7 +9399,7 @@ fn closed_port_rpc(label: &str) -> (Child, BufReader<std::process::ChildStdout>,
     )
     .unwrap();
     fs::write(dir.join("settings.json"), r#"{"retry":{"enabled":false}}"#).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .env_clear()
         .env("HOME", &dir)
         .env("PI_CODING_AGENT_DIR", &dir)
@@ -9493,7 +9493,7 @@ fn a_closed_stdout_stops_the_running_command() {
     writeln!(child.stdin.as_mut().unwrap(), r#"{{"type":"get_state"}}"#).unwrap();
     let deadline = Instant::now() + RESPONSIVE_WAIT;
     while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "typo kept running");
+        assert!(Instant::now() < deadline, "bloodtype kept running");
         thread::sleep(Duration::from_millis(10));
     }
     let pid = fs::read_to_string(dir.join("pid")).unwrap();
@@ -9502,6 +9502,6 @@ fn a_closed_stdout_stops_the_running_command() {
         .stderr(Stdio::null())
         .status()
         .unwrap();
-    assert!(!alive.success(), "the command outlived typo");
+    assert!(!alive.success(), "the command outlived bloodtype");
     fs::remove_dir_all(dir).unwrap();
 }

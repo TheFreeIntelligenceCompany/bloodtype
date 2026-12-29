@@ -9,7 +9,7 @@ impl Profile {
         Self(dir)
     }
     fn run(&self, args: &[&str], code: i32) -> (String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_typo"))
+        let out = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .arg("auth")
             .args(args)
             .env_clear()
@@ -78,7 +78,7 @@ fn check_is_read_only_and_distinguishes_invalid_missing_and_unknown() {
     assert!(
         stdout.is_empty()
             && stderr.starts_with("Unknown option --credentails")
-            && stderr.contains("typo --help")
+            && stderr.contains("bloodtype --help")
     );
     p.write("models.json", "{invalid");
     assert_eq!(
@@ -260,7 +260,7 @@ fn startup_consolidates_legacy_credentials_and_keeps_existing_auth() {
         r#"{"apiKeys":{"shared":"ignored","openai":"fixture-key","invalid":false},"theme":"dark"}"#,
     );
     let startup = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_typo"))
+        let output = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(["--help", "--offline"])
             .env("PI_CODING_AGENT_DIR", p.0.join("agent"))
             .current_dir(&p.0)
@@ -299,7 +299,7 @@ fn startup_initializes_private_empty_auth_storage() {
     let p = Profile::new("initialize");
     let agent = p.0.join("agent");
     let path = agent.join("auth.json");
-    let invalid_session = Command::new(env!("CARGO_BIN_EXE_typo"))
+    let invalid_session = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--offline", "--mode", "rpc", "--session", "missing-session"])
         .env("PI_CODING_AGENT_DIR", &agent)
         .current_dir(&p.0)
@@ -309,7 +309,7 @@ fn startup_initializes_private_empty_auth_storage() {
     assert!(!path.exists());
 
     for args in [["--version", "--offline"], ["--help", "--offline"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_typo"))
+        let output = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(args)
             .env("PI_CODING_AGENT_DIR", &agent)
             .current_dir(&p.0)
@@ -425,7 +425,7 @@ fn a_retired_claude_sign_in_does_not_turn_the_api_key_into_a_bearer_token() {
         r#"{"anthropic":{"type":"oauth","access":"sk-ant-oat01-old","expires":0}}"#,
     );
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_typo"))
+        Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .arg("auth")
             .args(args)
             .env_clear()

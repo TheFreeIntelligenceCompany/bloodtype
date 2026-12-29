@@ -1,5 +1,5 @@
-//! End-to-end integration and PTY tests for Typo's newer CLI features:
-//! - FreePi credential isolation (`TYPO_AGENT_DIR` vs host `~/.free-pi`) & `auth check`
+//! End-to-end integration and PTY tests for BloodType's newer CLI features:
+//! - FreePi credential isolation (`BLOODTYPE_AGENT_DIR` vs host `~/.free-pi`) & `auth check`
 //! - `background_shell` real process lifecycle (`spawn`, exit 0, non-zero exit, `stop` + PID reaping)
 //! - Reusable workflows (`save_workflow`, `list_workflows`, `load_workflow`, template interpolation, `delete_workflow`)
 //! - Deferred `search_skills` threshold (>15 global skills), project skill preservation & search matching
@@ -20,8 +20,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-fn typo_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_typo")
+fn bloodtype_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_bloodtype")
 }
 
 struct TempDir(PathBuf);
@@ -31,7 +31,7 @@ impl TempDir {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "typo-feature-parity-{label}-{}-{n}",
+            "bloodtype-feature-parity-{label}-{}-{n}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -61,77 +61,77 @@ fn freepi_agent_dir_isolation_does_not_leak_host_credentials() {
 
     // Write a VALID legacy credential in fake HOME/.free-pi/agent/credentials.json
     // (top-level `token` + `issuer`, matching what the legacy loader accepts).
-    typo::freepi::credentials::save_credential(
+    bloodtype::freepi::credentials::save_credential(
         &legacy_dir,
         "stale-host-token-should-not-leak",
-        typo::freepi::DEFAULT_BASE_URL,
+        bloodtype::freepi::DEFAULT_BASE_URL,
     )
     .expect("save valid legacy credential");
 
-    // 1. Without TYPO_AGENT_DIR, the default agent dir inside fake_home SHOULD
+    // 1. Without BLOODTYPE_AGENT_DIR, the default agent dir inside fake_home SHOULD
     //    inherit the legacy ~/.free-pi/agent/credentials.json and report ready.
-    let out_legacy = Command::new(typo_bin())
+    let out_legacy = Command::new(bloodtype_bin())
         .args(["auth", "check", "--provider", "free-pi", "--json"])
         .env("HOME", &fake_home)
-        .env_remove("TYPO_AGENT_DIR")
+        .env_remove("BLOODTYPE_AGENT_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("FREEPI_TOKEN")
         .env_remove("FREEPI_API_KEY")
         .output()
-        .expect("run typo auth check without TYPO_AGENT_DIR");
+        .expect("run bloodtype auth check without BLOODTYPE_AGENT_DIR");
     let parsed_legacy = json::parse(String::from_utf8_lossy(&out_legacy.stdout).trim())
         .expect("valid JSON from default auth check");
     assert_eq!(
         parsed_legacy["status"].as_str(),
         Some("ready"),
-        "expected valid legacy credential to be recognized without TYPO_AGENT_DIR: {parsed_legacy}"
+        "expected valid legacy credential to be recognized without BLOODTYPE_AGENT_DIR: {parsed_legacy}"
     );
 
-    // 2. With an explicit isolated TYPO_AGENT_DIR, typo MUST NOT inherit the
+    // 2. With an explicit isolated BLOODTYPE_AGENT_DIR, bloodtype MUST NOT inherit the
     //    legacy ~/.free-pi/agent/credentials.json.
-    let out_iso = Command::new(typo_bin())
+    let out_iso = Command::new(bloodtype_bin())
         .args(["auth", "check", "--provider", "free-pi", "--json"])
         .env("HOME", &fake_home)
-        .env("TYPO_AGENT_DIR", &isolated_agent)
+        .env("BLOODTYPE_AGENT_DIR", &isolated_agent)
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("FREEPI_TOKEN")
         .env_remove("FREEPI_API_KEY")
         .output()
-        .expect("run typo auth check with isolated TYPO_AGENT_DIR");
+        .expect("run bloodtype auth check with isolated BLOODTYPE_AGENT_DIR");
     let parsed_iso = json::parse(String::from_utf8_lossy(&out_iso.stdout).trim())
         .expect("valid JSON from isolated auth check");
     assert_ne!(
         parsed_iso["status"].as_str(),
         Some("ready"),
-        "isolated TYPO_AGENT_DIR must not inherit ~/.free-pi/agent/credentials.json: {parsed_iso}"
+        "isolated BLOODTYPE_AGENT_DIR must not inherit ~/.free-pi/agent/credentials.json: {parsed_iso}"
     );
 
-    // 3. Saving a credential directly inside TYPO_AGENT_DIR makes it ready.
-    typo::freepi::credentials::save_credential(
+    // 3. Saving a credential directly inside BLOODTYPE_AGENT_DIR makes it ready.
+    bloodtype::freepi::credentials::save_credential(
         &isolated_agent,
         "isolated-agent-token",
-        typo::freepi::DEFAULT_BASE_URL,
+        bloodtype::freepi::DEFAULT_BASE_URL,
     )
     .expect("save isolated credential");
 
-    let loaded = typo::freepi::credentials::load_credential(
+    let loaded = bloodtype::freepi::credentials::load_credential(
         &isolated_agent,
-        typo::freepi::DEFAULT_BASE_URL,
+        bloodtype::freepi::DEFAULT_BASE_URL,
     );
     assert_eq!(
         loaded.as_ref().map(|c| c.token.as_str()),
         Some("isolated-agent-token")
     );
 
-    let out_ready = Command::new(typo_bin())
+    let out_ready = Command::new(bloodtype_bin())
         .args(["auth", "check", "--provider", "free-pi", "--json"])
         .env("HOME", &fake_home)
-        .env("TYPO_AGENT_DIR", &isolated_agent)
+        .env("BLOODTYPE_AGENT_DIR", &isolated_agent)
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("FREEPI_TOKEN")
         .env_remove("FREEPI_API_KEY")
         .output()
-        .expect("run typo auth check with saved cred");
+        .expect("run bloodtype auth check with saved cred");
     let parsed_ready = json::parse(String::from_utf8_lossy(&out_ready.stdout).trim())
         .expect("valid JSON from auth check");
     assert_eq!(
@@ -145,8 +145,8 @@ fn freepi_agent_dir_isolation_does_not_leak_host_credentials() {
 #[test]
 fn background_shells_real_spawn_exit_fail_and_stop() {
     let tmp = TempDir::new("bg-shells");
-    let mgr = typo::background_shells::manager();
-    let mut shell_settings = typo::shell::Settings::default();
+    let mgr = bloodtype::background_shells::manager();
+    let mut shell_settings = bloodtype::shell::Settings::default();
     shell_settings.cwd = tmp.path().to_path_buf();
 
     // 1. Real fast command exiting 0 — poll until both status AND output reader complete.
@@ -171,7 +171,7 @@ fn background_shells_real_spawn_exit_fail_and_stop() {
     };
     assert_eq!(
         finished_ok.status,
-        typo::background_shells::ShellStatus::Exited(0)
+        bloodtype::background_shells::ShellStatus::Exited(0)
     );
 
     // 2. Real failing command exiting 7 — poll until both status AND stderr marker appear.
@@ -201,7 +201,7 @@ fn background_shells_real_spawn_exit_fail_and_stop() {
     };
     assert_eq!(
         finished_fail.status,
-        typo::background_shells::ShellStatus::Exited(7)
+        bloodtype::background_shells::ShellStatus::Exited(7)
     );
 
     // 3. Long-running shell stopped cleanly — verify the actual OS process terminates.
@@ -233,7 +233,7 @@ fn background_shells_real_spawn_exit_fail_and_stop() {
     let after_stop = mgr.get(&long_snap.id).expect("stopped snapshot");
     assert_eq!(
         after_stop.status,
-        typo::background_shells::ShellStatus::Stopped
+        bloodtype::background_shells::ShellStatus::Stopped
     );
 
     #[cfg(unix)]
@@ -278,23 +278,23 @@ fn workflows_save_list_load_interpolate_and_delete_roundtrip() {
             }
         ]
     };
-    let spec = typo::workflows::WorkflowSpec::from_json(&raw).expect("parse workflow spec");
+    let spec = bloodtype::workflows::WorkflowSpec::from_json(&raw).expect("parse workflow spec");
     let saved_path =
-        typo::workflows::save_workflow(&spec, "global", &agent_dir, &work_dir).expect("save");
+        bloodtype::workflows::save_workflow(&spec, "global", &agent_dir, &work_dir).expect("save");
     assert!(saved_path.is_file());
 
-    let listed = typo::workflows::list_workflows(&agent_dir, &work_dir, true);
+    let listed = bloodtype::workflows::list_workflows(&agent_dir, &work_dir, true);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].spec.name, "release-check");
 
-    let loaded = typo::workflows::load_workflow("release-check", &agent_dir, &work_dir, true)
+    let loaded = bloodtype::workflows::load_workflow("release-check", &agent_dir, &work_dir, true)
         .expect("load workflow");
     assert_eq!(loaded.spec.steps.len(), 1);
 
     let mut vars = std::collections::BTreeMap::new();
     vars.insert("branch".to_owned(), "freepi".to_owned());
     let step_outputs = std::collections::BTreeMap::new();
-    let rendered = typo::workflows::interpolate_template_checked(
+    let rendered = bloodtype::workflows::interpolate_template_checked(
         &loaded.spec.steps[0].prompt,
         &vars,
         &step_outputs,
@@ -302,9 +302,9 @@ fn workflows_save_list_load_interpolate_and_delete_roundtrip() {
     .expect("interpolate loaded step prompt");
     assert_eq!(rendered, "Verify release checklist for freepi");
 
-    typo::workflows::delete_workflow("release-check", "global", &agent_dir, &work_dir)
+    bloodtype::workflows::delete_workflow("release-check", "global", &agent_dir, &work_dir)
         .expect("delete workflow");
-    assert!(typo::workflows::list_workflows(&agent_dir, &work_dir, true).is_empty());
+    assert!(bloodtype::workflows::list_workflows(&agent_dir, &work_dir, true).is_empty());
 }
 
 #[test]
@@ -346,7 +346,7 @@ fn journal_collects_real_sessions_and_writes_html_dashboard() {
                 role: "assistant",
                 content: [
                     { type: "toolCall", id: "tc1", name: "edit", arguments: { path: "src/freepi/credentials.rs" } },
-                    { type: "text", text: "Updated credentials.rs so TYPO_AGENT_DIR stays isolated." }
+                    { type: "text", text: "Updated credentials.rs so BLOODTYPE_AGENT_DIR stays isolated." }
                 ]
             }
         }
@@ -354,13 +354,13 @@ fn journal_collects_real_sessions_and_writes_html_dashboard() {
     ];
     fs::write(&session_file, lines.join("\n") + "\n").unwrap();
 
-    let stats = typo::journal::collect_from_sessions(&tmp.path().join("sessions"), Some(3_600_000));
+    let stats = bloodtype::journal::collect_from_sessions(&tmp.path().join("sessions"), Some(3_600_000));
     assert_eq!(stats.sessions, 1);
     assert!(stats.turns >= 1);
     assert_eq!(stats.tool_calls, 1);
     assert_eq!(stats.tools.get("edit").copied(), Some(1));
 
-    let summary = typo::journal::JournalSummary {
+    let summary = bloodtype::journal::JournalSummary {
         generated_at_ms: now_ms + 5000,
         window_label: "last 1h".to_owned(),
         model_used: "deterministic".to_owned(),
@@ -374,18 +374,18 @@ fn journal_collects_real_sessions_and_writes_html_dashboard() {
     };
 
     let roundtrip =
-        typo::journal::JournalSummary::from_json(&summary.to_json()).expect("json roundtrip");
+        bloodtype::journal::JournalSummary::from_json(&summary.to_json()).expect("json roundtrip");
     assert_eq!(roundtrip.headline, summary.headline);
     assert_eq!(roundtrip.completed, summary.completed);
 
-    let card = typo::journal::render_ansi_card(&summary, None);
+    let card = bloodtype::journal::render_ansi_card(&summary, None);
     assert!(card.contains("What Was Done"));
     assert!(card.contains("Working On"));
     assert!(card.contains("Up Next"));
     assert!(card.contains("Isolated FreePi credentials"));
 
     let html_out = tmp.path().join("journal.html");
-    let written = typo::journal::write_html_dashboard(&summary, Some(&html_out)).expect("html");
+    let written = bloodtype::journal::write_html_dashboard(&summary, Some(&html_out)).expect("html");
     assert_eq!(written, html_out);
     let html = fs::read_to_string(&html_out).unwrap();
     assert!(
@@ -399,12 +399,12 @@ fn journal_collects_real_sessions_and_writes_html_dashboard() {
 #[test]
 fn sound_non_interactive_cli_is_silent_and_cues_are_valid() {
     let tmp = TempDir::new("sound-cli");
-    let out = Command::new(typo_bin())
+    let out = Command::new(bloodtype_bin())
         .args(["guide", "settings"])
-        .env("TYPO_AGENT_DIR", tmp.path())
+        .env("BLOODTYPE_AGENT_DIR", tmp.path())
         .env("TMPDIR", tmp.path())
         .output()
-        .expect("run typo guide settings");
+        .expect("run bloodtype guide settings");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -412,18 +412,18 @@ fn sound_non_interactive_cli_is_silent_and_cues_are_valid() {
         "guide settings should document `sound`: {stdout}"
     );
     // Non-interactive commands must never materialize CAF files in TMPDIR.
-    assert!(!tmp.path().join("typo-bloom.caf").exists());
-    assert!(!tmp.path().join("typo-success.caf").exists());
+    assert!(!tmp.path().join("bloodtype-bloom.caf").exists());
+    assert!(!tmp.path().join("bloodtype-success.caf").exists());
 
     // All 7 embedded cues must carry valid Apple CAF headers.
     for cue in [
-        typo::sound::Cue::Bloom,
-        typo::sound::Cue::Success,
-        typo::sound::Cue::Error,
-        typo::sound::Cue::Press,
-        typo::sound::Cue::Click,
-        typo::sound::Cue::Release,
-        typo::sound::Cue::Toggle,
+        bloodtype::sound::Cue::Bloom,
+        bloodtype::sound::Cue::Success,
+        bloodtype::sound::Cue::Error,
+        bloodtype::sound::Cue::Press,
+        bloodtype::sound::Cue::Click,
+        bloodtype::sound::Cue::Release,
+        bloodtype::sound::Cue::Toggle,
     ] {
         assert_eq!(&cue.bytes()[..4], b"caff", "invalid CAF: {}", cue.name());
     }
@@ -437,7 +437,7 @@ fn deferred_search_skills_threshold_and_project_skill_preservation() {
     fs::create_dir_all(&global_skills).unwrap();
     fs::create_dir_all(&proj_skills).unwrap();
 
-    let mut catalog = typo::skills::Skills::default();
+    let mut catalog = bloodtype::skills::Skills::default();
 
     // Seed 18 real global skills (>15 deferral threshold).
     for i in 0..18 {
@@ -512,7 +512,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(root),
-        "TYPO_AGENT_DIR": str(agent),
+        "BLOODTYPE_AGENT_DIR": str(agent),
         "COLORTERM": "truecolor",
         "TERM": "xterm-256color",
         "CI": "1",
@@ -557,7 +557,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 buf.extend(chunk)
 
     try:
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
         drain(0.3)
 
         # The default-on idle checkpoint can be disabled and re-enabled without
@@ -677,7 +677,7 @@ with tempfile.TemporaryDirectory() as tmp:
 "#;
 
     let status = Command::new("python3")
-        .args(["-c", script, typo_bin()])
+        .args(["-c", script, bloodtype_bin()])
         .status()
         .expect("run python3 PTY test");
     assert!(status.success(), "interactive PTY feature parity test failed");
@@ -730,7 +730,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(root),
-        "TYPO_AGENT_DIR": str(agent),
+        "BLOODTYPE_AGENT_DIR": str(agent),
         "COLORTERM": "truecolor",
         "TERM": "xterm-256color",
         "CI": "1",
@@ -875,7 +875,7 @@ with tempfile.TemporaryDirectory() as tmp:
 "#;
 
     let status = Command::new("python3")
-        .args(["-c", script, typo_bin()])
+        .args(["-c", script, bloodtype_bin()])
         .status()
         .expect("run python3 fullscreen PTY test");
     assert!(status.success(), "fullscreen PTY PageUp/PageDown test failed");

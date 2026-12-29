@@ -1,4 +1,4 @@
-"""TYPO_DEV_RELOAD=1: a rebuilt executable is switched to by itself, never over a draft."""
+"""BLOODTYPE_DEV_RELOAD=1: a rebuilt executable is switched to by itself, never over a draft."""
 import os
 import pty
 import select
@@ -14,13 +14,13 @@ CURSOR = b"\x1b[7m \x1b[0m"
 def start(folder, watch):
     home = os.path.join(folder, "home")
     os.makedirs(home)
-    copy = os.path.join(folder, "typo")
+    copy = os.path.join(folder, "bloodtype")
     shutil.copy(sys.argv[1], copy)
     master, slave = pty.openpty()
-    env = dict(os.environ, HOME=home, PI_CODING_AGENT_DIR=home, TMPDIR=folder, TYPO_OFFLINE="1")
-    env.pop("TYPO_DEV_RELOAD", None)
+    env = dict(os.environ, HOME=home, PI_CODING_AGENT_DIR=home, TMPDIR=folder, BLOODTYPE_OFFLINE="1")
+    env.pop("BLOODTYPE_DEV_RELOAD", None)
     if watch:
-        env["TYPO_DEV_RELOAD"] = "1"
+        env["BLOODTYPE_DEV_RELOAD"] = "1"
     proc = subprocess.Popen([copy, "--no-session"], cwd=folder, env=env, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     return proc, master, copy
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as folder:
     expect, absent = reader(master)
     expect(CURSOR)
     rebuild(copy)
-    expect(b"/reload found a new typo binary")
+    expect(b"/reload found a new bloodtype binary")
     expect(CURSOR)
     quit(proc, master, expect)
 
@@ -82,9 +82,9 @@ with tempfile.TemporaryDirectory() as folder:
     os.write(master, b"keep this draft")
     expect(b"keep this draft")
     rebuild(copy)
-    absent(b"/reload found a new typo binary", 4)
+    absent(b"/reload found a new bloodtype binary", 4)
     os.write(master, b"\x15")  # Ctrl+U clears the draft.
-    expect(b"/reload found a new typo binary")
+    expect(b"/reload found a new bloodtype binary")
     expect(CURSOR)
     quit(proc, master, expect)
 
@@ -94,5 +94,5 @@ with tempfile.TemporaryDirectory() as folder:
     expect, absent = reader(master)
     expect(CURSOR)
     rebuild(copy)
-    absent(b"/reload found a new typo binary", 4)
+    absent(b"/reload found a new bloodtype binary", 4)
     quit(proc, master, expect)

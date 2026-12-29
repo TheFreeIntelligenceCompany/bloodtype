@@ -88,7 +88,7 @@ export default pi=>{
             expect(b"second header 64")
             expect(b"restored history here")
             send("/clear")
-            expect(b"typo ")
+            expect(b"bloodtype ")
             expect(b"restored history here")
             send("/last")
             expect(b"last header 64")

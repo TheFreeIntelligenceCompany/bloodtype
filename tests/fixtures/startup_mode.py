@@ -9,8 +9,8 @@ with tempfile.TemporaryDirectory() as tmp:
     agent.mkdir()
     settings = agent / "settings.json"
     env = dict(HOME=tmp, PATH=os.environ["PATH"], TERM="xterm-256color", LANG="en_US.UTF-8",
-               TYPO_AGENT_DIR=str(agent), TYPO_OFFLINE="1", CI="1")
-    title = b"How should Typo start?"
+               BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_OFFLINE="1", CI="1")
+    title = b"How should BloodType start?"
     for option, expected, personal in [
         (b"\x1b[B\r", False, False), (None, False, False),
         (b"\r", True, False), (None, True, False), (None, True, True),
@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert b"Free models with FreePi" in buf and b"training" in buf
                 os.write(m, option)
                 buf.clear()
-            wait_for(b"Welcome to Typo!")
+            wait_for(b"Welcome to BloodType!")
             if option is None:
                 assert title not in buf
             saved = json.loads(settings.read_text())
@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     wait_for(b"Connect a provider")
                     buf.clear()
                     os.write(m, b"\x1b")
-                    wait_for(b"Welcome to Typo!")
+                    wait_for(b"Welcome to BloodType!")
             buf.clear()
             os.write(m, b"/exit\r")
             end = time.monotonic() + 5

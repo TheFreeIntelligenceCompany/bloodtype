@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as temp:
     (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"tools": {"command": exe, "args": ["mcp", "serve"]}}}))
     skill = agent / "skills" / "greet"; skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("---\nname: greet\ndescription: Say hello politely.\n---\nBe kind.\n")
-    env = dict(os.environ, HOME=str(root), TYPO_AGENT_DIR=str(agent), TYPO_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
+    env = dict(os.environ, HOME=str(root), BLOODTYPE_AGENT_DIR=str(agent), BLOODTYPE_SKIP_ONBOARDING="1", TERM="xterm-256color", COLORTERM="truecolor")
     git = lambda *a: subprocess.run(["git", *a], cwd=work, env=env, check=True, capture_output=True, text=True).stdout
     git("init", "-q", "-b", "main"); git("config", "user.name", "A"); git("config", "user.email", "a@example.com")
     (work / "one.txt").write_text("one\n"); git("add", "."); git("commit", "-qm", "first")
@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as temp:
         buf.clear(); os.write(m, keys if isinstance(keys, bytes) else keys.encode()); wait(*needles)
     def click(x, y): return f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"
     try:
-        # `typo panel` starts on Now.
+        # `bloodtype panel` starts on Now.
         wait("1 Now", "Nothing is running", "2 files not committed", "Esc close")
         # Changes: the diff, then stage and commit exactly one file.
         send("3", "one.txt", "-one", "+two", "Space stage")
@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert json.loads((agent / "mcp.json").read_text())["mcpServers"]["tools"]["enabled"] is False
         # Permissions, by mouse: open the tab, pick the third mode, click it again to use it.
         tabs = " 1 Now  2 Agents  3 Changes  4 Schedule  5 MCP  6 Skills  7 Permissions  8 Usage "
-        send(click(tabs.index("Permissions") + 4, 1), "What may Typo do without asking?", "S keep")
+        send(click(tabs.index("Permissions") + 4, 1), "What may BloodType do without asking?", "S keep")
         send(click(10, 8), "Enter choose")
         send(click(10, 8), "Permission mode: Ask me first (ask)")
         # The search is the same in every section: words in any order, arrows move, Esc shows all.
@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory() as temp:
         send("/", "type to filter")
         send("try second", "1 found")
         send(b"\x1b", "press /")
-        # Usage has its own section; N asks Typo to do something, and Esc drops it.
+        # Usage has its own section; N asks BloodType to do something, and Esc drops it.
         send("8", "This session", "Nothing spent yet.")
         send("4", "Nothing is scheduled.", "N new")
         send("n", "What should run, and when?", "For example: check the build every 30 minutes")
@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory() as temp:
         send("\r", "Stopped sleep 60.", "Ended")
         send("q", "ask me first")
         # Esc on a dialog gives the conversation back, not an empty screen.
-        send("/permissions\r", "What may Typo do without asking?")
+        send("/permissions\r", "What may BloodType do without asking?")
         send(b"\x1b", "Started background command")
         os.write(m, b"/exit \r")
         end = time.monotonic() + 8
@@ -117,13 +117,13 @@ with tempfile.TemporaryDirectory() as temp:
 
 #[test]
 fn panel_shows_and_controls_a_real_session() {
-    let out = Command::new("python3").args(["-c", SCRIPT, env!("CARGO_BIN_EXE_typo")]).output().unwrap();
+    let out = Command::new("python3").args(["-c", SCRIPT, env!("CARGO_BIN_EXE_bloodtype")]).output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
 fn panel_command_checks_its_section_and_needs_a_terminal() {
-    let out = Command::new(env!("CARGO_BIN_EXE_typo")).arg("panel").stdin(std::process::Stdio::null()).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bloodtype")).arg("panel").stdin(std::process::Stdio::null()).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("needs a terminal"));
 }

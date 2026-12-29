@@ -125,7 +125,7 @@ Only spend a look_at_image call if the audit reports something or the page looks
 
 **Audit the page state** against `references/ux-audit-rubric.md`: simplicity,
 progressive disclosure, layout, visual correctness and consistency, hierarchy (one
-clear primary action, nothing said twice), typography, feedback, error states, text
+clear primary action, nothing said twice), __PROTECT_BLOODTYPE_8__, feedback, error states, text
 fit, accessibility basics. Ask "what could be removed without losing function?"
 
 **Flow log** (write it as the last section of walk-report.md):

@@ -17,12 +17,12 @@ def run(managed):
       root = os.path.join(folder, "managed")
       release = os.path.join(root, "releases", "0.1.1", "bin")
       os.makedirs(release)
-      copy = os.path.join(release if managed else folder, "typo")
+      copy = os.path.join(release if managed else folder, "bloodtype")
       shutil.copy(sys.argv[1], copy)
       if managed:
           open(os.path.join(root, "current-version"), "w").write("0.1.1\n")
       master, slave = pty.openpty()
-      env = dict(os.environ, HOME=home, PI_CODING_AGENT_DIR=home, TMPDIR=folder, TYPO_OFFLINE="1")
+      env = dict(os.environ, HOME=home, PI_CODING_AGENT_DIR=home, TMPDIR=folder, BLOODTYPE_OFFLINE="1")
       if managed:
           env["PI_MANAGED_INSTALL_ROOT"] = root
       proc = subprocess.Popen([copy, "--no-session"], cwd=folder, env=env, stdin=slave, stdout=slave, stderr=slave)
@@ -42,16 +42,16 @@ def run(managed):
       expect(CURSOR)
       time.sleep(0.1)
       if managed:
-          # `typo update --self` or install.sh: a new release directory, made current.
+          # `bloodtype update --self` or install.sh: a new release directory, made current.
           newer = os.path.join(root, "releases", "9.9.9", "bin")
           os.makedirs(newer)
-          shutil.copy(sys.argv[1], os.path.join(newer, "typo"))
+          shutil.copy(sys.argv[1], os.path.join(newer, "bloodtype"))
           open(os.path.join(root, "current-version"), "w").write("9.9.9\n")
       else:
           shutil.copy(sys.argv[1], copy + ".new")  # A new file, as `cargo build` or an installer leaves.
           os.replace(copy + ".new", copy)
       os.write(master, b"/reload\r")
-      expect(b"/reload found a new typo binary")
+      expect(b"/reload found a new bloodtype binary")
       expect(CURSOR)
       os.write(master, b"/quit\r")
       deadline = time.monotonic() + 10

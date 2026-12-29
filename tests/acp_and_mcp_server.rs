@@ -1,12 +1,12 @@
 //! End-to-end integration and protocol-fuzz tests for:
-//! 1. Inbound ACP server (`typo acp` and `typo --mode acp`)
+//! 1. Inbound ACP server (`bloodtype acp` and `bloodtype --mode acp`)
 //!    - initialize, session/new, session/set_model, session/set_mode, session/list, session/load
 //!    - live streaming `session/update` (`agent_message_chunk`, `tool_call`, `tool_call_update`, `plan`)
 //!    - bidirectional server→client `session/request_permission` (`allow_once` vs `reject_once`)
 //!    - mid-turn `session/cancel`
-//! 2. General-purpose inbound MCP server (`typo mcp serve`)
-//!    - initialize, ping, tools/list, tools/call (`typo_prompt` w/ progress, `typo_classify`,
-//!      `typo_todo`, `typo_sessions`, `typo_models`, `read`, `write`, `bash` + hard safety floor)
+//! 2. General-purpose inbound MCP server (`bloodtype mcp serve`)
+//!    - initialize, ping, tools/list, tools/call (`bloodtype_prompt` w/ progress, `bloodtype_classify`,
+//!      `bloodtype_todo`, `bloodtype_sessions`, `bloodtype_models`, `read`, `write`, `bash` + hard safety floor)
 //!    - `--read-only` hiding & blocking mutating tools
 //!    - resources/list + resources/read, prompts/list + prompts/get
 //! 3. Protocol robustness / fuzzing (corrupt JSON, invalid params, unknown methods, clean EOF exit)
@@ -35,7 +35,7 @@ impl TempEnv {
     fn new(tag: &str) -> Self {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "typo-acp-mcp-{tag}-{}-{seq}",
+            "bloodtype-acp-mcp-{tag}-{}-{seq}",
             std::process::id()
         ));
         let agent_dir = dir.join("agent");
@@ -95,13 +95,13 @@ impl TempEnv {
         }
     }
 
-    fn typo_cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_typo"));
+    fn bloodtype_cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         cmd.env_clear()
             .env("HOME", &self.dir)
-            .env("TYPO_AGENT_DIR", &self.agent_dir)
+            .env("BLOODTYPE_AGENT_DIR", &self.agent_dir)
             .env("PI_CODING_AGENT_DIR", &self.agent_dir)
-            .env("TYPO_SESSION_DIR", &self.session_dir)
+            .env("BLOODTYPE_SESSION_DIR", &self.session_dir)
             .env("PI_OFFLINE", "1")
             .env(
                 "PATH",
@@ -189,7 +189,7 @@ print("data: [DONE]\n")
     );
 
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["acp", "--offline", "--no-extensions", "--model", "local/mock-a"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -208,7 +208,7 @@ print("data: [DONE]\n")
     );
     let init = read_until_id(&mut reader, 1, &mut notes);
     assert_eq!(init["result"]["protocolVersion"], 1);
-    assert_eq!(init["result"]["agentInfo"]["name"], "typo");
+    assert_eq!(init["result"]["agentInfo"]["name"], "bloodtype");
     assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
 
     // 2. session/new
@@ -291,9 +291,9 @@ print("data: [DONE]\n")
     let status = child.wait().unwrap();
     assert!(status.success());
 
-    // 6. Fresh `typo --mode acp` process calls `session/load` and receives replayed history!
+    // 6. Fresh `bloodtype --mode acp` process calls `session/load` and receives replayed history!
     let mut child2 = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["--mode", "acp", "--offline", "--no-extensions", "--model", "local/mock-a"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -330,7 +330,7 @@ fn acp_sessions_ask_by_default_and_respect_a_configured_mode() {
             fs::write(env.agent_dir.join("settings.json"), settings).unwrap();
         }
         let mut child = env
-            .typo_cmd()
+            .bloodtype_cmd()
             .args(["acp", "--offline", "--no-extensions"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -391,7 +391,7 @@ else:
     );
 
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["acp", "--offline", "--no-extensions", "--no-session", "--model", "local/mock-a"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -531,7 +531,7 @@ else:
     );
 
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "mcp",
             "serve",
@@ -558,7 +558,7 @@ else:
     );
     let init = read_until_id(&mut reader, 1, &mut notes);
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(init["result"]["serverInfo"]["name"], "typo");
+    assert_eq!(init["result"]["serverInfo"]["name"], "bloodtype");
 
     send_json(&mut stdin, &object! { jsonrpc: "2.0", id: 2, method: "ping" });
     assert!(read_until_id(&mut reader, 2, &mut notes)["error"].is_null());
@@ -588,7 +588,7 @@ else:
     assert_eq!(write_res["result"]["isError"], true);
     assert!(!env.work_dir.join("denied.txt").exists());
 
-    // 3. `typo_classify` System-1 batch tool over MCP
+    // 3. `bloodtype_classify` System-1 batch tool over MCP
     send_json(
         &mut stdin,
         &object! {
@@ -596,7 +596,7 @@ else:
             id: 6,
             method: "tools/call",
             params: {
-                name: "typo_classify",
+                name: "bloodtype_classify",
                 arguments: {
                     items: ["URGENT prod outage", "routine note"],
                     questions: { urgent: { "type": "boolean", instructions: "Urgent?" } },
@@ -609,7 +609,7 @@ else:
     assert_eq!(cls_res["result"]["isError"], false, "{cls_res}");
     assert_eq!(cls_res["result"]["structuredContent"]["succeeded"], 2);
 
-    // 4. `typo_prompt` across 2 persistent turns with MCP progressToken
+    // 4. `bloodtype_prompt` across 2 persistent turns with MCP progressToken
     send_json(
         &mut stdin,
         &object! {
@@ -617,7 +617,7 @@ else:
             id: 7,
             method: "tools/call",
             params: {
-                name: "typo_prompt",
+                name: "bloodtype_prompt",
                 arguments: { prompt: "first question" },
                 _meta: { progressToken: "tok-1" }
             }
@@ -636,7 +636,7 @@ else:
             id: 8,
             method: "tools/call",
             params: {
-                name: "typo_prompt",
+                name: "bloodtype_prompt",
                 arguments: { prompt: "follow-up question", session_id: sid.as_str() }
             }
         },
@@ -644,10 +644,10 @@ else:
     let p2 = read_until_id(&mut reader, 8, &mut notes);
     assert_eq!(p2["result"]["structuredContent"]["text"], "MCP_PROMPT_REPLY_TURN_2");
 
-    // 5. `resources/read` for `typo://session/<id>`, `typo://models`, `typo://permissions`
+    // 5. `resources/read` for `bloodtype://session/<id>`, `bloodtype://models`, `bloodtype://permissions`
     send_json(
         &mut stdin,
-        &object! { jsonrpc: "2.0", id: 9, method: "resources/read", params: { uri: format!("typo://session/{sid}") } },
+        &object! { jsonrpc: "2.0", id: 9, method: "resources/read", params: { uri: format!("bloodtype://session/{sid}") } },
     );
     let sess_res = read_until_id(&mut reader, 9, &mut notes);
     assert!(sess_res["result"]["contents"][0]["text"].as_str().unwrap().contains("MCP_PROMPT_REPLY_TURN_2"));
@@ -668,7 +668,7 @@ else:
     writeln!(stdin, "{{corrupt-json").unwrap();
     writeln!(stdin, "[1,2,3]").unwrap();
     send_json(&mut stdin, &object! { jsonrpc: "2.0", id: 12, method: "no/such/method" });
-    send_json(&mut stdin, &object! { jsonrpc: "2.0", id: 13, method: "resources/read", params: { uri: "typo://nope" } });
+    send_json(&mut stdin, &object! { jsonrpc: "2.0", id: 13, method: "resources/read", params: { uri: "bloodtype://nope" } });
     stdin.flush().unwrap();
     let r12 = read_until_id(&mut reader, 12, &mut notes);
     assert_eq!(r12["error"]["code"], -32601);
@@ -680,9 +680,9 @@ else:
 }
 
 #[test]
-fn typo_acp_server_can_attach_typo_mcp_serve_as_inline_mcp_server() {
-    // Interop test: `typo acp` receives `typo mcp serve --read-only` as an inline
-    // `mcpServers` entry in `session/new`, proving Typo's ACP server and MCP server
+fn bloodtype_acp_server_can_attach_typo_mcp_serve_as_inline_mcp_server() {
+    // Interop test: `bloodtype acp` receives `bloodtype mcp serve --read-only` as an inline
+    // `mcpServers` entry in `session/new`, proving BloodType's ACP server and MCP server
     // interoperate seamlessly end-to-end!
     let env = TempEnv::new("acp-mcp-interop");
     env.write_mock_models();
@@ -694,16 +694,16 @@ cfg = sys.stdin.read()
 data_line = next((l for l in cfg.splitlines() if l.startswith("data-binary = ")), None)
 body = json.loads(json.loads(data_line[14:]))
 tool_names = [t["function"]["name"] for t in body.get("tools", [])]
-assert any("typo_models" in n for n in tool_names), f"inline MCP server tools missing: {tool_names}"
+assert any("bloodtype_models" in n for n in tool_names), f"inline MCP server tools missing: {tool_names}"
 msg = {"content": "INTEROP_TOOLS_DISCOVERED"}
 print("data: " + json.dumps({"choices": [{"delta": msg, "finish_reason": "stop"}]}) + "\n")
 print("data: [DONE]\n")
 "#,
     );
 
-    let typo_exe = Path::new(env!("CARGO_BIN_EXE_typo")).to_string_lossy().into_owned();
+    let bloodtype_exe = Path::new(env!("CARGO_BIN_EXE_bloodtype")).to_string_lossy().into_owned();
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["acp", "--offline", "--no-extensions", "--no-session", "--model", "local/mock-a"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -724,12 +724,12 @@ print("data: [DONE]\n")
             params: {
                 cwd: env.work_dir.to_string_lossy().as_ref(),
                 mcpServers: [{
-                    name: "local_typo",
-                    command: typo_exe.as_str(),
+                    name: "local_bloodtype",
+                    command: bloodtype_exe.as_str(),
                     args: ["mcp", "serve", "--read-only", "--offline"],
                     env: [
-                        { name: "TYPO_AGENT_DIR", value: env.agent_dir.to_string_lossy().as_ref() },
-                        { name: "TYPO_SESSION_DIR", value: env.session_dir.to_string_lossy().as_ref() }
+                        { name: "BLOODTYPE_AGENT_DIR", value: env.agent_dir.to_string_lossy().as_ref() },
+                        { name: "BLOODTYPE_SESSION_DIR", value: env.session_dir.to_string_lossy().as_ref() }
                     ]
                 }]
             }
@@ -787,7 +787,7 @@ print("data: [DONE]\n")
     );
 
     let mut acp = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["acp", "--offline", "--no-extensions", "--no-session", "--model", "local/mock-a"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -853,7 +853,7 @@ print("data: [DONE]\n")
     // 2. Claude Desktop / Cursor / MCP Inspector dialect check:
     //    - resources/templates/list, logging/setLevel, completion/complete, notifications/roots/list_changed
     let mut mcp = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["mcp", "serve", "--read-only", "--offline", "--no-extensions"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -875,7 +875,7 @@ print("data: [DONE]\n")
     assert!(
         tmpl["result"]["resourceTemplates"]
             .members()
-            .any(|t| t["uriTemplate"] == "typo://session/{session_id}"),
+            .any(|t| t["uriTemplate"] == "bloodtype://session/{session_id}"),
         "{tmpl}"
     );
 
@@ -887,7 +887,7 @@ print("data: [DONE]\n")
     let log_err = read_until_id(&mut mcp_rd, 4, &mut mcp_notes);
     assert_eq!(log_err["error"]["code"], -32602, "{log_err}");
 
-    send_json(&mut mcp_in, &object! { jsonrpc: "2.0", id: 5, method: "completion/complete", params: { "ref": { "type": "ref/resource", uri: "typo://session/{session_id}" }, argument: { name: "session_id", value: "" } } });
+    send_json(&mut mcp_in, &object! { jsonrpc: "2.0", id: 5, method: "completion/complete", params: { "ref": { "type": "ref/resource", uri: "bloodtype://session/{session_id}" }, argument: { name: "session_id", value: "" } } });
     let comp = read_until_id(&mut mcp_rd, 5, &mut mcp_notes);
     assert!(comp["result"]["completion"]["values"].is_array(), "{comp}");
 
@@ -910,7 +910,7 @@ fn acp_server_keeps_reading_requests_while_a_turn_holds_the_agent() {
     fs::write(&models, text).unwrap();
 
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["acp", "--offline", "--no-extensions", "--no-session", "--model", "local/mock-a"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -972,10 +972,10 @@ fn acp_server_keeps_reading_requests_while_a_turn_holds_the_agent() {
     assert!(child.wait().unwrap().success());
 }
 
-/// Run `typo mcp serve`, send every request, close stdin and collect the replies.
+/// Run `bloodtype mcp serve`, send every request, close stdin and collect the replies.
 fn mcp_exchange(env: &TempEnv, args: &[&str], requests: &[Value]) -> Vec<Value> {
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["mcp", "serve", "--offline"])
         .args(args)
         .stdin(Stdio::piped())
@@ -1008,10 +1008,10 @@ fn mcp_session_reads_never_write_to_the_named_file() {
         &["--read-only"],
         &[
             object! { jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-                name: "typo_sessions", arguments: { action: "read", session_id: path.as_str() }
+                name: "bloodtype_sessions", arguments: { action: "read", session_id: path.as_str() }
             } },
             object! { jsonrpc: "2.0", id: 2, method: "resources/read", params: {
-                uri: format!("typo://session/{path}")
+                uri: format!("bloodtype://session/{path}")
             } },
         ],
     );
@@ -1024,7 +1024,7 @@ fn mcp_session_reads_never_write_to_the_named_file() {
 fn mcp_serve_cancels_a_running_tool_call_and_answers_ping_during_it() {
     let env = TempEnv::new("mcp-cancel");
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["mcp", "serve", "--offline", "--permission-mode", "unrestricted"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1086,11 +1086,11 @@ fn mcp_typo_prompt_rejects_overrides_it_cannot_apply() {
         let mut arguments = object! { prompt: "hi" };
         arguments[key] = value.into();
         object! { jsonrpc: "2.0", id: id, method: "tools/call", params: {
-            name: "typo_prompt", arguments: arguments
+            name: "bloodtype_prompt", arguments: arguments
         } }
     };
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["mcp", "serve", "--offline"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1115,7 +1115,7 @@ fn a_non_utf8_line_does_not_end_the_acp_or_mcp_server() {
     let env = TempEnv::new("non-utf8");
     for args in [&["acp", "--offline", "--no-extensions"][..], &["mcp", "serve", "--offline"]] {
         let mut child = env
-            .typo_cmd()
+            .bloodtype_cmd()
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1141,7 +1141,7 @@ fn one_sigterm_ends_acp_or_mcp_serve_when_the_client_has_stopped_reading() {
         (&["mcp", "serve", "--offline"], "tools/list"),
     ] {
         let mut child = env
-            .typo_cmd()
+            .bloodtype_cmd()
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1177,9 +1177,9 @@ fn one_sigterm_ends_acp_or_mcp_serve_when_the_client_has_stopped_reading() {
 
 #[test]
 fn mcp_serve_names_a_tool_that_does_not_exist() {
-    let env = TempEnv::new("mcp-tools-typo");
+    let env = TempEnv::new("mcp-tools-bloodtype");
     let output = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args(["mcp", "serve", "--offline", "--tools", "read,Bash"])
         .stdin(Stdio::null())
         .output()
@@ -1188,7 +1188,7 @@ fn mcp_serve_names_a_tool_that_does_not_exist() {
     assert!(stderr.contains("Warning: --tools names no tool: Bash\n"), "{stderr}");
 }
 
-/// `typo acp` driven over its pipes: send requests, keep every other frame.
+/// `bloodtype acp` driven over its pipes: send requests, keep every other frame.
 struct Acp {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
@@ -1200,7 +1200,7 @@ struct Acp {
 impl Acp {
     fn start(env: &TempEnv, initialize: Value) -> Self {
         let mut child = env
-            .typo_cmd()
+            .bloodtype_cmd()
             .args(["acp", "--offline", "--model", "local/mock-a"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1354,7 +1354,7 @@ fn acp_reports_a_dead_inline_mcp_server() {
 #[test]
 fn mcp_add_takes_a_bare_address_and_refuses_a_clashing_name() {
     let env = TempEnv::new("mcp-add");
-    let run = |args: &[&str]| env.typo_cmd().args(args).output().unwrap();
+    let run = |args: &[&str]| env.bloodtype_cmd().args(args).output().unwrap();
     let file = || json::parse(&fs::read_to_string(env.agent_dir.join("mcp.json")).unwrap()).unwrap();
 
     let added = run(&["mcp", "add", "my-lab", "http://127.0.0.1:1/mcp", "--exposure", "direct"]);
@@ -1382,7 +1382,7 @@ fn mcp_list_strips_terminal_controls_from_what_a_server_prints() {
         r#"{"mcpServers":{"lab":{"command":"sh","args":["-c","printf '\\033]0;OWNED\\007\\033[2Jboom' >&2; exit 1","\u001b[31margument"]}}}"#,
     )
     .unwrap();
-    let out = env.typo_cmd().args(["mcp", "list"]).output().unwrap();
+    let out = env.bloodtype_cmd().args(["mcp", "list"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("boom") && text.contains("argument"), "{text:?}");
     assert!(!text.contains(['\x1b', '\x07']), "{text:?}");
@@ -1391,7 +1391,7 @@ fn mcp_list_strips_terminal_controls_from_what_a_server_prints() {
 #[test]
 fn mcp_serve_answers_every_request_in_a_batch() {
     let env = TempEnv::new("batch");
-    let mut child = env.typo_cmd().args(["mcp", "serve", "--offline"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = env.bloodtype_cmd().args(["mcp", "serve", "--offline"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let lines = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
         "\n",
@@ -1409,7 +1409,7 @@ fn mcp_serve_answers_every_request_in_a_batch() {
 fn mcp_remove_reads_a_file_with_a_byte_order_mark() {
     let env = TempEnv::new("bom");
     fs::write(env.agent_dir.join("mcp.json"), "\u{feff}{\"mcpServers\":{\"a\":{\"url\":\"http://127.0.0.1:1/x\"}}}").unwrap();
-    let out = env.typo_cmd().args(["mcp", "remove", "a"]).output().unwrap();
+    let out = env.bloodtype_cmd().args(["mcp", "remove", "a"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -1422,7 +1422,7 @@ fn mcp_list_says_a_codemode_server_needs_node() {
     )
     .unwrap();
     let list = |path: &str| {
-        let out = env.typo_cmd().env("PATH", path).args(["mcp", "list"]).output().unwrap();
+        let out = env.bloodtype_cmd().env("PATH", path).args(["mcp", "list"]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     // Only the folder of curl, which has no `node`.
@@ -1460,7 +1460,7 @@ fn acp_and_mcp_serve_exit_when_stdout_is_closed() {
     env.write_mock_models();
     for args in [&["acp"][..], &["mcp", "serve", "--offline"][..]] {
         let mut child = env
-            .typo_cmd()
+            .bloodtype_cmd()
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

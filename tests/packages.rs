@@ -23,7 +23,7 @@ impl Fixture {
         Self { dir, agent, work }
     }
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_typo"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         c.current_dir(&self.work)
             .env("PI_CODING_AGENT_DIR", &self.agent)
             .env("HOME", &self.dir)
@@ -76,7 +76,7 @@ fn package_argument_errors_report_usage_before_reading_settings() {
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
-            stderr.starts_with(&format!("{message}\nUsage: typo ")),
+            stderr.starts_with(&format!("{message}\nUsage: bloodtype ")),
             "{stderr}"
         );
     }
@@ -106,7 +106,7 @@ fn a_local_package_whose_folder_is_gone_is_named() {
     let out = successful(f.command().args(["extension", "list"]));
     let said = String::from_utf8_lossy(&out.stderr);
     let warning = format!("Package folder not found: {}", folder.display());
-    assert!(said.contains(&warning) && said.contains("typo remove"), "{said}");
+    assert!(said.contains(&warning) && said.contains("bloodtype remove"), "{said}");
 }
 #[test]
 fn the_command_suggested_for_a_gone_folder_removes_the_entry() {
@@ -121,7 +121,7 @@ fn the_command_suggested_for_a_gone_folder_removes_the_entry() {
     }
     let out = successful(f.command().args(["extension", "list", "--approve"]));
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    let commands: Vec<_> = said.lines().filter_map(|line| line.split_once("or run: typo ")).collect();
+    let commands: Vec<_> = said.lines().filter_map(|line| line.split_once("or run: bloodtype ")).collect();
     assert_eq!(commands.len(), 2, "{said}");
     for (_, command) in commands {
         let mut args: Vec<_> = command.split(' ').collect();
@@ -140,7 +140,7 @@ fn an_unfetchable_package_at_start_says_how_to_go_on() {
     fs::write(f.agent.join("settings.json"), format!(r#"{{"packages":["{source}"]}}"#)).unwrap();
     let out = f.command().args(["--mode", "rpc", "--no-session"]).stdin(std::process::Stdio::null()).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains("--offline") && said.contains(&format!("typo remove {source}")), "{said}");
+    assert!(!out.status.success() && said.contains("--offline") && said.contains(&format!("bloodtype remove {source}")), "{said}");
     f.success(&["remove", source]);
     assert!(f.cfg()["packages"].is_empty());
 }
@@ -416,7 +416,7 @@ fn cargo_path_install_self_update_reuses_the_original_source_and_features() {
     fs::write(source.join("src/main.rs"), r#"#[cfg(not(feature="fixture"))] compile_error!("lost original feature"); fn main(){println!("{}",env!("CARGO_PKG_VERSION"));}"#).unwrap();
     let manifest = |version: &str| {
         format!(
-            "[package]\nname='{pkg}'\nversion='{version}'\nedition='2021'\n[[bin]]\nname='typo'\npath='src/main.rs'\n[features]\nfixture=[]\n",
+            "[package]\nname='{pkg}'\nversion='{version}'\nedition='2021'\n[[bin]]\nname='bloodtype'\npath='src/main.rs'\n[features]\nfixture=[]\n",
             pkg = env!("CARGO_PKG_NAME")
         )
     };
@@ -430,11 +430,11 @@ fn cargo_path_install_self_update_reuses_the_original_source_and_features() {
             .arg(&root)
             .env("CARGO_TARGET_DIR", f.dir.join("target")),
     );
-    let installed = root.join("bin/typo");
+    let installed = root.join("bin/bloodtype");
     let restore = || {
         // Replace the inode so macOS validates the restored executable's own signature.
         let staged = installed.with_extension("restored");
-        fs::copy(env!("CARGO_BIN_EXE_typo"), &staged).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_bloodtype"), &staged).unwrap();
         fs::rename(staged, &installed).unwrap();
     };
     let update = |args: &[&str]| {
@@ -451,11 +451,11 @@ fn cargo_path_install_self_update_reuses_the_original_source_and_features() {
     restore();
     assert_eq!(
         update(&["update", "--self"]),
-        format!("typo is already up to date (v{current})\n")
+        format!("bloodtype is already up to date (v{current})\n")
     );
     assert!(
         update(&["update", "self", "--force"])
-            .contains(&format!("Updated typo from {current} to {current}"))
+            .contains(&format!("Updated bloodtype from {current} to {current}"))
     );
     assert_eq!(update(&["--version"]).trim(), current);
     restore();
@@ -466,7 +466,7 @@ fn cargo_path_install_self_update_reuses_the_original_source_and_features() {
             .current_dir(&source),
     );
     assert!(
-        update(&["update", "--self"]).contains(&format!("Updated typo from {current} to 9.0.0"))
+        update(&["update", "--self"]).contains(&format!("Updated bloodtype from {current} to 9.0.0"))
     );
     assert_eq!(update(&["--version"]).trim(), "9.0.0");
 }
@@ -620,10 +620,10 @@ elif args[:2]==["root","-g"]:
 #[test]
 fn a_development_build_skips_self_update_and_says_why() {
     let f = Fixture::new("dev-self-update");
-    let before = fs::read(env!("CARGO_BIN_EXE_typo")).unwrap();
+    let before = fs::read(env!("CARGO_BIN_EXE_bloodtype")).unwrap();
     let out = f.command().args(["update", "--self"]).output().unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("development build"), "{stderr}");
-    assert_eq!(fs::read(env!("CARGO_BIN_EXE_typo")).unwrap(), before, "the build output is untouched");
+    assert_eq!(fs::read(env!("CARGO_BIN_EXE_bloodtype")).unwrap(), before, "the build output is untouched");
 }

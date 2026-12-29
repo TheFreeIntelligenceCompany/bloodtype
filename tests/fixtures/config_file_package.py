@@ -1,4 +1,4 @@
-"""A package that is one file can be switched off in `typo config`, in both modes."""
+"""A package that is one file can be switched off in `bloodtype config`, in both modes."""
 import json, os, pathlib, pty, select, subprocess, sys, tempfile, time
 
 with tempfile.TemporaryDirectory() as temp:
@@ -9,17 +9,17 @@ with tempfile.TemporaryDirectory() as temp:
     extension = project / "ext.js"
     extension.write_text('module.exports = pi => pi.registerCommand("from-file", {handler() {}})')
     env = {"HOME": temp, "PATH": os.environ["PATH"], "PI_CODING_AGENT_DIR": str(user), "PI_OFFLINE": "1"}
-    typo = sys.argv[1]
+    bloodtype = sys.argv[1]
 
     def commands():
-        out = subprocess.run([typo, "--mode", "rpc", "--approve", "--no-session"], cwd=project, env=env,
+        out = subprocess.run([bloodtype, "--mode", "rpc", "--approve", "--no-session"], cwd=project, env=env,
                              input='{"type":"get_commands"}\n', text=True, capture_output=True, timeout=30, check=True).stdout
         reply = next(json.loads(line) for line in out.splitlines() if '"command":"get_commands"' in line)
         return {command["name"] for command in reply["data"]["commands"]}
 
     def config(flags, keys, shown):
         master, slave = pty.openpty()
-        proc = subprocess.Popen([typo, "config", "--approve", *flags], cwd=project, env=env, stdin=slave, stdout=slave, stderr=slave)
+        proc = subprocess.Popen([bloodtype, "config", "--approve", *flags], cwd=project, env=env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         pending = bytearray()
 
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as temp:
             proc.wait()
             os.close(master)
 
-    subprocess.run([typo, "install", str(extension)], cwd=project, env=env, check=True, timeout=30)
+    subprocess.run([bloodtype, "install", str(extension)], cwd=project, env=env, check=True, timeout=30)
     assert "from-file" in commands()
     settings = project / ".pi" / "settings.json"
     config(["-l"], b" ", "project unload")

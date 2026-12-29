@@ -147,7 +147,7 @@ module.exports = pi => {
         assert (root / "trusted-loaded").read_text() == "yes"
         assert not (root / "trust.json").exists()
         directory = os.fsencode(root.name)
-        title = b"\x1b]0;typo - "
+        title = b"\x1b]0;bloodtype - "
         assert title + directory + b"\x07" in opening, opening
         assert b"terminal answer" in opening
         assert opening.count(b"\x1b]9;4;3\x07") >= 2, opening
@@ -283,7 +283,7 @@ module.exports = pi => {
         assert any(m["content"] == [{"type": "text", "text": "third question"}] for m in body["messages"])
         # Declared by default; the rarely used ones (scheduled_job, cron_*, classify,
         # save_capability, reload_harness) wait behind load_tools.
-        typo_runtime_tools = {
+        bloodtype_runtime_tools = {
             "subagent",
             "send_message",
             "list_peers",
@@ -293,14 +293,14 @@ module.exports = pi => {
             "background_shell",
         }
         tools_after_reload_1 = {t["function"]["name"] for t in body["tools"]}
-        assert typo_runtime_tools <= tools_after_reload_1, tools_after_reload_1
-        assert tools_after_reload_1 - typo_runtime_tools == {"read","edit","write","bash","grep","codemode"}
+        assert bloodtype_runtime_tools <= tools_after_reload_1, tools_after_reload_1
+        assert tools_after_reload_1 - bloodtype_runtime_tools == {"read","edit","write","bash","grep","codemode"}
         (root / "settings.json").write_text(json.dumps({"defaultTools": ["read", "+tool_search"]}))
         assert b"Reloaded" in send("/reload", b"Reloaded")
         send("check tools after second reload")
         tools_after_reload_2 = {t["function"]["name"] for t in last_request()["tools"]}
-        assert typo_runtime_tools <= tools_after_reload_2, tools_after_reload_2
-        assert tools_after_reload_2 - typo_runtime_tools == {"read","edit","write","bash","grep","codemode","tool_search"}
+        assert bloodtype_runtime_tools <= tools_after_reload_2, tools_after_reload_2
+        assert tools_after_reload_2 - bloodtype_runtime_tools == {"read","edit","write","bash","grep","codemode","tool_search"}
         def import_session(path, keys, expected, missing_cwd_keys=None):
             os.write(master, f'/import "{path}"\r'.encode())
             data = bytearray()
@@ -413,7 +413,7 @@ module.exports = pi => {
             assert time.monotonic() < deadline
             if select.select([master], [], [], 0.05)[0]: os.read(master, 8192)
         assert "trust-reload-marker" in last_request()["messages"][0]["content"]
-        # Typo drops an extension shortcut pressed before the answer is finished, so press F4 until it runs.
+        # BloodType drops an extension shortcut pressed before the answer is finished, so press F4 until it runs.
         shortcut_model = root / "shortcut-model"
         deadline = time.monotonic() + 30
         pressed = float("-inf")

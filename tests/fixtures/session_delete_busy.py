@@ -1,4 +1,4 @@
-"""/resume must not delete a session another Typo is working in."""
+"""/resume must not delete a session another BloodType is working in."""
 import json, os, pathlib, pty, select, subprocess, sys, tempfile, time
 
 with tempfile.TemporaryDirectory() as temp:
@@ -35,17 +35,17 @@ with tempfile.TemporaryDirectory() as temp:
         os.write(first, b"!touch started; sleep 20\r")
         deadline = time.monotonic() + 20
         while not (root / "started").exists():
-            assert time.monotonic() < deadline, "the first Typo never started working"
+            assert time.monotonic() < deadline, "the first BloodType never started working"
             if select.select([first], [], [], 0.1)[0]:
                 os.read(first, 32768)
         second = start("--resume")
         until(second, b"Esc cancel")
         os.write(second, b"\x04")
-        until(second, b"Another Typo is working in this session")
+        until(second, b"Another BloodType is working in this session")
         assert old.exists(), "the session was deleted"
     finally:
         for proc in procs:
-            # The shell of the `!` command is in its own group; Typo stops it on SIGTERM.
+            # The shell of the `!` command is in its own group; BloodType stops it on SIGTERM.
             proc.terminate()
         for proc in procs:
             try:

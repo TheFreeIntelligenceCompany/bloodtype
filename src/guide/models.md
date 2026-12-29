@@ -1,6 +1,6 @@
 # Your own provider or model
 
-In a session, `/provider` adds any server: paste its address, then its key. Choosing a provider there also offers **Add another key**, so several keys share the work (useful when each has its own request limit). This page is for writing it by hand, in `~/.typo/agent/models.json` (global; `TYPO_AGENT_DIR` overrides the folder). The file may hold `//` comments and trailing commas. When Typo changes a file that holds comments (`/provider` does), the old file is kept beside it as `models.json.bak`.
+In a session, `/provider` adds any server: paste its address, then its key. Choosing a provider there also offers **Add another key**, so several keys share the work (useful when each has its own request limit). This page is for writing it by hand, in `~/.bloodtype/agent/models.json` (global; `BLOODTYPE_AGENT_DIR` overrides the folder). The file may hold `//` comments and trailing commas. When BloodType changes a file that holds comments (`/provider` does), the old file is kept beside it as `models.json.bak`.
 
 A complete example for a server that speaks the OpenAI format:
 
@@ -27,7 +27,7 @@ A complete example for a server that speaks the OpenAI format:
 }
 ```
 
-- `acme` is the name you use in Typo. `id` is the model's name as the server knows it.
+- `acme` is the name you use in BloodType. `id` is the model's name as the server knows it.
 - `api` is the format the server speaks: `openai-completions` (most servers), `openai-responses`, `anthropic-messages` or `google-generative-ai`.
 - `reasoning` says the model can think first, `input` what it accepts. `cost` is in US dollars per million tokens, for the running total.
 - If a server refuses messages sent as a list of parts, add `"compat": { "requiresStringContent": true }` to the provider.
@@ -36,18 +36,18 @@ A complete example for a server that speaks the OpenAI format:
 
 | Written as | Meaning |
 |---|---|
-| `"$ACME_API_KEY"` or `"${ACME_API_KEY}"` | the environment variable, or the value saved with `typo secret set ACME_API_KEY` |
+| `"$ACME_API_KEY"` or `"${ACME_API_KEY}"` | the environment variable, or the value saved with `bloodtype secret set ACME_API_KEY` |
 | `"!command"` | what the command prints, for example a password manager |
 | `"none"` | any text, for a local server that needs no key |
 
-Without the `$`, the name itself is sent as the key and the server refuses it. Do not write a real key into the file: save it with `typo secret set ACME_API_KEY` (see `typo guide secrets`).
+Without the `$`, the name itself is sent as the key and the server refuses it. Do not write a real key into the file: save it with `bloodtype secret set ACME_API_KEY` (see `bloodtype guide secrets`).
 
 ## Test it
 
 ```sh
-typo auth check --provider acme
-typo --list-models acme
-typo -p --provider acme --model acme-large "Say hi"
+bloodtype auth check --provider acme
+bloodtype --list-models acme
+bloodtype -p --provider acme --model acme-large "Say hi"
 ```
 
 1. `auth check` prints `ready` when a key is configured. It warns when the `$` is missing, but does not contact the server.

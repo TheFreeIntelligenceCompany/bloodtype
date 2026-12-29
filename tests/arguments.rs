@@ -1,5 +1,5 @@
 // Adapted from Pi v1.0.0 args.test.ts. See reference/LICENSE.
-use typo::{normalize_session_name, parse_args};
+use bloodtype::{normalize_session_name, parse_args};
 #[test]
 fn parses_version_flag_1() {
     let a = parse_args(["--version"].map(str::to_owned));
@@ -664,7 +664,7 @@ fn empty_provider_and_model_values_are_treated_as_absent_for_truthiness_parity()
 #[test]
 fn help_and_version_are_available_without_provider_or_filesystem_setup() {
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(args)
             .env_clear()
             .env("PI_CODING_AGENT_DIR", "/dev/null/unreadable")
@@ -694,7 +694,7 @@ fn help_and_version_are_available_without_provider_or_filesystem_setup() {
 
 #[test]
 fn startup_reports_all_argument_diagnostics_in_command_line_order() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--mode", "bogus", "--thinking", "wrong", "--name"])
         .output()
         .unwrap();
@@ -765,7 +765,7 @@ fn end_of_options_stops_option_parsing_while_retaining_file_handling_89() {
 fn stable_entrypoint_treats_server_as_a_message_so_version_wins_90() {
     // Upstream experimental-cli-entry.test.ts: stable entry does not
     // dispatch the experimental server/client commands.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["server", "--server-id", "invalid", "--version"])
         .output()
         .unwrap();
@@ -780,13 +780,13 @@ fn stable_entrypoint_treats_server_as_a_message_so_version_wins_90() {
 #[test]
 fn session_and_export_errors_match_the_reference_messages() {
     // Upstream session-file-invalid.test.ts and the --export CLI path.
-    let dir = std::env::temp_dir().join(format!("typo-cli-args-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-cli-args-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let invalid = dir.join("not-a-session.log");
     std::fs::write(&invalid, "{\"type\":\"event\",\"data\":\"not a session\"}\n").unwrap();
     let run = |args: &[String]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(args)
             .env("PI_CODING_AGENT_DIR", dir.join("agent"))
             .env("PI_OFFLINE", "1")
@@ -876,7 +876,7 @@ fn rejects_invalid_session_options_before_startup() {
             "Error: Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character\n",
         ),
     ] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(args)
             .output()
             .unwrap();
@@ -888,7 +888,7 @@ fn rejects_invalid_session_options_before_startup() {
 
 #[test]
 fn describe_cli_schema_is_valid_json_and_matches_parser() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .arg("--describe")
         .output()
         .unwrap();
@@ -899,7 +899,7 @@ fn describe_cli_schema_is_valid_json_and_matches_parser() {
         String::from_utf8_lossy(&out.stderr)
     );
     let doc = json::parse(&String::from_utf8(out.stdout).unwrap()).expect("valid JSON schema");
-    assert_eq!(doc["name"], "typo");
+    assert_eq!(doc["name"], "bloodtype");
     assert_eq!(doc["schemaVersion"], 1);
     assert_eq!(doc["modes"]["interactive"]["subagentsEnabledByDefault"], true);
     assert_eq!(doc["modes"]["rpc"]["subagentsEnabledByDefault"], false);
@@ -969,7 +969,7 @@ fn describe_cli_schema_is_valid_json_and_matches_parser() {
     }
 
     // `--help` must advertise `--describe`, subagent defaults, and RPC commands.
-    let help = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .arg("--help")
         .output()
         .unwrap();
@@ -993,7 +993,7 @@ fn describe_cli_schema_is_valid_json_and_matches_parser() {
 #[test]
 fn non_utf8_arguments_report_an_error_instead_of_panicking() {
     use std::os::unix::ffi::OsStrExt;
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .arg(std::ffi::OsStr::from_bytes(b"\xff"))
         .output()
         .unwrap();
@@ -1006,10 +1006,10 @@ fn non_utf8_arguments_report_an_error_instead_of_panicking() {
 #[test]
 fn list_models_exits_cleanly_when_the_stdout_pipe_closes_early() {
     use std::io::Read;
-    let dir = std::env::temp_dir().join(format!("typo-list-pipe-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bloodtype-list-pipe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--offline", "--list-models"])
         .env_clear()
         .env("HOME", &dir)
@@ -1038,7 +1038,7 @@ fn list_models_exits_cleanly_when_the_stdout_pipe_closes_early() {
 
 #[test]
 fn missing_values_on_builtin_value_flags_report_named_errors() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .arg("--provider")
         .output()
         .unwrap();

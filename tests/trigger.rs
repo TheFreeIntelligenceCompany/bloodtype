@@ -1,4 +1,4 @@
-//! `typo trigger serve` through the real binary and real sockets. A run needs no model: a
+//! `bloodtype trigger serve` through the real binary and real sockets. A run needs no model: a
 //! `UserPromptSubmit` hook records the rendered prompt and blocks it.
 #![cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,7 +11,7 @@ struct Env {
 
 impl Env {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("typo-trigger-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bloodtype-trigger-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("agent")).unwrap();
         std::fs::create_dir_all(dir.join("work")).unwrap();
@@ -19,13 +19,13 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_typo"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         command
             .args(args)
             .current_dir(self.dir.join("work"))
-            .env("TYPO_AGENT_DIR", self.dir.join("agent"))
+            .env("BLOODTYPE_AGENT_DIR", self.dir.join("agent"))
             .env("HOME", &self.dir)
-            .env("TYPO_OFFLINE", "1")
+            .env("BLOODTYPE_OFFLINE", "1")
             .stdin(Stdio::null());
         command
     }
@@ -233,11 +233,11 @@ fn removing_a_trigger_removes_only_the_token_it_generated() {
     let env = Env::new("rm");
     let secrets = |env: &Env| String::from_utf8_lossy(&env.run(&["secret", "list"]).stdout).into_owned();
     assert!(env.run(&["trigger", "add", "t9", "x"]).status.success());
-    assert!(secrets(&env).contains("TYPO_TRIGGER_T9_TOKEN"));
+    assert!(secrets(&env).contains("BLOODTYPE_TRIGGER_T9_TOKEN"));
     let removed = env.run(&["trigger", "rm", "t9"]);
     assert!(removed.status.success(), "{}", String::from_utf8_lossy(&removed.stderr));
     assert!(String::from_utf8_lossy(&removed.stdout).contains("and its generated token"), "{}", String::from_utf8_lossy(&removed.stdout));
-    assert!(!secrets(&env).contains("TYPO_TRIGGER_T9_TOKEN"), "the generated token is gone");
+    assert!(!secrets(&env).contains("BLOODTYPE_TRIGGER_T9_TOKEN"), "the generated token is gone");
 
     // A token the user named stays: they may use it elsewhere.
     env.secret("MY_TOKEN", "synthetic-user-token");
@@ -254,7 +254,7 @@ fn a_secret_flag_naming_a_missing_secret_is_refused() {
     let out = env.run(&["trigger", "add", "t2", "x", "--token-secret", "NOPE"]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("NOPE") && stderr.contains("typo secret set NOPE"), "{stderr}");
+    assert!(stderr.contains("NOPE") && stderr.contains("bloodtype secret set NOPE"), "{stderr}");
     assert!(!String::from_utf8_lossy(&env.run(&["trigger", "list"]).stdout).contains("t2"), "nothing was saved");
 }
 
@@ -295,17 +295,17 @@ fn a_new_trigger_never_takes_over_another_triggers_token() {
     let env = Env::new("collide");
     assert!(env.run(&["trigger", "add", "a-b", "p"]).status.success());
     let token = |name: &str| String::from_utf8_lossy(&env.run(&["secret", "get", name, "--show"]).stdout).trim().to_owned();
-    let first = token("TYPO_TRIGGER_A_B_TOKEN");
+    let first = token("BLOODTYPE_TRIGGER_A_B_TOKEN");
     assert!(!first.is_empty());
     for other in ["a_b", "A-B"] {
         assert!(env.run(&["trigger", "add", other, "p"]).status.success(), "{other}");
     }
-    assert_eq!(token("TYPO_TRIGGER_A_B_TOKEN"), first);
+    assert_eq!(token("BLOODTYPE_TRIGGER_A_B_TOKEN"), first);
     let listing = String::from_utf8_lossy(&env.run(&["trigger", "list"]).stdout).into_owned();
-    assert!(listing.contains("TYPO_TRIGGER_A_B_TOKEN_2") && listing.contains("TYPO_TRIGGER_A_B_TOKEN_3"), "{listing}");
+    assert!(listing.contains("BLOODTYPE_TRIGGER_A_B_TOKEN_2") && listing.contains("BLOODTYPE_TRIGGER_A_B_TOKEN_3"), "{listing}");
     assert!(env.run(&["trigger", "rm", "a_b"]).status.success());
-    assert!(token("TYPO_TRIGGER_A_B_TOKEN_2").is_empty());
-    assert_eq!(token("TYPO_TRIGGER_A_B_TOKEN"), first);
+    assert!(token("BLOODTYPE_TRIGGER_A_B_TOKEN_2").is_empty());
+    assert_eq!(token("BLOODTYPE_TRIGGER_A_B_TOKEN"), first);
 }
 
 #[test]

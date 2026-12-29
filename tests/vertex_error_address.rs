@@ -2,11 +2,11 @@
 
 #[test]
 fn an_unreachable_vertex_names_the_host_that_was_asked() {
-    let home = std::env::temp_dir().join(format!("typo-vertex-address-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("bloodtype-vertex-address-{}", std::process::id()));
     std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
     std::fs::write(home.join(".pi/agent/settings.json"), r#"{"retry":{"enabled":false}}"#).unwrap();
     // Nothing listens on port 1, so no request leaves this computer.
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_typo"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_bloodtype"))
         .args(["--provider", "google-vertex", "--model", "gemini-2.5-flash", "--no-session", "-p", "hi"])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())

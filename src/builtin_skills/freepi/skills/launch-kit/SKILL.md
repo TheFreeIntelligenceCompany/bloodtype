@@ -11,7 +11,7 @@ Package a feature or product launch end to end — crisp OG cards, public landin
 
 | Deliverable | Use this first | Notes |
 | --- | --- | --- |
-| Programmatic `1200×630` OG / changelog / social cards with exact typography | **Satori** (`satori` + `@resvg/resvg-js` or `sharp`, or `@vercel/og` in Next.js) | Deterministic HTML/JSX Flexbox -> crisp SVG/PNG. |
+| Programmatic `1200×630` OG / changelog / social cards with exact __PROTECT_BLOODTYPE_8__ | **Satori** (`satori` + `@resvg/resvg-js` or `sharp`, or `@vercel/og` in Next.js) | Deterministic HTML/JSX Flexbox -> crisp SVG/PNG. |
 | Custom hero artwork, illustrations, or vector logos | **Freepi `generate_image`** or **`image_to_svg`** (`../image-studio/SKILL.md`) | Composite generated artwork into Satori/HTML cards. |
 | Public launch page, changelog site, or waitlist form | **`../freepi-sites/SKILL.md`** (`create_website` / `manage_websites`) | Live hosted page with optional `private-inbox` waitlist; use `create_artifact` for local-only previews. |
 | Human-sounding X / Twitter launch post or thread | **Freepi `draft_tweet`** (discover via `tool_search`) | Drafts & ranks copy only — never posts automatically. |
@@ -20,7 +20,7 @@ Package a feature or product launch end to end — crisp OG cards, public landin
 
 ## 1. Programmatic OG & social cards with Satori (OSS)
 
-Use Satori whenever a launch image needs sharp typography, badges, or dynamic data (version numbers, stats, titles):
+Use Satori whenever a launch image needs sharp __PROTECT_BLOODTYPE_8__, badges, or dynamic data (version numbers, stats, titles):
 
 1. Install:
    ```bash

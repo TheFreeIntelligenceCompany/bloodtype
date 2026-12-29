@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as folder:
     before = f"http://127.0.0.1:{old.server_port}/v1"
     models = root / "models.json"
     # The header sits on one model, the least obvious of the places it can be written.
-    models.write_text(json.dumps({"providers": {"gate": {"name": "Gate", "typoSetup": True, "baseUrl": before, "api": "openai-completions", "apiKey": "local", "models": [{"id": "test", "headers": {"x-team-token": "made-up-header-secret"}}]}}}))
+    models.write_text(json.dumps({"providers": {"gate": {"name": "Gate", "bloodtypeSetup": True, "baseUrl": before, "api": "openai-completions", "apiKey": "local", "models": [{"id": "test", "headers": {"x-team-token": "made-up-header-secret"}}]}}}))
     env = {"HOME": folder, "PI_CODING_AGENT_DIR": folder, "PATH": "/usr/bin:/bin", "TERM": "xterm"}
     master, slave = pty.openpty()
     proc = subprocess.Popen([sys.argv[1], "--no-session", "--tui-mode", "regular", "--provider", "gate", "--model", "test"], cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave)

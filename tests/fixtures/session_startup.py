@@ -153,9 +153,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     os.write(m,b"\x1b" if scenario=="cancel" else b"\r")
             if not scenario.startswith("cancel"):
                 if scenario == "normalized":
-                    expect(b"typo - workspace-normalized - nested\x07")
+                    expect(b"bloodtype - workspace-normalized - nested\x07")
                 elif scenario == "fallback":
-                    expect(b"typo - workspace-missing - launch\x07")
+                    expect(b"bloodtype - workspace-missing - launch\x07")
                 expect(b"Palette startup-palette")
                 expect(b"\x1b[7m \x1b[0m")
                 if scenario == "normalized":

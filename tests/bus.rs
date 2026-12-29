@@ -1,4 +1,4 @@
-//! Security and integration tests for Typo's native authenticated messaging bus
+//! Security and integration tests for BloodType's native authenticated messaging bus
 //! (`src/bus.rs`): Tree Bus UDS authentication, HMAC-SHA256 verification, replay
 //! defense, payload caps, 0700/0600 permissions, and same-folder Workspace Peer
 //! Bus isolation & stale-PID pruning.
@@ -12,7 +12,7 @@ mod unix_bus_tests {
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
-    use typo::bus::{
+    use bloodtype::bus::{
         AgentAddress, LocalUdsBusServer, LocalUdsTransport, MAX_PAYLOAD_BYTES, MessageEnvelope,
         MessageKind, MessageTransport, Recipient, TrustTier, WorkspacePeerBus, hex_encode,
         random_bytes, random_hex,
@@ -190,11 +190,11 @@ mod unix_bus_tests {
             trust_tier: TrustTier::Coordinator,
         };
         let server = LocalUdsBusServer::start(coord, None).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_typo"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bloodtype"))
             .args(["mcp", "bus-bridge"])
-            .env("TYPO_BUS_SOCKET", server.socket_path())
-            .env("TYPO_BUS_TOKEN", server.token_hex())
-            .env("TYPO_SUBAGENT_ID", "sa-utf8")
+            .env("BLOODTYPE_BUS_SOCKET", server.socket_path())
+            .env("BLOODTYPE_BUS_TOKEN", server.token_hex())
+            .env("BLOODTYPE_SUBAGENT_ID", "sa-utf8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -214,8 +214,8 @@ mod unix_bus_tests {
 
     #[test]
     fn workspace_peer_messages_are_delivered_after_the_sender_restarts() {
-        let rt_root = short_tmp_dir("typo-ws-rs-rt");
-        let folder = short_tmp_dir("typo-ws-rs");
+        let rt_root = short_tmp_dir("bloodtype-ws-rs-rt");
+        let folder = short_tmp_dir("bloodtype-ws-rs");
         let start = |session: &str| {
             WorkspacePeerBus::start_in_root(&rt_root, &folder, session, session, None).unwrap()
         };
@@ -247,9 +247,9 @@ mod unix_bus_tests {
 
     #[test]
     fn workspace_peer_bus_same_folder_discovery_isolation_and_stale_pid_pruning() {
-        let rt_root = short_tmp_dir("typo-ws-rt");
-        let folder_a = short_tmp_dir("typo-ws-a");
-        let folder_b = short_tmp_dir("typo-ws-b");
+        let rt_root = short_tmp_dir("bloodtype-ws-rt");
+        let folder_a = short_tmp_dir("bloodtype-ws-a");
+        let folder_b = short_tmp_dir("bloodtype-ws-b");
 
         let ws_a1 = WorkspacePeerBus::start_in_root(
             &rt_root,
@@ -338,7 +338,7 @@ mod unix_bus_tests {
             "sessionId": "dead-sess",
             "handle": "ghost",
             "pid": 999_999u32,
-            "socket": "/tmp/nonexistent-typo-ghost.sock",
+            "socket": "/tmp/nonexistent-bloodtype-ghost.sock",
             "startedMs": 1u64
         });
         fs::write(&peers_path, arr.dump()).unwrap();
@@ -396,7 +396,7 @@ mod unix_bus_tests {
 
     #[test]
     fn a_session_open_twice_can_send_from_both() {
-        let (root, cwd) = workspace("typo-twice");
+        let (root, cwd) = workspace("bloodtype-twice");
         let start = |id: &str| WorkspacePeerBus::start_in_root(&root, &cwd, id, id, None).unwrap();
         let receiver = start("receiver");
         let first = start("same");
@@ -410,7 +410,7 @@ mod unix_bus_tests {
 
     #[test]
     fn an_unanswered_send_is_not_called_a_missing_peer() {
-        let (root, cwd) = workspace("typo-slow");
+        let (root, cwd) = workspace("bloodtype-slow");
         let start = |id: &str| WorkspacePeerBus::start_in_root(&root, &cwd, id, id, None).unwrap();
         let victim = start("victim");
         let sender = start("sender");

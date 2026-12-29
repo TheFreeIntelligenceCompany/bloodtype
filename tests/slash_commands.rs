@@ -1,4 +1,4 @@
-//! End-to-end PTY integration tests exercising Typo's interactive slash
+//! End-to-end PTY integration tests exercising BloodType's interactive slash
 //! commands under Kitty keyboard protocol (Ghostty / cmux / Kitty / WezTerm).
 
 #[cfg(unix)]
@@ -15,8 +15,8 @@ exe = sys.argv[1]
 def spawn_kitty_session(agent_dir, work_dir, extra_args=()):
     m, s = pty.openpty()
     fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 120, 0, 0))
-    env = dict(os.environ, HOME=str(work_dir.parent), TYPO_AGENT_DIR=str(agent_dir),
-               TYPO_OFFLINE="1", COLORTERM="truecolor", TERM="xterm-256color")
+    env = dict(os.environ, HOME=str(work_dir.parent), BLOODTYPE_AGENT_DIR=str(agent_dir),
+               BLOODTYPE_OFFLINE="1", COLORTERM="truecolor", TERM="xterm-256color")
     env.pop("PI_CODING_AGENT_DIR", None)
     p = subprocess.Popen([exe, "--no-extensions", *extra_args], cwd=str(work_dir), env=env,
                          stdin=s, stdout=s, stderr=s)
@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # 1. Fresh launch: First-run Color Mode Picker + Kitty arrows + /exit
     p, m, buf, wait_for, drain_exit = spawn_kitty_session(agent, work)
     try:
-        wait_for("Welcome to Typo · Theme".encode())
+        wait_for("Welcome to BloodType · Theme".encode())
         buf.clear()
         os.write(m, b"\x1b[1;1:1B\x1b[1;1:3B")  # Down -> Ember
         wait_for(b"\x1b[48;2;11;9;8m")
@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wait_for(b"\x1b[48;2;0;0;0m")
         buf.clear()
         os.write(m, b"\x1b[13;1:1u")            # Enter -> save Obsidian
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
         wait_for(("╭" + "─" * 116 + "╮").encode())
 
         # /help
@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # /clear resets session cleanly
         buf.clear()
         os.write(m, b"/clear\r")
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
 
         # /exit exits cleanly with status 0
         os.write(m, b"/exit\r")
@@ -153,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # 2. Verify /q exits cleanly too
     p, m, buf, wait_for, drain_exit = spawn_kitty_session(agent, work)
     try:
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
         os.write(m, b"/q\r")
         assert drain_exit() == 0
     except Exception:
@@ -164,7 +164,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # 3. Verify /quit exits cleanly too
     p, m, buf, wait_for, drain_exit = spawn_kitty_session(agent, work)
     try:
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
         os.write(m, b"/quit\r")
         assert drain_exit() == 0
     except Exception:
@@ -179,7 +179,7 @@ with tempfile.TemporaryDirectory() as tmp:
     let status = Command::new("python3")
         .arg("-c")
         .arg(script)
-        .arg(env!("CARGO_BIN_EXE_typo"))
+        .arg(env!("CARGO_BIN_EXE_bloodtype"))
         .status()
         .expect("run python3 slash command PTY suite");
     assert!(status.success(), "slash command PTY suite failed");
@@ -199,8 +199,8 @@ exe = sys.argv[1]
 def spawn(agent_dir, work_dir, extra_args=()):
     m, s = pty.openpty()
     fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 120, 0, 0))
-    env = dict(os.environ, HOME=str(work_dir.parent), TYPO_AGENT_DIR=str(agent_dir),
-               TYPO_OFFLINE="1", COLORTERM="truecolor", TERM="xterm-256color")
+    env = dict(os.environ, HOME=str(work_dir.parent), BLOODTYPE_AGENT_DIR=str(agent_dir),
+               BLOODTYPE_OFFLINE="1", COLORTERM="truecolor", TERM="xterm-256color")
     for k in list(env):
         # AWS credentials connect Bedrock, which would be a second provider.
         if k.endswith("_API_KEY") or k.startswith(("PI_", "AWS_")):
@@ -253,7 +253,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # 1. Onboarding: Paper -> System emits \x1b[0m\x1b[H\x1b[J (no BCE leak), Ctrl+D dismisses cleanly
     p, m, buf, wait_for, drain_exit = spawn(agent, work)
     try:
-        wait_for("Welcome to Typo · Theme".encode())
+        wait_for("Welcome to BloodType · Theme".encode())
         buf.clear()
         os.write(m, b"5")  # Paper (Blood is the first theme here)
         wait_for(b"\x1b[48;2;248;246;241m")
@@ -262,7 +262,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wait_for(b"\x1b[0m\x1b[H\x1b[J")
         buf.clear()
         os.write(m, b"\x1b[100;5:1u")  # Kitty Ctrl+D dismisses onboarding
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
 
         # /logout with empty auth.json shows visible notice (not wiped by redraw)
         buf.clear()
@@ -337,7 +337,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wait_for(b"Project trust")
         buf.clear()
         os.write(m, b"\x1b[13;1:1u")
-        wait_for(b"Welcome to Typo!")
+        wait_for(b"Welcome to BloodType!")
         wait_for(b"Saved trust decision: trusted")
 
         os.write(m, b"/exit\r")
@@ -356,7 +356,7 @@ with tempfile.TemporaryDirectory() as tmp:
     let status = Command::new("python3")
         .arg("-c")
         .arg(script)
-        .arg(env!("CARGO_BIN_EXE_typo"))
+        .arg(env!("CARGO_BIN_EXE_bloodtype"))
         .status()
         .expect("run ux walker regression suite");
     assert!(status.success(), "ux walker regression suite failed");
@@ -370,7 +370,7 @@ import os, pty, select, subprocess, sys, tempfile, time
 with tempfile.TemporaryDirectory() as folder:
     m, s = pty.openpty()
     p = subprocess.Popen([sys.argv[1], "--no-session"], cwd=folder,
-        env={"PATH": os.environ["PATH"], "HOME": folder, "PI_CODING_AGENT_DIR": folder, "TYPO_OFFLINE": "1"},
+        env={"PATH": os.environ["PATH"], "HOME": folder, "PI_CODING_AGENT_DIR": folder, "BLOODTYPE_OFFLINE": "1"},
         stdin=s, stdout=s, stderr=s)
     os.close(s)
     seen = bytearray()
@@ -393,7 +393,7 @@ with tempfile.TemporaryDirectory() as folder:
     p.wait()
 "#;
     let status = std::process::Command::new("python3")
-        .args(["-c", script, env!("CARGO_BIN_EXE_typo")])
+        .args(["-c", script, env!("CARGO_BIN_EXE_bloodtype")])
         .status()
         .expect("run python3 PTY suite");
     assert!(status.success(), "!command did not run without a provider");
@@ -410,7 +410,7 @@ with tempfile.TemporaryDirectory() as folder:
         models.write('{"providers":{"local":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"none","models":[{"id":"m"}]}}}')
     m, s = pty.openpty()
     p = subprocess.Popen([sys.argv[1], "--no-session", "--provider", "local", "--model", "m", "!touch marker"], cwd=folder,
-        env={"PATH": os.environ["PATH"], "HOME": folder, "PI_CODING_AGENT_DIR": folder, "TYPO_OFFLINE": "1"},
+        env={"PATH": os.environ["PATH"], "HOME": folder, "PI_CODING_AGENT_DIR": folder, "BLOODTYPE_OFFLINE": "1"},
         stdin=s, stdout=s, stderr=s)
     os.close(s)
     seen = bytearray()
@@ -424,7 +424,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert b"127.0.0.1:9" in seen, bytes(seen[-1500:])
 "#;
     let status = std::process::Command::new("python3")
-        .args(["-c", script, env!("CARGO_BIN_EXE_typo")])
+        .args(["-c", script, env!("CARGO_BIN_EXE_bloodtype")])
         .status()
         .expect("run python3 PTY suite");
     assert!(status.success(), "a command-line prompt ran as a shell command");
@@ -441,10 +441,10 @@ with tempfile.TemporaryDirectory() as folder:
     with open(os.path.join(folder, "kept", "old.jsonl"), "w") as old:
         stamp = "2026-01-01T00:00:00.000Z"
         old.write(json.dumps({"type": "session", "version": 3, "id": "old", "timestamp": stamp, "cwd": os.path.realpath(folder)}) + "\n")
-        old.write(json.dumps({"type": "custom", "customType": "typo.permission-mode", "data": {"mode": "read-only"}, "id": "a", "parentId": None, "timestamp": stamp}) + "\n")
+        old.write(json.dumps({"type": "custom", "customType": "bloodtype.permission-mode", "data": {"mode": "read-only"}, "id": "a", "parentId": None, "timestamp": stamp}) + "\n")
     m, s = pty.openpty()
     p = subprocess.Popen([sys.argv[1]], cwd=folder,
-        env={"PATH": os.environ["PATH"], "HOME": folder, "PI_CODING_AGENT_DIR": folder, "TYPO_OFFLINE": "1"},
+        env={"PATH": os.environ["PATH"], "HOME": folder, "PI_CODING_AGENT_DIR": folder, "BLOODTYPE_OFFLINE": "1"},
         stdin=s, stdout=s, stderr=s)
     os.close(s)
     seen = bytearray()
@@ -463,7 +463,7 @@ with tempfile.TemporaryDirectory() as folder:
     p.wait()
 "#;
     let status = std::process::Command::new("python3")
-        .args(["-c", script, env!("CARGO_BIN_EXE_typo")])
+        .args(["-c", script, env!("CARGO_BIN_EXE_bloodtype")])
         .status()
         .expect("run python3 PTY suite");
     assert!(status.success(), "/import dropped the read-only mode");

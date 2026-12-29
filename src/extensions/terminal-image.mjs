@@ -558,7 +558,7 @@ function setHostTerminalCapabilities(capabilities) {
   });
 }
 
-const __piHostCapabilities = globalThis[Symbol.for("typo.terminal-capabilities")];
+const __piHostCapabilities = globalThis[Symbol.for("bloodtype.terminal-capabilities")];
 if (__piHostCapabilities) setHostTerminalCapabilities(__piHostCapabilities);
 
 export {

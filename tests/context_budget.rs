@@ -29,7 +29,7 @@ impl TempEnv {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "typo-ctx-budget-{tag}-{}-{id}",
+            "bloodtype-ctx-budget-{tag}-{}-{id}",
             std::process::id()
         ));
         let bin_dir = root.join("bin");
@@ -68,14 +68,14 @@ impl TempEnv {
         fs::write(self.agent_dir.join("settings.json"), content).unwrap();
     }
 
-    fn typo_cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_typo"));
+    fn bloodtype_cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bloodtype"));
         let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
         cmd.current_dir(&self.work_dir)
             .env("HOME", &self.root)
-            .env("TYPO_AGENT_DIR", &self.agent_dir)
+            .env("BLOODTYPE_AGENT_DIR", &self.agent_dir)
             .env("PI_CODING_AGENT_DIR", &self.agent_dir)
-            .env("TYPO_SESSION_DIR", &self.session_dir)
+            .env("BLOODTYPE_SESSION_DIR", &self.session_dir)
             .env("PATH", format!("{}:{}", self.bin_dir.display(), sys_path));
         cmd
     }
@@ -186,7 +186,7 @@ else:
 
     let session_path = env.work_dir.join("issue1.jsonl");
     let out = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "json",
@@ -296,7 +296,7 @@ print("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n" + jso
 
     // 1. JSON mode: caller sees stopReason == "error" and bounded calls (no infinite loop!)
     let out_json = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "json",
@@ -334,7 +334,7 @@ print("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n" + jso
 
     // 2. Text mode: non-zero exit code on terminal overflow error
     let out_text = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "text",
@@ -381,7 +381,7 @@ print("data: [DONE]\n")
 "#
     ));
     let bad = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "text",
@@ -414,7 +414,7 @@ print("data: [DONE]\n")
         }"#,
     );
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "rpc",
@@ -519,7 +519,7 @@ print("data: [DONE]\n")
     env.write_curl(&script);
 
     let mut child = env
-        .typo_cmd()
+        .bloodtype_cmd()
         .args([
             "--mode",
             "rpc",

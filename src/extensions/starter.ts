@@ -1,5 +1,5 @@
-// __NAME__: a Typo extension. Edit this file, then run `typo extension check __NAME__`.
-// It runs with your user rights. Reference: `typo guide extensions`.
+// __NAME__: a BloodType extension. Edit this file, then run `bloodtype extension check __NAME__`.
+// It runs with your user rights. Reference: `bloodtype guide extensions`.
 // "typebox" and the type below are built in; you do not need npm install.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
