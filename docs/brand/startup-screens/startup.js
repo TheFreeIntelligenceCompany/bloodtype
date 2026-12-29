@@ -1,5 +1,5 @@
 // BloodType startup screen prototypes. One renderer, two outputs:
-//   terminal:  node startup.js <capillaries|vessel|flow|drip|stream|pulse|card|moon> [--still SECONDS]
+//   terminal:  node startup.js <flow|capillaries|vessel|drip|stream|pulse|card|moon> [--still SECONDS]
 //   browser:   index.html draws the same character cells on a canvas
 // Every cell is something a truecolor terminal can show: a character with a
 // foreground and background, or a half block (two pixels per cell).
@@ -619,15 +619,13 @@ function vessel(scr, t) {
 }
 
 // ---------------------------------------------------------------- FLOW
-// A current of fine strands parts round the letters, with wire-drawn cells in it.
+// No words: a current of fine strands bends round wire-drawn red cells.
 function flow(scr, t) {
   scr.clear()
-  const D = new Dots(scr.w, scr.h - 6), { W, H } = D, size = Math.min(W * 0.17, H * 0.4), gap = size * 0.34, chars = ['t', 'y', 'p', 'e']
-  let x = 0; const at = chars.map(c => { const v = x; x += LETTERS[c][0] * size + gap; return v }), wide = x - gap, x0 = (W - wide) / 2, base = H * 0.5 + size * 0.48
-  const sdf = lettering(chars, at.map(v => v + x0), base, size), show = smooth(0.6, 1.8, t), half = Math.max(1.3, size * 0.055)
+  const D = new Dots(scr.w, scr.h - 6), { W, H } = D
   const bodies = Array.from({ length: 9 }, (_, i) => {
-    const z = 0.35 + 0.65 * hash(i + 500), r = z * H * 0.17, span = W + r * 4
-    return { z, r, i, x: (hash(i + 510) * span + t * (5 + 12 * z) + 60 * (1 - Math.exp(-t))) % span - r * 2, y: H * ((i % 2 ? 0.76 : 0.1) + 0.16 * hash(i + 520)) }
+    const z = [1, 0.42, 0.7, 0.36, 0.82, 0.5, 0.62, 0.4, 0.9][i], r = z * H * 0.25, span = W + r * 4
+    return { z, r, i, x: ((i * 0.382 + 0.3) % 1 * span + t * (5 + 12 * z) + 60 * (1 - Math.exp(-t))) % span - r * 2, y: H * (0.14 + 0.72 * ((i * 0.618 + 0.42) % 1)) + Math.sin(t * 0.3 + i * 2) * H * 0.02 }
   }).sort((a, b) => a.z - b.z)
   const N = Math.round(H / 3.1), lines = []
   for (let i = 0; i < N; i++) {
@@ -640,7 +638,7 @@ function flow(scr, t) {
     lines.push(ys); const lead = (t * 1.1 - hash(i + 540) * 0.7) * W
     D.curve(u => [u * W, ys[Math.floor(u * W)]], W * 1.5, u => u * W < lead ? 0.13 + 0.13 * Math.max(0, Math.sin(u * 7 - t * 0.9 + i * 0.4)) + 0.5 * Math.exp(-Math.pow((u * W - lead) / 14, 2)) : 0)
   }
-  for (let i = 0; i < 46; i++) {                           // small cells riding the strands
+  for (let i = 0; i < W * 0.16; i++) {                           // small cells riding the strands
     const ys = lines[Math.floor(hash(i + 600) * N)], X = (hash(i + 610) * W + t * (16 + 26 * hash(i + 620))) % W, r = 1.9 + 1.5 * hash(i + 630)
     if (t < 0.8) break
     for (let j = 1; j < 34; j++) if (X - j >= 0) D.add(X - j, ys[Math.floor(X - j)], 0.6 * (1 - j / 34))
@@ -648,21 +646,23 @@ function flow(scr, t) {
   }
   for (const b of bodies) {                                // large cells: rings of latitude on a biconcave disc
     const a = b.i * 1.3 + t * (0.25 + 0.2 * hash(b.i + 550)), c = b.i + t * 0.22, ca = Math.cos(a), sa = Math.sin(a), cc = Math.cos(c), sc = Math.sin(c), on = smooth(0.2, 1.1, t)
-    for (let Y = Math.floor(b.y - b.r * 1.1); Y < b.y + b.r * 1.1; Y++) for (let X = Math.floor(b.x - b.r * 1.1); X < b.x + b.r * 1.1; X++) if (X >= 0 && Y >= 0 && X < W && Y < H && Math.hypot(X - b.x, Y - b.y) < b.r * 0.55) D.v[Y * W + X] *= 0.25
+    for (let Y = Math.floor(b.y - b.r * 1.1); Y < b.y + b.r * 1.1; Y++) for (let X = Math.floor(b.x - b.r * 1.1); X < b.x + b.r * 1.1; X++) if (X >= 0 && Y >= 0 && X < W && Y < H ) {
+      const dx = X - b.x, dy = Y - b.y, flat = Math.hypot(sa, 0.36 * ca)   // the cell's outline, so near cells hide far ones
+      if (Math.hypot(dx * cc + dy * sc, (dy * cc - dx * sc) / flat) < b.r * 1.03) D.v[Y * W + X] *= 1 - on
+    }
     for (let ring = 0; ring < 9; ring++) {
       const m = ring / 8 * Math.PI, rr = 0.3 + 0.7 * Math.sin(m), th = Math.cos(m) * (0.16 + 0.17 * smooth(0.25, 0.75, rr)) * 1.3, n = Math.ceil(b.r * 7)
       for (let k = 0; k < n; k++) {
         const f = k / n * 6.2832, px = Math.cos(f) * rr, pz = Math.sin(f) * rr, y1 = th * ca - pz * sa, z1 = th * sa + pz * ca, X = px * cc - y1 * sc, Y = px * sc + y1 * cc
         const X2 = Math.floor(b.x + X * b.r), Y2 = Math.floor(b.y + Y * b.r); if (X2 < 0 || Y2 < 0 || X2 >= W || Y2 >= H) continue
-        const l = z1 > 0.12 ? 0.12 : clamp(0.42 + 0.55 * (-X * 0.5 - Y * 0.7) - z1 * 0.35) * (0.45 + 0.65 * b.z), j = Y2 * W + X2; if (on * l > D.v[j]) D.v[j] = on * l
+        const l = z1 > 0.12 ? 0.12 : clamp(0.42 + 0.55 * (-X * 0.5 - Y * 0.7) - z1 * 0.35) * (0.5 + 0.75 * b.z), j = Y2 * W + X2; if (on * l > D.v[j]) D.v[j] = on * l
       }
     }
   }
-  D.letters(sdf, x0 - 12, base - size * 1.65, x0 + wide + 12, base + size * 0.7, half, size * 0.085, show)
   D.paint(scr, 0.9); footer(scr, t)
 }
 
-const SCREENS = { capillaries, vessel, flow, drip, stream, pulse, card, moon }
+const SCREENS = { flow, capillaries, vessel, drip, stream, pulse, card, moon }
 root.BloodStartup = { Screen, SCREENS, C }
 
 // ---------------------------------------------------------------- terminal output
