@@ -13,9 +13,26 @@
 
 ## 60-Second Quick Start
 
-### 1. Install or Build
+### 1. Install (No Building Required)
 
-Download the latest release binary from [Releases](https://github.com/TheFreeIntelligenceCompany/bloodtype/releases), or build from source with [Blood](https://blood-lang.org/) 0.0.24:
+**Homebrew (macOS Apple Silicon — easiest upgrades):**
+
+```sh
+brew install TheFreeIntelligenceCompany/tap/bloodtype
+```
+
+**One-line installer (checksum-verified, installs to `~/.local/bin/bloodtype`):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/bloodtype/main/install.sh | sh
+```
+
+**Upgrade anytime:**
+- With Homebrew: `brew update && brew upgrade bloodtype`
+- With the install script: re-run the same `curl … | sh` command above.
+
+<details>
+<summary>Build from source (Blood 0.0.24)</summary>
 
 ```sh
 git clone https://github.com/TheFreeIntelligenceCompany/bloodtype.git
@@ -25,6 +42,8 @@ blood build --release
 cp ./bloodtype ~/.local/bin/bloodtype
 bloodtype --version
 ```
+
+</details>
 
 ### 2. Set Up Private Models Inside BloodType (Zero Env Vars)
 

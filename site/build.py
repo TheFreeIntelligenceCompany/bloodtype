@@ -343,14 +343,20 @@ INDEX_BODY = """\
 </div>
 
 <h2 id="quick-start">60-Second Quick Start</h2>
-<h3>1. Install or Build</h3>
-<p>Grab a prebuilt binary from <a href="https://github.com/TheFreeIntelligenceCompany/bloodtype/releases">GitHub Releases</a>, or compile from source with <a href="https://blood-lang.org/">Blood 0.0.24</a>:</p>
+<h3>1. Install (No Building Required)</h3>
+<p><strong>Homebrew (macOS Apple Silicon — easiest upgrades):</strong></p>
+<pre><code>brew install TheFreeIntelligenceCompany/tap/bloodtype</code></pre>
+<p><strong>One-line installer (SHA-256 verified, installs to <code>~/.local/bin/bloodtype</code>):</strong></p>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/bloodtype/main/install.sh | sh</code></pre>
+<div class="callout ok">
+  <strong>Easy upgrades:</strong> Run <code>brew update &amp;&amp; brew upgrade bloodtype</code> (Homebrew) or re-run the same <code>curl … | sh</code> command anytime to upgrade cleanly to the latest release.
+</div>
+<p>Or build from source with <a href="https://blood-lang.org/">Blood 0.0.24</a>:</p>
 <pre><code>git clone https://github.com/TheFreeIntelligenceCompany/bloodtype.git
 cd bloodtype
 blood pkg fetch
 blood build --release
-cp ./bloodtype ~/.local/bin/bloodtype
-bloodtype --version</code></pre>
+cp ./bloodtype ~/.local/bin/bloodtype</code></pre>
 
 <h3 id="in-app">2. Set Up Private Models Inside BloodType</h3>
 <p>Launch BloodType with no flags and no environment variables:</p>
