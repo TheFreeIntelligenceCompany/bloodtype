@@ -232,6 +232,14 @@ th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: 
   overflow-x: auto;
   margin: 1.2rem 0 1.5rem;
 }
+.shot {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  margin: 1rem 0 1.4rem;
+}
 .footer {
   max-width: 1120px;
   margin: 0 auto;
@@ -377,24 +385,14 @@ cp ./bloodtype ~/.local/bin/bloodtype</code></pre>
 <p>Launch BloodType with no flags and no environment variables:</p>
 <pre><code>bloodtype</code></pre>
 <p>Pick <strong>BloodType Private Models (TIMP)</strong> on first launch—or run <code>/private-setup</code> anytime inside the TUI:</p>
-<pre><code>╭ Private Models Setup · 2 of 2 (Base) ────────────────────────────────────╮
-│   Network:  Base  (send only on Base)                                    │
-│   Address:  0x51adD74495ccBfa686aEcCa1a506f5bf68E1D9c6                   │
-│                                                                          │
-│   ⠴ USDC    waiting ($1-$5 suggested on Base)                            │
-│   ⠴ ETH     waiting (~$0.05 for gas on Base)                             │
-│                                                                          │
-│   Unused USDC can be withdrawn anytime with /timp withdraw.              │
-├──────────────────────────────────────────────────────────────────────────┤
-│ Tab copy address   Esc cancel                                            │
-╰──────────────────────────────────────────────────────────────────────────╯</code></pre>
+<img class="shot" src="screenshots/private-setup.svg" alt="Live tmux screenshot of /private-setup inside BloodType showing Base wallet address and live USDC/ETH polling">
 <p>Press <code>Tab</code> to copy your Base address, send $1–$5 of Base USDC + ~$0.05 of Base ETH for gas, and BloodType automatically detects the funds, saves <code>BloodType/Jaython/Qwen4-35B-A3B-FP8-Uncensored</code> as your default, and activates it.</p>
 
 <h3 id="verify">3. Ask &amp; Inspect Every Receipt</h3>
 <p>Every confidential answer shows timing, throughput, exact USDC cost, job ID, and channel ID:</p>
-<pre><code>Hello there, nice to meet!
-✓ 16.6s · 0.5 tok/s · $0.001643 USDC · job 0xfb4f82df… · ch 0x9189d514… · Base TEE · /proof</code></pre>
-<p>Type <code>/proof</code> to verify the Intel TDX v4 DCAP quote, pinned TLS SPKI, active Base channel, and enclave-signed receipt.</p>
+<img class="shot" src="screenshots/session.svg" alt="Live tmux screenshot of BloodType answering a confidential prompt on Base mainnet with inline USDC cost, job ID, and channel ID">
+<p>Type <code>/proof</code> to verify the Intel TDX v4 DCAP quote, pinned TLS SPKI, active Base channel, and enclave-signed receipt:</p>
+<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation, pinned MRTD/RTMR3/TLS SPKI, active Base channel, and signed receipt">
 
 <h2 id="cli">Command-Line Quick Start</h2>
 <pre><code>bloodtype timp setup                                  # install verifier, show QR, wait for funds
@@ -472,6 +470,7 @@ HOW_IT_WORKS_BODY = """\
     <tr><td>Approved Model</td><td><code>Jaython/Qwen4-35B-A3B-FP8-Uncensored</code></td></tr>
   </tbody>
 </table>
+<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation and signed receipt">
 
 <h2 id="trust">Honest Trust Boundary</h2>
 <div class="callout warn">
@@ -489,6 +488,7 @@ WALLET_BODY = """\
   <li><strong>Step 1 of 2 (Verifier):</strong> Installs <code>timp</code> and <code>nvattest</code> in the background with a live spinner. Automatically skipped if already installed.</li>
   <li><strong>Step 2 of 2 (Funding):</strong> Migrates an existing <code>~/.typo/timp/wallet.key</code> if present (never overwrites), or creates a new <code>0600</code> wallet. Displays your Base address, QR code, and polls Base RPC every 5 seconds until both USDC and ETH arrive. Press <code>Tab</code> to copy the address or <code>Esc</code> to pause and resume later.</li>
 </ul>
+<img class="shot" src="screenshots/private-setup.svg" alt="Live tmux screenshot of /private-setup inside BloodType">
 
 <h2 id="commands">Wallet &amp; Proof Commands</h2>
 <table>
@@ -503,6 +503,7 @@ WALLET_BODY = """\
     <tr><td><code>/timp withdraw 0x…</code></td><td><code>bloodtype timp withdraw 0x…</code></td><td>Preview or execute withdrawing free USDC (reclaims expired channels first)</td></tr>
   </tbody>
 </table>
+<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation and signed receipt">
 
 <h2 id="withdraw">How Withdrawals &amp; Channel Locks Work</h2>
 <div class="callout">
@@ -543,6 +544,7 @@ TOOLING_BODY = """\
     <tr><td><code>bloodtype --describe</code></td><td>Prints a complete machine-readable JSON schema of all CLI flags, tools, and RPC commands</td></tr>
   </tbody>
 </table>
+<img class="shot" src="screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation and signed receipt">
 
 <h2 id="subagents">Subagents, Peer Bus &amp; Workflows</h2>
 <ul>
@@ -609,6 +611,12 @@ def main() -> None:
     (DIST / "style.css").write_text(STYLE_CSS, encoding="utf-8")
     (DIST / "copy.js").write_text(COPY_JS, encoding="utf-8")
     (DIST / ".nojekyll").write_text("", encoding="utf-8")
+    shots_src = ROOT.parent / "docs" / "screenshots"
+    shots_dst = DIST / "screenshots"
+    if shots_src.exists():
+        shots_dst.mkdir(parents=True, exist_ok=True)
+        for svg in sorted(shots_src.glob("*.svg")):
+            shutil.copy2(svg, shots_dst / svg.name)
     for filename, title, toc, body in PAGES:
         (DIST / filename).write_text(render_page(filename, title, toc, body), encoding="utf-8")
     print(f"Built {len(PAGES)} pages into {DIST}")

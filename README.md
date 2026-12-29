@@ -57,15 +57,23 @@ On first launch, choose **BloodType Private Models (TIMP)**—or type **`/privat
 2. **Shows your Base wallet address + QR code** (`Tab` copies) and polls every 5 seconds until USDC + ETH arrive.
 3. **Activates `BloodType/Jaython/Qwen4-35B-A3B-FP8-Uncensored`** automatically as your default model.
 
+<p align="center">
+  <img src="docs/screenshots/private-setup.svg" alt="Live tmux screenshot of /private-setup inside BloodType showing Base funding address and live USDC/ETH balance polling" width="100%">
+</p>
+
 ### 3. Ask & Verify
 
 Every private answer displays elapsed time, throughput, exact **USDC cost**, job ID, and channel ID right below the reply:
 
 <p align="center">
-  <img src="docs/brand/terminal-preview.svg" alt="BloodType Terminal Preview showing TYPE header, private model reply, and inline USDC cost and job/channel receipt" width="100%">
+  <img src="docs/screenshots/session.svg" alt="Live tmux screenshot of BloodType answering a confidential prompt on Base mainnet with inline USDC cost, job ID, and channel ID" width="100%">
 </p>
 
-Type **`/proof`** to inspect the verified Intel TDX DCAP quote, pinned TLS SPKI, active Base channel, and enclave-signed receipt.
+Type **`/proof`** to inspect the verified Intel TDX DCAP quote, pinned TLS SPKI, active Base channel, and enclave-signed receipt:
+
+<p align="center">
+  <img src="docs/screenshots/proof.svg" alt="Live tmux screenshot of /proof inside BloodType showing verified_dcap_v4 attestation, pinned MRTD/RTMR3/TLS SPKI, active Base channel, and signed receipt" width="100%">
+</p>
 
 ### Prefer the Command Line?
 
