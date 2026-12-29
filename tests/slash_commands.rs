@@ -74,9 +74,8 @@ with tempfile.TemporaryDirectory() as tmp:
         os.write(m, b"\x1b[1;1:1A\x1b[1;1:3A")  # Up -> Obsidian
         wait_for(b"\x1b[48;2;0;0;0m")
         buf.clear()
-        os.write(m, b"\x1b[13;1:1u")            # Enter -> save Obsidian
-        wait_for(b"Welcome to BloodType!")
-        wait_for(("╭" + "─" * 116 + "╮").encode())
+        os.write(m, b"\x1b[13;1:1u")            # Enter -> save Blood, whose start screen has no words
+        wait_for(b"/panel")
 
         # /help
         buf.clear()
@@ -262,7 +261,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wait_for(b"\x1b[0m\x1b[H\x1b[J")
         buf.clear()
         os.write(m, b"\x1b[100;5:1u")  # Kitty Ctrl+D dismisses onboarding
-        wait_for(b"Welcome to BloodType!")
+        wait_for(b"/panel")
 
         # /logout with empty auth.json shows visible notice (not wiped by redraw)
         buf.clear()
@@ -331,13 +330,13 @@ with tempfile.TemporaryDirectory() as tmp:
         wait_for(b"proxy-m2")  # the [ my-proxy ] tab drops the provider prefix
         os.write(m, b"\x1b[27;1:1u")  # Esc
 
-        # /trust save redraws Welcome Card cleanly + shows confirmation
+        # /trust save redraws the start screen cleanly + shows confirmation
         buf.clear()
         os.write(m, b"/trust\r")
         wait_for(b"Project trust")
         buf.clear()
         os.write(m, b"\x1b[13;1:1u")
-        wait_for(b"Welcome to BloodType!")
+        wait_for(b"/panel")
         wait_for(b"Saved trust decision: trusted")
 
         os.write(m, b"/exit\r")
