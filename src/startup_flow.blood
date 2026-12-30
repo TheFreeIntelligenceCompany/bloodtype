@@ -1,0 +1,420 @@
+/// The start screen of the `blood` theme: streamlines bending round drifting red cells.
+///
+/// Drawn in braille, two dots across and four down in each character, in the space the
+/// transcript leaves above the prompt. It runs from the prompt's idle loop, so it adds
+/// nothing to startup, and rests once someone types. The first message sends it away: it
+/// fades, then its space closes and the conversation moves to the top.
+namespace bloodtype.startup_flow
+
+/// Marks the welcome card this is drawn instead of. The card is what shows where this does not fit.
+pub const MARK: str = "\u{1b}]bloodtype-flow\u{7}"
+
+priv const MIN_COLS: u64 = 52
+priv const MIN_ROWS: u64 = 12
+priv const FRAME_MS: i64 = 50
+/// By now the strands have crossed the screen, so it never rests on an empty one.
+priv const OPENED_MS: i64 = 3000
+/// Left alone it stops here, to spare the battery. A slow terminal takes longer to get to it.
+priv const LIMIT_MS: i64 = 60000
+priv const SLOWING_MS: i64 = 400
+priv const FADE_MS: i64 = 800
+priv const CLOSE_MS: i64 = 350
+
+/// Milliseconds into the animation.
+priv const AT: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_AT
+/// Where it comes to rest.
+priv const END: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_END
+/// When the last frame was drawn; 0 before the first.
+priv const LAST: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_LAST
+/// The rows it fills; 0 before its place is measured, or when there is none.
+priv const ROWS: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_ROWS
+
+/// The terminal size its place was measured in.
+priv const SIZE: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_SIZE
+
+/// Milliseconds into its departure; -1 while it stays.
+priv const LEAVING: bloodtype.rt.Counter = bloodtype.world.STARTUP_FLOW_LEAVING
+
+/// Whether the active theme and terminal can show it.
+pub fn wanted() -> bool needs { bloodtype.Sys } {
+    let blood: Option<[u8; 3]> = .None
+    if bloodtype.canvas.builtin_canvas_rgb("blood") is .Some((bg, _)) { blood = .Some(bg) }
+    let theme = bloodtype.canvas.current()
+    theme.has_canvas() && theme.canvas_rgb == blood && bloodtype.terminal_image.get_capabilities().true_color
+}
+
+/// A number that differs for every frame.
+pub fn stamp() -> i64 needs { bloodtype.Sys } { AT.load() * 4096 + LEAVING.load() + 1 }
+
+pub fn leaving() -> bool needs { bloodtype.Sys } { LEAVING.load() >= 0 && LEAVING.load() < FADE_MS + CLOSE_MS }
+
+/// Whether it is on screen and moving.
+pub fn playing() -> bool needs { bloodtype.Sys } { LEAVING.load() < 0 && ROWS.load() != 0 && AT.load() < END.load() }
+
+priv fn now_ms() -> i64 needs { bloodtype.Sys } { (bloodtype.rt.Instant.now().ns / 1_000_000).to_i64() }
+
+/// How long until the next frame is due.
+pub fn wait() -> bloodtype.rt.Duration needs { bloodtype.Sys } {
+    bloodtype.rt.millis(std.num.clamp(LAST.load() + FRAME_MS - now_ms(), 1, FRAME_MS).to_u64())
+}
+
+/// Moves to the next frame if it is due, slower and slower towards the end.
+pub fn tick() -> bool needs { bloodtype.Sys } {
+    let now = now_ms()
+    let since = now - LAST.load()
+    if since < FRAME_MS { return false }
+    if leaving() {
+        let gone = LEAVING.add(std.num.min(since, FRAME_MS * 2))
+        // It drifts on while it fades.
+        if gone < FADE_MS { let _ = AT.add(FRAME_MS / 2) }
+        LAST.store(now)
+        return true
+    }
+    let left = std.num.min(END.load() - AT.load(), SLOWING_MS)
+    let _ = AT.add(std.num.max(std.num.min(since, FRAME_MS * 2) * left / SLOWING_MS, 10))
+    LAST.store(now)
+    true
+}
+
+/// Someone typed: come to rest, after the opening.
+pub fn stop() needs { bloodtype.Sys } {
+    END.store(std.num.min(END.load(), std.num.max(AT.load() + SLOWING_MS, OPENED_MS)))
+}
+
+/// A conversation is below it: make way. One that was there from the start never shows it,
+/// and the card of a small window stays.
+pub fn leave() needs { bloodtype.Sys } {
+    if LEAVING.load() >= 0 { return }
+    if SIZE.load() == 0 { LEAVING.store(FADE_MS + CLOSE_MS) } else if ROWS.load() != 0 { LEAVING.store(0) }
+}
+
+/// Another session: play it again, unless a conversation is in it already.
+pub fn restart(new: bool) needs { bloodtype.Sys } {
+    if !new { SIZE.store(0) }
+    AT.store(0)
+    END.store(LIMIT_MS)
+    ROWS.store(0)
+    LEAVING.store(-1)
+}
+
+/// Takes the `room` left for it in a terminal of `size`. True when that changes its height.
+/// Once at rest it keeps its height until the terminal is resized, so a growing prompt or a
+/// notice scrolls it instead of redrawing it.
+pub fn fit(room: u64, size: (u64, u64)) -> bool needs { bloodtype.Sys } {
+    if LEAVING.load() >= 0 { return false }
+    let resized = SIZE.swap((size.0 * 65536 + size.1).to_i64()) != (size.0 * 65536 + size.1).to_i64()
+    let resting = END.load() < LIMIT_MS || AT.load() >= END.load()
+    if ROWS.load() != 0 && resting && !resized { return false }
+    let rows: i64 = if room < MIN_ROWS || size.0 <= MIN_COLS { 0 } else { room.to_i64() }
+    ROWS.swap(rows) != rows
+}
+
+/// The marked card `text` as the rows to show: the picture with the card's hints below it,
+/// or the card where the picture does not fit.
+pub fn frame(text: str, width: u64) -> Vec<str> needs { bloodtype.Sys } {
+    let height = ROWS.load().to_u64()
+    let leaving = LEAVING.load()
+    // Made too narrow while it leaves: nothing is left to fade.
+    if leaving >= 0 && width < MIN_COLS { return [""] }
+    if leaving >= FADE_MS {
+        let closed = smooth(0.0, CLOSE_MS.to_f64(), (leaving - FADE_MS).to_f64())
+        let blank: Vec<str> = [""]
+        while blank.len() < std.f64.round(height.to_f64() * (1.0 - closed)).to_u64() { blank.push("") }
+        return blank
+    }
+    let card = text.replace(MARK, "")
+    if height < MIN_ROWS || width < MIN_COLS {
+        return [line.clone() for line in bloodtype.interactive.refit_card(card, width).split("\n")]
+    }
+    let hints = ""
+    for line in card.split("\n") {
+        if bloodtype.width.visible_width(line) > 0 { hints = line.clone() }
+    }
+    let shown = if leaving < 0 { 1.0 } else { 1.0 - smooth(0.0, FADE_MS.to_f64(), leaving.to_f64()) }
+    let rows = draw(width, height - 2, AT.load().to_f64() / 1000.0, shown)
+    rows.push(faded(bloodtype.footer.truncate(hints, width, "…"), shown))
+    rows.push("")
+    rows
+}
+
+pub fn laid_out(text: str, width: u64) -> str needs { bloodtype.Sys } { std.text.join(frame(text, width), "\n") }
+
+priv fn level_of(digits: str) -> u8 {
+    let value: u64 = 0
+    for c in digits.chars() { if c >= '0' && c <= '9' { value = std.num.min(value * 10 + (c - '0').to_u64(), 255) } }
+    value.to_u8()
+}
+
+/// `line` with its 24-bit text colours moved towards the background.
+priv fn faded(line: str, shown: f64) -> str needs { bloodtype.Sys } {
+    if shown >= 1.0 { return line.clone() }
+    let base = bloodtype.canvas.image_backdrop_rgb()
+    let out = ""
+    let first = true
+    for piece in line.split("\u{1b}[38;2;") {
+        if !first && bloodtype.text.split_once(piece, "m") is .Some((levels, rest)) {
+            let rgb: Vec<u8> = []
+            for level in levels.split(";") { rgb.push(level_of(level)) }
+            while rgb.len() < 3 { rgb.push(0) }
+            out.push("${bloodtype.canvas.fg_color(mix(base, [rgb[0], rgb[1], rgb[2]], shown))}$rest")
+        } else {
+            out.push(piece)
+        }
+        first = false
+    }
+    out
+}
+
+struct Dots {
+    w: u64
+    h: u64
+    v: Vec<f64>
+}
+
+/// The dot at `(x, y)`, if it is on the picture.
+priv fn Dots.index(this: bloodtype.startup_flow.Dots, x: f64, y: f64) -> Option<u64> {
+    if x < 0.0 || y < 0.0 || x >= this.w.to_f64() || y >= this.h.to_f64() { return .None }
+    .Some(y.to_u64() * this.w + x.to_u64())
+}
+
+priv fn Dots.add(mut this: bloodtype.startup_flow.Dots, x: f64, y: f64, light: f64) {
+    if this.index(x, y) is .Some(i) { this.v[i] += light }
+}
+
+/// A small cell riding a strand: a bright rim, with a dimple that hides what is behind it.
+priv fn Dots.cell(mut this: bloodtype.startup_flow.Dots, x: f64, y: f64, r: f64, turn: f64) {
+    let (s, c) = std.f64.sin_cos(0.1)
+    let flat = std.f64.max(0.36, std.f64.abs(turn))
+    let n = std.f64.ceil(r + 1.0).to_i64()
+    for j in -n..n + 1 {
+        for i in -n..n + 1 {
+            let (dx, dy) = (i.to_f64(), j.to_f64())
+            let d = std.f64.hypot((dx * c + dy * s) / r, (dy * c - dx * s) / r / flat)
+            if d > 1.08 { continue }
+            if this.index(std.f64.floor(x) + dx, std.f64.floor(y) + dy) is .Some(at) {
+                this.v[at] = if d > 0.52 || flat < 0.5 { 1.08 } else { 0.0 }
+            }
+        }
+    }
+}
+
+struct Body {
+    x: f64
+    y: f64
+    r: f64
+    /// Nearness, 0 to 1.
+    z: f64
+    seed: f64
+}
+
+/// The large cells, far to near: which one, and how near it is.
+priv const BODIES: [(f64, f64); 9] = [(3.0, 0.36), (7.0, 0.4), (1.0, 0.42), (5.0, 0.5), (6.0, 0.62), (2.0, 0.7), (4.0, 0.82), (8.0, 0.9), (0.0, 1.0)]
+
+priv fn hash(n: f64) -> f64 { std.f64.rem_euclid(std.f64.sin(n * 127.1 + 11.7) * 43758.5453, 1.0) }
+
+priv fn smooth(from: f64, to: f64, x: f64) -> f64 {
+    let t = std.f64.clamp((x - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn bodies(w: f64, h: f64, t: f64) -> Vec<bloodtype.startup_flow.Body> {
+    let out: Vec<bloodtype.startup_flow.Body> = []
+    for (i, z) in BODIES {
+        let r = z * h * 0.25
+        let span = w + r * 4.0
+        let along = std.f64.rem_euclid(i * 0.382 + 0.3, 1.0) * span + t * (5.0 + 12.0 * z) + 60.0 * (1.0 - std.f64.exp(-t))
+        let across = 0.14 + 0.72 * std.f64.rem_euclid(i * 0.618 + 0.42, 1.0) + std.f64.sin(t * 0.3 + i * 2.0) * 0.02
+        out.push(Body { x: std.f64.rem_euclid(along, span) - r * 2.0, y: h * across, r, z, seed: i })
+    }
+    out
+}
+
+/// A large cell: rings of latitude on a disc with a dimple in each side.
+priv fn Dots.body(mut this: bloodtype.startup_flow.Dots, b: bloodtype.startup_flow.Body, t: f64) {
+    let (sa, ca) = std.f64.sin_cos(b.seed * 1.3 + t * (0.25 + 0.2 * hash(b.seed + 550.0)))
+    let (sc, cc) = std.f64.sin_cos(b.seed + t * 0.22)
+    let shown = smooth(0.2, 1.1, t)
+    // Clear its outline, so near cells hide far ones.
+    let flat = std.f64.hypot(sa, 0.36 * ca)
+    let reach = std.f64.ceil(b.r * 1.1).to_i64()
+    for j in -reach..reach + 1 {
+        for i in -reach..reach + 1 {
+            let (x, y) = (std.f64.floor(b.x) + i.to_f64(), std.f64.floor(b.y) + j.to_f64())
+            let (dx, dy) = (x - b.x, y - b.y)
+            if std.f64.hypot(dx * cc + dy * sc, (dy * cc - dx * sc) / flat) >= b.r * 1.03 { continue }
+            if this.index(x, y) is .Some(at) { this.v[at] *= 1.0 - shown }
+        }
+    }
+    let steps = std.f64.ceil(b.r * 7.0).to_u64()
+    for ring in 0..9u64 {
+        let (sm, cm) = std.f64.sin_cos(ring.to_f64() / 8.0 * std.f64.PI)
+        let rr = 0.3 + 0.7 * sm
+        let thick = cm * (0.16 + 0.17 * smooth(0.25, 0.75, rr)) * 1.3
+        for k in 0..steps {
+            let (sf, cf) = std.f64.sin_cos(k.to_f64() / steps.to_f64() * std.f64.PI * 2.0)
+            let (px, pz) = (cf * rr, sf * rr)
+            let (py, depth) = (thick * ca - pz * sa, thick * sa + pz * ca)
+            let (x, y) = (px * cc - py * sc, px * sc + py * cc)
+            let light = if depth > 0.12 {
+                0.12
+            } else {
+                std.f64.clamp(0.42 + 0.55 * (-x * 0.5 - y * 0.7) - depth * 0.35, 0.0, 1.0) * (0.5 + 0.75 * b.z)
+            }
+            if this.index(b.x + x * b.r, b.y + y * b.r) is .Some(at) { this.v[at] = std.f64.max(this.v[at], light * shown) }
+        }
+    }
+}
+
+/// The picture `t` seconds in, as light per dot.
+priv fn scene(cols: u64, rows: u64, t: f64) -> bloodtype.startup_flow.Dots {
+    let dots = Dots { w: cols * 2, h: rows * 4, v: Vec.filled<f64>(cols * rows * 8, 0.0) }
+    let (w, h) = (dots.w.to_f64(), dots.h.to_f64())
+    let cells = bodies(w, h, t)
+    let count = std.f64.round(h / 3.1).to_u64()
+    let lines: Vec<Vec<f64>> = []
+    for n in 0..count {
+        let i = n.to_f64()
+        let lead = (t * 1.1 - hash(i + 540.0) * 0.7) * w
+        let line: Vec<f64> = []
+        for column in 0..dots.w {
+            let x = column.to_f64()
+            let y = ((i + 0.5) / count.to_f64() + std.f64.sin(x * 0.019 + t * 0.5 + i * 0.13) * 0.075 + std.f64.sin(x * 0.043 - t * 0.35 + i * 0.21) * 0.028) * h
+            for b in cells {
+                let (dx, dy) = ((x - b.x) / b.r, (y - b.y) / b.r)
+                let far = dx * dx + dy * dy
+                if far > 12.0 { continue }
+                let push = std.f64.exp(far * -0.7) * b.r * 0.55
+                y += if dy >= 0.0 { push } else { -push }
+            }
+            line.push(y)
+            if x >= lead { continue }
+            let front = (x - lead) / 14.0
+            dots.add(x, y, 0.13 + 0.13 * std.f64.max(0.0, std.f64.sin(x / w * 7.0 - t * 0.9 + i * 0.4)) + 0.5 * std.f64.exp(-front * front))
+        }
+        lines.push(move line)
+    }
+    if t >= 0.8 {
+        for n in 0..(w * 0.16).to_u64() {
+            let i = n.to_f64()
+            let line = (hash(i + 600.0) * count.to_f64()).to_u64()
+            let x = std.f64.rem_euclid(hash(i + 610.0) * w + t * (16.0 + 26.0 * hash(i + 620.0)), w)
+            let column = x.to_u64()
+            for j in 1..34u64 {
+                if j > column { break }
+                dots.add((column - j).to_f64(), lines[line][column - j], 0.6 * (1.0 - j.to_f64() / 34.0))
+            }
+            dots.cell(x, lines[line][column], 1.9 + 1.5 * hash(i + 630.0), std.f64.cos(t * 1.3 + i))
+        }
+    }
+    for b in cells { dots.body(b, t) }
+    dots
+}
+
+/// From a barely lit dot to the brightest.
+priv const HEAT: [(f64, [u8; 3]); 6] = [(0.0, [34, 9, 15]), (0.16, [84, 14, 28]), (0.4, [158, 22, 44]), (0.75, [232, 40, 62]), (1.05, [255, 104, 108]), (1.4, [255, 226, 216])]
+priv const BRIGHTEST: f64 = 1.4
+priv const GLOW: [u8; 3] = [104, 8, 26]
+/// Few enough colours that neighbours share one, which keeps a frame small over SSH.
+priv const INKS: u64 = 28
+priv const GLOWS: u64 = 24
+
+priv fn mix(a: [u8; 3], b: [u8; 3], k: f64) -> [u8; 3] {
+    let out: [u8; 3] = [0, 0, 0]
+    for i in 0..3u64 { out[i] = std.f64.round(a[i].to_f64() + (b[i].to_f64() - a[i].to_f64()) * k).to_u8() }
+    out
+}
+
+priv fn heat(light: f64) -> [u8; 3] {
+    for i in 1..HEAT.len() {
+        let ((from, a), (to, b)) = (HEAT[i - 1], HEAT[i])
+        if light <= to { return mix(a, b, (light - from) / (to - from)) }
+    }
+    HEAT[HEAT.len() - 1].1
+}
+
+/// Which level of `count` a light of `share` (0 to 1) takes.
+priv fn level(share: f64, count: u64) -> u64 { std.f64.round(std.f64.clamp(share, 0.0, 1.0) * (count - 1).to_f64()).to_u64() }
+
+/// Weights of the light a character gives the ones around it.
+priv fn spread(light: Vec<f64>, cols: u64, rows: u64) -> Vec<f64> {
+    let across = Vec.filled<f64>(light.len(), 0.0)
+    let out = Vec.filled<f64>(light.len(), 0.0)
+    let (wide, tall): (Vec<f64>, Vec<f64>) = ([], [])
+    for i in 0..9u64 { wide.push(std.f64.exp((i.to_f64() - 4.0) * (i.to_f64() - 4.0) / -8.0)) }
+    for i in 0..5u64 { tall.push(std.f64.exp((i.to_f64() - 2.0) * (i.to_f64() - 2.0) / -2.0)) }
+    let sum: f64 = 0.0
+    for a in wide { for b in tall { sum += a * b } }
+    for y in 0..rows {
+        for x in 0..cols {
+            let total: f64 = 0.0
+            for i in 0..9u64 { if x + i >= 4 && x + i - 4 < cols { total += light[y * cols + x + i - 4] * wide[i] } }
+            across[y * cols + x] = total
+        }
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let total: f64 = 0.0
+            for i in 0..5u64 { if y + i >= 2 && y + i - 2 < rows { total += across[(y + i - 2) * cols + x] * tall[i] } }
+            out[y * cols + x] = total / sum
+        }
+    }
+    out
+}
+
+/// The braille bit of the dot `i` across and `j` down in its character.
+priv const BITS: [[u32; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]]
+
+/// `shown` runs from 1 down to 0 as it fades into the background.
+pub fn draw(cols: u64, rows: u64, t: f64, shown: f64) -> Vec<str> needs { bloodtype.Sys } {
+    let dots = scene(cols, rows, t)
+    let shapes: Vec<u32> = []
+    let inks: Vec<u64> = []
+    let light: Vec<f64> = []
+    for y in 0..rows {
+        for x in 0..cols {
+            let bits: u32 = 0
+            let (top, sum): (f64, f64) = (0.0, 0.0)
+            for j in 0..4u64 {
+                for i in 0..2u64 {
+                    let v = dots.v[(y * 4 + j) * dots.w + x * 2 + i]
+                    if v < 0.035 { continue }
+                    bits += BITS[j][i]
+                    sum += std.f64.min(v, BRIGHTEST)
+                    top = std.f64.max(top, v)
+                }
+            }
+            shapes.push(bits)
+            inks.push(level(top / BRIGHTEST, INKS))
+            light.push(sum / 8.0)
+        }
+    }
+    let glow = spread(light, cols, rows)
+    let base = bloodtype.canvas.image_backdrop_rgb()
+    let fg = [bloodtype.canvas.fg_color(mix(base, heat(i.to_f64() / (INKS - 1).to_f64() * BRIGHTEST), shown)) for i in 0..INKS]
+    let bg = [bloodtype.canvas.bg_color(mix(base, GLOW, i.to_f64() / (GLOWS - 1).to_f64() * shown)) for i in 0..GLOWS]
+    let out: Vec<str> = []
+    for y in 0..rows {
+        let line = ""
+        let (ink, back) = (INKS, GLOWS)
+        for x in 0..cols {
+            let at = y * cols + x
+            let behind = level(glow[at] * 1.035, GLOWS)
+            if behind != back {
+                line.push(bg[behind])
+                back = behind
+            }
+            if shapes[at] == 0 {
+                line.push(" ")
+                continue
+            }
+            if inks[at] != ink {
+                line.push(fg[inks[at]])
+                ink = inks[at]
+            }
+            line.push_scalar(0x2800 + shapes[at])
+        }
+        line.push("\u{1b}[0m")
+        out.push(move line)
+    }
+    out
+}

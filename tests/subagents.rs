@@ -652,7 +652,7 @@ with tempfile.TemporaryDirectory(prefix="bloodtype-tasks-pty-") as tmp:
                     replied["11"] = True; os.write(m, b"\x1b]11;rgb:0000/0000/0000\x1b\\")
         raise AssertionError(f"Timed out waiting for {needle!r}; tail={bytes(buf[-1200:])!r}")
     try:
-        wait_for(b"Welcome to BloodType!")
+        wait_for(b"commands")
         # 1. Enable workspace peer bus via /peers on
         buf.clear(); os.write(m, b"/peers on\r")
         wait_for(b"Workspace peer bus enabled")
@@ -668,7 +668,7 @@ with tempfile.TemporaryDirectory(prefix="bloodtype-tasks-pty-") as tmp:
         wait_for(b"Peers 0]")
         # 5. Close with q and verify /exit cleanly restores terminal
         buf.clear(); os.write(m, b"q")
-        wait_for(b"Welcome to BloodType!")
+        wait_for(b"commands")
         os.write(m, b"/exit \r")
         end = time.monotonic() + 5.0
         while p.poll() is None and time.monotonic() < end:
