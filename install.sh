@@ -85,9 +85,16 @@ tar -xzf "$TMPDIR_WORK/$ARCHIVE" -C "$TMPDIR_WORK"
 mkdir -p "$INSTALL_DIR"
 mv -f "$TMPDIR_WORK/bloodtype" "$INSTALL_DIR/bloodtype.tmp.$$"
 chmod 755 "$INSTALL_DIR/bloodtype.tmp.$$"
+# Keep the installed version when the new one cannot run here (e.g. an older glibc).
+if ! INSTALLED_VER="$("$INSTALL_DIR/bloodtype.tmp.$$" --version 2>&1)"; then
+  rm -f "$INSTALL_DIR/bloodtype.tmp.$$"
+  echo "Error: BloodType $TAG does not run on this system; nothing was changed." >&2
+  echo "$INSTALLED_VER" >&2
+  [ "$OS_KEY" != linux ] || echo "The Linux build needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13)." >&2
+  exit 1
+fi
 mv -f "$INSTALL_DIR/bloodtype.tmp.$$" "$INSTALL_DIR/bloodtype"
 
-INSTALLED_VER="$("$INSTALL_DIR/bloodtype" --version 2>/dev/null || echo "$VERSION")"
 echo "Installed bloodtype $INSTALLED_VER -> $INSTALL_DIR/bloodtype"
 
 case ":${PATH:-}:" in

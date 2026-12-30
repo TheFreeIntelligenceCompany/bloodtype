@@ -687,7 +687,7 @@ def render_header(active_file: str) -> str:
 
 def render_footer() -> str:
     return f"""  <footer class="footer">
-    <span>BloodType v0.1.55 · Written in <a href="https://blood-lang.org/">Blood</a> · MIT License</span>
+    <span>BloodType v0.1.56 · Written in <a href="https://blood-lang.org/">Blood</a> · MIT License</span>
     <span><a href="{REPO_URL}">TheFreeIntelligenceCompany/bloodtype</a></span>
   </footer>"""
 
@@ -710,7 +710,7 @@ def render_home() -> str:
   <main id="main">
     <div class="hero-wrap">
       <div class="container hero">
-        <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> v0.1.55 · Native Blood Binary · Base Mainnet TEE</div>
+        <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> v0.1.56 · Native Blood Binary · Base Mainnet TEE</div>
         <h1>The <span class="accent">private</span> coding agent, written in Blood.</h1>
         <p class="lede">Hardware-verified confidential AI on Intel TDX + NVIDIA H200 GPUs. One 31 MB native binary that starts in 2.9 ms—with zero accounts, zero env vars, and a cryptographic receipt on every reply.</p>
 
@@ -1014,7 +1014,7 @@ HOW_IT_WORKS_BODY = f"""\
   <li><strong>Verified receipt &amp; inline stats:</strong> The enclave streams the answer and signs a delivery receipt with the exact micro-USDC charge, <code>job_id</code>, and <code>channel_id</code>. BloodType shows those inline under every reply and exposes full proof details via <code>/proof</code>.</li>
 </ol>
 
-<h2 id="contracts">Built-In Base Mainnet Contracts (v0.1.55)</h2>
+<h2 id="contracts">Built-In Base Mainnet Contracts (v0.1.56)</h2>
 <table>
   <thead><tr><th>Component</th><th>Value</th></tr></thead>
   <tbody>
